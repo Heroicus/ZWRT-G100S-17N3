@@ -80,7 +80,7 @@ Ported kernel hunks from upstream 693c4db2e0 (LuCI package omitted).
  
  #include <dt-bindings/clock/zte,zx279133-lsp.h>
  #include <dt-bindings/clock/zte,zx279133-topcrm.h>
-@@ -142,6 +144,35 @@
+@@ -142,6 +144,36 @@
   */
  static DEFINE_SPINLOCK(zx279133_topcrm_lock);
  static DEFINE_MUTEX(zx279133_cpu_pll_lock);
@@ -89,6 +89,7 @@ Ported kernel hunks from upstream 693c4db2e0 (LuCI package omitted).
 +static unsigned long zx279133_p1376_vco_hz = ZX279133_P1376_STOCK_HZ;
 +static unsigned long zx279133_nppt_cur_hz = ZX279133_NPPT_STOCK_HZ;
 +static bool zx279133_oc_is_132;
++static bool zx279133_oc_cci_fixed;
 +
 +unsigned long zx279133_p1376_rate_get(void)
 +{
@@ -116,7 +117,7 @@ Ported kernel hunks from upstream 693c4db2e0 (LuCI package omitted).
  
  void zx279133_cpu_pll_transition_lock(void)
  {
-@@ -177,6 +208,7 @@
+@@ -177,6 +209,7 @@
  struct zx279133_topcrm_clk {
  	void __iomem *base;
  	void __iomem *cpu_pll_base;
@@ -124,7 +125,7 @@ Ported kernel hunks from upstream 693c4db2e0 (LuCI package omitted).
  	struct clk_hw cpu_pll_hw;
  	struct clk_init_data cpu_pll_init;
  	struct clk_mux a53_mux;
-@@ -666,6 +698,13 @@
+@@ -666,6 +699,13 @@
  	int ret;
  
  	zx279133_cpu_pll_transition_lock();
@@ -138,7 +139,7 @@ Ported kernel hunks from upstream 693c4db2e0 (LuCI package omitted).
  	ret = clk_mux_ops.set_parent(hw, index);
  	zx279133_cpu_pll_transition_unlock();
  
-@@ -880,6 +919,384 @@
+@@ -880,6 +920,393 @@
  	.determine_rate = zx279132_cpu_pll_determine_rate,
  	.set_rate = zx279132_cpu_pll_set_rate,
  };
@@ -192,11 +193,11 @@ Ported kernel hunks from upstream 693c4db2e0 (LuCI package omitted).
 +
 +static u32 zx279133_oc_best_cci_mux(u32 ppu_mhz)
 +{
-+	if (ppu_mhz <= 800U)
-+		return 6U; /* pll_1376m / 2 (688..800 MHz) */
++	if (ppu_mhz <= 688U)
++		return 6U; /* pll_1376m / 2 (688 MHz stock) */
 +	if (ppu_mhz >= 1100U)
 +		return 4U; /* pll_1376m / 4 (550..600 MHz) */
-+	return 7U; /* pll_lsp / 4 (500 MHz) */
++	return 7U; /* pll_lsp / 4 (500 MHz); 750/800 MHz CCI hangs some silicon */
 +}
 +
 +static ssize_t oc_status_show(struct device *dev,
@@ -341,8 +342,8 @@ Ported kernel hunks from upstream 693c4db2e0 (LuCI package omitted).
 +	}
 +
 +	udelay(50);
-+	/* Keep independent CCI choices (500M/400M); clamp pll_1376m-derived CCI <= 800 MHz */
-+	if (old_cci == 7U || old_cci == 5U)
++	/* Keep explicit independent CCI choices (500M/400M); otherwise pick safe auto CCI <= 688 MHz */
++	if (zx279133_oc_cci_fixed)
 +		target_cci = old_cci;
 +	else
 +		target_cci = zx279133_oc_best_cci_mux(entry->ppu_mhz);
@@ -425,6 +426,7 @@ Ported kernel hunks from upstream 693c4db2e0 (LuCI package omitted).
 +	zx279133_topcrm_update_bits(priv->base + ZX279133_TOPCRM_CPU_CCI_MUX_CTRL,
 +				    7U << 4, target_mux << 4, true);
 +	zx279133_cpu_pll_transition_unlock();
++	zx279133_oc_cci_fixed = sysfs_streq(buf, "500") || sysfs_streq(buf, "400");
 +	mutex_unlock(&zx279133_oc_lock);
 +
 +	dev_info(dev, "CCI=%u MHz (mux=%u)\n",
@@ -517,13 +519,21 @@ Ported kernel hunks from upstream 693c4db2e0 (LuCI package omitted).
 +{
 +	int ret = devm_device_add_group(dev, &zx279133_oc_attr_group);
 +
-+	if (ret)
++	if (ret) {
 +		dev_warn(dev, "failed to register OC sysfs group: %d\n", ret);
++		return;
++	}
++	if (!zx279133_oc_is_132) {
++		struct zx279133_topcrm_clk *priv = dev_get_drvdata(dev);
++		u32 cci_mux = (readl(priv->base + ZX279133_TOPCRM_CPU_CCI_MUX_CTRL) >> 4) & 7U;
++
++		zx279133_oc_cci_fixed = (cci_mux == 7U || cci_mux == 5U);
++	}
 +}
  
  static int zx279133_topcrm_clk_probe(struct platform_device *pdev)
  {
-@@ -1280,6 +1697,14 @@
+@@ -1280,6 +1707,14 @@
  	if (ret)
  		return dev_err_probe(dev, ret,
  				     "failed to register clock provider\n");

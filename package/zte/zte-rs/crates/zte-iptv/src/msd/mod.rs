@@ -736,10 +736,11 @@ impl MsdRuntime {
             &self.clients,
             false,
         );
-        let tmp = format!("{}.tmp", self.cfg.status_path);
-        if fs::write(&tmp, json.as_bytes()).is_ok() {
-            let _ = fs::rename(&tmp, &self.cfg.status_path);
-        }
+        let _ = ferro_common::atomic_io::write_atomic_str(
+            std::path::Path::new(&self.cfg.status_path),
+            &json,
+            0o644,
+        );
     }
 
     fn on_timer_tick(&mut self) {
@@ -978,7 +979,20 @@ pub fn main_zte_iptv_msd(args: &[String]) -> i32 {
     let _ = setsockopt_val(rt.listen_fd, SOL_SOCKET, SO_REUSEADDR, &one);
     let _ = setsockopt_val(rt.listen_fd, SOL_SOCKET, SO_REUSEPORT, &one);
 
-    let bind_ip: Ipv4Addr = rt.cfg.bind_ip.parse().unwrap_or(Ipv4Addr::UNSPECIFIED);
+    let bind_ip: Ipv4Addr = match rt.cfg.bind_ip.parse() {
+        Ok(ip) => ip,
+        Err(_) => {
+            syslog_msg(
+                LOG_ERR,
+                &format!(
+                    "Refusing to start zte-iptv-msd with invalid bind_ip '{}' (fail-closed, no 0.0.0.0 fallback)",
+                    rt.cfg.bind_ip
+                ),
+            );
+            syslog_close();
+            return 1;
+        }
+    };
     let laddr = sockaddr_in {
         sin_family: AF_INET as u16,
         sin_port: rt.cfg.bind_port.to_be(),

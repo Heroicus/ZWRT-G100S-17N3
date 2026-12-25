@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 5.0.10 Native WHATWG EventSource On-Demand SSE Client (/api/stream)
+// FerroOS 6.0.0 Native WHATWG EventSource On-Demand SSE Client (/api/stream)
 // Cookie-only auth (zero URL query tokens), dynamic per-route topic switching via
 // POST /api/stream/topics so unopened pages consume strictly 0% router CPU,
 // automatic visibility throttling, pause/resume sync, and immediate auth.revoked disconnect.
+
+import { normalizeTxPayload, isTxPending } from './api.js';
 
 const CANONICAL_EVENTS = [
   'snapshot.delta',
@@ -212,7 +214,8 @@ export function createSseClient({
     }
 
     if (eventName === 'tx.state' && payload) {
-      store?.setState({ txStatus: payload });
+      const normalized = normalizeTxPayload(payload);
+      store?.setState({ txStatus: normalized ?? payload });
     } else if (eventName === 'blackbox.event' && payload) {
       store?.setState((cur) => ({
         recentEvents: [payload, ...cur.recentEvents].slice(0, 50),
@@ -296,8 +299,11 @@ export function createSseClient({
       clearReconnect();
       closeRaw();
       store?.setState({ sseStatus: 'closed' });
-    } else if (!es) {
-      connect(desiredTopics);
+    } else {
+      if (!es) connect(desiredTopics);
+      if (isTxPending(store?.getState?.()?.txStatus)) {
+        Promise.resolve(store?.refreshTxStatus?.()).catch(() => {});
+      }
     }
   }
 
@@ -384,6 +390,10 @@ export function createSseClient({
     manualClosed = true;
     clearReconnect();
     closeRaw();
+    if (visBound && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      visBound = false;
+    }
     store?.setState({ sseStatus: 'closed' });
   }
 

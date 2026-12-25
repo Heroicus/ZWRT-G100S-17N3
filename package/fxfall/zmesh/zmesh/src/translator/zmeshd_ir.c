@@ -11,6 +11,7 @@
 #include "zmeshd_ir.h"
 
 #include <dirent.h>
+#include <stddef.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,11 +21,27 @@
 #include <dlfcn.h>
 #endif
 
-/* Compile-time ABI v1 size lock on LP64 / AArch64 targets */
+/* Compile-time ABI v4 layout lock on LP64 / AArch64 targets */
 _Static_assert(sizeof(void *) != 8U || sizeof(struct zmesh_mod_desc) == 72U,
-	       "ABI v1 struct zmesh_mod_desc size changed from 72 bytes");
-_Static_assert(sizeof(void *) != 8U || sizeof(struct zmesh_proto_ops) == 56U,
-	       "ABI v1 struct zmesh_proto_ops size changed from 56 bytes");
+	       "ABI v4 struct zmesh_mod_desc size changed from 72 bytes");
+_Static_assert(sizeof(void *) != 8U || sizeof(struct zmesh_proto_ops) == 80U,
+	       "ABI v4 struct zmesh_proto_ops size changed from 80 bytes");
+_Static_assert(sizeof(void *) != 8U ||
+	       (offsetof(struct zmesh_proto_ops, exec_action) == 48U &&
+		offsetof(struct zmesh_proto_ops, ipc_call) == 56U),
+	       "ABI v4: zmesh_proto_ops additions must follow the v2 ops");
+_Static_assert(sizeof(void *) != 8U ||
+	       (offsetof(struct zmesh_mod_host_api, bridge_if) == 248U &&
+		offsetof(struct zmesh_mod_host_api, is_controller) == 480U &&
+		offsetof(struct zmesh_mod_host_api, fronthaul) == 488U &&
+		offsetof(struct zmesh_mod_host_api, peer_admitted) == 496U),
+	       "ABI v4: the v2 part of zmesh_mod_host_api moved");
+_Static_assert(sizeof(void *) != 8U ||
+	       (offsetof(struct zmesh_mod_host_api, run_dir) == 504U &&
+		sizeof(struct zmesh_mod_host_api) == 536U),
+	       "ABI v4 struct zmesh_mod_host_api size changed from 536 bytes");
+_Static_assert(sizeof(struct zmesh_host_fronthaul) == 2774U,
+	       "ABI v4 struct zmesh_host_fronthaul size changed from 2774 bytes");
 
 static bool ends_with(const char *str, const char *suffix)
 {

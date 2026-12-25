@@ -19,9 +19,8 @@ use crate::receipt::HwProgrammed;
 use crate::snapshot::BoardCapabilities;
 
 use super::super::shared::{
-    build_read_receipt, build_write_receipt, canonical_uci_ref, is_live_openwrt_host,
-    is_valid_uci_section, is_valid_uci_value, parse_uci_file, run_uci, spawn_detached,
-    write_board_header,
+    build_read_receipt, build_write_receipt, is_live_openwrt_host, is_valid_uci_section,
+    is_valid_uci_value, write_board_header,
 };
 use super::ubus::{fetch_live_ubus_interface_status, UbusIfaceStatus};
 
@@ -104,74 +103,6 @@ fn redact_dial_log_line(line: &str) -> String {
         out.push_str(tok);
     }
     out
-}
-
-/// Bind `iface_name` to `target_zone` (or remove from all zones when `target_zone` is `None` / empty)
-/// in live `/etc/config/firewall`, commit, and reload firewall.
-pub(super) fn apply_live_firewall_zone_binding(iface_name: &str, target_zone: Option<&str>) -> Result<bool, String> {
-    let fw_uci = parse_uci_file(Path::new("/etc/config/firewall"));
-    let mut changed = false;
-    for (idx, sec) in fw_uci.iter().enumerate() {
-        if sec.stype != "zone" {
-            continue;
-        }
-        let zname = sec.opt("name").unwrap_or(&sec.name);
-        let zref = canonical_uci_ref(&fw_uci, idx);
-        let has_in_list = sec
-            .lists
-            .get("network")
-            .map(|l| l.iter().any(|n| n == iface_name))
-            .unwrap_or(false);
-        let has_in_opt = sec
-            .opt("network")
-            .map(|o| o.split_ascii_whitespace().any(|n| n == iface_name))
-            .unwrap_or(false);
-
-        if Some(zname) == target_zone {
-            if !has_in_list && !has_in_opt {
-                if let Some(opt_val) = sec.opt("network") {
-                    // Convert option network to list entries so add_list works cleanly
-                    let mut items: Vec<String> = opt_val
-                        .split_ascii_whitespace()
-                        .map(|s| s.to_string())
-                        .collect();
-                    items.push(iface_name.to_string());
-                    run_uci(&["delete", &format!("firewall.{zref}.network")])?;
-                    for item in &items {
-                        run_uci(&["add_list", &format!("firewall.{zref}.network={item}")])?;
-                    }
-                } else {
-                    run_uci(&["add_list", &format!("firewall.{zref}.network={iface_name}")])?;
-                }
-                changed = true;
-            }
-        } else if has_in_list || has_in_opt {
-            if has_in_list {
-                run_uci(&["del_list", &format!("firewall.{zref}.network={iface_name}")])?;
-            }
-            if has_in_opt {
-                if let Some(opt_val) = sec.opt("network") {
-                    let remaining: Vec<&str> = opt_val
-                        .split_ascii_whitespace()
-                        .filter(|&n| n != iface_name)
-                        .collect();
-                    run_uci(&["delete", &format!("firewall.{zref}.network")])?;
-                    for item in remaining {
-                        run_uci(&[
-                            "add_list",
-                            &format!("firewall.{zref}.network={item}"),
-                        ])?;
-                    }
-                }
-            }
-            changed = true;
-        }
-    }
-    if changed {
-        run_uci(&["commit", "firewall"])?;
-        spawn_detached("/etc/init.d/firewall", &["reload"]);
-    }
-    Ok(changed)
 }
 
 /// Execute real synchronous WAN redial sequence:

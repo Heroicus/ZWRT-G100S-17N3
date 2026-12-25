@@ -77,6 +77,14 @@ struct zmesh_agent_backend_ops {
 				   size_t *count_out);
 	zmesh_err_t (*sync_neighbors)(const struct zmesh_nr_entry_ir *entries,
 				      size_t count, char *log_buf, size_t log_sz);
+
+	/* 11k, 11v, 11r and mdid as configured now; false: not configured yet */
+	bool (*load_roam)(struct zmesh_intent_ir *out);
+
+	/* apply_intent writes intent->radio_cfg, probe_radios reports live values */
+	bool radio_cfg;
+	/* Settings that had to wait can be applied now, with ZMESH_BAND_NONE */
+	bool (*radio_cfg_due)(void);
 };
 
 struct zmesh_agent_ctx {
@@ -117,6 +125,8 @@ struct zmesh_agent_ctx {
 	uint16_t                              mid_seq;
 	uint64_t                              boot_ms;
 	struct zmesh_intent_ir                current_intent;
+	struct zmesh_intent_ir                band_intents[3];
+	bool                                  band_intent_valid[3];
 
 	/* 2PC Dead-Man's Switch & WSC inflight state */
 	bool                                  pending_2pc_armed;
@@ -128,6 +138,8 @@ struct zmesh_agent_ctx {
 	struct zmesh_acl_block_slot           acl_blocks[ZMESH_AGENT_MAX_ACL_BLOCKS];
 	struct zmesh_nr_entry_ir              rx_nr_entries[ZMESH_MAX_NR_ENTRIES];
 	size_t                                rx_nr_count;
+	bool                                  nr_due;     /* hostapd lost the list */
+	uint64_t                              nr_due_ms;  /* when to set it again */
 	char                                  last_log[160];
 
 #ifndef ZMESH_NO_WSC

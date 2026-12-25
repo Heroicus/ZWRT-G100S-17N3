@@ -11,6 +11,8 @@
 #ifndef ZMESH_MOD_ABI_H
 #define ZMESH_MOD_ABI_H
 
+#include <poll.h>
+
 #include "zmesh_ir.h"
 
 #ifdef __cplusplus
@@ -20,15 +22,23 @@ extern "C" {
 /*
  * v2: struct zmesh_mod_host_api gained bridge_if, is_agent_role, the
  * split-band 5G/5GH credentials, is_controller, the fronthaul table
- * pointer and peer_admitted. Modules built against v1 are refused by
- * validate_desc().
+ * pointer and peer_admitted.
+ * v3: struct zmesh_mod_host_api gained run_dir, conf_gen, mgmt_only,
+ * fttr_master, mesh_enabled and drop_client; struct zmesh_proto_ops gained
+ * ipc_call, fill_pollfds and on_pollfds.
+ * v4: struct zmesh_radio_ir gained the measured and configured radio state,
+ * struct zmesh_action_ir set and subband; struct zmesh_mod_host_api gained
+ * update_client.
+ *
+ * validate_desc() refuses modules of every other version: zmeshd reads the
+ * ops out of the module, and the module reads the host members.
  *
  * Layout rule: new members of zmesh_mod_host_api, zmesh_proto_ops and the
  * structs they point to are appended at the end, never inserted or
- * reordered, and every such change bumps this version (v3 appends after
- * peer_admitted / exec_action).
+ * reordered, and every such change bumps this version. zmeshd_ir.c locks
+ * the LP64 offsets.
  */
-#define ZMESH_MOD_ABI_VERSION   2U
+#define ZMESH_MOD_ABI_VERSION   4U
 #define ZMESH_MOD_ENTRY_SYMBOL  "zmesh_mod_get_desc"
 
 typedef enum {
@@ -174,7 +184,57 @@ struct zmesh_mod_host_api {
 	 * modules that answer OEM policy queries. NULL: no gate, everyone.
 	 */
 	bool (*peer_admitted)(void *host_ctx, const uint8_t src_mac[6]);
+
+	/*
+	 * v3: daemon state for modules that keep their own config and state
+	 * files. run_dir: zmeshd runtime directory (mode 0700). conf_gen:
+	 * bumped on every config reload (SIGHUP).
+	 */
+	const char    *run_dir;
+	uint32_t       conf_gen;
+	bool           mgmt_only;
+	bool           fttr_master;
+	bool           mesh_enabled;
+	/*
+	 * v3: the station left the node: forget it there if one of source_mask
+	 * reported it. No roam, nothing is sent.
+	 */
+	void (*drop_client)(void *host_ctx, const uint8_t node_al[6],
+			    const uint8_t sta_mac[6], uint8_t source_mask);
+	/*
+	 * v4: fresh signal, rates and band of a station. It is only refreshed
+	 * on the node that has it, or added there when no other node and no
+	 * local AP has it. Never a roam, nothing is sent.
+	 */
+	void (*update_client)(void *host_ctx, const uint8_t node_al[6],
+			      const struct zmesh_client_ir *cli);
 };
+
+/*
+ * Fronthaul a module pushes to a node radio of band (0=2.4G, 1=5G, 2=6G;
+ * 6G follows 5G). Any out pointer may be NULL.
+ */
+static inline void zmesh_host_band_cred(const struct zmesh_mod_host_api *host,
+					uint8_t band, const char **ssid,
+					const char **passphrase, uint8_t *akm_mask)
+{
+	bool hi = (host && host->split_band && band >= 1U &&
+		   host->ssid_5g[0] != '\0');
+
+	if (ssid)
+		*ssid = !host ? "" : (hi ? host->ssid_5g : host->ssid);
+	/* An empty 5G passphrase or zero 5G AKM takes the 2.4G one (as #386) */
+	if (passphrase)
+		*passphrase = !host ? "" :
+			      ((hi && host->passphrase_5g[0]) ? host->passphrase_5g : host->passphrase);
+	if (akm_mask)
+		*akm_mask = !host ? 0U :
+			    ((hi && host->akm_mask_5g != 0U) ? host->akm_mask_5g : host->akm_mask);
+	/* An open 5G never inherits the 2.4G passphrase (as #386) */
+	if (passphrase && hi &&
+	    ((host->akm_mask_5g != 0U ? host->akm_mask_5g : host->akm_mask) & 0x04U) != 0U)
+		*passphrase = "";
+}
 
 struct zmesh_proto_ops {
 	/*
@@ -215,6 +275,13 @@ struct zmesh_proto_ops {
 	zmesh_err_t (*exec_action)(const struct zmesh_mod_host_api *host,
 				   struct zmesh_node_ir *target,
 				   const struct zmesh_action_ir *act);
+
+	/* v3 optional hooks */
+	int (*ipc_call)(const struct zmesh_mod_host_api *host, const char *req,
+			size_t req_len, char *resp, size_t resp_sz);
+	size_t (*fill_pollfds)(struct pollfd *pfds, size_t max, int *timeout_ms);
+	void (*on_pollfds)(const struct zmesh_mod_host_api *host,
+			   const struct pollfd *pfds, size_t n);
 };
 
 struct zmesh_mod_desc {

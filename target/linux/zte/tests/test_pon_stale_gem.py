@@ -32,7 +32,7 @@ uapi = next(t for d, _, fs in os.walk(os.path.join(T, "include/uapi")) for n in 
 
 
 def func(name, required=True):
-    m = re.search(r"^(?:static )?(?:inline )?(?:int|u16|u32|bool|void|unsigned int)\s%s"
+    m = re.search(r"^(?:static )?(?:inline )?(?:int|u16|u32|bool|void|unsigned int|struct \w+)\s%s"
                   r"\([^;{}]*\)\n\{.*?^\}\n" % name, hdr + src, re.M | re.S)
     if not m and required:
         sys.exit("%s() not found" % name)
@@ -60,6 +60,9 @@ m = re.search(r"case 0x06: (?=\{ /\* Disable_Serial_Number)", gpon)
 dissn_g = block(gpon, m.end())
 m = re.search(r"case 0x08: (?=\{ /\* Encrypted_Port-ID)", gpon)
 encrypt_g = block(gpon, m.end())
+m = re.search(r"case 0x0a: (?=\{ /\* Assign_Alloc-ID)", gpon)
+alloc_g = block(gpon, m.end())
+alloc_x = block(xg, xg.index("case 0x0a: /* Assign_Alloc-ID */"))
 m = re.search(r"case 0x0e: (?=\{ /\* Configure_Port-ID)", gpon)
 omcc_g = block(gpon, m.end())
 m = re.search(r'seq_puts\(m, "gem_rx_table="\);\s*(for \([^{]*)', src)
@@ -88,7 +91,14 @@ code = "".join(func(n, r) for n, r in (
     ("zx279133_pon_clear_one_gem", False),
     ("zx279133_pon_clear_gems", False),
     ("zx279133_pon_reset_activation", True),
+    ("zx279133_pon_reserve_tcont", True),
+    ("zx279133_pon_flush_flows", True),
+    ("zx279133_pon_commit_flows_locked", True),
+    ("zx279133_pon_entry_to_flow", True),
     ("zx279133_pon_apply_flows_locked", True),
+    ("zx279133_pon_rebind_flows_locked", True),
+    ("zx279133_pon_xg_find_tcont", True),
+    ("zx279133_pon_xg_bind_flows", True),
 ))
 
 PRE = r"""
@@ -116,6 +126,10 @@ typedef u8 __u8; typedef u16 __u16; typedef u32 __u32;
 #define get_random_u32_below(n) ((n) / 2)
 #define get_unaligned_be16(p) ((u16)((p)[0] << 8 | (p)[1]))
 #define dev_info(...) ((void)0)
+#define dev_info_ratelimited(...) ((void)0)
+#define dev_warn(...) ((void)0)
+#define dev_warn_ratelimited(...) ((void)0)
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define lockdep_assert_held(l) ((void)0)
 static unsigned long test_jiffies;
 static unsigned long qwork_calls, mwork_calls;
@@ -273,7 +287,8 @@ static void zx279133_pon_gpon_set_tx_enable(struct zx279133_pon *p, bool en)
 static void zx279133_pon_gpon_set_sn_alloc_en(struct zx279133_pon *p, bool e) { (void)p; (void)e; }
 #define NOP(...) ((void)0)
 #define zx279133_pon_activation_allowed(p) true
-#define zx279133_flow_offload_flush NOP
+static int flushes;
+#define zx279133_flow_offload_flush(e) (flushes++)
 #define zx279133_pon_set_upstream NOP
 #define zx279133_pon_set_sn_alloc_en NOP
 #define zx279133_pon_read_ugem_tx_cnt NOP
@@ -288,6 +303,8 @@ static void zx279133_pon_gpon_set_sn_alloc_en(struct zx279133_pon *p, bool e) { 
 #define zx279133_pon_bump_state_seq NOP
 #define zx279133_pon_update_reg_mic NOP
 #define zx279133_pon_update_ack_mic NOP
+#define zx279133_pon_send_ack NOP
+#define zx279133_wan_port_schedule_sync NOP
 """
 POST = r"""
 static struct zx279133_eth e;
@@ -303,6 +320,7 @@ static void ploam_g(u8 msg_id, const u8 *content)
 	case 0x03: @ASSIGN_G@
 	case 0x06: @DISSN_G@
 	case 0x08: @ENCRYPT_G@
+	case 0x0a: @ALLOC_G@
 	case 0x0e: @OMCC_G@
 	}
 }
@@ -312,6 +330,10 @@ static void ploam_x(const u8 *msg)
 
 	switch (msg[2]) {
 	case 0x03: @ASSIGN_X@
+		break;
+	case 0x0a:
+		msg_onu_id = pon->pon_onu_id;
+		@ALLOC_X@
 	}
 }
 static void assign(u16 id)
@@ -327,9 +349,16 @@ static void assign(u16 id)
 	else
 		ploam_g(3, g);
 }
+static void alloc_g(u16 id, u8 type)
+{ ploam_g(0x0a, (const u8[10]){ id >> 4, (id & 0xf) << 4, type }); }
+static void alloc_x(u16 id, u8 flag)
+{ ploam_x((const u8[48]){ 0, 0, 0x0a, 0, id >> 8, id, flag }); }
+static u32 tcont_g(unsigned int n)
+{ return regs[(0x94080 + 4 * ((n - 1) >> 1)) / 4] >> (n & 1 ? 0 : 16) & 0xffff; }
 static void range(void) { pon->pon_onu_state = 5; }
 #define UC(g) { .alloc_id = (g), .gem_id = (g), .uni_vid = 0xffff, .ani_vid = 0xffff }
 #define MC(g) { .gem_id = (g), .uni_vid = 0xffff, .ani_vid = 0xffff, .multicast = 1 }
+#define BAD { .gem_id = 0x103, .vlan_act = ZTE_PON_VLAN_PUSH_ANI + 1 }
 #define APPLY(...) do { static const struct zte_pon_flow f[] = { __VA_ARGS__ }; \
 	zx279133_pon_apply_flows_locked(pon, f, sizeof(f) / sizeof(f[0])); } while (0)
 static void apply_none(void) { zx279133_pon_apply_flows_locked(pon, NULL, 0); }
@@ -404,6 +433,8 @@ static void up0(void) { light = true; assign(0); range(); APPLY(F0); }
 
 static void both_modes(u8 mode, const char *n)
 {
+	struct zte_pon_flow full[16];
+	unsigned int i, slots = mode == ZTE_PON_MODE_GPON ? 15 : 7;
 	int l;
 
 	for (l = 1; l >= 0; l--) {
@@ -455,6 +486,29 @@ static void both_modes(u8 mode, const char *n)
 		apply_none();
 		table("daemon stops: OMCC stays", "0");
 	}
+	printf("-- %s, rejected flow tables\n", n);
+	init(mode); up1();
+	flushes = 0; APPLY(UC(0x101), UC(0x102), BAD);
+	table("only the old GEM ports still asked for stay", "1 101");
+	ck("  offloaded connections are flushed", flushes, 1);
+	APPLY(UC(0x102), BAD);
+	table("  none of them", "1");
+	init(mode); up1();
+	flushes = 0;
+	ck("count > ZTE_PON_MAX_FLOWS rejected safely",
+	   zx279133_pon_apply_flows_locked(pon, NULL, ZTE_PON_MAX_FLOWS + 1), -EINVAL);
+	table("  oversized/null table clears old flows", "1");
+	ck("  offloaded connections are flushed", flushes, 1);
+	init(mode); up1();
+	for (i = 0; i <= slots; i++) {
+		full[i] = (struct zte_pon_flow) UC(0x200 + i);
+		if (i < slots)
+			pon->ploam_alloc_ids[i] = 0x200 + i;
+	}
+	ck("one Alloc-ID more than T-CONTs: table accepted",
+	   zx279133_pon_apply_flows_locked(pon, full, slots + 1), 0);
+	ck("  last T-CONT in use", pon->flows[slots - 1].tcont_idx, slots);
+	ck("  only the last flow has none", pon->flows[slots].tcont_idx, 0);
 	printf("-- %s, flow changes on a live link\n", n);
 	init(mode); up1(); APPLY(F1, UC(0x102), UC(0x101));
 	guard[0] = 1; guard[1] = 0x101; guard[2] = 0xffe; n_guard = 3; gaps = 0;
@@ -480,6 +534,23 @@ int main(void)
 	ck("XGS-PON broadcast ports 3fe, 3ff keep their mark", (xcam[0x3fe] & 1) + (xcam[0x3ff] & 1), 2);
 	reset();
 	ck("  after a reset too", (xcam[0x3fe] & 1) + (xcam[0x3ff] & 1), 2);
+
+	printf("-- XGS-PON, T-CONTs of configured flows\n");
+	init(ZTE_PON_MODE_XGSPON); up1();
+	APPLY(UC(0x401), UC(0x402), UC(0x403), UC(0x404), UC(0x405), UC(0x406), UC(0x407));
+	alloc_x(0x402, 1);
+	ck("PLOAM names the Alloc-ID of a flow: same T-CONT", pon->flows[1].tcont_idx, 2);
+	alloc_x(0x410, 1);
+	ck("no free T-CONT for another Alloc-ID", pon->last_assigned_alloc_id, 0x402);
+	flushes = 0; alloc_x(0x401, 0xff);
+	ck("removed by PLOAM: its flow has no T-CONT", pon->flows[0].tcont_idx, 0);
+	ck("  the next flow becomes the default", zx279133_tx_pon_control, 0x08000000 | 2 << 19 | 0x402);
+	ck("  offloaded connections are flushed", flushes, 1);
+	alloc_x(0x410, 1);
+	ck("  a new Alloc-ID takes the T-CONT", pon->ploam_alloc_ids[0], 0x410);
+	ck("  not the old flow", pon->flows[0].tcont_idx, 0);
+	alloc_x(0x410, 0xff); alloc_x(0x401, 1);
+	ck("  assigned again: bound again", pon->flows[0].tcont_idx, 1);
 
 	printf("-- XG(S)-PON CAM/UGEM timeout handling and 16-bit GEM range\n");
 	for (i = 0; i < 2; i++) {
@@ -685,8 +756,8 @@ int main(void)
 		init(ZTE_PON_MODE_GPON); up1();
 		ck("GPON rejects GEM >= 4096",
 		   zx279133_pon_apply_flows_locked(pon, &bad_gem, 1), -EINVAL);
-		ck("  existing flows untouched on rejected GPON GEM", pon->flow_count, 3);
-		table("  hardware table untouched on rejected GPON GEM", "1 101 ffd ffe");
+		ck("  unrequested old flows retired on rejected GPON GEM", pon->flow_count, 0);
+		table("  only OMCC remains in hardware table after rejected GPON GEM", "1");
 
 		init(ZTE_PON_MODE_GPON); up1();
 		tx_mac_state = true; tx_pwr_state = true; tx_mac_calls = tx_pwr_calls = 0;
@@ -731,6 +802,28 @@ int main(void)
 	range(); ploam_g(0x08, (const u8[10]){ 3, 0x30, 0x00 }); APPLY(F1); APPLY(F1, UC(0x300));
 	ck("  encrypted port ID before its flow: AES on", entry(0x300), 3);
 
+	init(ZTE_PON_MODE_GPON); up1();
+	ck("no T-CONT for an Alloc-ID that PLOAM did not assign", pon->flows[0].tcont_idx, 0);
+	ck("  and nothing to send on", zx279133_tx_pon_control, ZX279133_PON_TX_IDLE);
+	alloc_g(0x101, 1);
+	ck("  bound once it does", pon->flows[0].tcont_idx, 1);
+	alloc_g(0x101, 0xff);
+	ck("  and unbound when it takes the Alloc-ID back", pon->flows[0].tcont_idx, 0);
+
+	init(ZTE_PON_MODE_GPON); up1();
+	APPLY({ .alloc_id = 1, .gem_id = 0x201, .uni_vid = 0xffff, .ani_vid = 0xffff });
+	ck("default Alloc-ID (the ONU-ID) gets a T-CONT without PLOAM", pon->flows[0].tcont_idx, 1);
+	ck("  enabled in hardware", tcont_g(1), BIT(12) | 1);
+	ck("  and used to send", zx279133_tx_pon_control, 0x08000000 | 1 << 19 | 0x201);
+	alloc_g(1, 1);
+	ck("  still there if the OLT assigns it anyway", pon->flows[0].tcont_idx, 1);
+	alloc_g(0x101, 1);
+	ck("  moves when PLOAM takes its T-CONT", pon->flows[0].tcont_idx, 2);
+	ck("    first T-CONT", tcont_g(1), BIT(12) | 0x101);
+	ck("    second T-CONT", tcont_g(2), BIT(12) | 1);
+	APPLY({ .alloc_id = 2, .gem_id = 0x201, .uni_vid = 0xffff, .ani_vid = 0xffff });
+	ck("  not the default Alloc-ID of another ONU", pon->flows[0].tcont_idx, 0);
+
 	init(ZTE_PON_MODE_GPON); up1(); APPLY(MC(0xffe));
 	table("removed flows do not come back", "1 ffe");
 	APPLY(F1); reset(); up0();
@@ -773,7 +866,7 @@ int main(void)
 	table("GPON 1 -> XG-PON -> GPON 0", "0 100 ffd ffe");
 
 	for (i = 0; i < ZTE_PON_MAX_FLOWS; i++)
-		many[i] = (struct zte_pon_flow)UC(0x400 + i);
+		many[i] = (struct zte_pon_flow){ .alloc_id = 0x400, .gem_id = 0x400 + i };
 	for (i = 0; i < 2; i++) {
 		unsigned long a;
 
@@ -792,7 +885,9 @@ int main(void)
 POST = (POST.replace("@ASSIGN_G@", assign_g).replace("@DISSN_G@", dissn_g + "\n\t\tbreak;")
         .replace("@ENCRYPT_G@", encrypt_g + "\n\t\tbreak;")
         .replace("@DUMP_G@", dump_g or 'strcpy(dumped, "no dump");')
-        .replace("@OMCC_G@", omcc_g + "\n\t\tbreak;").replace("@ASSIGN_X@", assign_x))
+        .replace("@OMCC_G@", omcc_g + "\n\t\tbreak;")
+        .replace("@ALLOC_G@", alloc_g + "\n\t\tbreak;").replace("@ASSIGN_X@", assign_x)
+        .replace("@ALLOC_X@", alloc_x + "\n\t\tbreak;"))
 code = code.replace("unsigned long *map", "unsigned long long *map")
 
 with tempfile.TemporaryDirectory() as tmp:

@@ -132,10 +132,10 @@ pub fn is_private_lan_addr(is_v6: bool, a: &[u8; 16]) -> bool {
 }
 
 pub fn decode_sqm_ct_mark(mark: u32) -> (u8, &'static str) {
-    if (mark & 0xffff_fff8) == 0x5351_4d00 {
+    if (mark & 0xffff_fff8) == 0x5300_4d00 {
         return ((mark & 7) as u8, "pinned");
     }
-    if (mark & 0xffff_0000) != 0x5351_0000 {
+    if (mark & 0xffff_0000) != 0x5300_0000 {
         return (4, "default");
     }
     let q = (mark & 7) as u8;

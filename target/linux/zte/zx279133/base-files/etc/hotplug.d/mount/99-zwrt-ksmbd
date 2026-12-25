@@ -1,3 +1,2 @@
 # SPDX-License-Identifier: GPL-2.0-only
-. /lib/functions/zwrt-ksmbd.sh
-zwrt_ksmbd_event
+[ -x /usr/sbin/ferro-ops ] && /usr/sbin/ferro-ops blockmount --event mount --action "${ACTION:-}" </dev/null >/dev/null 2>&1 &

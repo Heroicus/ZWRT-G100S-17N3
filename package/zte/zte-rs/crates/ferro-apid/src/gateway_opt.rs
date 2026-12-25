@@ -24,11 +24,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
+use ferro_common::tx::ReloadHook;
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::{kill as libc_kill, realtime_sec, SIGTERM};
 
 use crate::crypto::{hash_password_salted, random_hex_token, verify_password_salted};
 use crate::http::{HttpRequest, HttpResponse};
+use crate::infra::tx::{
+    apply_sync_bundle, commit_timed_tx, rollback_tx, TxBundle, TxCommitResult, TxError,
+    TxFileChange,
+};
+use crate::infra::tx_schema::validate_firewall_uci;
 use crate::infra::uci::{UciDoc, UciDocSection};
 use crate::snapshot::BoardCapabilities;
 
@@ -1088,6 +1094,36 @@ pub fn parse_arp_mac_for_ip(arp_text: &str, client_ip: &str) -> Option<String> {
     None
 }
 
+fn write_portal_tx_json_fields(w: &mut JsonWriter, tx: &TxCommitResult) {
+    // Emit all backward-compatible flat transaction fields EXCEPT top-level `redirect_url`
+    // (which in Portal responses carries the post-login guest `cfg.redirect_url`), plus the
+    // canonical nested `"tx"` object (whose `tx.redirect_url` is `null` for Portal).
+    w.kv_str("tx_kind", &tx.tx_kind);
+    w.kv_str("tx_id", &tx.tx_id);
+    w.kv_str("net_tx_id", &tx.tx_id);
+    w.kv_bool("confirm_required", true);
+    w.kv_bool("confirmation_required", true);
+    w.kv_bool("pending", true);
+    w.kv_str("state", "pending_confirm");
+    w.kv_str("phase", "pending_confirm");
+    w.kv_u64("deadline_sec", tx.deadline_sec);
+    w.kv_u64("deadline_remaining_s", tx.deadline_remaining_s);
+    w.kv_u64("rollback_timeout_s", tx.rollback_timeout_s);
+    w.key_arr("domains");
+    for d in &tx.domains {
+        w.val_str(d);
+    }
+    w.end_arr();
+    if let Some(ref err) = tx.reload_error {
+        w.kv_str("detail", err);
+    }
+    tx.write_nested_tx_json(w);
+}
+
+fn tx_err_to_http(err: TxError, req_id: &str) -> HttpResponse {
+    HttpResponse::error_json(err.status, err.code, &err.message, req_id)
+}
+
 fn render_portal_status_json(
     board: &BoardCapabilities,
     cfg: &PortalConfig,
@@ -1096,6 +1132,7 @@ fn render_portal_status_json(
     action: Option<&str>,
     applied_live: Option<bool>,
     message: Option<&str>,
+    tx_commit: Option<&TxCommitResult>,
 ) -> String {
     let valid_vouchers = cfg
         .vouchers
@@ -1162,6 +1199,9 @@ fn render_portal_status_json(
     if let Some(msg) = message {
         w.kv_str("message", msg);
     }
+    if let Some(tx) = tx_commit {
+        write_portal_tx_json_fields(&mut w, tx);
+    }
     w.end_obj();
     w.into_string()
 }
@@ -1206,7 +1246,7 @@ pub fn handle_portal_admin_get(
     };
     HttpResponse::json(
         200,
-        render_portal_status_json(board, &cfg, active_nft, now, None, None, None),
+        render_portal_status_json(board, &cfg, active_nft, now, None, None, None, None),
     )
 }
 
@@ -1797,13 +1837,61 @@ pub fn handle_portal_admin_post_with_peer(
         }
     };
 
-    if let Err(e) = save_portal_config(sysroot, &cfg) {
-        return HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id);
-    }
+    let portal_json = cfg.to_persist_json();
+    let is_class_a = action == "save" && cfg.enabled;
+    let bundle = TxBundle::new("portal")
+        .with_file(TxFileChange::file(
+            PORTAL_CFG_PATH,
+            portal_json.into_bytes(),
+            0o600,
+        ))
+        .with_hook(ReloadHook::Portal);
 
-    let applied_live = match apply_portal_nft(&cfg, sysroot) {
-        Ok(live) => live,
-        Err(e) => return HttpResponse::error_json(500, "NFT_APPLY_ERROR", &e, req_id),
+    let mut applied_live = false;
+    let tx_commit = if is_class_a {
+        let tx = match commit_timed_tx(
+            sysroot,
+            &bundle,
+            |_| {
+                if cfg.auth_mode == "password" && cfg.password_hash.is_empty() {
+                    return Err(TxError::validation(
+                        "密码认证模式必须先设置访问密码后才能启用门户",
+                    ));
+                }
+                Ok(())
+            },
+            || {
+                applied_live = apply_portal_nft(&cfg, sysroot)?;
+                Ok(())
+            },
+        ) {
+            Ok(tx) => tx,
+            Err(err) => return tx_err_to_http(err, req_id),
+        };
+        if let Some(ref reload_err) = tx.reload_error {
+            drop(_guard);
+            let _ = rollback_tx(sysroot, Some(&tx.tx_id), None);
+            return HttpResponse::error_json(
+                500,
+                "NFT_APPLY_ERROR",
+                &format!("访客门户 nft 规则应用失败，已自动回滚: {reload_err}"),
+                req_id,
+            );
+        }
+        Some(tx)
+    } else {
+        if let Err(err) = apply_sync_bundle(
+            sysroot,
+            &bundle,
+            |_| Ok(()),
+            || {
+                applied_live = apply_portal_nft(&cfg, sysroot)?;
+                Ok(())
+            },
+        ) {
+            return tx_err_to_http(err, req_id);
+        }
+        None
     };
 
     HttpResponse::json(
@@ -1816,6 +1904,7 @@ pub fn handle_portal_admin_post_with_peer(
             Some(&action),
             Some(applied_live),
             Some(&msg),
+            tx_commit.as_ref(),
         ),
     )
 }
@@ -2316,11 +2405,6 @@ fn load_pppoe_config(sysroot: Option<&Path>) -> PppoeServerConfig {
     }
 }
 
-fn save_pppoe_config(sysroot: Option<&Path>, cfg: &PppoeServerConfig) -> Result<(), String> {
-    let path = resolve_path(sysroot, PPPOE_CFG_PATH);
-    write_atomic_0600(&path, &cfg.to_persist_json())
-}
-
 fn detect_pppoe_server_bin(sysroot: Option<&Path>) -> Option<String> {
     for p in ["/usr/sbin/pppoe-server", "/usr/bin/pppoe-server"] {
         if resolve_path(sysroot, p).exists() {
@@ -2806,11 +2890,19 @@ fn pppoe_server_args(cfg: &PppoeServerConfig, use_kernel_pppoe: bool) -> Vec<Str
     args
 }
 
-fn sync_pppoe_firewall(sysroot: Option<&Path>, enable: bool) -> Result<(), String> {
+fn stage_pppoe_firewall(
+    sysroot: Option<&Path>,
+    enable: bool,
+) -> Result<Option<(String, bool, u32)>, String> {
     let fw_path = resolve_path(sysroot, FIREWALL_CFG_PATH);
     if !fw_path.exists() && !enable {
-        return Ok(());
+        return Ok(None);
     }
+    let mode = fs::metadata(&fw_path)
+        .ok()
+        .map(|m| m.permissions().mode() & 0o777)
+        .filter(|&m| m != 0)
+        .unwrap_or(0o644);
     let existing = if fw_path.exists() {
         fs::read_to_string(&fw_path)
             .map_err(|e| format!("failed to read {}: {e}", fw_path.display()))?
@@ -2820,6 +2912,10 @@ fn sync_pppoe_firewall(sysroot: Option<&Path>, enable: bool) -> Result<(), Strin
         String::new()
     };
     let mut doc = UciDoc::parse(&existing);
+    let has_lan_zone = doc
+        .sections
+        .iter()
+        .any(|s| s.stype == "zone" && s.get_option("name") == Some("lan"));
     doc.sections.retain(|s| {
         !matches!(
             s.name.as_deref(),
@@ -2848,16 +2944,141 @@ fn sync_pppoe_firewall(sysroot: Option<&Path>, enable: bool) -> Result<(), Strin
     }
     let rendered = doc.render();
     if rendered != existing {
+        Ok(Some((rendered, has_lan_zone, mode)))
+    } else {
+        Ok(None)
+    }
+}
+
+fn reload_firewall_live_for_pppoe() -> Result<(), String> {
+    if Path::new("/etc/init.d/firewall").exists() {
+        run_clean_status("/etc/init.d/firewall", &["reload"])?;
+        crate::live_hw::invalidate_live_caches_for_pkg("firewall");
+    } else if Path::new("/sbin/fw4").exists() {
+        run_clean_status("/sbin/fw4", &["reload"])?;
+        crate::live_hw::invalidate_live_caches_for_pkg("firewall");
+    }
+    Ok(())
+}
+
+fn sync_pppoe_firewall(sysroot: Option<&Path>, enable: bool) -> Result<(), String> {
+    if let Some((rendered, _, _)) = stage_pppoe_firewall(sysroot, enable)? {
+        let fw_path = resolve_path(sysroot, FIREWALL_CFG_PATH);
         write_atomic_0600(&fw_path, &rendered)?;
     }
     if sysroot.is_none() {
-        if Path::new("/etc/init.d/firewall").exists() {
-            run_clean_status("/etc/init.d/firewall", &["reload"])?;
-        } else if Path::new("/sbin/fw4").exists() {
-            run_clean_status("/sbin/fw4", &["reload"])?;
-        }
+        reload_firewall_live_for_pppoe()?;
     }
     Ok(())
+}
+
+fn stop_pppoe_daemons_and_nft(reload_fw: bool) -> Result<(), String> {
+    let pids = scan_proc_for_pppoe_server(Path::new("/proc"));
+    for pid in &pids {
+        if *pid > 1 {
+            unsafe {
+                libc_kill(*pid as i32, SIGTERM);
+            }
+        }
+    }
+    if !pids.is_empty() {
+        for _ in 0..10 {
+            if scan_proc_for_pppoe_server(Path::new("/proc")).is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    }
+    let nft_res = apply_pppoe_nat_nft(&PppoeServerConfig::default(), false);
+    let fw_res = if reload_fw {
+        reload_firewall_live_for_pppoe()
+    } else {
+        Ok(())
+    };
+    nft_res.and(fw_res)
+}
+
+fn start_pppoe_daemons_and_nft(
+    sysroot: Option<&Path>,
+    bin: &str,
+    cfg: &PppoeServerConfig,
+    reload_fw: bool,
+) -> Result<(), String> {
+    let _ = stop_pppoe_daemons_and_nft(false);
+    apply_pppoe_nat_nft(cfg, true)?;
+    if reload_fw {
+        if let Err(e) = reload_firewall_live_for_pppoe() {
+            let _ = apply_pppoe_nat_nft(cfg, false);
+            return Err(e);
+        }
+    }
+    let args = pppoe_server_args(cfg, has_pppd_pppoe_plugin(sysroot));
+    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let out = Command::new(bin)
+        .args(&arg_refs)
+        .env_remove("LD_PRELOAD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| {
+            let _ = apply_pppoe_nat_nft(cfg, false);
+            format!("failed launching {bin}: {e}")
+        })?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let _ = apply_pppoe_nat_nft(cfg, false);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        Err(format!("pppoe-server failed: {}", stderr.trim()))
+    }
+}
+
+fn build_pppoe_sync_bundle(
+    sysroot: Option<&Path>,
+    cfg: &PppoeServerConfig,
+    include_runtime: bool,
+    fw_enable_opt: Option<bool>,
+) -> Result<(TxBundle, bool, bool), String> {
+    let mut bundle = TxBundle::new("pppoe_server").with_file(TxFileChange::file(
+        PPPOE_CFG_PATH,
+        cfg.to_persist_json().into_bytes(),
+        0o600,
+    ));
+    if include_runtime {
+        let chap_path = resolve_path(sysroot, CHAP_SECRETS_PATH);
+        let existing = fs::read_to_string(&chap_path).unwrap_or_default();
+        let today = today_ymd_utc(realtime_sec());
+        let updated_chap = update_chap_secrets_block(&existing, &cfg.accounts, &today);
+        bundle = bundle
+            .with_file(TxFileChange::file(
+                PPPOE_OPTIONS_PATH,
+                render_pppoe_server_options(cfg).into_bytes(),
+                0o600,
+            ))
+            .with_file(TxFileChange::file(
+                CHAP_SECRETS_PATH,
+                updated_chap.into_bytes(),
+                0o600,
+            ));
+    }
+    let mut fw_changed = false;
+    let mut check_fw_schema = false;
+    if let Some(fw_en) = fw_enable_opt {
+        if let Some((fw_rendered, has_lan_zone, fw_mode)) = stage_pppoe_firewall(sysroot, fw_en)? {
+            fw_changed = true;
+            check_fw_schema = sysroot.is_none() || has_lan_zone;
+            bundle = bundle
+                .with_file(TxFileChange::uci(
+                    "firewall",
+                    FIREWALL_CFG_PATH,
+                    fw_rendered,
+                    fw_mode,
+                ))
+                .with_hook(ReloadHook::Firewall);
+        }
+    }
+    Ok((bundle, fw_changed, check_fw_schema))
 }
 
 fn apply_pppoe_nat_nft(cfg: &PppoeServerConfig, enable: bool) -> Result<(), String> {
@@ -3193,31 +3414,36 @@ pub fn handle_pppoe_server_post(
                     req_id,
                 );
             }
-            if let Err(e) = save_pppoe_config(sysroot, &cfg) {
-                return HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id);
-            }
-            if let Err(e) = sync_pppoe_runtime_files(sysroot, &cfg) {
-                return HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id);
-            }
-            if sysroot.is_none() {
-                if cfg.enabled {
-                    let Some(ref bin) = bin_opt else {
-                        return HttpResponse::error_json(
-                            409,
-                            "NOT_INSTALLED",
-                            "未安装 rp-pppoe-server (/usr/sbin/pppoe-server)",
-                            req_id,
-                        );
-                    };
-                    if let Err(e) = start_pppoe_server_live(sysroot, bin, &cfg) {
-                        return HttpResponse::error_json(500, "SERVICE_CONTROL_ERROR", &e, req_id);
+            let (bundle, fw_changed, check_fw_schema) =
+                match build_pppoe_sync_bundle(sysroot, &cfg, true, Some(cfg.enabled)) {
+                    Ok(v) => v,
+                    Err(e) => return HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id),
+                };
+            if let Err(err) = apply_sync_bundle(
+                sysroot,
+                &bundle,
+                |files| {
+                    if check_fw_schema {
+                        validate_firewall_uci(files, sysroot)?;
                     }
-                } else if let Err(e) = stop_pppoe_server_live(sysroot) {
-                    return HttpResponse::error_json(500, "SERVICE_CONTROL_ERROR", &e, req_id);
-                }
-                applied_live = true;
-            } else if let Err(e) = sync_pppoe_firewall(sysroot, cfg.enabled) {
-                return HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id);
+                    Ok(())
+                },
+                || {
+                    if sysroot.is_none() {
+                        if cfg.enabled {
+                            let bin = bin_opt.as_deref().ok_or_else(|| {
+                                "未安装 rp-pppoe-server (/usr/sbin/pppoe-server)".to_string()
+                            })?;
+                            start_pppoe_daemons_and_nft(sysroot, bin, &cfg, fw_changed)?;
+                        } else {
+                            stop_pppoe_daemons_and_nft(fw_changed)?;
+                        }
+                        applied_live = true;
+                    }
+                    Ok(())
+                },
+            ) {
+                return tx_err_to_http(err, req_id);
             }
             if cfg.enabled {
                 "PPPoE 拨号服务器配置已保存并启动".to_string()
@@ -3235,36 +3461,59 @@ pub fn handle_pppoe_server_post(
                 );
             }
             cfg.enabled = true;
-            if let Err(e) = save_pppoe_config(sysroot, &cfg) {
-                return HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id);
-            }
-            if let Err(e) = sync_pppoe_runtime_files(sysroot, &cfg) {
-                return HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id);
-            }
-            if sysroot.is_none() {
-                if let Some(ref bin) = bin_opt {
-                    if let Err(e) = start_pppoe_server_live(sysroot, bin, &cfg) {
-                        return HttpResponse::error_json(500, "SERVICE_CONTROL_ERROR", &e, req_id);
+            let (bundle, fw_changed, check_fw_schema) =
+                match build_pppoe_sync_bundle(sysroot, &cfg, true, Some(true)) {
+                    Ok(v) => v,
+                    Err(e) => return HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id),
+                };
+            if let Err(err) = apply_sync_bundle(
+                sysroot,
+                &bundle,
+                |files| {
+                    if check_fw_schema {
+                        validate_firewall_uci(files, sysroot)?;
                     }
-                    applied_live = true;
-                }
-            } else if let Err(e) = sync_pppoe_firewall(sysroot, true) {
-                return HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id);
+                    Ok(())
+                },
+                || {
+                    if sysroot.is_none() {
+                        if let Some(ref bin) = bin_opt {
+                            start_pppoe_daemons_and_nft(sysroot, bin, &cfg, fw_changed)?;
+                            applied_live = true;
+                        }
+                    }
+                    Ok(())
+                },
+            ) {
+                return tx_err_to_http(err, req_id);
             }
             "PPPoE 拨号服务器已启动".to_string()
         }
         "stop" => {
             cfg.enabled = false;
-            if let Err(e) = save_pppoe_config(sysroot, &cfg) {
-                return HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id);
-            }
-            if sysroot.is_none() {
-                if let Err(e) = stop_pppoe_server_live(sysroot) {
-                    return HttpResponse::error_json(500, "SERVICE_CONTROL_ERROR", &e, req_id);
-                }
-                applied_live = true;
-            } else if let Err(e) = sync_pppoe_firewall(sysroot, false) {
-                return HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id);
+            let (bundle, fw_changed, check_fw_schema) =
+                match build_pppoe_sync_bundle(sysroot, &cfg, false, Some(false)) {
+                    Ok(v) => v,
+                    Err(e) => return HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id),
+                };
+            if let Err(err) = apply_sync_bundle(
+                sysroot,
+                &bundle,
+                |files| {
+                    if check_fw_schema {
+                        validate_firewall_uci(files, sysroot)?;
+                    }
+                    Ok(())
+                },
+                || {
+                    if sysroot.is_none() {
+                        stop_pppoe_daemons_and_nft(fw_changed)?;
+                        applied_live = true;
+                    }
+                    Ok(())
+                },
+            ) {
+                return tx_err_to_http(err, req_id);
             }
             "PPPoE 拨号服务器已停止".to_string()
         }
@@ -3370,11 +3619,12 @@ pub fn handle_pppoe_server_post(
                 }
                 cfg.accounts.push(acc);
             }
-            if let Err(e) = save_pppoe_config(sysroot, &cfg) {
-                return HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id);
-            }
-            if let Err(e) = sync_pppoe_runtime_files(sysroot, &cfg) {
-                return HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id);
+            let (bundle, _, _) = match build_pppoe_sync_bundle(sysroot, &cfg, true, None) {
+                Ok(v) => v,
+                Err(e) => return HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id),
+            };
+            if let Err(err) = apply_sync_bundle(sysroot, &bundle, |_| Ok(()), || Ok(())) {
+                return tx_err_to_http(err, req_id);
             }
             let today = today_ymd_utc(realtime_sec());
             let expired_now = !expire_date.is_empty() && expire_date < today.as_str();
@@ -3404,11 +3654,12 @@ pub fn handle_pppoe_server_post(
             if cfg.accounts.len() == before {
                 return HttpResponse::error_json(404, "NOT_FOUND", "未找到指定账号", req_id);
             }
-            if let Err(e) = save_pppoe_config(sysroot, &cfg) {
-                return HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id);
-            }
-            if let Err(e) = sync_pppoe_runtime_files(sysroot, &cfg) {
-                return HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id);
+            let (bundle, _, _) = match build_pppoe_sync_bundle(sysroot, &cfg, true, None) {
+                Ok(v) => v,
+                Err(e) => return HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id),
+            };
+            if let Err(err) = apply_sync_bundle(sysroot, &bundle, |_| Ok(()), || Ok(())) {
+                return tx_err_to_http(err, req_id);
             }
             let kicked = kick_pppoe_sessions_for_user(user, sysroot);
             applied_live = sysroot.is_none();
@@ -3714,6 +3965,7 @@ mod tests {
         assert_eq!(click_ok.status, 200);
         assert!(String::from_utf8_lossy(&click_ok.body).contains("\"auth_type\":\"click_accept\""));
 
+        let _ = crate::infra::tx::rollback_tx(Some(&dir), None, None);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4120,6 +4372,81 @@ mod tests {
         .unwrap();
         fs::write(dir.join("var/run/pppoe-iptv.pid"), "7101\n").unwrap();
         assert!(scan_pppoe_sessions(Some(&dir)).is_empty());
+
+        let _ = crate::infra::tx::rollback_tx(Some(&dir), None, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave3_portal_class_a_enable_vs_class_b_disable_and_pppoe_class_b() {
+        let dir = make_sysroot("w3_portal_pppoe");
+        let board = BoardCapabilities::g100s_17n3();
+        let tx_manifest = dir.join("tmp/ferro-net-tx/manifest.json");
+
+        // 1. Captive Portal enabled=true -> Class A (domain "portal", tx_id + nested tx, no duplicate redirect_url)
+        let r_en = handle_portal_admin_post(
+            &make_req(
+                "/api/security/portal",
+                r#"{"action":"save","enabled":true,"auth_mode":"click_accept","subnet":"192.168.10.0/24","redirect_url":"https://example.com/welcome"}"#,
+            ),
+            Some(&dir),
+            &board,
+            "w3-port-en",
+        );
+        assert_eq!(r_en.status, 200, "{}", String::from_utf8_lossy(&r_en.body));
+        let en_body = String::from_utf8_lossy(&r_en.body);
+        assert!(en_body.contains(r#""tx_id":"tx-"#), "{en_body}");
+        assert!(en_body.contains(r#""tx":{"#), "{en_body}");
+        assert!(en_body.contains(r#""portal""#), "{en_body}");
+        assert!(
+            en_body.contains(r#""redirect_url":"https://example.com/welcome""#),
+            "{en_body}"
+        );
+        assert!(tx_manifest.exists());
+        crate::infra::tx::rollback_tx(Some(&dir), None, None).unwrap();
+
+        // 2. Captive Portal enabled=false & whitelist_add -> Class B (zero /tmp/ferro-net-tx)
+        let r_dis = handle_portal_admin_post(
+            &make_req("/api/security/portal", r#"{"action":"save","enabled":false}"#),
+            Some(&dir),
+            &board,
+            "w3-port-dis",
+        );
+        assert_eq!(r_dis.status, 200);
+        assert!(!String::from_utf8_lossy(&r_dis.body).contains(r#""tx_id""#));
+        assert!(!tx_manifest.exists());
+
+        let r_wl = handle_portal_admin_post(
+            &make_req(
+                "/api/security/portal",
+                r#"{"action":"whitelist_add","mac":"11:22:33:44:55:66"}"#,
+            ),
+            Some(&dir),
+            &board,
+            "w3-port-wl",
+        );
+        assert_eq!(r_wl.status, 200);
+        assert!(!tx_manifest.exists());
+
+        // 3. PPPoE Server save/start/stop/account CRUD -> Class B (zero /tmp/ferro-net-tx)
+        fs::create_dir_all(dir.join("etc/config")).unwrap();
+        fs::write(
+            dir.join("etc/config/firewall"),
+            "config zone 'lan'\n\toption name 'lan'\n\toption input 'ACCEPT'\nconfig zone 'wan'\n\toption name 'wan'\n\toption input 'REJECT'\n",
+        )
+        .unwrap();
+        let r_pp = handle_pppoe_server_post(
+            &make_req(
+                "/api/security/pppoe-server",
+                r#"{"action":"save","enabled":true,"interface":"br-lan","local_ip":"10.66.0.1","pool_start":"10.66.0.10","pool_count":10}"#,
+            ),
+            Some(&dir),
+            &board,
+            "w3-pp-save",
+        );
+        assert_eq!(r_pp.status, 200, "{}", String::from_utf8_lossy(&r_pp.body));
+        assert!(!String::from_utf8_lossy(&r_pp.body).contains(r#""tx_id""#));
+        assert!(!tx_manifest.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

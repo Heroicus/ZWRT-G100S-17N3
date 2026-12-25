@@ -1,0 +1,10 @@
+[package]
+name = "ferro-ops"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FerroOS 6.0 host operations applets (blockmount, dhcp-fp, cpufreq-apply)"
+
+[dependencies]
+ferro-common = { path = "../ferro-common" }
+zte-sys = { path = "../zte-sys" }

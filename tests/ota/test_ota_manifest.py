@@ -24,7 +24,9 @@ RPCD_SCRIPT = REPO_ROOT / "package/zte/zte-core/files/usr/libexec/rpcd/luci.zte-
 ACL_JSON = REPO_ROOT / "package/zte/zte-core/files/usr/share/rpcd/acl.d/luci-zte-ota.json"
 UCI_CONFIG = REPO_ROOT / "package/zte/zte-core/files/etc/config/zte_ota"
 HOTPLUG_SCRIPT = REPO_ROOT / "package/zte/zte-core/files/etc/hotplug.d/iface/99-zte-ota-check"
-CRON_DEFAULTS_SCRIPT = REPO_ROOT / "package/zte/zte-core/files/etc/uci-defaults/99-zte-ota-cron"
+MIGRATE_EARLY_SCRIPT = REPO_ROOT / "package/zte/zte-core/files/etc/uci-defaults/13-ferro-migrate-early"
+MIGRATE_MAIN_SCRIPT = REPO_ROOT / "package/zte/zte-core/files/etc/uci-defaults/95-ferro-migrate"
+FERRO_MIGRATE_RECONCILE = REPO_ROOT / "package/zte/zte-rs/crates/ferro-migrate/src/reconcile.rs"
 ZTE_CORE_MAKEFILE = REPO_ROOT / "package/zte/zte-core/Makefile"
 REAL_RELEASE_DIR = Path(os.environ["ZWRT_OTA_TEST_RELEASE"]) if os.environ.get("ZWRT_OTA_TEST_RELEASE") else None
 
@@ -85,7 +87,7 @@ class TestGenOtaManifest(unittest.TestCase):
         include_sums: bool = True,
         g100s_alias: bool = True,
         payload_suffix: bytes = b"v2.0.0",
-        release_ver: str = "5.0.10",
+        release_ver: str = "6.0.0",
     ) -> tuple[Path, dict[str, dict]]:
         release_dir = self.tmp / subdir
         release_dir.mkdir(parents=True, exist_ok=True)
@@ -211,7 +213,7 @@ class TestGenOtaManifest(unittest.TestCase):
     def test_n6_rejects_same_layout_g100s_identity(self):
         release = self.tmp / "mixed"
         release.mkdir()
-        path = release / "FerroOS-G100-17N6-5.0.10.bin"
+        path = release / "FerroOS-G100-17N6-6.0.0.bin"
         for changes in ({"new_supported_devices": ["zte,g100p-17n6", "zte,g100s-17n3"]},
                         {"new_supported_devices": ["zte,g100s-17n3"]},
                         {"compat_version": "1.0"},
@@ -488,7 +490,7 @@ class TestGenOtaManifest(unittest.TestCase):
         sums_path = release_dir / "SHA256SUMS.txt"
         bad_lines = []
         for line in sums_path.read_text(encoding="utf-8").splitlines():
-            if "FerroOS-G100-17N3-5.0.10.bin" in line:
+            if "FerroOS-G100-17N3-6.0.0.bin" in line:
                 bad_lines.append("0" * 64 + line[64:])
             else:
                 bad_lines.append(line)
@@ -506,7 +508,7 @@ class TestGenOtaManifest(unittest.TestCase):
 
         # Also fail if SHA256SUMS.txt exists but omits one of the sysupgrade images.
         sums_path.write_text(
-            "\n".join(line for line in bad_lines if "FerroOS-G100-17N3-5.0.10.bin" not in line) + "\n",
+            "\n".join(line for line in bad_lines if "FerroOS-G100-17N3-6.0.0.bin" not in line) + "\n",
             encoding="utf-8",
         )
         res_missing = run_gen(
@@ -595,9 +597,9 @@ class TestGenOtaManifest(unittest.TestCase):
         self.assertEqual(manifest["schema"], "zwrt-ota-manifest/v1")
         boards = manifest["channels"]["stable"]["boards"]
         expected = {
-            "zte,g100s-17n3": ("FerroOS-G100-17N3-5.0.10.bin", "2.0"),
-            "zte,g100p-17n3-256m": ("FerroOS-G100-17N3-5.0.10-256M-ota-bridge.bin", "1.0"),
-            "zte,g100p-17n6": ("FerroOS-G100-17N6-5.0.10.bin", "2.0"),
+            "zte,g100s-17n3": ("FerroOS-G100-17N3-6.0.0.bin", "2.0"),
+            "zte,g100p-17n3-256m": ("FerroOS-G100-17N3-6.0.0-256M-ota-bridge.bin", "1.0"),
+            "zte,g100p-17n6": ("FerroOS-G100-17N6-6.0.0.bin", "2.0"),
         }
         self.assertEqual(boards.keys(), expected.keys())
         for board, (name, compat) in expected.items():
@@ -785,23 +787,52 @@ class TestRpcdAndAcl(unittest.TestCase):
         syntax = subprocess.run(["sh", "-n", str(HOTPLUG_SCRIPT)], capture_output=True, text=True)
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
 
-        migrate_script = CRON_DEFAULTS_SCRIPT.parent / "98-zte-ota-mirror-migrate"
-        self.assertTrue(migrate_script.is_file(), f"Missing mirror migrate script: {migrate_script}")
-        self.assertTrue(os.access(migrate_script, os.X_OK), f"{migrate_script} must be executable (0755)")
-        mig_syntax = subprocess.run(["sh", "-n", str(migrate_script)], capture_output=True, text=True)
-        self.assertEqual(mig_syntax.returncode, 0, mig_syntax.stderr)
-        mig_text = migrate_script.read_text(encoding="utf-8")
-        self.assertIn("https://ghfast.top/", mig_text)
-        self.assertIn("https://ota.heroicus.cn/", mig_text)
-        self.assertIn("98-zte-ota-mirror-migrate", ZTE_CORE_MAKEFILE.read_text(encoding="utf-8"))
+        makefile_text = ZTE_CORE_MAKEFILE.read_text(encoding="utf-8")
+        for script, expected_phase in (
+            (MIGRATE_EARLY_SCRIPT, "early"),
+            (MIGRATE_MAIN_SCRIPT, "main"),
+        ):
+            self.assertTrue(script.is_file(), f"Missing ferro-migrate hook: {script}")
+            self.assertTrue(os.access(script, os.X_OK), f"{script} must be executable (0755)")
+            syn = subprocess.run(["sh", "-n", str(script)], capture_output=True, text=True)
+            self.assertEqual(syn.returncode, 0, syn.stderr)
+            self.assertIn(f"/usr/sbin/ferro-migrate run --phase {expected_phase}", script.read_text(encoding="utf-8"))
+            self.assertIn(script.name, makefile_text)
 
-        self.assertTrue(CRON_DEFAULTS_SCRIPT.is_file(), f"Missing cron uci-defaults script: {CRON_DEFAULTS_SCRIPT}")
-        cron_syntax = subprocess.run(["sh", "-n", str(CRON_DEFAULTS_SCRIPT)], capture_output=True, text=True)
-        self.assertEqual(cron_syntax.returncode, 0, cron_syntax.stderr)
-        cron_text = CRON_DEFAULTS_SCRIPT.read_text(encoding="utf-8")
-        self.assertIn("/usr/sbin/zte-ota check --background", cron_text)
-        self.assertIn("zte_ota.main.enabled", cron_text)
-        self.assertIn("99-zte-ota-cron", ZTE_CORE_MAKEFILE.read_text(encoding="utf-8"))
+        reconcile_text = FERRO_MIGRATE_RECONCILE.read_text(encoding="utf-8")
+        self.assertIn("https://ghfast.top/", reconcile_text)
+        self.assertIn("https://ota.heroicus.cn/", reconcile_text)
+        self.assertIn("/usr/sbin/zte-ota check --background", reconcile_text)
+        self.assertIn("zte_ota.main.enabled", reconcile_text)
+
+        # End-to-end check: real ferro-migrate R3 & R6 migrate mirror_prefix and populate crontab without enabling cron
+        sys.path.insert(0, str(REPO_ROOT / "tests"))
+        from ferro_test_bin import parse_uci_file, run_applet
+
+        with tempfile.TemporaryDirectory(prefix="ota-migrate-") as tmp:
+            root = Path(tmp)
+            (root / "etc/config").mkdir(parents=True)
+            (root / "etc/crontabs").mkdir(parents=True)
+            (root / "etc/config/zte_ota").write_text(
+                "config ota 'main'\n\toption enabled '1'\n\toption mirror_prefix 'https://ghfast.top/'\n",
+                encoding="utf-8",
+            )
+            (root / "etc/config/ferroos").write_text(
+                "config migration 'migration'\n\toption schema_version '14'\n\toption last_firmware '5.0.10'\n",
+                encoding="utf-8",
+            )
+            run_applet("ferro-migrate", "run", "--phase", "main", "--root", str(root))
+            ota_cfg = parse_uci_file(root / "etc/config/zte_ota")
+            self.assertEqual(ota_cfg["main"]["mirror_prefix"], "https://ota.heroicus.cn/")
+            crontab = (root / "etc/crontabs/root").read_text(encoding="utf-8")
+            self.assertIn("/usr/sbin/zte-ota check --background", crontab)
+            self.assertIn("zte_ota.main.enabled", crontab)
+            # Idempotent second run does not duplicate the crontab entry
+            run_applet("ferro-migrate", "run", "--phase", "main", "--root", str(root))
+            self.assertEqual(
+                (root / "etc/crontabs/root").read_text(encoding="utf-8").count("/usr/sbin/zte-ota check --background"),
+                1,
+            )
 
 
 if __name__ == "__main__":

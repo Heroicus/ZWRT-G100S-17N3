@@ -107,7 +107,8 @@ typedef enum {
 	ZMESH_EXT_SUB_SERIAL        = 0x08,
 	ZMESH_EXT_SUB_ROAM_FLUSH    = 0x09,
 	ZMESH_EXT_SUB_NEIGHBOR_LIST = 0x0A,
-	ZMESH_EXT_SUB_FT_CONFIG     = 0x0B
+	ZMESH_EXT_SUB_FT_CONFIG     = 0x0B,
+	ZMESH_EXT_SUB_RADIO_STATE   = 0x0C
 } zmesh_ext_subtype_t;
 
 #define ZMESH_EXT_CAP_EASYMESH_R2       (1U << 0)
@@ -118,8 +119,12 @@ typedef enum {
 #define ZMESH_EXT_CAP_MULTI_SSID_VLAN   (1U << 5)
 #define ZMESH_EXT_CAP_UDP_FALLBACK      (1U << 6)
 #define ZMESH_EXT_CAP_CONTROLLER_READY  (1U << 7)
+/* Agent takes one WSC TLV per band in an M2 (RF Bands of the TLV) */
+#define ZMESH_EXT_CAP_WSC_PER_BAND      (1U << 8)
 /* Agent can use an 802.11s backhaul (zmesh_wsc_backhaul in the M2) */
 #define ZMESH_EXT_CAP_BACKHAUL          (1U << 9)
+/* Takes the radio settings in the M2 (WSC extension 0x02), reports RADIO_STATE */
+#define ZMESH_EXT_CAP_RADIO_CFG         (1U << 10)
 
 typedef enum {
 	ZMESH_2PC_PREPARE  = 1,
@@ -224,11 +229,12 @@ struct zmesh_wsc_session {
 	uint8_t wrap_key[16];
 	uint8_t m1_raw[512];
 	size_t  m1_len;
-	uint8_t scratch[512];
+	uint8_t scratch[768];
 	char    peer_vendor[32];
 	char    peer_model[48];
 	char    peer_serial[32];
 	struct zmesh_wsc_backhaul bh; /* M2: to send once, or received */
+	struct zmesh_radio_cfg_set rcfg; /* M2: to send once, or received */
 	bool    active;
 };
 
@@ -289,6 +295,11 @@ zmesh_err_t zmesh_1905_build_ap_metrics_resp(uint8_t *buf, size_t cap, size_t *o
 					     size_t radio_count,
 					     const struct zmesh_sta_metric_ir *stas,
 					     size_t sta_count);
+/* Largest CMDU sent: one Ethernet frame, there is no fragmentation */
+#define ZMESH_1905_MTU 1500U
+zmesh_err_t zmesh_ext_put_radio_state(struct zmesh_cmdu_writer *w,
+				      const struct zmesh_radio_ir *radios,
+				      size_t radio_count);
 zmesh_err_t zmesh_1905_build_autocfg_search(uint8_t *buf, size_t cap, size_t *out_len,
 					    uint16_t mid, const uint8_t al_mac[6],
 					    uint8_t band,
@@ -312,6 +323,7 @@ void        zmesh_wsc_set_device_info(const char *vendor,
 void        zmesh_wsc_session_clear(struct zmesh_wsc_session *sess);
 zmesh_err_t zmesh_wsc_build_m1_cmdu(struct zmesh_wsc_session *sess,
 				    const uint8_t al_mac[6], const uint8_t ruid[6],
+				    const struct zmesh_radio_ir *radio, /* may be NULL */
 				    uint16_t mid,
 				    const struct zmesh_ext_caps_msg *opt_ext,
 				    uint8_t *buf, size_t cap, size_t *out_len);

@@ -33,7 +33,7 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
  			hapd->ctrl_sock, &hapd->ctrl_dst,
 --- a/src/ap/ieee802_11.c
 +++ b/src/ap/ieee802_11.c
-@@ -6553,13 +6553,22 @@
+@@ -6553,15 +6553,24 @@
  	struct sta_info *sta;
  	u8 *action __maybe_unused;
  
@@ -57,15 +57,16 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
 +			   le_to_host16(mgmt->frame_control),
 +			   (unsigned long) len, freq);
  	wpa_printf(MSG_DEBUG, "RX_ACTION category %u action %u sa " MACSTR
-@@ -7382,4 +7389,13 @@
+ 		   " da " MACSTR " len %d freq %u",
+ 		   mgmt->u.action.category, *action,
+@@ -7380,6 +7389,12 @@
+ #endif /* CONFIG_HS20 */
+ 
  #ifdef CONFIG_IEEE80211BE
 +	if (len >= IEEE80211_HDRLEN + 2 &&
 +	    mgmt->u.action.category == WLAN_ACTION_PROTECTED_EHT &&
 +	    *(const u8 *) &mgmt->u.action.u <= WLAN_PROT_EHT_T2L_MAPPING_TEARDOWN) {
-+		wpa_printf(MSG_INFO, "TTLM: TX_STATUS action=%u da=" MACSTR
-+			   " sa=" MACSTR " ok=%d",
-+			   *(const u8 *) &mgmt->u.action.u,
-+			   MAC2STR(mgmt->da), MAC2STR(mgmt->sa), ok);
++		hostapd_ttlm_tx_status(hapd, sta, mgmt, len, ok);
 +		return;
 +	}
  	/* Frame header (24B) + Category (1B) + Action code (1B) +
@@ -73,11 +74,14 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
  	 */
 --- a/src/ap/ieee802_11.h
 +++ b/src/ap/ieee802_11.h
-@@ -316,6 +316,9 @@
+@@ -316,6 +316,12 @@
  void ieee80211_ml_build_assoc_resp(struct hostapd_data *hapd,
  				   struct mld_link_info *link);
  
 +void hostapd_ttlm_clear(struct hostapd_data *hapd, struct sta_info *sta);
++void hostapd_ttlm_tx_status(struct hostapd_data *hapd, struct sta_info *sta,
++			    const struct ieee80211_mgmt *mgmt, size_t len,
++			    int ok);
 +int hostapd_ctrl_ttlm(struct hostapd_data *hapd, const char *cmd,
 +		      char *reply, size_t size);
  void ieee802_11_rx_protected_eht_action(struct hostapd_data *hapd,
@@ -106,7 +110,7 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
  
  	mld_cap |= EHT_ML_MLD_CAPA_LINK_RECONF_OP_SUPPORT;
  
-@@ -2746,6 +2749,304 @@
+@@ -2746,6 +2749,346 @@
  }
  
  
@@ -175,15 +179,19 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
 +{
 +	const u8 frame[] = { WLAN_ACTION_PROTECTED_EHT,
 +			     WLAN_PROT_EHT_T2L_MAPPING_TEARDOWN };
++	bool established = sta->ttlm.state == TTLM_ACTIVE ||
++			   sta->ttlm.state == TTLM_RESTORE;
++	bool send_teardown = notify && established;
 +	int ret = 0;
 +
 +	wpa_printf(MSG_INFO, "TTLM: RESET sta=" MACSTR " state=%u err=%s notify=%d block=%d",
 +		   MAC2STR(sta->addr), sta->ttlm.state,
-+		   sta->ttlm.error ? sta->ttlm.error : "none", notify, block);
++		   sta->ttlm.error ? sta->ttlm.error : "none",
++		   send_teardown, block);
 +	eloop_cancel_timeout(ttlm_timeout, hapd, sta);
-+	if (notify)
++	if (send_teardown)
 +		ret = ttlm_send(hapd, sta, frame, sizeof(frame));
-+	if ((sta->ttlm.state == TTLM_ACTIVE || sta->ttlm.state == TTLM_RESTORE) &&
++	if (established &&
 +	    hapd->driver->set_sta_ttlm(hapd->drv_priv, sta->addr, 0)) {
 +		sta->ttlm.state = TTLM_RESTORE;
 +		if (++sta->ttlm.retries <= 3)
@@ -196,6 +204,29 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
 +}
 +
 +
++void hostapd_ttlm_tx_status(struct hostapd_data *hapd, struct sta_info *sta,
++			    const struct ieee80211_mgmt *mgmt, size_t len,
++			    int ok)
++{
++	const u8 *payload = (const u8 *) &mgmt->u.action.u;
++	struct hostapd_data *assoc;
++	u8 action = payload[0];
++
++	wpa_printf(MSG_INFO, "TTLM: TX_STATUS action=%u da=" MACSTR
++		   " sa=" MACSTR " ok=%d",
++		   action, MAC2STR(mgmt->da), MAC2STR(mgmt->sa), ok);
++	if (ok || action != WLAN_PROT_EHT_T2L_MAPPING_REQUEST ||
++	    len < IEEE80211_HDRLEN + 3)
++		return;
++	sta = hostapd_ml_get_assoc_sta(hapd, sta, &assoc);
++	if (!sta || sta->ttlm.state != TTLM_PENDING ||
++	    payload[1] != sta->ttlm.token)
++		return;
++	sta->ttlm.error = "tx_failed";
++	ttlm_reset(assoc, sta, false, true);
++}
++
++
 +static void ttlm_timeout(void *eloop_ctx, void *timeout_ctx)
 +{
 +	struct hostapd_data *hapd = eloop_ctx;
@@ -205,8 +236,7 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
 +		sta->ttlm.error = "timeout";
 +	else if (sta->ttlm.state == TTLM_ACTIVE)
 +		sta->ttlm.error = "controller_lost";
-+	/* A lost response may mean that only the peer applied the map. */
-+	ttlm_reset(hapd, sta, sta->ttlm.state != TTLM_RESTORE, true);
++	ttlm_reset(hapd, sta, sta->ttlm.state == TTLM_ACTIVE, true);
 +}
 +
 +
@@ -228,7 +258,7 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
 +	sta->ttlm.automatic = automatic;
 +	for (i = 0; i < 8; i++)
 +		WPA_PUT_LE16(frame + 8 + 2 * i, BIT(id));
-+	if (eloop_register_timeout(1, 0, ttlm_timeout, hapd, sta) ||
++	if (eloop_register_timeout(3, 0, ttlm_timeout, hapd, sta) ||
 +	    ttlm_send(hapd, sta, frame, sizeof(frame))) {
 +		eloop_cancel_timeout(ttlm_timeout, hapd, sta);
 +		sta->ttlm.error = "send_failed";
@@ -266,6 +296,22 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
 +	if (action == WLAN_PROT_EHT_T2L_MAPPING_TEARDOWN) {
 +		if (sta->ttlm.state == TTLM_ACTIVE || sta->ttlm.state == TTLM_PENDING)
 +			ttlm_reset(assoc, sta, false, true);
++		return;
++	}
++	if (len >= 2 && sta->ttlm.state == TTLM_BLOCKED && sta->ttlm.token &&
++	    data[0] == sta->ttlm.token) {
++		u16 status = len >= 3 ? WPA_GET_LE16(data + 1) : data[1];
++
++		sta->ttlm.token = 0;
++		if (!status) {
++			const u8 frame[] = { WLAN_ACTION_PROTECTED_EHT,
++					     WLAN_PROT_EHT_T2L_MAPPING_TEARDOWN };
++
++			wpa_printf(MSG_INFO, "TTLM: LATE_ACCEPT sta=" MACSTR
++				   " tok=%u; tearing down",
++				   MAC2STR(sta->addr), data[0]);
++			ttlm_send(assoc, sta, frame, sizeof(frame));
++		}
 +		return;
 +	}
 +	if (len < 2 || sta->ttlm.state != TTLM_PENDING || data[0] != sta->ttlm.token) {
@@ -411,7 +457,7 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
  void ieee802_11_rx_protected_eht_action(struct hostapd_data *hapd,
  					const struct ieee80211_mgmt *mgmt,
  					size_t len)
-@@ -2760,6 +3038,12 @@
+@@ -2760,6 +3103,12 @@
  	action = *payload++;
  
  	switch (action) {

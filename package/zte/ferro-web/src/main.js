@@ -2,7 +2,7 @@
 // FerroOS 4.0 Iron-Core Workbench Bootstrap Entrypoint
 
 import { createStore } from './lib/store.js';
-import { createApiClient } from './lib/api.js';
+import { createApiClient, normalizeTxPayload } from './lib/api.js';
 import { createSseClient } from './lib/sse.js';
 import { parseHash } from './lib/router.js';
 import { mountAppShell, topicsForRoute } from './shell/app-shell.js';
@@ -23,6 +23,7 @@ async function bootstrap() {
       sse?.disconnect();
       store.setState((cur) => ({
         auth: { ...cur.auth, checked: true, authenticated: false, username: '', csrfToken: '' },
+        txStatus: null,
       }));
     },
   });
@@ -47,7 +48,8 @@ async function bootstrap() {
 
   async function refreshTxStatus() {
     try {
-      const tx = await api.get('/api/tx/status');
+      const raw = await api.get('/api/tx/status');
+      const tx = normalizeTxPayload(raw) ?? raw;
       store.setState({ txStatus: tx });
       return tx;
     } catch (_) {
@@ -65,7 +67,7 @@ async function bootstrap() {
     store.setState({
       capabilities: capRes.status === 'fulfilled' ? capRes.value : store.getState().capabilities,
       overview: ovVal.status === 'fulfilled' && ovVal.value ? ovVal.value : store.getState().overview,
-      txStatus: txRes.status === 'fulfilled' ? txRes.value : store.getState().txStatus,
+      txStatus: txRes.status === 'fulfilled' ? (normalizeTxPayload(txRes.value) ?? txRes.value) : store.getState().txStatus,
       blackboxFrames: bbRes.status === 'fulfilled' && Array.isArray(bbRes.value?.frames) ? bbRes.value.frames : store.getState().blackboxFrames,
     });
     sse.connect(topicsForRoute(store.getState().route));
@@ -82,6 +84,7 @@ async function bootstrap() {
       api.setCsrf('');
       store.setState((cur) => ({
         auth: { ...cur.auth, checked: true, authenticated: false, username: '', csrfToken: '' },
+        txStatus: null,
       }));
     },
   });
@@ -119,6 +122,7 @@ async function bootstrap() {
       } catch (_) {}
       store.setState({
         auth: { checked: true, authenticated: false, username: '', csrfToken: '', error: '' },
+        txStatus: null,
         viewMode: 'live',
         replayFrame: null,
       });

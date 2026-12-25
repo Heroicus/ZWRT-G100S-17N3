@@ -1,0 +1,4 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+case "${ACTION:-}" in add|remove) ;; *) exit 0 ;; esac
+[ -x /usr/sbin/sqm-npu-ctl ] && /usr/sbin/sqm-npu-ctl hotplug-sync --kind net --name "${DEVICENAME:-${INTERFACE:-}}" --action "$ACTION" </dev/null >/dev/null 2>&1 &

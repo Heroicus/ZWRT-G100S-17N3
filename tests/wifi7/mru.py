@@ -6,11 +6,14 @@ import subprocess
 import tempfile
 import unittest
 
+import sys
+
 ROOT = Path(__file__).resolve().parents[2]
 HELPER = ROOT / 'package/zte/luci-app-zte-sqm/root/usr/sbin/zte-mru'
-WIFI_MESH_96 = ROOT / 'target/linux/zte/zx279133/base-files/etc/uci-defaults/96-g100s-wifi-mesh'
+MRU_PREINIT = ROOT / 'target/linux/zte/zx279133/base-files/lib/preinit/91_zte_mru'
 
-MRU_PREINIT = WIFI_MESH_96.parents[2] / 'lib/preinit/91_zte_mru'
+sys.path.insert(0, str(ROOT / 'tests'))
+from ferro_test_bin import parse_uci_file, run_applet, zte_core_binary
 
 
 class MruTest(unittest.TestCase):
@@ -63,14 +66,14 @@ class MruTest(unittest.TestCase):
 
 
 class MruUpgradeMigrationTest(unittest.TestCase):
-    """Verify one-time sysupgrade migration of /etc/modules.d/mt7996e in 96-g100s-wifi-mesh."""
+    """Verify one-time sysupgrade migration of /etc/modules.d/mt7996e via ferro-migrate (preinit-mru + S12)."""
 
-    def _run_96(self, modconf_text, uci_kv=None, board='g100s-17n3', symlink=False,
-                restore=None):
+    def _run_migrate(self, modconf_text, sys_opts=None, board='g100s-17n3', symlink=False,
+                     restore=None):
         d = tempfile.TemporaryDirectory(prefix='mru-mig-')
         self.addCleanup(d.cleanup)
         root = Path(d.name)
-        for sub in ('etc/config', 'etc/modules.d', 'proc/device-tree', 'tmp/.uci', 'bin'):
+        for sub in ('etc/config', 'etc/modules.d', 'proc/device-tree', 'tmp', 'usr/sbin'):
             (root / sub).mkdir(parents=True, exist_ok=True)
         (root / 'proc/device-tree/compatible').write_bytes(
             f'zte,{board}\0zte,zx279133\0'.encode('utf-8')
@@ -84,108 +87,84 @@ class MruUpgradeMigrationTest(unittest.TestCase):
         elif modconf_text is not None:
             modconf.write_text(modconf_text, encoding='utf-8')
 
-        state = root / 'uci_state.txt'
-        kv = dict(uci_kv or {})
-        kv.setdefault('system.@system[0].g100s_wifi_mesh_init', '1')
-        kv.setdefault('system.@system[0].g100s_wifi_lowlat_v213', '1')
-        state.write_text(
-            ''.join(f'{k}={v}\n' for k, v in kv.items()),
+        sys_lines = ['config system']
+        opts = dict(sys_opts or {})
+        opts.setdefault('g100s_wifi_mesh_init', '1')
+        opts.setdefault('g100s_wifi_lowlat_v213', '1')
+        for k, v in opts.items():
+            sys_lines.append(f"\toption {k} '{v}'")
+        (root / 'etc/config/system').write_text('\n'.join(sys_lines) + '\n', encoding='utf-8')
+        (root / 'etc/config/ferroos').write_text(
+            "config migration 'migration'\n\toption schema_version '0'\n\toption last_firmware ''\n",
             encoding='utf-8',
         )
 
-        uci_bin = root / 'bin/uci'
-        uci_bin.write_text(
-            f"""#!/bin/sh
-[ "$1" = "-q" ] && shift
-STATE="{state}"
-case "$1" in
-    show)
-        grep "^$2\\." "$STATE" 2>/dev/null || true
-        ;;
-    get)
-        awk -F= -v k="$2" '$1==k {{val=substr($0, length(k)+2)}} END {{if (val!="") print val}}' "$STATE"
-        ;;
-    set)
-        key="${{2%%=*}}"
-        val="${{2#*=}}"
-        awk -F= -v k="$key" '$1!=k' "$STATE" > "$STATE.tmp"
-        printf '%s=%s\\n' "$key" "$val" >> "$STATE.tmp"
-        mv "$STATE.tmp" "$STATE"
-        ;;
-    commit)
-        exit 0
-        ;;
-esac
-""",
+        core = zte_core_binary()
+        wrapper = root / 'usr/sbin/ferro-migrate'
+        wrapper.write_text(
+            f'#!/bin/sh\nexec "{core}" ferro-migrate "$@" --root "{root}"\n',
             encoding='utf-8',
         )
-        uci_bin.chmod(0o755)
-
-        script = WIFI_MESH_96.read_text(encoding='utf-8')
-        for prefix in ('/etc/', '/rom/', '/sys/', '/proc/', '/sbin/', '/tmp/'):
-            script = script.replace(prefix, './' + prefix[1:])
-        env = dict(os.environ, PATH=f"{root / 'bin'}:{os.environ['PATH']}")
+        wrapper.chmod(0o755)
 
         if restore is not None:
-            defaults = root / 'etc/uci-defaults' / WIFI_MESH_96.name
-            defaults.parent.mkdir()
-            defaults.write_text(script)
-            (root / 'tmp/zwrt-config-restored').write_text(restore + '\n')
-            hook = MRU_PREINIT.read_text().replace('/etc/', './etc/').replace('/tmp/', './tmp/')
-            # Run the registered hook before the regular uci-defaults pass.
+            (root / 'tmp/zwrt-config-restored').write_text(restore + '\n', encoding='utf-8')
+            before_sys = (root / 'etc/config/system').read_text(encoding='utf-8')
+            before_ferroos = (root / 'etc/config/ferroos').read_text(encoding='utf-8')
+            hook = MRU_PREINIT.read_text(encoding='utf-8')
+            hook = hook.replace('/usr/sbin/ferro-migrate', str(wrapper))
+            hook = hook.replace('/tmp/zwrt-config-restored', str(root / 'tmp/zwrt-config-restored'))
             hook = 'boot_hook_add() { [ "$1" = preinit_main ] && "$2"; }\n' + hook
-            subprocess.run(['sh', '-c', hook], cwd=root, env=env, check=True, timeout=8)
-            self.assertEqual(state.read_text().splitlines(), [f'{k}={v}' for k, v in kv.items()])
-            self.at_load = modconf.read_text()
+            subprocess.run(['sh', '-c', hook], cwd=root, check=True, timeout=8)
+            # Preinit hook must never mutate UCI config files
+            self.assertEqual((root / 'etc/config/system').read_text(encoding='utf-8'), before_sys)
+            self.assertEqual((root / 'etc/config/ferroos').read_text(encoding='utf-8'), before_ferroos)
+            self.at_load = modconf.read_text(encoding='utf-8')
 
         def execute():
-            subprocess.run(['sh', '-c', script], cwd=root, env=env, check=True, timeout=8)
-            out_kv = {}
-            for ln in state.read_text(encoding='utf-8').splitlines():
-                if '=' in ln:
-                    k, v = ln.split('=', 1)
-                    out_kv[k] = v
+            run_applet('ferro-migrate', 'run', '--phase', 'main', '--root', str(root))
+            ferroos = parse_uci_file(root / 'etc/config/ferroos').get('migration', {})
             content = modconf.read_text(encoding='utf-8') if modconf.exists() else None
-            return content, out_kv
+            return content, ferroos
 
-        first_content, first_kv = execute()
-        return first_content, first_kv, execute, modconf
+        first_content, first_state = execute()
+        return first_content, first_state, execute, modconf
 
     def test_module_policy_is_ready_before_kmodloader(self):
         old = '# zte_mru=0\nmt7996e zte_woe_en=1 # zte_mru=0\n'
         migrated = old.replace('en=1 #', 'en=1 zte_mru=1 #')
-        marker = 'system.@system[0].g100s_mt7996e_mru_init'
         for board in ('g100s-17n3', 'g100p-17n3-256m'):
             for original, prior, expected in (
-                (old, {}, migrated), (old, {marker: '1'}, old),
+                (old, {}, migrated),
+                (old, {'g100s_mt7996e_mru_init': '1'}, old),
                 ('mt7996e zte_mru=0\n', {}, 'mt7996e zte_mru=0\n'),
                 ('mt7996e zte_mru=1\n', {}, 'mt7996e zte_mru=1\n'),
             ):
                 with self.subTest(board=board, config=original, prior=prior):
-                    content, state, _, _ = self._run_96(original, prior, board, restore='ok')
+                    content, state, _, _ = self._run_migrate(original, prior, board, restore='ok')
                     self.assertEqual(self.at_load, expected)
                     self.assertEqual(content, expected)
-                    self.assertEqual(state.get(marker), '1')
-        self._run_96(old, restore='failed')
+                    self.assertEqual(state.get('schema_version'), '14')
+        self._run_migrate(old, restore='failed')
         self.assertEqual(self.at_load, old)
 
     def test_sysupgrade_without_zte_mru_appends_mru_1_even_when_mesh_init_done(self):
         orig = 'mt7996e zte_woe_en=1 zte_mld5_direct=1 zte_mld5_all=1 zte_mld5_mlo=1 zte_mld2=1\n'
-        content, kv, execute, modconf = self._run_96(
+        content, state, execute, modconf = self._run_migrate(
             orig,
-            uci_kv={'system.@system[0].g100s_wifi_mesh_init': '1'},
+            sys_opts={'g100s_wifi_mesh_init': '1'},
         )
         self.assertEqual(
             content,
             'mt7996e zte_woe_en=1 zte_mld5_direct=1 zte_mld5_all=1 zte_mld5_mlo=1 zte_mld2=1 zte_mru=1\n',
         )
-        self.assertEqual(kv.get('system.@system[0].g100s_mt7996e_mru_init'), '1')
+        self.assertEqual(state.get('schema_version'), '14')
 
         # Second run is strictly idempotent even if user later disables or removes zte_mru
         modconf.write_text('mt7996e zte_woe_en=1 zte_mru=0\n', encoding='utf-8')
-        content2, kv2 = execute()
+        content2, state2 = execute()
         self.assertEqual(content2, 'mt7996e zte_woe_en=1 zte_mru=0\n')
-        self.assertEqual(kv2.get('system.@system[0].g100s_mt7996e_mru_init'), '1')
+        self.assertEqual(state2.get('schema_version'), '14')
 
         modconf.write_text('mt7996e zte_woe_en=1\n', encoding='utf-8')
         content3, _ = execute()
@@ -193,15 +172,15 @@ esac
 
     def test_preserves_inline_comments_and_parses_cleanly_with_zte_mru(self):
         orig = '# retain\nmt7996e zte_woe_en=1 zte_woe_poll_ms=10 # keep\n'
-        content, kv, _, _ = self._run_96(
+        content, state, _, _ = self._run_migrate(
             orig,
-            uci_kv={'system.@system[0].g100s_wifi_mesh_init': '1'},
+            sys_opts={'g100s_wifi_mesh_init': '1'},
         )
         self.assertEqual(
             content,
             '# retain\nmt7996e zte_woe_en=1 zte_woe_poll_ms=10 zte_mru=1 # keep\n',
         )
-        self.assertEqual(kv.get('system.@system[0].g100s_mt7996e_mru_init'), '1')
+        self.assertEqual(state.get('schema_version'), '14')
 
         # Confirm zte-mru parses the migrated file as policy=1 / configured=True
         with tempfile.TemporaryDirectory(prefix='mru-chk-') as tmp:
@@ -233,35 +212,33 @@ esac
             'mt7996e zte_mru=0 zte_woe_en=1\n',
             'mt7996e zte_woe_en=1 zte_mru=1\n',
         ):
-            content, kv, _, _ = self._run_96(
+            content, state, _, _ = self._run_migrate(
                 existing,
-                uci_kv={'system.@system[0].g100s_wifi_mesh_init': '1'},
+                sys_opts={'g100s_wifi_mesh_init': '1'},
             )
             self.assertEqual(content, existing)
-            self.assertEqual(kv.get('system.@system[0].g100s_mt7996e_mru_init'), '1')
+            self.assertEqual(state.get('schema_version'), '14')
 
     def test_bare_mt7996e_and_guard_non_g100_or_symlink(self):
-        content, kv, _, _ = self._run_96(
+        content, state, _, _ = self._run_migrate(
             'mt7996e\n',
-            uci_kv={'system.@system[0].g100s_wifi_mesh_init': '1'},
+            sys_opts={'g100s_wifi_mesh_init': '1'},
             board='g100p-17n3-256m',
         )
         self.assertEqual(content, 'mt7996e zte_mru=1\n')
-        self.assertEqual(kv.get('system.@system[0].g100s_mt7996e_mru_init'), '1')
+        self.assertEqual(state.get('schema_version'), '14')
 
         # Non-G100 board leaves file untouched
-        other_content, other_kv, _, _ = self._run_96('mt7996e\n', board='other-board')
+        other_content, _, _, _ = self._run_migrate('mt7996e\n', board='other-board')
         self.assertEqual(other_content, 'mt7996e\n')
-        self.assertNotIn('system.@system[0].g100s_mt7996e_mru_init', other_kv)
 
         # Symlink /etc/modules.d/mt7996e is never overwritten
-        sym_content, sym_kv, _, _ = self._run_96(
+        sym_content, _, _, _ = self._run_migrate(
             'mt7996e\n',
-            uci_kv={'system.@system[0].g100s_wifi_mesh_init': '1'},
+            sys_opts={'g100s_wifi_mesh_init': '1'},
             symlink=True,
         )
         self.assertEqual(sym_content, 'mt7996e\n')
-        self.assertNotIn('system.@system[0].g100s_mt7996e_mru_init', sym_kv)
 
 
 if __name__ == '__main__':

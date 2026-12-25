@@ -3,6 +3,7 @@
 //! and `/dev/zx279133-ctl` `ZTE_NPU_CTL_IOC_SYNC_WAN_PORTS` sync applet.
 
 use crate::npu_ctl::{env_root_prefix, errno_msg, resolve_root_path, LinuxNpuCtl, NpuCtl};
+use ferro_common::{atomic_io, locks};
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
@@ -10,7 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use zte_sys::json::JsonWriter;
-use zte_sys::libc_ffi::{copy_str_to_buf, cstr_from_buf, EIO, ENOTTY, EOPNOTSUPP};
+use zte_sys::libc_ffi::{copy_str_to_buf, cstr_from_buf, EIO, ENODEV, ENOTTY, EOPNOTSUPP};
 use zte_sys::uapi_npu::{
     wan_binding_device, zte_npu_wan_binding_req, ZTE_NPU_WAN_BIND_F_FLUSH,
     zte_npu_wan_ports_req, ZTE_NPU_CTL_VERSION, ZTE_NPU_WAN_MAX_PORTS, ZTE_NPU_WAN_OP_GET,
@@ -117,6 +118,9 @@ pub trait TopologyFs {
     fn read_dir_names(&self, abs_path: &str) -> Option<Vec<String>>;
     fn is_mock_root(&self) -> bool;
     fn ubus_network_status(&self, net_name: &str) -> Option<String>;
+    fn root_path(&self) -> Option<&Path> {
+        None
+    }
 }
 
 /// Concrete Linux sysfs/procfs/UCI/ubus adapter honoring optional mock root prefix.
@@ -168,6 +172,10 @@ impl TopologyFs for RealTopologyFs {
 
     fn is_mock_root(&self) -> bool {
         self.root.is_some()
+    }
+
+    fn root_path(&self) -> Option<&Path> {
+        self.root.as_deref()
     }
 
     fn ubus_network_status(&self, net_name: &str) -> Option<String> {
@@ -812,25 +820,45 @@ impl WanBindingFlushOutcome {
     }
 }
 
+const PPPOE_SID_DIR: &str = "/run/zwrt-pppoe";
+const LEGACY_PPPOE_SID_DIR: &str = "/var/run/zwrt-pppoe";
+
+fn lock_root(fs_ops: &dyn TopologyFs) -> &Path {
+    fs_ops.root_path().unwrap_or_else(|| Path::new("/"))
+}
+
+fn is_safe_iface_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn parse_sid_text(s: &str) -> Option<u16> {
+    let t = s.trim();
+    let parsed = if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u16::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse::<u16>().ok()
+    };
+    parsed.filter(|&sid| sid > 0 && sid != 0xffff)
+}
+
 fn read_runtime_pppoe_sid(fs_ops: &dyn TopologyFs, name: &str) -> Option<u16> {
+    if !is_safe_iface_name(name) {
+        return None;
+    }
     let candidates = [
-        format!("/var/run/zwrt-pppoe/{name}.sid"),
+        format!("{PPPOE_SID_DIR}/{name}.sid"),
+        format!("{LEGACY_PPPOE_SID_DIR}/{name}.sid"),
         format!("/run/pppoe/{name}.sid"),
     ];
     for path in &candidates {
         if let Some(raw) = fs_ops.read_bytes(path) {
             if let Ok(s) = std::str::from_utf8(&raw) {
-                let t = s.trim();
-                let parsed = if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X"))
-                {
-                    u16::from_str_radix(hex, 16).ok()
-                } else {
-                    t.parse::<u16>().ok()
-                };
-                if let Some(sid) = parsed {
-                    if sid > 0 && sid != 0xffff {
-                        return Some(sid);
-                    }
+                if let Some(sid) = parse_sid_text(s) {
+                    return Some(sid);
                 }
             }
         }
@@ -838,12 +866,276 @@ fn read_runtime_pppoe_sid(fs_ops: &dyn TopologyFs, name: &str) -> Option<u16> {
     None
 }
 
+fn resolve_uci_interface_device(network: &UciPackage, logical: &str) -> Option<String> {
+    let section = network
+        .sections
+        .iter()
+        .find(|s| s.stype == "interface" && s.name.as_deref() == Some(logical))?;
+    let dev = uci_get_first(section, "device").or_else(|| uci_get_first(section, "ifname"))?;
+    // Named 802.1q devices need not follow the parent.VID convention.
+    if let Some(vlan) = network.sections.iter().find(|s| {
+        s.stype == "device"
+            && uci_get_first(s, "name") == Some(dev)
+            && uci_get_first(s, "type") == Some("8021q")
+    }) {
+        return Some(format!(
+            "{}.{}",
+            uci_get_first(vlan, "ifname")?,
+            uci_get_first(vlan, "vid")?
+        ));
+    }
+    Some(dev.to_owned())
+}
+
+/// Returns true when `logical` is an IPv6-only companion interface (`wan6`, `*_6`,
+/// `proto == "dhcpv6"`, or `@<parent>` alias) sharing the same physical uplink with
+/// an IPv4/PPPoE/DHCP WAN rather than being an independent multi-dial customer peer.
+fn is_ipv6_companion_interface(network: &UciPackage, logical: &str) -> bool {
+    if logical == "wan6" || logical.ends_with("_6") {
+        return true;
+    }
+    if let Some(sec) = network
+        .sections
+        .iter()
+        .find(|s| s.stype == "interface" && s.name.as_deref() == Some(logical))
+    {
+        if let Some(proto) = uci_get_first(sec, "proto") {
+            if proto.eq_ignore_ascii_case("dhcpv6") {
+                return true;
+            }
+        }
+        if let Some(dev) = uci_get_first(sec, "device").or_else(|| uci_get_first(sec, "ifname")) {
+            if dev.starts_with('@') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Parse `/proc/net/pppoe` lines into `(sid, remote_mac_lower, device_name)`.
+fn parse_proc_net_pppoe(raw: &str) -> Vec<(u16, String, String)> {
+    let mut rows = Vec::new();
+    for line in raw.lines() {
+        let toks: Vec<&str> = line.split_ascii_whitespace().collect();
+        if toks.len() < 3 || toks[0].eq_ignore_ascii_case("id") {
+            continue;
+        }
+        let hex_str = toks[0]
+            .strip_prefix("0x")
+            .or_else(|| toks[0].strip_prefix("0X"))
+            .unwrap_or(toks[0]);
+        let Ok(sid_u32) = u32::from_str_radix(hex_str, 16) else {
+            continue;
+        };
+        if sid_u32 == 0 || sid_u32 >= 0xffff {
+            continue;
+        }
+        rows.push((
+            sid_u32 as u16,
+            toks[1].to_ascii_lowercase(),
+            toks[2].to_string(),
+        ));
+    }
+    rows
+}
+
+fn collect_claimed_pppoe_sids(fs_ops: &dyn TopologyFs, exclude_iface: &str) -> Vec<u16> {
+    let mut claimed = Vec::new();
+    for dir in [PPPOE_SID_DIR, LEGACY_PPPOE_SID_DIR] {
+        let Some(entries) = fs_ops.read_dir_names(dir) else {
+            continue;
+        };
+        for fname in entries {
+            let Some(stem) = fname.strip_suffix(".sid") else {
+                continue;
+            };
+            if stem == exclude_iface {
+                continue;
+            }
+            if let Some(raw) = fs_ops.read_bytes(&format!("{dir}/{fname}")) {
+                if let Ok(s) = std::str::from_utf8(&raw) {
+                    if let Some(sid) = parse_sid_text(s) {
+                        if !claimed.contains(&sid) {
+                            claimed.push(sid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    claimed
+}
+
+fn capture_pppoe_sid(fs_ops: &dyn TopologyFs, iface: &str, pppdev: &str) -> Option<u16> {
+    let raw_bytes = fs_ops.read_bytes("/proc/net/pppoe")?;
+    let raw = String::from_utf8_lossy(&raw_bytes);
+    let rows = parse_proc_net_pppoe(&raw);
+    if rows.is_empty() {
+        return None;
+    }
+
+    // 1. Direct match on pppdev (e.g. mock /proc/net/pppoe or pppoe-<iface> row)
+    let mut candidates: Vec<&(u16, String, String)> = if !pppdev.is_empty() {
+        rows.iter().filter(|r| r.2 == pppdev).collect()
+    } else {
+        Vec::new()
+    };
+
+    // 2. Match against lower Ethernet/VLAN device (standard Linux /proc/net/pppoe layout)
+    if candidates.is_empty() {
+        let mut lower_dev = uci_load_file(fs_ops, "/etc/config/network")
+            .and_then(|net| resolve_uci_interface_device(&net, iface));
+        if lower_dev.is_none() && !pppdev.is_empty() {
+            if let Some(entries) = fs_ops.read_dir_names(&format!("/sys/class/net/{pppdev}")) {
+                lower_dev = entries
+                    .into_iter()
+                    .find_map(|e| e.strip_prefix("lower_").map(|s| s.to_string()));
+            }
+        }
+        if lower_dev.is_none() && !fs_ops.is_mock_root() {
+            lower_dev = std::env::var("DEVICE").ok().filter(|s| !s.is_empty());
+        }
+        if let Some(ref ldev) = lower_dev {
+            candidates = rows.iter().filter(|r| &r.2 == ldev).collect();
+        }
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    // Narrow by peer AC MAC if pppd exported MACREMOTE on a live host.
+    if !fs_ops.is_mock_root() {
+        if let Ok(mac) = std::env::var("MACREMOTE") {
+            let mac_l = mac.trim().to_ascii_lowercase();
+            if !mac_l.is_empty() {
+                let by_mac: Vec<&(u16, String, String)> =
+                    candidates.iter().copied().filter(|r| r.1 == mac_l).collect();
+                if !by_mac.is_empty() {
+                    candidates = by_mac;
+                }
+            }
+        }
+    }
+
+    // Exclude SIDs already claimed by active sibling multi-dial interfaces.
+    let claimed = collect_claimed_pppoe_sids(fs_ops, iface);
+    if !claimed.is_empty() {
+        let unclaimed: Vec<&(u16, String, String)> = candidates
+            .iter()
+            .copied()
+            .filter(|r| !claimed.contains(&r.0))
+            .collect();
+        if !unclaimed.is_empty() {
+            candidates = unclaimed;
+        }
+    }
+
+    candidates.last().map(|r| r.0)
+}
+
+fn unlink_pppoe_sid(fs_ops: &dyn TopologyFs, iface: &str) {
+    if !is_safe_iface_name(iface) {
+        return;
+    }
+    let root = lock_root(fs_ops);
+    for dir in [PPPOE_SID_DIR, LEGACY_PPPOE_SID_DIR] {
+        let path = locks::resolve_path(root, &format!("{dir}/{iface}.sid"));
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn handle_ppp_up(
+    fs_ops: &dyn TopologyFs,
+    iface: &str,
+    pppdev: &str,
+    stderr: &mut dyn Write,
+) -> i32 {
+    if !is_safe_iface_name(iface) {
+        let _ = writeln!(stderr, "zx279133-wan-ports: invalid ppp interface '{iface}'");
+        return 2;
+    }
+    if let Some(sid) = capture_pppoe_sid(fs_ops, iface, pppdev) {
+        let sid_path = locks::resolve_path(
+            lock_root(fs_ops),
+            &format!("{PPPOE_SID_DIR}/{iface}.sid"),
+        );
+        if let Err(e) = atomic_io::write_atomic_str(&sid_path, &format!("0x{sid:04x}\n"), 0o600) {
+            let _ = writeln!(
+                stderr,
+                "zx279133-wan-ports: failed persisting PPPoE SID for {iface}: {e}"
+            );
+            return 1;
+        }
+    }
+    0
+}
+
+fn netdev_is_iff_up(fs_ops: &dyn TopologyFs, dev: &str) -> bool {
+    if !is_safe_iface_name(dev) {
+        return false;
+    }
+    let Some(raw) = fs_ops.read_bytes(&format!("/sys/class/net/{dev}/flags")) else {
+        return false;
+    };
+    let Ok(s) = std::str::from_utf8(&raw) else {
+        return false;
+    };
+    let t = s.trim();
+    let parsed = if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse::<u32>().ok()
+    };
+    parsed.is_some_and(|flags| (flags & 0x1) != 0)
+}
+
+fn handle_ppp_down(
+    fs_ops: &dyn TopologyFs,
+    ctl: &dyn NpuCtl,
+    iface: &str,
+    pppdev: Option<&str>,
+    sid_opt: Option<u16>,
+    stderr: &mut dyn Write,
+) -> i32 {
+    if !is_safe_iface_name(iface) {
+        let _ = writeln!(stderr, "zx279133-wan-ports: invalid ppp interface '{iface}'");
+        return 2;
+    }
+    // OpenWrt wires `/lib/netifd/ppp-down` as BOTH `ip-down-script` and `ipv6-down-script`.
+    // In `pppd/sys-linux.c`, `sifdown`/`sif6down` clears `IFF_UP` (0x1) before running the
+    // down script ONLY when both IPCP and IPV6CP are down. When one NCP flaps while the
+    // other remains active, `pppdev` stays `IFF_UP` — keep live NPU flows and `<iface>.sid` intact!
+    if let Some(pdev) = pppdev.filter(|s| !s.is_empty()) {
+        if netdev_is_iff_up(fs_ops, pdev) {
+            return 0;
+        }
+    }
+    if let Ok(mut req) = resolve_wan_binding_with_sid(fs_ops, iface, sid_opt) {
+        req.flags = ZTE_NPU_WAN_BIND_F_FLUSH;
+        if let Err(err) = ctl.wan_binding(&mut req) {
+            if !matches!(err, ENOTTY | EOPNOTSUPP | ENODEV) {
+                let _ = writeln!(
+                    stderr,
+                    "zx279133-wan-ports: ppp-down flush failed for {iface}: {}",
+                    errno_msg(err)
+                );
+            }
+        }
+    }
+    unlink_pppoe_sid(fs_ops, iface);
+    0
+}
+
 /// Resolve a Patch 749 `(ifindex, vlan_id, pppoe_sid)` binding request from UCI + sysfs.
 ///
 /// Supports multi-dial lines sharing the same physical port & VLAN when a specific
-/// `pppoe_sid` (`1..=65534`) is provided (or discovered from `/var/run/zwrt-pppoe/<name>.sid`).
-/// Refuses ambiguous `pppoe_sid == 0` when sibling logical WANs share `(lower_device, vlan_id)`
-/// so a single line event can NEVER flush healthy sibling sessions!
+/// `pppoe_sid` (`1..=65534`) is provided (or discovered from `/run/zwrt-pppoe/<name>.sid`).
+/// Excludes IPv6-only companion interfaces (`wan6`, `*_6`, `proto == "dhcpv6"`, `@<parent>`)
+/// from sibling peer ambiguity when checking an IPv4/PPPoE/DHCP WAN, while still refusing
+/// ambiguous `pppoe_sid == 0` across independent multi-dial siblings so healthy sessions
+/// are never wiped.
 pub fn resolve_wan_binding_with_sid(
     fs_ops: &dyn TopologyFs,
     name: &str,
@@ -862,30 +1154,9 @@ pub fn resolve_wan_binding_with_sid(
     let network = uci_load_file(fs_ops, "/etc/config/network")
         .ok_or_else(|| WanBindingResolveError::UnresolvableDevice(name.to_string()))?;
 
-    let device = |logical: &str| -> Option<String> {
-        let section = network
-            .sections
-            .iter()
-            .find(|s| s.stype == "interface" && s.name.as_deref() == Some(logical))?;
-        let dev = uci_get_first(section, "device").or_else(|| uci_get_first(section, "ifname"))?;
-        // Named 802.1q devices need not follow the parent.VID convention.
-        if let Some(vlan) = network.sections.iter().find(|s| {
-            s.stype == "device"
-                && uci_get_first(s, "name") == Some(dev)
-                && uci_get_first(s, "type") == Some("8021q")
-        }) {
-            return Some(format!(
-                "{}.{}",
-                uci_get_first(vlan, "ifname")?,
-                uci_get_first(vlan, "vid")?
-            ));
-        }
-        Some(dev.to_owned())
-    };
-
     let is_dsa = detect_dsa_topology_with(fs_ops);
     let resolve = |logical: &str| -> Option<(String, u16)> {
-        let dev = device(logical)?;
+        let dev = resolve_uci_interface_device(&network, logical)?;
         let (base, vlan_id) = wan_binding_device(&dev)?;
         let mut ports = StrSet::default();
         resolve_phys_ports_recursive(fs_ops, base, is_dsa, false, 0, &mut ports);
@@ -898,10 +1169,19 @@ pub fn resolve_wan_binding_with_sid(
     let target = resolve(name)
         .ok_or_else(|| WanBindingResolveError::UnresolvableDevice(name.to_string()))?;
 
+    let target_is_v6 = is_ipv6_companion_interface(&network, name);
     let peers: Vec<String> = networks
         .as_slice()
         .iter()
-        .filter(|n| n.as_str() != name && resolve(n).as_ref() == Some(&target))
+        .filter(|n| {
+            if n.as_str() == name {
+                return false;
+            }
+            if !target_is_v6 && is_ipv6_companion_interface(&network, n) {
+                return false;
+            }
+            resolve(n).as_ref() == Some(&target)
+        })
         .cloned()
         .collect();
     if !peers.is_empty() && sid == 0 {
@@ -1360,6 +1640,69 @@ fn parse_optional_sid_flag(args: &[String], start_idx: usize) -> Result<Option<u
     Ok(None)
 }
 
+/// Testable Patch 749 flush for logical WAN `iface`, serialized under `FERRO_WAN_PORTS_LOCK`.
+///
+/// Returns `Ok(true)` when the hardware binding flush completed cleanly, `Ok(false)` when
+/// the running kernel/device lacks Patch 749 (`ENOTTY`/`EOPNOTSUPP`/`ENODEV`), or `Err(msg)`
+/// on unresolved/ambiguous binding or partial/hard I/O error.
+pub fn flush_wan_binding_for_iface_with(
+    fs_ops: &dyn TopologyFs,
+    ctl: &dyn NpuCtl,
+    iface: &str,
+) -> Result<bool, String> {
+    let _wan_lock = locks::acquire_under(lock_root(fs_ops), locks::FERRO_WAN_PORTS_LOCK).ok();
+    let mut req = resolve_wan_binding_with_sid(fs_ops, iface, None).map_err(|e| e.to_string())?;
+    req.flags = ZTE_NPU_WAN_BIND_F_FLUSH;
+    match ctl.wan_binding(&mut req) {
+        Ok(()) => {
+            if req.flushed < req.matched {
+                Err(format!(
+                    "partial NPU binding flush for '{iface}' (matched={}, flushed={})",
+                    req.matched, req.flushed
+                ))
+            } else {
+                Ok(true)
+            }
+        }
+        Err(ENOTTY | EOPNOTSUPP | ENODEV) => Ok(false),
+        Err(errno) => Err(format!(
+            "NPU binding flush ioctl failed for '{iface}': {}",
+            errno_msg(errno)
+        )),
+    }
+}
+
+/// Resolve and execute a Patch 749 NPU hardware flow flush for logical WAN `iface`
+/// (honoring `ZTE_SYSROOT`, `/run/zwrt-pppoe/<iface>.sid`, and `FERRO_WAN_PORTS_LOCK`).
+pub fn flush_wan_binding_for_iface(iface: &str) -> Result<bool, String> {
+    let fs_ops = RealTopologyFs::new();
+    let ctl = LinuxNpuCtl::new();
+    flush_wan_binding_for_iface_with(&fs_ops, &ctl, iface)
+}
+
+fn sorted_port_names(count: u32, buf: &[[u8; 16]; ZTE_NPU_WAN_MAX_PORTS]) -> Vec<String> {
+    let n = (count as usize).min(ZTE_NPU_WAN_MAX_PORTS);
+    let mut ports: Vec<String> = (0..n)
+        .map(|i| cstr_from_buf(&buf[i]).to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    ports.sort();
+    ports
+}
+
+fn wan_ports_match_live_status(desired: &zte_npu_wan_ports_req, ctl: &dyn NpuCtl) -> bool {
+    let mut cur = *desired;
+    cur.version = ZTE_NPU_CTL_VERSION;
+    cur.op = ZTE_NPU_WAN_OP_GET;
+    cur.active_count = 0;
+    if ctl.sync_wan_ports(&mut cur, false).is_err() {
+        return false;
+    }
+    let want = sorted_port_names(desired.count, &desired.ifnames);
+    let active = sorted_port_names(cur.active_count, &cur.active_ifnames);
+    want == active
+}
+
 /// Core testable `zx279133-wan-ports` runner (`args[0]` = applet name, `args[1..]` = options).
 pub fn run_wan_ports(
     args: &[String],
@@ -1374,6 +1717,30 @@ pub fn run_wan_ports(
         let _ = writeln!(stdout, "{}", rep.to_json());
         return 0;
     }
+
+    let _wan_lock = locks::acquire_under(lock_root(fs_ops), locks::FERRO_WAN_PORTS_LOCK).ok();
+
+    if command == Some("--ppp-up") {
+        let iface = args.get(2).map(String::as_str).unwrap_or("");
+        let pppdev = args.get(3).map(String::as_str).unwrap_or("");
+        return handle_ppp_up(fs_ops, iface, pppdev, stderr);
+    }
+    if command == Some("--ppp-down") {
+        let iface = args.get(2).map(String::as_str).unwrap_or("");
+        let (pppdev, flags_start) = match args.get(3).map(String::as_str) {
+            Some(a) if !a.is_empty() && !a.starts_with("--") => (Some(a), 4),
+            _ => (None, 3),
+        };
+        let sid_opt = match parse_optional_sid_flag(args, flags_start) {
+            Ok(s) => s,
+            Err(msg) => {
+                let _ = writeln!(stderr, "zx279133-wan-ports: {msg}");
+                return 2;
+            }
+        };
+        return handle_ppp_down(fs_ops, ctl, iface, pppdev, sid_opt, stderr);
+    }
+
     if command == Some("--binding") || command == Some("--hotplug") {
         let event = command == Some("--hotplug");
         let name = args.get(2).map(String::as_str).unwrap_or("");
@@ -1422,6 +1789,9 @@ pub fn run_wan_ports(
             let _ = writeln!(stderr, "无法唯一确定外网线路");
             return 1;
         }
+        if down {
+            unlink_pppoe_sid(fs_ops, name);
+        }
         // Old drivers and unresolved links still get the existing role sync.
     }
     if args.get(1).map(|s| s.as_str()) == Some("--status") {
@@ -1461,7 +1831,9 @@ pub fn run_wan_ports(
     }
 
     let mut req = collect_wan_phys_ports_with(fs_ops);
-    let _ = ctl.sync_wan_ports(&mut req, true);
+    if !wan_ports_match_live_status(&req, ctl) {
+        let _ = ctl.sync_wan_ports(&mut req, true);
+    }
     // Tolerate early boot when kmod-zte-fnoffload is not yet loaded
     0
 }
@@ -1481,7 +1853,6 @@ mod tests {
     use std::cell::RefCell;
     use std::os::unix::fs::symlink;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use zte_sys::libc_ffi::ENODEV;
     use zte_sys::uapi_npu::{
         zte_npu_client_req, zte_npu_clients_resp, zte_npu_qos_op_req, zte_npu_qos_status,
         zte_npu_tun_op_req,
@@ -1615,7 +1986,12 @@ mod tests {
         for name in ["../pon", "pon.0", "pon.4095", "pon.2.3", "pon."] {
             assert!(wan_binding_device(name).is_none());
         }
-        root.write("etc/config/network", b"config interface 'wan'\n option device 'pon.41'\nconfig interface 'wan6'\n option device 'pon.41'\n");
+        // Dual-stack companion (`wan6`, `proto 'dhcpv6'`, `*_6`) MUST NOT block IPv4 `wan` binding!
+        root.write("etc/config/network", b"config interface 'wan'\n option proto 'dhcp'\n option device 'pon.41'\nconfig interface 'wan6'\n option proto 'dhcpv6'\n option device 'pon.41'\n");
+        assert!(logical_binding(&fs_ops, "wan").is_some());
+        // Independent sibling IPv4 WAN (`wan2`) on the same `(pon, 41)` MUST still require SID!
+        root.write("etc/config/firewall", b"config zone\n option name 'wan'\n list network 'wan'\n list network 'wan2'\n list network 'wan6'\n option masq '1'\n");
+        root.write("etc/config/network", b"config interface 'wan'\n option proto 'pppoe'\n option device 'pon.41'\nconfig interface 'wan2'\n option proto 'pppoe'\n option device 'pon.41'\nconfig interface 'wan6'\n option proto 'dhcpv6'\n option device 'pon.41'\n");
         assert!(logical_binding(&fs_ops, "wan").is_none());
     }
 
@@ -2151,5 +2527,240 @@ mod tests {
         let cap_out = String::from_utf8(out).unwrap();
         assert!(cap_out.contains("\"status\":\"unknown\""));
         assert!(cap_out.contains("\"usb_wan_d22_supported\":false"));
+    }
+
+    #[test]
+    fn wan6_companion_patch749_flush_noop_sync_skip_and_flock_serialization() {
+        #[derive(Default)]
+        struct TrackingCtl {
+            sync_calls: RefCell<Vec<(u32, bool)>>,
+            active_ports: RefCell<Vec<String>>,
+            last_binding: RefCell<Option<zte_npu_wan_binding_req>>,
+        }
+
+        impl NpuCtl for TrackingCtl {
+            fn wan_binding(&self, req: &mut zte_npu_wan_binding_req) -> Result<(), i32> {
+                *self.last_binding.borrow_mut() = Some(*req);
+                req.matched = 1;
+                req.flushed = if (req.flags & ZTE_NPU_WAN_BIND_F_FLUSH) != 0 { 1 } else { 0 };
+                Ok(())
+            }
+            fn get_qos_status(&self, _st: &mut zte_npu_qos_status) -> Result<(), i32> { Ok(()) }
+            fn qos_op(&self, _req: &mut zte_npu_qos_op_req) -> Result<(), i32> { Ok(()) }
+            fn tun_op(&self, _req: &mut zte_npu_tun_op_req, _writable: bool) -> Result<(), i32> { Ok(()) }
+            fn get_clients(&self, _resp: &mut zte_npu_clients_resp) -> Result<(), i32> { Ok(()) }
+            fn set_client(&self, _req: &mut zte_npu_client_req) -> Result<(), i32> { Ok(()) }
+            fn sync_wan_ports(&self, req: &mut zte_npu_wan_ports_req, writable: bool) -> Result<(), i32> {
+                self.sync_calls.borrow_mut().push((req.op, writable));
+                if req.op == ZTE_NPU_WAN_OP_GET {
+                    let active = self.active_ports.borrow();
+                    req.active_count = active.len() as u32;
+                    for (i, p) in active.iter().enumerate() {
+                        copy_str_to_buf(&mut req.active_ifnames[i], p);
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let root = TempRoot::new("wan6_noop_lock");
+        root.mk_netdev("pon", Some("zx279133-pon"));
+        root.write("sys/class/net/pon/ifindex", b"17\n");
+        root.write(
+            "etc/config/firewall",
+            b"config zone\n\toption name 'wan'\n\tlist network 'wan'\n\tlist network 'wan6'\n\tlist network 'wan_6'\n\tlist network 'wan_v6_extra'\n\toption masq '1'\n",
+        );
+        root.write(
+            "etc/config/network",
+            b"config interface 'wan'\n\toption proto 'dhcp'\n\toption device 'pon.41'\n\
+              config interface 'wan6'\n\toption proto 'dhcpv6'\n\toption device 'pon.41'\n\
+              config interface 'wan_6'\n\toption device 'pon.41'\n\
+              config interface 'wan_v6_extra'\n\toption proto 'dhcpv6'\n\toption device 'pon.41'\n",
+        );
+
+        let fs_ops = root.fs();
+        let ctl = TrackingCtl::default();
+
+        // 1. Dual-stack IPv6 companions MUST NOT block IPv4 WAN Patch 749 flush!
+        assert_eq!(flush_wan_binding_for_iface_with(&fs_ops, &ctl, "wan"), Ok(true));
+        let last = ctl.last_binding.borrow().unwrap();
+        assert_eq!((last.ifindex, last.vlan_id, last.pppoe_sid), (17, 41, 0));
+        assert_eq!(last.flags, ZTE_NPU_WAN_BIND_F_FLUSH);
+
+        // 2. When live kernel active ports match desired ["pon"], writable SYNC is skipped!
+        *ctl.active_ports.borrow_mut() = vec!["pon".to_string()];
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run_wan_ports(&svec(&["zx279133-wan-ports"]), &fs_ops, &ctl, &mut out, &mut err), 0);
+        assert_eq!(
+            *ctl.sync_calls.borrow(),
+            vec![(ZTE_NPU_WAN_OP_GET, false)],
+            "no-op sync must skip writable ZTE_NPU_WAN_OP_SYNC"
+        );
+
+        // 3. When live kernel active ports differ, writable SYNC runs!
+        ctl.sync_calls.borrow_mut().clear();
+        ctl.active_ports.borrow_mut().clear();
+        assert_eq!(run_wan_ports(&svec(&["zx279133-wan-ports"]), &fs_ops, &ctl, &mut out, &mut err), 0);
+        assert_eq!(
+            *ctl.sync_calls.borrow(),
+            vec![(ZTE_NPU_WAN_OP_GET, false), (ZTE_NPU_WAN_OP_SYNC, true)]
+        );
+
+        // 4. FERRO_WAN_PORTS_LOCK serializes concurrent run_wan_ports callers.
+        let lock_guard = locks::acquire_under(&root.0, locks::FERRO_WAN_PORTS_LOCK).unwrap();
+        let root_clone = root.0.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let fs2 = RealTopologyFs::with_root(root_clone);
+            let ctl2 = TrackingCtl::default();
+            let mut o = Vec::new();
+            let mut e = Vec::new();
+            let rc = run_wan_ports(&svec(&["zx279133-wan-ports"]), &fs2, &ctl2, &mut o, &mut e);
+            tx.send(rc).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(80)).is_err(),
+            "run_wan_ports must block while FERRO_WAN_PORTS_LOCK is held"
+        );
+        drop(lock_guard);
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), 0);
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn ppp_up_captures_multidial_sid_and_selective_flush_preserves_sibling() {
+        #[derive(Default)]
+        struct MultiDialCtl {
+            flows: RefCell<Vec<(u32, u16, u16)>>,
+        }
+        impl NpuCtl for MultiDialCtl {
+            fn wan_binding(&self, req: &mut zte_npu_wan_binding_req) -> Result<(), i32> {
+                req.matched = 0;
+                req.flushed = 0;
+                let mut flows = self.flows.borrow_mut();
+                let mut kept = Vec::new();
+                for &(ifx, vid, sid) in flows.iter() {
+                    if ifx == req.ifindex
+                        && vid == req.vlan_id
+                        && (req.pppoe_sid == 0 || sid == req.pppoe_sid)
+                    {
+                        req.matched += 1;
+                        if (req.flags & ZTE_NPU_WAN_BIND_F_FLUSH) != 0 {
+                            req.flushed += 1;
+                        } else {
+                            kept.push((ifx, vid, sid));
+                        }
+                    } else {
+                        kept.push((ifx, vid, sid));
+                    }
+                }
+                *flows = kept;
+                Ok(())
+            }
+            fn get_qos_status(&self, _st: &mut zte_npu_qos_status) -> Result<(), i32> { Ok(()) }
+            fn qos_op(&self, _req: &mut zte_npu_qos_op_req) -> Result<(), i32> { Ok(()) }
+            fn tun_op(&self, _req: &mut zte_npu_tun_op_req, _writable: bool) -> Result<(), i32> { Ok(()) }
+            fn get_clients(&self, _resp: &mut zte_npu_clients_resp) -> Result<(), i32> { Ok(()) }
+            fn set_client(&self, _req: &mut zte_npu_client_req) -> Result<(), i32> { Ok(()) }
+            fn sync_wan_ports(&self, _req: &mut zte_npu_wan_ports_req, _writable: bool) -> Result<(), i32> { Ok(()) }
+        }
+
+        let root = TempRoot::new("ppp_sid_lifecycle");
+        root.mk_netdev("pon", Some("zx279133-pon"));
+        root.write("sys/class/net/pon/ifindex", b"17\n");
+        root.write(
+            "etc/config/firewall",
+            b"config zone\n\toption name 'wan'\n\tlist network 'wan'\n\tlist network 'wan2'\n\toption masq '1'\n",
+        );
+        root.write(
+            "etc/config/network",
+            b"config interface 'wan'\n\toption proto 'pppoe'\n\toption device 'pon.41'\n\
+              config interface 'wan2'\n\toption proto 'pppoe'\n\toption device 'pon.41'\n",
+        );
+        let fs_ops = root.fs();
+        let ctl = MultiDialCtl {
+            flows: RefCell::new(vec![(17, 41, 0x1001), (17, 41, 0x1001), (17, 41, 0x1002)]),
+        };
+
+        // 1. wan dials up first -> captures 0x1001 into 0600 /run/zwrt-pppoe/wan.sid
+        root.write(
+            "proc/net/pppoe",
+            b"Id       Address              Device\n00001001 aa:bb:cc:dd:ee:01   pon.41\n",
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_wan_ports(&svec(&["zx279133-wan-ports", "--ppp-up", "wan", "pppoe-wan"]), &fs_ops, &ctl, &mut out, &mut err),
+            0
+        );
+        let wan_sid = root.0.join("run/zwrt-pppoe/wan.sid");
+        assert_eq!(fs::read_to_string(&wan_sid).unwrap(), "0x1001\n");
+        assert_eq!(atomic_io::file_mode(&wan_sid), Some(0o600));
+
+        // 2. wan2 dials up on SAME pon.41 -> excludes already-claimed 0x1001, captures 0x1002!
+        root.write(
+            "proc/net/pppoe",
+            b"Id       Address              Device\n00001001 aa:bb:cc:dd:ee:01   pon.41\n00001002 aa:bb:cc:dd:ee:01   pon.41\n",
+        );
+        assert_eq!(
+            run_wan_ports(&svec(&["zx279133-wan-ports", "--ppp-up", "wan2", "pppoe-wan2"]), &fs_ops, &ctl, &mut out, &mut err),
+            0
+        );
+        let wan2_sid = root.0.join("run/zwrt-pppoe/wan2.sid");
+        assert_eq!(fs::read_to_string(&wan2_sid).unwrap(), "0x1002\n");
+        assert_eq!(atomic_io::file_mode(&wan2_sid), Some(0o600));
+
+        // 3. Failover flush API flushes ONLY wan's 0x1001 while preserving wan2's 0x1002 AND keeping wan.sid!
+        assert_eq!(flush_wan_binding_for_iface_with(&fs_ops, &ctl, "wan"), Ok(true));
+        assert_eq!(*ctl.flows.borrow(), vec![(17, 41, 0x1002)]);
+        assert!(wan_sid.is_file());
+
+        // 4. Re-add a wan flow, then --hotplug wan ifdown flushes ONLY wan and unlinks wan.sid!
+        ctl.flows.borrow_mut().push((17, 41, 0x1001));
+        assert_eq!(
+            run_wan_ports(&svec(&["zx279133-wan-ports", "--hotplug", "wan", "ifdown"]), &fs_ops, &ctl, &mut out, &mut err),
+            0
+        );
+        assert_eq!(*ctl.flows.borrow(), vec![(17, 41, 0x1002)]);
+        assert!(!wan_sid.exists(), "wan.sid must be unlinked on ifdown");
+
+        // 5. Dual-stack single-NCP down (e.g. IPV6CP closed while IPv4 stays UP -> IFF_UP=1,
+        //    flags=0x10d1) MUST NOT flush live IPv4 NPU flows or unlink wan2.sid!
+        root.write("sys/class/net/pppoe-wan2/flags", b"0x10d1\n");
+        assert_eq!(
+            run_wan_ports(
+                &svec(&["zx279133-wan-ports", "--ppp-down", "wan2", "pppoe-wan2"]),
+                &fs_ops,
+                &ctl,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert_eq!(
+            *ctl.flows.borrow(),
+            vec![(17, 41, 0x1002)],
+            "live IPv4 flows must survive dual-stack ipv6-down while pppdev is IFF_UP"
+        );
+        assert!(
+            wan2_sid.is_file(),
+            "wan2.sid must remain intact while pppdev is still IFF_UP"
+        );
+
+        // 6. Full PPP teardown (IFF_UP cleared -> flags=0x1090) flushes wan2's 0x1002 and unlinks wan2.sid!
+        root.write("sys/class/net/pppoe-wan2/flags", b"0x1090\n");
+        assert_eq!(
+            run_wan_ports(
+                &svec(&["zx279133-wan-ports", "--ppp-down", "wan2", "pppoe-wan2"]),
+                &fs_ops,
+                &ctl,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert!(ctl.flows.borrow().is_empty());
+        assert!(!wan2_sid.exists(), "wan2.sid must be unlinked on full --ppp-down");
     }
 }

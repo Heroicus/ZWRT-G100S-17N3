@@ -106,7 +106,12 @@ test:
 		$(ZWRT_SRCS) tests/test_zwrt_fttr.c \
 		-o $(BUILD_DIR)/tests/test_zwrt_fttr
 	$(BUILD_DIR)/tests/test_zwrt_fttr
-	# 8. Wireless backhaul: simulated slaves (netns test is Linux-only)
+	# 8. ZWRT Wi-Fi clients: iw station dump in the daemon, radio netdev names
+	$(CC) $(BASE_CFLAGS) -DZMESH_AGENT_MOD_ZWRT $(SAN_FLAGS) \
+		$(BASE_SRCS) tests/test_zwrt_stas.c \
+		-o $(BUILD_DIR)/tests/test_zwrt_stas
+	$(BUILD_DIR)/tests/test_zwrt_stas
+	# 9. Wireless backhaul: simulated slaves, then a real bridge in a network namespace (netns is Linux-only)
 	$(CC) $(BASE_CFLAGS) -DZMESH_AGENT_MOD_ZWRT $(SAN_FLAGS) \
 		$(ZWRT_SRCS) src/agent/zmesh_backhaul.c tests/test_backhaul.c \
 		-o $(BUILD_DIR)/tests/test_backhaul

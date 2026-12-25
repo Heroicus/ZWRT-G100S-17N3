@@ -336,7 +336,7 @@ fn is_live_zte_core() -> bool {
     is_live_openwrt_sysroot(None) && Path::new("/usr/sbin/zte-core").exists()
 }
 
-/// Read authoritative `(head_valid, config_gen, phase_str)` from native OpenWrt UCI and `ferro-net-tx`.
+/// Read authoritative `(head_valid, config_gen, phase_str)` from native OpenWrt UCI and `infra::tx`.
 pub fn read_tx_health(sysroot: Option<&Path>) -> (bool, u64, String) {
     let cfg_dir = resolve_in_sysroot(sysroot, "/etc/config");
     let cfg_ok = if is_live_openwrt_sysroot(sysroot) {
@@ -351,13 +351,125 @@ pub fn read_tx_health(sysroot: Option<&Path>) -> (bool, u64, String) {
     if !cfg_ok {
         return (false, 0, "degraded".to_string());
     }
-    if crate::wan_mode::net_tx_status(sysroot).is_some() {
+    let st = crate::infra::tx::tx_status(sysroot);
+    if st.pending {
         (true, 0, "applied".to_string())
+    } else if st.phase == "rollback_failed" {
+        (false, 0, "degraded".to_string())
     } else {
         (true, 0, "idle".to_string())
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish_tx_state_event_full(
+    sse: &Arc<SseBus>,
+    tx_kind: &str,
+    tx_id: &str,
+    phase: &str,
+    head_gen: u64,
+    pending_gen: Option<u64>,
+    deadline_remaining_s: u64,
+    rollback_timeout_s: u64,
+    drift_detected: bool,
+    domains: &[String],
+    redirect_url: Option<&str>,
+    detail: Option<&str>,
+    cap_rev: &str,
+) {
+    let is_pending =
+        deadline_remaining_s > 0 || matches!(phase, "pending_confirm" | "applied" | "pending");
+    let effective_domains: Vec<String> = if !domains.is_empty() {
+        domains.to_vec()
+    } else if is_pending {
+        vec!["network_core".to_string()]
+    } else {
+        Vec::new()
+    };
+    let status_str = if is_pending { "pending" } else { phase };
+    sse.publish_with_id("tx.state", |seq| {
+        let mut w = JsonWriter::with_capacity(640);
+        w.begin_obj();
+        w.kv_u64("seq", seq);
+        w.kv_u64("mono_ms", monotonic_ms());
+        w.kv_u64("config_gen", head_gen);
+        w.kv_str("capability_rev", cap_rev);
+        w.kv_str("evidence_state", EvidenceLevel::Direct.as_str());
+        w.kv_u64("ttl_ms", 5000);
+        w.kv_str("tx_kind", tx_kind);
+        w.kv_str("tx_id", tx_id);
+        if !tx_id.is_empty() {
+            w.kv_str("net_tx_id", tx_id);
+        }
+        w.kv_str("status", status_str);
+        w.kv_str("phase", phase);
+        w.kv_str("state", phase);
+        w.kv_bool("pending", is_pending);
+        w.kv_bool("confirmation_required", is_pending);
+        w.kv_bool("confirm_required", is_pending);
+        w.kv_u64("head_gen", head_gen);
+        match pending_gen {
+            Some(g) => w.kv_u64("pending_gen", g),
+            None => w.kv_null("pending_gen"),
+        }
+        w.kv_u64("deadline_remaining_s", deadline_remaining_s);
+        w.kv_u64("rollback_timeout_s", rollback_timeout_s);
+        w.kv_bool("drift_detected", drift_detected);
+        w.key_arr("domains");
+        for d in &effective_domains {
+            w.val_str(d);
+        }
+        w.end_arr();
+        w.key_arr("affected_domains");
+        for d in &effective_domains {
+            w.val_str(d);
+        }
+        w.end_arr();
+        match redirect_url {
+            Some(u) => w.kv_str("redirect_url", u),
+            None => w.kv_null("redirect_url"),
+        }
+        match detail {
+            Some(d) => w.kv_str("detail", d),
+            None => w.kv_null("detail"),
+        }
+        w.key_obj("tx");
+        w.kv_str("id", tx_id);
+        w.kv_str("tx_id", tx_id);
+        w.kv_str("kind", tx_kind);
+        w.kv_str("tx_kind", tx_kind);
+        if let Some(first) = effective_domains.first() {
+            w.kv_str("domain", first);
+        } else {
+            w.kv_null("domain");
+        }
+        w.key_arr("domains");
+        for d in &effective_domains {
+            w.val_str(d);
+        }
+        w.end_arr();
+        w.kv_str("status", status_str);
+        w.kv_str("phase", phase);
+        w.kv_str("state", phase);
+        w.kv_bool("pending", is_pending);
+        w.kv_u64("deadline_remaining_s", deadline_remaining_s);
+        w.kv_u64("remaining_secs", deadline_remaining_s);
+        w.kv_u64("rollback_timeout_s", rollback_timeout_s);
+        match redirect_url {
+            Some(u) => w.kv_str("redirect_url", u),
+            None => w.kv_null("redirect_url"),
+        }
+        match detail {
+            Some(d) => w.kv_str("detail", d),
+            None => w.kv_null("detail"),
+        }
+        w.end_obj();
+        w.end_obj();
+        w.into_string()
+    });
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn publish_tx_state_event(
     sse: &Arc<SseBus>,
     tx_kind: &str,
@@ -369,83 +481,42 @@ pub(crate) fn publish_tx_state_event(
     drift_detected: bool,
     cap_rev: &str,
 ) {
-    let is_pending =
-        deadline_remaining_s > 0 || matches!(phase, "pending_confirm" | "applied" | "pending");
-    sse.publish_with_id("tx.state", |seq| {
-        let mut w = JsonWriter::with_capacity(384);
-        w.begin_obj();
-        w.kv_u64("seq", seq);
-        w.kv_u64("mono_ms", monotonic_ms());
-        w.kv_u64("config_gen", head_gen);
-        w.kv_str("capability_rev", cap_rev);
-        w.kv_str("evidence_state", EvidenceLevel::Direct.as_str());
-        w.kv_u64("ttl_ms", 5000);
-        w.kv_str("tx_kind", tx_kind);
-        w.kv_str("tx_id", tx_id);
-        w.kv_str("phase", phase);
-        w.kv_str("state", phase);
-        w.kv_bool("pending", is_pending);
-        w.kv_u64("head_gen", head_gen);
-        match pending_gen {
-            Some(g) => w.kv_u64("pending_gen", g),
-            None => w.kv_null("pending_gen"),
-        }
-        w.kv_u64("deadline_remaining_s", deadline_remaining_s);
-        w.kv_bool("drift_detected", drift_detected);
-        w.key_arr("affected_domains");
-        if is_pending {
-            w.val_str("network");
-        }
-        w.end_arr();
-        w.end_obj();
-        w.into_string()
-    });
+    publish_tx_state_event_full(
+        sse,
+        tx_kind,
+        tx_id,
+        phase,
+        head_gen,
+        pending_gen,
+        deadline_remaining_s,
+        crate::infra::tx::DEFAULT_TX_TIMEOUT_SECS,
+        drift_detected,
+        &[],
+        None,
+        None,
+        cap_rev,
+    );
 }
 
 // ---------------------------------------------------------------------------
-// Native Network Transaction Endpoints (`/api/tx/*`) backed by `wan_mode` (`ferro-net-tx`)
+// Unified Multi-Domain Transaction Endpoints (`/api/tx/*`, `/api/network/tx/*`)
+// backed by `crate::infra::tx` (with transitional legacy `wan_mode` compat)
 // ---------------------------------------------------------------------------
 
 pub fn handle_tx_status(sysroot: Option<&Path>, request_id: &str) -> HttpResponse {
     let _ = request_id;
-    let mut w = JsonWriter::with_capacity(384);
+    let st = crate::infra::tx::tx_status(sysroot);
+    let mut w = JsonWriter::with_capacity(640);
     w.begin_obj();
-    w.kv_str("tx_kind", "net_tx");
-    if let Some(net) = crate::wan_mode::net_tx_status(sysroot) {
-        w.kv_str("tx_id", &net.tx_id);
-        w.kv_str("net_tx_id", &net.tx_id);
-        w.kv_str("status", "pending");
-        w.kv_str("phase", "pending_confirm");
-        w.kv_str("state", &net.phase);
-        w.kv_bool("pending", true);
-        w.kv_bool("confirmation_required", true);
-        w.kv_u64("deadline_sec", net.deadline_sec);
-        w.kv_u64("deadline_remaining_s", net.remaining_sec);
-        w.kv_u64("head_generation", 0);
-        w.kv_u64("generation", 0);
-        w.kv_bool("drift_detected", false);
-        w.kv_bool("head_valid", true);
-        w.kv_opt_str("txguard_state", Some("observing"));
-    } else {
-        w.kv_str("tx_id", "");
-        w.kv_str("status", "idle");
-        w.kv_str("phase", "idle");
-        w.kv_str("state", "idle");
-        w.kv_bool("pending", false);
-        w.kv_bool("confirmation_required", false);
-        w.kv_u64("deadline_sec", 0);
-        w.kv_u64("deadline_remaining_s", 0);
-        w.kv_u64("head_generation", 0);
-        w.kv_u64("generation", 0);
-        w.kv_bool("drift_detected", false);
-        w.kv_bool("head_valid", true);
-        w.kv_null("txguard_state");
-    }
+    crate::infra::tx::write_tx_status_json(&mut w, &st);
     w.end_obj();
     HttpResponse::json(200, w.into_string())
 }
 
-fn parse_net_tx_request(body: &str, request_id: &str) -> Result<Option<String>, HttpResponse> {
+fn parse_tx_request(
+    body: &str,
+    request_id: &str,
+) -> Result<(Option<String>, Option<String>), HttpResponse> {
     let tx_id = extract_json_string(body, "tx_id")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -453,37 +524,45 @@ fn parse_net_tx_request(body: &str, request_id: &str) -> Result<Option<String>, 
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
     if let Some(k) = kind.as_deref() {
-        if k != "net_tx" {
+        if !matches!(k, "net_tx" | "ferro_tx") {
             return Err(HttpResponse::error_json(
                 400,
                 "VALIDATION_ERROR",
-                "tx_kind must be 'net_tx'",
+                "tx_kind must be 'net_tx' or 'ferro_tx'",
                 request_id,
             ));
         }
     }
-    Ok(tx_id)
+    Ok((tx_id, kind))
 }
 
-fn net_tx_action_resp(
+#[allow(clippy::too_many_arguments)]
+fn tx_action_resp(
     sse: &Arc<SseBus>,
     board: &BoardCapabilities,
+    tx_kind: &str,
     tx_id: &str,
     phase: &str,
     flag: &str,
+    domains: &[String],
+    detail: Option<&str>,
 ) -> HttpResponse {
-    publish_tx_state_event(
+    publish_tx_state_event_full(
         sse,
-        "net_tx",
+        tx_kind,
         tx_id,
         phase,
         0,
         None,
         0,
+        crate::infra::tx::DEFAULT_TX_TIMEOUT_SECS,
         false,
+        domains,
+        None,
+        detail,
         &board.capability_rev_str(),
     );
-    let is_rollback = phase == "rolled_back";
+    let is_rollback = phase == "rolled_back" || phase == "reload_failed";
     let receipt = Receipt5D {
         config_saved: true,
         runtime_applied: !is_rollback,
@@ -499,7 +578,11 @@ fn net_tx_action_resp(
         } else {
             ExecutionStage::Observed
         },
-        health: HealthStatus::Healthy,
+        health: if phase == "reload_failed" {
+            HealthStatus::Degraded
+        } else {
+            HealthStatus::Healthy
+        },
         evidence: if is_rollback {
             EvidenceLevel::Correlated
         } else {
@@ -509,18 +592,59 @@ fn net_tx_action_resp(
         support: board.board_maturity,
         sampled_mono_ms: monotonic_ms(),
         ttl_ms: 5000,
-        summary: format!("native net_tx '{tx_id}' {phase}"),
+        summary: format!("native {tx_kind} '{tx_id}' {phase}"),
     };
-    let mut w = JsonWriter::with_capacity(512);
+    let mut w = JsonWriter::with_capacity(640);
     w.begin_obj();
     w.kv_bool("ok", true);
-    w.kv_str("tx_kind", "net_tx");
+    w.kv_str("tx_kind", tx_kind);
     w.kv_str("tx_id", tx_id);
+    w.kv_str("net_tx_id", tx_id);
     w.kv_str("status", phase);
     w.kv_str("phase", phase);
+    w.kv_str("state", phase);
+    w.kv_bool("pending", false);
+    w.kv_bool("confirmation_required", false);
+    w.kv_bool("confirm_required", false);
     w.kv_bool(flag, true);
     w.kv_u64("head_generation", 0);
     w.kv_u64("generation", 0);
+    w.key_arr("domains");
+    for d in domains {
+        w.val_str(d);
+    }
+    w.end_arr();
+    match detail {
+        Some(d) => w.kv_str("detail", d),
+        None => w.kv_null("detail"),
+    }
+    w.key_obj("tx");
+    w.kv_str("id", tx_id);
+    w.kv_str("tx_id", tx_id);
+    w.kv_str("kind", tx_kind);
+    w.kv_str("tx_kind", tx_kind);
+    if let Some(first) = domains.first() {
+        w.kv_str("domain", first);
+    } else {
+        w.kv_null("domain");
+    }
+    w.key_arr("domains");
+    for d in domains {
+        w.val_str(d);
+    }
+    w.end_arr();
+    w.kv_str("status", phase);
+    w.kv_str("phase", phase);
+    w.kv_str("state", phase);
+    w.kv_bool("pending", false);
+    w.kv_u64("deadline_remaining_s", 0);
+    w.kv_u64("remaining_secs", 0);
+    w.kv_u64("rollback_timeout_s", crate::infra::tx::DEFAULT_TX_TIMEOUT_SECS);
+    match detail {
+        Some(d) => w.kv_str("detail", d),
+        None => w.kv_null("detail"),
+    }
+    w.end_obj();
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -534,20 +658,46 @@ pub fn handle_tx_confirm(
     board: &BoardCapabilities,
     request_id: &str,
 ) -> HttpResponse {
-    let req_tx_id = match parse_net_tx_request(
+    let (req_tx_id, req_tx_kind) = match parse_tx_request(
         std::str::from_utf8(&req.body).unwrap_or(""),
         request_id,
     ) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let _guard = match crate::wan_mode::lock_network_write(sysroot) {
-        Ok(g) => g,
-        Err(e) => return HttpResponse::error_json(500, "IO_ERROR", &e, request_id),
-    };
-    match crate::wan_mode::confirm_net_tx(sysroot, req_tx_id.as_deref()) {
-        Ok(tx_id) => net_tx_action_resp(sse, board, &tx_id, "confirmed", "confirmed"),
-        Err((status, code, msg)) => HttpResponse::error_json(status, code, &msg, request_id),
+
+    if crate::infra::tx::has_legacy_active_tx(sysroot) {
+        let _guard = match crate::wan_mode::lock_network_write(sysroot) {
+            Ok(g) => g,
+            Err(e) => return HttpResponse::error_json(500, "IO_ERROR", &e, request_id),
+        };
+        return match crate::wan_mode::confirm_net_tx(sysroot, req_tx_id.as_deref()) {
+            Ok(tx_id) => tx_action_resp(
+                sse,
+                board,
+                "net_tx",
+                &tx_id,
+                "confirmed",
+                "confirmed",
+                &["network_core".to_string()],
+                None,
+            ),
+            Err((status, code, msg)) => HttpResponse::error_json(status, code, &msg, request_id),
+        };
+    }
+
+    match crate::infra::tx::confirm_tx(sysroot, req_tx_id.as_deref(), req_tx_kind.as_deref()) {
+        Ok(res) => tx_action_resp(
+            sse,
+            board,
+            &res.tx_kind,
+            &res.tx_id,
+            &res.phase,
+            "confirmed",
+            &res.domains,
+            res.detail.as_deref(),
+        ),
+        Err(err) => err.to_http_response(request_id),
     }
 }
 
@@ -558,20 +708,50 @@ pub fn handle_tx_rollback(
     board: &BoardCapabilities,
     request_id: &str,
 ) -> HttpResponse {
-    let req_tx_id = match parse_net_tx_request(
+    let (req_tx_id, req_tx_kind) = match parse_tx_request(
         std::str::from_utf8(&req.body).unwrap_or(""),
         request_id,
     ) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let _guard = match crate::wan_mode::lock_network_write(sysroot) {
-        Ok(g) => g,
-        Err(e) => return HttpResponse::error_json(500, "IO_ERROR", &e, request_id),
-    };
-    match crate::wan_mode::rollback_net_tx(sysroot, req_tx_id.as_deref(), sysroot.is_none()) {
-        Ok(tx_id) => net_tx_action_resp(sse, board, &tx_id, "rolled_back", "rolled_back"),
-        Err((status, code, msg)) => HttpResponse::error_json(status, code, &msg, request_id),
+
+    if crate::infra::tx::has_legacy_active_tx(sysroot) {
+        let _guard = match crate::wan_mode::lock_network_write(sysroot) {
+            Ok(g) => g,
+            Err(e) => return HttpResponse::error_json(500, "IO_ERROR", &e, request_id),
+        };
+        return match crate::wan_mode::rollback_net_tx(
+            sysroot,
+            req_tx_id.as_deref(),
+            is_live_openwrt_sysroot(sysroot),
+        ) {
+            Ok(tx_id) => tx_action_resp(
+                sse,
+                board,
+                "net_tx",
+                &tx_id,
+                "rolled_back",
+                "rolled_back",
+                &["network_core".to_string()],
+                None,
+            ),
+            Err((status, code, msg)) => HttpResponse::error_json(status, code, &msg, request_id),
+        };
+    }
+
+    match crate::infra::tx::rollback_tx(sysroot, req_tx_id.as_deref(), req_tx_kind.as_deref()) {
+        Ok(res) => tx_action_resp(
+            sse,
+            board,
+            &res.tx_kind,
+            &res.tx_id,
+            &res.phase,
+            "rolled_back",
+            &res.domains,
+            res.detail.as_deref(),
+        ),
+        Err(err) => err.to_http_response(request_id),
     }
 }
 
@@ -3815,9 +3995,9 @@ fn handle_ota_status_with_check_error(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    if state.reconcile_liveness(sysroot, now_epoch) {
-        let _ = state.save(sysroot);
-    }
+    // Status is strictly read-only: reconcile in memory without lockless `state.save()`
+    // so read polls never overwrite live `zte-ota` writer state transitions.
+    let _ = state.reconcile_liveness(sysroot, now_epoch);
     let check_cache = CheckCache::load(sysroot);
     let now_ms = monotonic_ms();
 
@@ -4237,7 +4417,7 @@ pub fn run_cli(args: &[String]) -> i32 {
     };
 
     while !CLI_STOP.load(Ordering::Acquire) {
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(25));
     }
     handle.stop();
     0
@@ -5340,6 +5520,149 @@ mod tests {
         );
         assert!(b_mib.contains(r#""receipt":{"#), "{b_mib}");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// T5 & T13: Verify `/api/tx/*`, `/api/v2/tx/*`, and `/api/network/tx/*` route aliases,
+    /// `tx_kind` (`net_tx`/`ferro_tx`/omitted/invalid `400`), full backward-compat + Wave 3
+    /// nested `tx` JSON keys, and SSE `tx.state` propagation (`confirmed`, `rolled_back`,
+    /// `rollback_failed`, `domains`).
+    #[test]
+    fn t5_and_t13_tx_aliases_compat_keys_and_sse_outcomes() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let dir = PathBuf::from(format!("/tmp/fa4_be_w3_aliases_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let net_path = dir.join("etc/config/network");
+        fs::create_dir_all(net_path.parent().unwrap()).unwrap();
+        let baseline = "config device\n\toption name 'br-lan'\n\toption type 'bridge'\n\tlist ports 'lan1'\n\nconfig interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '192.168.10.1'\n\toption netmask '255.255.255.0'\n";
+        fs::write(&net_path, baseline).unwrap();
+
+        let sock = dir.join("run/ferro/apid.sock");
+        let mut cfg = ApidConfig::default();
+        cfg.socket_path = sock.clone();
+        cfg.sysroot = Some(dir.clone());
+        cfg.auth.require_auth = false;
+        cfg.blackbox_interval_ms = 200;
+        let handle = ApidServer::start(cfg).expect("start server");
+
+        let send = |raw: &str| -> String {
+            let mut s = UnixStream::connect(&sock).expect("connect uds");
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            s.write_all(raw.as_bytes()).unwrap();
+            let mut buf = String::new();
+            let _ = s.read_to_string(&mut buf);
+            buf
+        };
+
+        // Commit a Wave 3 v2 transaction across `firewall_core` with redirect_url
+        let mutated = baseline.replace("192.168.10.1", "192.168.99.1");
+        let bundle = crate::infra::tx::TxBundle::new("network_core")
+            .with_file(crate::infra::tx::TxFileChange::uci(
+                "network",
+                "/etc/config/network",
+                &mutated,
+                0o600,
+            ))
+            .with_hook(crate::infra::tx::ReloadHook::Network)
+            .with_redirect_url(Some("http://192.168.99.1".to_string()))
+            .with_min_confirm_ms(0)
+            .with_timeout_secs(Some(60));
+        let c1 = crate::infra::tx::commit_timed_tx(Some(&dir), &bundle, |_| Ok(()), || Ok(()))
+            .expect("commit v2 tx");
+
+        // All 3 GET status endpoints return identical compat + Wave 3 nested `tx` contract
+        for ep in ["/api/tx/status", "/api/v2/tx/status", "/api/network/tx/status"] {
+            let resp = send(&format!("GET {ep} HTTP/1.1\r\nHost: router\r\nConnection: close\r\n\r\n"));
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "{ep}: {resp}");
+            for key in [
+                r#""tx_kind":"net_tx""#,
+                &format!(r#""tx_id":"{}""#, c1.tx_id),
+                &format!(r#""net_tx_id":"{}""#, c1.tx_id),
+                r#""status":"pending""#,
+                r#""phase":"pending_confirm""#,
+                r#""pending":true"#,
+                r#""confirmation_required":true"#,
+                r#""confirm_required":true"#,
+                r#""rollback_timeout_s":60"#,
+                r#""domains":["network_core"]"#,
+                r#""redirect_url":"http://192.168.99.1""#,
+                r#""tx":{"id":""#,
+            ] {
+                assert!(resp.contains(key), "{ep} missing {key}: {resp}");
+            }
+        }
+
+        // Reject invalid tx_kind with 400 on /api/network/tx/rollback
+        let bad_kind_body = r#"{"tx_kind":"bogus"}"#;
+        let bad_resp = send(&format!(
+            "POST /api/network/tx/rollback HTTP/1.1\r\nHost: router\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_kind_body}",
+            bad_kind_body.len()
+        ));
+        assert!(bad_resp.starts_with("HTTP/1.1 400 "), "{bad_resp}");
+
+        // Manual rollback via `/api/network/tx/rollback` with `tx_kind: "ferro_tx"` succeeds
+        let rb_body = format!(r#"{{"tx_kind":"ferro_tx","tx_id":"{}"}}"#, c1.tx_id);
+        let rb_resp = send(&format!(
+            "POST /api/network/tx/rollback HTTP/1.1\r\nHost: router\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rb_body}",
+            rb_body.len()
+        ));
+        assert!(rb_resp.starts_with("HTTP/1.1 200 OK"), "{rb_resp}");
+        assert!(rb_resp.contains(r#""rolled_back":true"#), "{rb_resp}");
+        assert!(rb_resp.contains(r#""domains":["network_core"]"#), "{rb_resp}");
+        assert_eq!(fs::read_to_string(&net_path).unwrap(), baseline);
+
+        // GET /api/tx/status surfaces recent `rolled_back` outcome!
+        let st_rb = send("GET /api/tx/status HTTP/1.1\r\nHost: router\r\nConnection: close\r\n\r\n");
+        assert!(st_rb.contains(r#""phase":"rolled_back""#), "{st_rb}");
+        assert!(st_rb.contains(r#""pending":false"#), "{st_rb}");
+
+        // Commit second tx -> confirm via `/api/network/tx/confirm` with `tx_kind: "ferro_tx"`
+        let c2 = crate::infra::tx::commit_timed_tx(Some(&dir), &bundle, |_| Ok(()), || Ok(()))
+            .expect("commit v2 tx2");
+        let cf_body = format!(r#"{{"tx_kind":"ferro_tx","tx_id":"{}"}}"#, c2.tx_id);
+        let cf_resp = send(&format!(
+            "POST /api/network/tx/confirm HTTP/1.1\r\nHost: router\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cf_body}",
+            cf_body.len()
+        ));
+        assert!(cf_resp.starts_with("HTTP/1.1 200 OK"), "{cf_resp}");
+        assert!(cf_resp.contains(r#""confirmed":true"#), "{cf_resp}");
+
+        // Confirm transitions `/api/tx/status` cleanly back to idle
+        let st_idle = send("GET /api/tx/status HTTP/1.1\r\nHost: router\r\nConnection: close\r\n\r\n");
+        assert!(st_idle.contains(r#""status":"idle""#), "{st_idle}");
+        assert!(st_idle.contains(r#""pending":false"#), "{st_idle}");
+
+        // Verify direct SSE tx.state publisher emits rollback_failed + domains + detail
+        let sse = Arc::new(SseBus::new(4, 16));
+        let sub = sse.subscribe("s-w3".to_string(), None).unwrap();
+        publish_tx_state_event_full(
+            &sse,
+            "net_tx",
+            "tx-err-1",
+            "rollback_failed",
+            0,
+            None,
+            0,
+            90,
+            false,
+            &["system_access".to_string()],
+            None,
+            Some("backup SHA-256 mismatch"),
+            "rev-1",
+        );
+        match sub.recv_timeout(Duration::from_millis(100)) {
+            crate::sse::SseRecv::Event(ev) => {
+                assert_eq!(ev.event, "tx.state");
+                assert!(ev.data.contains(r#""phase":"rollback_failed""#), "{}", ev.data);
+                assert!(ev.data.contains(r#""domains":["system_access"]"#), "{}", ev.data);
+                assert!(ev.data.contains("backup SHA-256 mismatch"), "{}", ev.data);
+            }
+            other => panic!("expected tx.state event, got {other:?}"),
+        }
+
+        handle.stop();
         let _ = fs::remove_dir_all(&dir);
     }
 }

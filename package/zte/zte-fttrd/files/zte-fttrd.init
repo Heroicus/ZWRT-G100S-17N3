@@ -7,13 +7,17 @@ USE_PROCD=1
 
 LOCK_DIR="${FTTR_LEGACY_LOCK_DIR:-/var/lock/zte-fttr.lock}"
 OLT_OWNER_LOCK="${OLT_OWNER_LOCK:-/var/lock/ferro-olt-owner.lock}"
+ZWRT_OLT_BIN="${ZWRT_OLT_BIN:-/usr/sbin/zwrt-olt}"
 DT_COMPAT_FILE="${DT_COMPAT_FILE:-/proc/device-tree/compatible}"
 
 fttr_lock() {
 	local i=0
 	mkdir -p "$(dirname "$LOCK_DIR")" 2>/dev/null || true
 	while ! mkdir "$LOCK_DIR" 2>/dev/null; do
-		[ "$i" -ge 50 ] && break
+		if [ "$i" -ge 50 ]; then
+			logger -t zte-fttrd -p daemon.err "fttr_lock timed out waiting on $LOCK_DIR; refusing unlocked entry"
+			return 1
+		fi
 		if sleep 0.1 2>/dev/null; then
 			i=$((i + 1))
 		else
@@ -21,6 +25,7 @@ fttr_lock() {
 			i=$((i + 10))
 		fi
 	done
+	return 0
 }
 
 fttr_unlock() {
@@ -152,11 +157,16 @@ fttr_uci_enabled() {
 	fi
 }
 
-# FerroOS 4.0 P0-07 / Red-Team P1 #7: bidirectional single-OLT-owner mutex check.
+# FerroOS 6.0 unified single-OLT-owner mutex check via `zwrt-olt owner-lock check`.
 # Returns 0 if a live competing stack (zwrt-olt / zte-miniolt) or unparseable lock holds
-# /var/lock/ferro-olt-owner.lock; cleans verified-dead stale locks and returns 1 if free.
+# /var/lock/ferro-olt-owner.lock; cleans verified-dead/zombie stale locks under flock and returns 1 if free.
 fttr_owner_lock_held_by_competitor() {
-	local cur_owner="" cur_pid="" line
+	local rc=0 cur_owner="" cur_pid="" line
+	if [ -x "$ZWRT_OLT_BIN" ]; then
+		"$ZWRT_OLT_BIN" owner-lock check --stack zte-fttrd --lock-path "$OLT_OWNER_LOCK" >/dev/null 2>&1 || rc=$?
+		[ "$rc" -eq 0 ] && return 1
+		[ "$rc" -eq 1 ] && return 0
+	fi
 	[ -f "$OLT_OWNER_LOCK" ] || return 1
 
 	while IFS= read -r line || [ -n "$line" ]; do
@@ -166,7 +176,6 @@ fttr_owner_lock_held_by_competitor() {
 		esac
 	done < "$OLT_OWNER_LOCK"
 
-	# Fail closed if lock file is unreadable/corrupt (never steal a mid-write lock).
 	case "$cur_pid" in
 		''|*[!0-9]*)
 			logger -t zte-fttrd -p daemon.err "OLT_LOCK_IO_ERROR: invalid PID in $OLT_OWNER_LOCK; refusing to steal /dev/peripheral"
@@ -178,16 +187,13 @@ fttr_owner_lock_held_by_competitor() {
 		return 0
 	fi
 
-	# Own stack lock: not a competitor.
 	[ "$cur_owner" = "zte-fttrd" ] && return 1
 
-	# Verified live competitor holding /dev/peripheral -> hard reject!
 	if [ "$cur_pid" -gt 0 ] 2>/dev/null && kill -0 "$cur_pid" 2>/dev/null && ! fttr_pid_is_zombie "$cur_pid"; then
 		logger -t zte-fttrd -p daemon.err "OLT_OWNER_CONFLICT: /dev/peripheral exclusively held by $cur_owner (pid=$cur_pid) at $OLT_OWNER_LOCK; refusing zte-fttrd action"
 		return 0
 	fi
 
-	# Holder PID is verified dead (ESRCH/zombie): clear stale lockfile safely.
 	logger -t zte-fttrd -p daemon.warn "removing stale OLT owner lock from dead $cur_owner (pid=$cur_pid)"
 	rm -f "$OLT_OWNER_LOCK" 2>/dev/null || true
 	return 1
@@ -211,6 +217,10 @@ fttr_read_own_lock_pid() {
 }
 
 fttr_release_own_owner_lock() {
+	if [ -x "$ZWRT_OLT_BIN" ]; then
+		"$ZWRT_OLT_BIN" owner-lock release --stack zte-fttrd --lock-path "$OLT_OWNER_LOCK" >/dev/null 2>&1 || true
+		return 0
+	fi
 	local cur_owner="" cur_pid="" line
 	[ -f "$OLT_OWNER_LOCK" ] || return 0
 	while IFS= read -r line || [ -n "$line" ]; do
@@ -403,7 +413,13 @@ start_service() {
 			logger -t zte-fttrd -p daemon.notice "competing OLT owner active; leaving downstream hardware untouched"
 			return 0
 		fi
-		fttr_lock
+		local pwr_path pwr_cur="0"
+		pwr_path="$(fttr_miniolt_power_path 2>/dev/null || true)"
+		[ -n "$pwr_path" ] && pwr_cur="$(cat "$pwr_path" 2>/dev/null || echo 0)"
+		if [ "$pwr_cur" = "0" ] && [ ! -f "$OLT_OWNER_LOCK" ]; then
+			return 0
+		fi
+		fttr_lock || return 1
 		fttr_quiesce_hw
 		fttr_release_own_owner_lock
 		fttr_unlock
@@ -419,7 +435,7 @@ start_service() {
 	# Exclusive downstream owner: stop/disable non-holding OEM mini-OLT before powering on.
 	fttr_oem_release
 
-	fttr_lock
+	fttr_lock || return 1
 	if fttr_owner_lock_held_by_competitor; then
 		fttr_unlock
 		return 1
@@ -434,32 +450,37 @@ start_service() {
 	[ -d /sys/class/net/fttr0 ] && ip link set dev fttr0 up >/dev/null 2>&1 || true
 	fttr_unlock
 
-	# Record exact live PID via `exec /usr/sbin/zte-fttrd` so /var/lock/ferro-olt-owner.lock
-	# reflects the running daemon PID for zwrt-olt / zte-miniolt bidirectional mutex checks.
+	# Atomically acquire /var/lock/ferro-olt-owner.lock under FERRO_OLT_OWNER_FLOCK via
+	# `zwrt-olt owner-lock acquire` before `exec /usr/sbin/zte-fttrd` (preserving $$).
 	procd_open_instance
 	procd_set_param command /bin/sh -c '
 		LOCK="$1"
-		mkdir -p "$(dirname "$LOCK")" 2>/dev/null || true
-		if [ -f "$LOCK" ]; then
-			owner=""; pid=""
-			while IFS= read -r line || [ -n "$line" ]; do
-				case "$line" in
-					owner=*) owner="${line#owner=}" ;;
-					pid=*) pid="${line#pid=}" ;;
-				esac
-			done < "$LOCK"
-			if [ "$owner" != "zte-fttrd" ] && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-				logger -t zte-fttrd -p daemon.err "OLT_OWNER_CONFLICT: $owner (pid=$pid) holds $LOCK; aborting exec"
-				exit 1
-			fi
-			rm -f "$LOCK" 2>/dev/null || true
+		OLT_BIN="$2"
+		if [ -x "$OLT_BIN" ]; then
+			"$OLT_BIN" owner-lock acquire --stack zte-fttrd --pid "$$" --lock-path "$LOCK" >/dev/null || exit 1
+		else
+			mkdir -p "$(dirname "$LOCK")" 2>/dev/null || true
+			(
+				flock 9 || exit 1
+				if [ -f "$LOCK" ]; then
+					owner=""; pid=""
+					while IFS= read -r line || [ -n "$line" ]; do
+						case "$line" in
+							owner=*) owner="${line#owner=}" ;;
+							pid=*) pid="${line#pid=}" ;;
+						esac
+					done < "$LOCK"
+					if [ "$owner" != "zte-fttrd" ] && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+						logger -t zte-fttrd -p daemon.err "OLT_OWNER_CONFLICT: $owner (pid=$pid) holds $LOCK; aborting exec"
+						exit 1
+					fi
+					rm -f "$LOCK" 2>/dev/null || true
+				fi
+				printf "owner=zte-fttrd\npid=%s\nperipheral=/dev/peripheral\nacquired_at=%s\n" "$$" "$(date +%s 2>/dev/null || echo 0)" > "$LOCK"
+			) 9>"${LOCK}.flock" || exit 1
 		fi
-		( set -C; printf "owner=zte-fttrd\npid=%s\nperipheral=/dev/peripheral\nacquired_at=%s\n" "$$" "$(date +%s 2>/dev/null || echo 0)" > "$LOCK" ) 2>/dev/null || {
-			logger -t zte-fttrd -p daemon.err "OLT_OWNER_CONFLICT: failed atomic lock acquisition on $LOCK"
-			exit 1
-		}
 		exec /usr/sbin/zte-fttrd
-	' _ "$OLT_OWNER_LOCK"
+	' _ "$OLT_OWNER_LOCK" "$ZWRT_OLT_BIN"
 	procd_set_param respawn 3600 5 5
 	procd_set_param stdout 1
 	procd_set_param stderr 1
@@ -483,10 +504,11 @@ stop_service() {
 		return 0
 	fi
 	if fttr_hw_present; then
-		fttr_lock
-		fttr_quiesce_hw
-		fttr_release_own_owner_lock
-		fttr_unlock
+		if fttr_lock; then
+			fttr_quiesce_hw
+			fttr_release_own_owner_lock
+			fttr_unlock
+		fi
 	else
 		fttr_release_own_owner_lock
 	fi
@@ -500,10 +522,11 @@ stop_service() {
 service_stopped() {
 	fttr_drain_own_daemon
 	if ! fttr_owner_lock_held_by_competitor && ! fttr_oem_running && fttr_hw_present; then
-		fttr_lock
-		fttr_quiesce_hw
-		fttr_release_own_owner_lock
-		fttr_unlock
+		if fttr_lock; then
+			fttr_quiesce_hw
+			fttr_release_own_owner_lock
+			fttr_unlock
+		fi
 	else
 		fttr_release_own_owner_lock
 	fi

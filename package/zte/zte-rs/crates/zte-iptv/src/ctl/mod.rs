@@ -3,27 +3,33 @@
 //!
 //! Coordinates:
 //!   1. Channel & Bridge (`ipoe_wan_only` / `ipoe_route` / `ipoe_bridge` + reversible `br-lan` port binding)
-//!   2. Pure-fw4 Multicast Proxy (`zte-iptv-omcproxy`)
-//!   3. Dual-Engine Unicast Hub (`zte-iptv-msd`)
+//!   2. Pure-fw4 Multicast Proxy (`zte-iptv-omcproxy`) + `omc-init`
+//!   3. Dual-Engine Unicast Hub (`zte-iptv-msd`) + `msd-init`
+//!   4. Hotplug & udhcpc hooks (`hook-iface`, `hook-net`, `hook-udhcpc`)
 
 pub mod apply;
+pub mod daemon_init;
 pub mod domain;
+pub mod hooks;
 pub mod status;
 pub mod sys_ops;
 
 use zte_sys::json::JsonWriter;
 
 use crate::ctl::apply::{
-    apply_config, apply_msd_service, apply_omc_service, reload_companion_daemons, renew_ipoe_wan,
-    stop_msd_service, stop_omc_service, teardown_and_restore,
+    apply_config, apply_msd_service, apply_omc_service, renew_ipoe_wan, stop_msd_service,
+    stop_omc_service, teardown_and_restore,
 };
+use crate::ctl::daemon_init::{run_msd_init, run_omc_init, DaemonInitAction};
+use crate::ctl::hooks::{run_hook_iface, run_hook_net, run_hook_udhcpc};
 use crate::ctl::status::build_status_json;
 use crate::ctl::sys_ops::{
-    build_current_opt60_hex, ensure_uci_config_section, log_err, uci_get_or, uci_set, FlockGuard,
+    build_current_opt60_hex, ensure_pkg_section_and_set, get_tracked_pulled_ports, log_err,
+    uci_exists, uci_get_or, FlockGuard,
 };
 use crate::net_ffi::strip_applet_argv0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CtlCommand {
     Status,
     PreviewOpt60,
@@ -36,6 +42,11 @@ pub enum CtlCommand {
     ApplyMsd,
     StopMsd,
     DisableAll,
+    HookIface,
+    HookNet,
+    HookUdhcpc(String),
+    OmcInit(DaemonInitAction),
+    MsdInit(DaemonInitAction),
 }
 
 pub fn parse_ctl_command(args: &[String]) -> Result<CtlCommand, String> {
@@ -53,6 +64,26 @@ pub fn parse_ctl_command(args: &[String]) -> Result<CtlCommand, String> {
         "apply-msd" => Ok(CtlCommand::ApplyMsd),
         "stop-msd" => Ok(CtlCommand::StopMsd),
         "disable-all" => Ok(CtlCommand::DisableAll),
+        "hook-iface" => Ok(CtlCommand::HookIface),
+        "hook-net" => Ok(CtlCommand::HookNet),
+        "hook-udhcpc" => {
+            let ev = rest.get(1).cloned().unwrap_or_default();
+            Ok(CtlCommand::HookUdhcpc(ev))
+        }
+        "omc-init" => {
+            let act = rest
+                .get(1)
+                .and_then(|s| DaemonInitAction::parse(s))
+                .ok_or_else(|| "omc-init requires triggers|prepare|stop".to_string())?;
+            Ok(CtlCommand::OmcInit(act))
+        }
+        "msd-init" => {
+            let act = rest
+                .get(1)
+                .and_then(|s| DaemonInitAction::parse(s))
+                .ok_or_else(|| "msd-init requires triggers|prepare|stop".to_string())?;
+            Ok(CtlCommand::MsdInit(act))
+        }
         other => Err(other.to_string()),
     }
 }
@@ -113,7 +144,7 @@ pub fn main_zte_iptv_ctl(args: &[String]) -> i32 {
         Ok(c) => c,
         Err(_) => {
             eprintln!(
-                "Usage: zte-iptv-ctl {{status|apply|disable|renew|apply-omc|stop-omc|apply-msd|stop-msd|disable-all|boot|preview-opt60}}"
+                "Usage: zte-iptv-ctl {{status|apply|disable|renew|apply-omc|stop-omc|apply-msd|stop-msd|disable-all|boot|preview-opt60|hook-iface|hook-net|hook-udhcpc|omc-init|msd-init}}"
             );
             return 1;
         }
@@ -130,6 +161,15 @@ pub fn main_zte_iptv_ctl(args: &[String]) -> i32 {
             0
         }
         CtlCommand::Boot => {
+            // Fast zero-fork exit when all 3 IPTV services are disabled and no stale topology exists!
+            let iptv_en = uci_get_or("zte_iptv.main.enabled", "0") == "1";
+            if !iptv_en
+                && !uci_exists("network.zte_iptv_br")
+                && !uci_exists("network.zte_iptv_wan")
+                && get_tracked_pulled_ports().is_empty()
+            {
+                return 0;
+            }
             let _lock = match FlockGuard::acquire() {
                 Ok(g) => g,
                 Err(e) => return fail_json(&e),
@@ -138,8 +178,13 @@ pub fn main_zte_iptv_ctl(args: &[String]) -> i32 {
                 if let Err(e) = apply_config(true) {
                     return fail_json(&e);
                 }
+            } else if uci_exists("network.zte_iptv_br")
+                || uci_exists("network.zte_iptv_wan")
+                || !get_tracked_pulled_ports().is_empty()
+            {
+                let _ = teardown_and_restore();
             }
-            reload_companion_daemons();
+            // Do NOT call reload_companion_daemons() here: S98/S99 start omcproxy/msd next!
             0
         }
         CtlCommand::Apply => {
@@ -160,8 +205,7 @@ pub fn main_zte_iptv_ctl(args: &[String]) -> i32 {
                 Ok(g) => g,
                 Err(e) => return fail_json(&e),
             };
-            ensure_uci_config_section("zte_iptv", "main", "iptv");
-            let _ = uci_set("zte_iptv.main.enabled=0");
+            ensure_pkg_section_and_set("zte_iptv", "main", "iptv", Some("enabled"), Some("0"));
             let restored = teardown_and_restore();
             println!("{}", format_restored_json(&restored));
             0
@@ -226,11 +270,15 @@ pub fn main_zte_iptv_ctl(args: &[String]) -> i32 {
             };
             stop_msd_service();
             stop_omc_service();
-            ensure_uci_config_section("zte_iptv", "main", "iptv");
-            let _ = uci_set("zte_iptv.main.enabled=0");
+            ensure_pkg_section_and_set("zte_iptv", "main", "iptv", Some("enabled"), Some("0"));
             let restored = teardown_and_restore();
             println!("{}", format_restored_json(&restored));
             0
         }
+        CtlCommand::HookIface => run_hook_iface(),
+        CtlCommand::HookNet => run_hook_net(),
+        CtlCommand::HookUdhcpc(ev) => run_hook_udhcpc(&ev),
+        CtlCommand::OmcInit(act) => run_omc_init(act),
+        CtlCommand::MsdInit(act) => run_msd_init(act),
     }
 }

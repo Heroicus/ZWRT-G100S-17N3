@@ -10,7 +10,7 @@ use crate::domain::{
     word_in_list, MAX_L2_PON_BRIDGES,
 };
 use crate::hardware::get_pon_dev;
-use crate::sys::{BindReqCleanup, MgrLock, SysCtx};
+use crate::sys::{acquire_net_tx_lock, BindReqCleanup, MgrLock, SysCtx};
 use crate::topology::{
     collect_external_occupied_ports, collect_iptv_active_pon_devs, count_unmanaged_pon_bridges,
     find_br_lan_section, find_l3_iface_using_dev, find_uci_bridge_section_by_name,
@@ -27,6 +27,7 @@ pub fn cmd_bind_bridge(
     args: &[String],
 ) -> Result<String, String> {
     let _lock = MgrLock::acquire(ctx)?;
+    let net_tx_lock = acquire_net_tx_lock(ctx)?;
     let mut cleanup = BindReqCleanup::new(ctx, args.is_empty());
     let req = load_bind_req(ctx, args, &mut cleanup)?;
 
@@ -604,6 +605,7 @@ pub fn cmd_bind_bridge(
         return Err("提交 network UCI 配置失败".to_string());
     }
     uci.end_tx();
+    drop(net_tx_lock);
 
     reload_network(ctx);
 
@@ -673,6 +675,7 @@ pub fn cmd_unbind_bridge(
     args: &[String],
 ) -> Result<String, String> {
     let _lock = MgrLock::acquire(ctx)?;
+    let net_tx_lock = acquire_net_tx_lock(ctx)?;
     let mut cleanup = BindReqCleanup::new(ctx, args.is_empty());
     let req = load_bind_req(ctx, args, &mut cleanup)?;
 
@@ -716,6 +719,7 @@ pub fn cmd_unbind_bridge(
         return Err("提交 network UCI 配置失败".to_string());
     }
     uci.end_tx();
+    drop(net_tx_lock);
 
     reload_network(ctx);
     let _ = ctx.run_ip_quiet(&["link", "del", &br_name]);

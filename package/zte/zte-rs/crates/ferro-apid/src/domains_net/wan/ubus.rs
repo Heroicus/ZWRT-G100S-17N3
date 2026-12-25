@@ -13,7 +13,7 @@ use super::super::shared::{
 };
 
 /// Collect firewall `interface -> zone` mapping and ordered zone list from `/etc/config/firewall`.
-pub(super) fn parse_firewall_zone_map(sysroot: Option<&Path>) -> (BTreeMap<String, String>, Vec<String>) {
+pub(crate) fn parse_firewall_zone_map(sysroot: Option<&Path>) -> (BTreeMap<String, String>, Vec<String>) {
     let fw_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/firewall"));
     let mut map = BTreeMap::new();
     let mut zones = Vec::new();

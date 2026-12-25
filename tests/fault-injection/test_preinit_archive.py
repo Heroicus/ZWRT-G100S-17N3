@@ -1,10 +1,10 @@
-"""Regression tests: real tar, an unsynchronised clock and a busy early console."""
+"""Regression tests: real ferro-upgrade preinit restore, unsynchronised clock and busy early console."""
 import gzip
 import io
+import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tarfile
@@ -16,9 +16,9 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 PREINIT = ROOT / 'package/base-files/files/lib/preinit/80_mount_root'
 TAR_SH = ROOT / 'package/base-files/files/lib/upgrade/tar.sh'
-GNU_TAR = next((path for name in ('gtar', 'tar')
-                if (path := shutil.which(name)) and b'GNU tar' in
-                subprocess.run([path, '--version'], capture_output=True).stdout), None)
+
+sys.path.insert(0, str(ROOT / 'tests'))
+from ferro_test_bin import zte_core_binary
 
 
 class ArchiveRestore(unittest.TestCase):
@@ -26,18 +26,38 @@ class ArchiveRestore(unittest.TestCase):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
         self.root = Path(work.name)
-        for path in ('etc', 'tmp/sysinfo', 'proc', 'dev'):
-            (self.root / path).mkdir(parents=True)
+        for path in ('etc', 'overlay/.zwrt', 'tmp/sysinfo', 'proc', 'dev', 'usr/sbin'):
+            (self.root / path).mkdir(parents=True, exist_ok=True)
         for name in ('passwd', 'group', 'shadow'):
             (self.root / 'etc' / name).write_text('root:x:0:\n')
         (self.root / 'proc/cmdline').touch()
         self.marker = self.root / 'tmp/zwrt-config-restored'
-        self.source = re.sub(r'/(?:etc|dev|proc|tmp)(?=/|\s)|/sysupgrade\.tgz',
-                             lambda m: str(self.root) + m[0], PREINIT.read_text())
-        self.source = self.source.replace('cd /\n', 'cd "$D"\n')
+        self.persistent_marker = self.root / 'overlay/.zwrt/config-restored.json'
+        # Wrap real host `zte-core ferro-upgrade` so 80_mount_root writes target & markers inside self.root.
+        core = zte_core_binary()
+        wrapper = self.root / 'usr/sbin/ferro-upgrade'
+        wrapper.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = "unpack" ]; then\n'
+            '  shift\n'
+            f'  exec "{core}" ferro-upgrade unpack \\\n'
+            f'    --state-file "{self.marker}" \\\n'
+            f'    --persistent-marker "{self.persistent_marker}" "$@"\n'
+            'fi\n'
+            f'exec "{core}" ferro-upgrade "$@"\n',
+            encoding='utf-8',
+        )
+        wrapper.chmod(0o755)
+
+        src = PREINIT.read_text()
+        src = src.replace('/usr/sbin/ferro-upgrade', str(wrapper))
+        src = src.replace('--target /', f'--target "{self.root}"')
+        src = re.sub(r'/(?:etc|dev|proc|tmp|overlay)(?=/|\s)|/sysupgrade\.tgz',
+                     lambda m: str(self.root) + m[0], src)
         # /dev/kmsg is an append-only character device, not a regular file.
-        self.source = self.source.replace('>' + str(self.root / 'dev/kmsg'),
-                                          '>>' + str(self.root / 'dev/kmsg'))
+        src = src.replace('>' + str(self.root / 'dev/kmsg'),
+                          '>>' + str(self.root / 'dev/kmsg'))
+        self.source = src
         self.future = int(time.time()) + 86400
 
     def archive(self, compressed=True):
@@ -53,9 +73,7 @@ class ArchiveRestore(unittest.TestCase):
 
     def run_hook(self, board='zte,g100s-17n3', shim='', full=False, expected=0):
         (self.root / 'tmp/sysinfo/board_name').write_text(board + '\n')
-        if GNU_TAR:
-            os.symlink(GNU_TAR, self.root / 'tar')
-        cmd = (f'INITRAMFS=1\nD="{self.root}"\nPATH="$D:$PATH"\n' + self.source +
+        cmd = (f'INITRAMFS=1\nD="{self.root}"\nPATH="$D/usr/sbin:$PATH"\n' + self.source +
                '\nmount_root() { :; }\nboot_run_hook() { :; }\nsync() { :; }\n' +
                shim + '\ndo_mount_root\n')
         rd, wr = os.pipe()
@@ -72,11 +90,12 @@ class ArchiveRestore(unittest.TestCase):
             os.close(rd)
             os.close(wr)
 
-    @unittest.skipUnless(GNU_TAR, 'GNU tar needed for future-time warning behaviour')
     def test_future_times_full_stderr_keeps_contents_and_mtime(self):
         self.archive()
         self.run_hook(full=True)
         self.assertEqual(self.marker.read_text(), 'ok\n')
+        pm = json.loads(self.persistent_marker.read_text())
+        self.assertEqual(pm['status'], 'ok')
         for n in range(141):
             f = self.root / f'etc/config/file-{n:03d}'
             self.assertEqual(f.read_text(), f'file {n}\n')
@@ -95,12 +114,16 @@ class ArchiveRestore(unittest.TestCase):
         p.write_bytes(p.read_bytes()[:2100])
         self.run_hook(board='zte,g100p-17n6', full=True)
         self.assertEqual(self.marker.read_text(), 'failed\n')
+        # First archive succeeded, second truncated archive failed -> overall status is failed
         self.assertTrue((self.root / 'etc/config/file-140').is_file())
         self.assertIn('sysupgrade.tar', (self.root / 'dev/kmsg').read_text())
 
     def test_payload_error_retains_private_diagnostic(self):
         self.archive(False)
-        self.run_hook(shim='tar() { echo "read failed" >&2; return 2; }')
+        (self.root / 'usr/sbin/ferro-upgrade').write_text(
+            '#!/bin/sh\necho "read failed" >&2\nexit 2\n', encoding='utf-8'
+        )
+        self.run_hook()
         self.assertEqual(self.marker.read_text(), 'failed\n')
         logs = list((self.root / 'tmp').glob('zwrt-restore-tar.*'))
         self.assertEqual(len(logs), 1)
@@ -115,21 +138,16 @@ class ArchiveRestore(unittest.TestCase):
         self.assertEqual(self.marker.read_text(), 'failed\n')
         self.assertIn('sysupgrade.tgz', (self.root / 'dev/kmsg').read_text())
 
-    def test_non_gnu_tar_keeps_short_options(self):
-        self.archive()
-        self.run_hook(shim='''tar() {
-            case "$1" in
-                --version) return 1 ;;
-                xzf) command tar "$@" ;;
-                *) return 2 ;;
-            esac
-        }''')
-        self.assertEqual(self.marker.read_text(), 'ok\n')
-        self.assertTrue((self.root / 'etc/config/file-140').is_file())
+    def test_preinit_delegates_uniformly_without_shell_tar_fork(self):
+        raw = PREINIT.read_text()
+        self.assertIn('/usr/sbin/ferro-upgrade unpack --mode preinit', raw)
+        self.assertNotIn('tar --version', raw)
+        self.assertNotIn('missing_lines', raw)
 
     def test_missing_scratch_file_preserves_real_failure(self):
         self.archive()
-        self.run_hook(shim='mktemp() { return 1; }\ntar() { return 2; }')
+        (self.root / 'usr/sbin/ferro-upgrade').write_text('#!/bin/sh\nexit 2\n', encoding='utf-8')
+        self.run_hook(shim='mktemp() { return 1; }')
         self.assertEqual(self.marker.read_text(), 'failed\n')
 
     def test_gzip_crc_failure_is_not_ignored(self):
@@ -139,6 +157,7 @@ class ArchiveRestore(unittest.TestCase):
         p.write_bytes(blob)
         self.run_hook(full=True)
         self.assertEqual(self.marker.read_text(), 'failed\n')
+        # Verify-before-write: zero files written on corrupt gzip CRC!
         self.assertFalse((self.root / 'etc/config/file-000').exists())
 
     def test_account_or_sync_failure_still_blocks_confirmation(self):
@@ -158,7 +177,6 @@ class ArchiveRestore(unittest.TestCase):
             ti.size = 0
             ti.mode = 0o644
             tf.addfile(ti, io.BytesIO(b''))
-        # Take just the 512B header and append the buggy 512B all-zero block emitted by old tar.sh
         hdr_plus_lone_zero = buf1.getvalue()[:512] + (b'\x00' * 512)
 
         buf2 = io.BytesIO()
@@ -176,7 +194,7 @@ class ArchiveRestore(unittest.TestCase):
         return archive
 
     def test_tar_sh_exact_block_sizes_never_emit_lone_zero_block(self):
-        # Invoke real tar.sh with size=0, 512, 1024 followed by real tar members.
+        # Invoke real tar.sh compat stub with size=0, 512, 1024 followed by real tar members.
         stage = self.root / 'stage'
         (stage / 'etc/config').mkdir(parents=True)
         (stage / 'etc/config/network').write_text("config interface 'lan'\n")
@@ -196,14 +214,12 @@ class ArchiveRestore(unittest.TestCase):
                               capture_output=True, text=True, timeout=15)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
-        # Verify raw tar stream has zero lone-zero blocks before real configs:
-        # 512 (size=0 header) + 1024 (size=512 hdr+data) + 1536 (size=1024 hdr+data) = 3072
         raw = gzip.decompress(out.read_bytes())
         self.assertNotEqual(raw[512:1024], b'\x00' * 512, 'size=0 emitted lone zero block')
         self.assertNotEqual(raw[1536:2048], b'\x00' * 512, 'size=512 emitted lone zero block')
         self.assertNotEqual(raw[3072:3584], b'\x00' * 512, 'size=1024 emitted lone zero block')
 
-        # Extract via real 80_mount_root hook
+        # Extract via real 80_mount_root + real ferro-upgrade
         self.run_hook()
         self.assertEqual(self.marker.read_text(), 'ok\n')
         self.assertEqual((self.root / 'etc/config/network').read_text(), "config interface 'lan'\n")
@@ -212,49 +228,11 @@ class ArchiveRestore(unittest.TestCase):
         self.assertEqual((self.root / 'etc/backup/block512.txt').read_bytes(), b'A' * 512)
         self.assertEqual((self.root / 'etc/backup/block1024.txt').read_bytes(), b'B' * 1024)
 
-    @unittest.skipUnless(GNU_TAR, 'Real GNU tar needed for native --ignore-zeros check')
-    def test_legacy_lone_zero_block_archive_rescued_by_real_gnu_tar(self):
+    def test_legacy_lone_zero_block_archive_rescued_natively_by_ferro_upgrade(self):
+        # Pure-Rust ferro-upgrade rescues legacy v4.6.3-v5.0.3 lone-zero-block archives
+        # without requiring GNU tar --ignore-zeros.
         self._build_legacy_lone_zero_archive()
         self.run_hook(full=True)
-        self.assertEqual(self.marker.read_text(), 'ok\n')
-        self.assertIn('192.168.10.1', (self.root / 'etc/config/network').read_text())
-        self.assertIn('radio0', (self.root / 'etc/config/wireless').read_text())
-
-    def test_gnu_tar_receives_ignore_zeros_and_rescues_lone_zero_block(self):
-        self._build_legacy_lone_zero_archive()
-        # Provide a deterministic GNU-tar emulator so macOS hosts (bsdtar only)
-        # still prove 80_mount_root passes --ignore-zeros and rescues every member.
-        fake_tar = self.root / 'fake-gnu-tar'
-        fake_tar.write_text(
-            f"#!{sys.executable}\n"
-            "import gzip, io, os, pathlib, sys, tarfile\n"
-            "args = sys.argv[1:]\n"
-            "if args == ['--version']:\n"
-            "    print('tar (GNU tar) 1.35')\n"
-            "    sys.exit(0)\n"
-            "ignore_zeros = '--ignore-zeros' in args\n"
-            "archive = args[-1]\n"
-            "raw = gzip.decompress(pathlib.Path(archive).read_bytes())\n"
-            "pos = 0\n"
-            "while pos + 512 <= len(raw):\n"
-            "    blk = raw[pos:pos+512]\n"
-            "    if blk == b'\\x00' * 512:\n"
-            "        if not ignore_zeros:\n"
-            "            sys.stderr.write(f'tar: A lone zero block at {pos // 512 + 1}\\n')\n"
-            "            break\n"
-            "        pos += 512\n"
-            "        continue\n"
-            "    info = tarfile.TarInfo.frombuf(blk, 'utf-8', 'surrogateescape')\n"
-            "    pos += 512\n"
-            "    data = raw[pos:pos+info.size]\n"
-            "    pos += ((info.size + 511) // 512) * 512\n"
-            "    if info.isfile():\n"
-            "        out = pathlib.Path(info.name)\n"
-            "        out.parent.mkdir(parents=True, exist_ok=True)\n"
-            "        out.write_bytes(data)\n"
-        )
-        fake_tar.chmod(0o755)
-        self.run_hook(shim=f'tar() {{ "{fake_tar}" "$@"; }}')
         self.assertEqual(self.marker.read_text(), 'ok\n')
         self.assertIn('192.168.10.1', (self.root / 'etc/config/network').read_text())
         self.assertIn('radio0', (self.root / 'etc/config/wireless').read_text())

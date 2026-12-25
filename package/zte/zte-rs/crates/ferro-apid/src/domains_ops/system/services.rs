@@ -412,6 +412,108 @@ pub(super) fn optional_plugin_prereq_service(name: &str) -> Option<(&'static str
     }
 }
 
+trait SwanctlIpsecOps {
+    fn disarm_proxy_npu(&mut self) -> Result<(), String>;
+    fn reconcile_proxy_npu(&mut self) -> Result<(), String>;
+    fn apply_sec_tuning(&mut self);
+    fn cmd_up(&mut self, root: &Path) -> Result<String, String>;
+    fn cmd_down(&mut self, root: &Path) -> Result<String, String>;
+    fn cmd_restart(&mut self, root: &Path) -> Result<String, String>;
+    fn stop_swanctl_init(&mut self, script_str: &str, disable: bool);
+}
+
+struct LiveSwanctlIpsecOps;
+
+impl SwanctlIpsecOps for LiveSwanctlIpsecOps {
+    fn disarm_proxy_npu(&mut self) -> Result<(), String> {
+        crate::app_store::disarm_active_proxy_npu_locked()
+    }
+    fn reconcile_proxy_npu(&mut self) -> Result<(), String> {
+        crate::app_store::reconcile_proxy_npu_offload_locked()
+    }
+    fn apply_sec_tuning(&mut self) {
+        crate::app_store::apply_sec_tuning(None, false);
+    }
+    fn cmd_up(&mut self, root: &Path) -> Result<String, String> {
+        ferro_ipsec::cmd_up_locked(root)
+    }
+    fn cmd_down(&mut self, root: &Path) -> Result<String, String> {
+        ferro_ipsec::cmd_down_locked(root)
+    }
+    fn cmd_restart(&mut self, root: &Path) -> Result<String, String> {
+        ferro_ipsec::cmd_restart_locked(root)
+    }
+    fn stop_swanctl_init(&mut self, script_str: &str, disable: bool) {
+        let _ = crate::live_hw::run_cmd_capture_timeout(script_str, &["stop"], 10_000);
+        if disable {
+            let _ = crate::live_hw::run_cmd_capture_timeout(script_str, &["disable"], 8000);
+        }
+    }
+}
+
+/// Execute `swanctl` action directly via `ferro_ipsec` while caller holds
+/// `FERRO_IPSEC_LOCK -> FERRO_PROXY_CTL_LOCK`.
+/// Returns `Some((code, status, output))` when handled by IPsec-GW, or `None` to fall through
+/// to standard `swanctl` init script control (e.g. `off`/`stop` when IPsec-GW is inactive).
+fn apply_swanctl_ipsec_action_locked(
+    root: &Path,
+    action: &str,
+    script_str: &str,
+    ipsec_active: bool,
+    ops: &mut dyn SwanctlIpsecOps,
+) -> Option<(i32, &'static str, String)> {
+    match action {
+        "restart" => {
+            if let Err(e) = ops.disarm_proxy_npu() {
+                return Some((-1, "failed", format!("NPU TUN disarm failed: {e}")));
+            }
+            match ops.cmd_restart(root) {
+                Ok(out) => {
+                    ops.apply_sec_tuning();
+                    Some((0, "ok", out))
+                }
+                Err(e) => {
+                    let note = ops
+                        .reconcile_proxy_npu()
+                        .err()
+                        .map(|re| format!(" (NPU reconcile failed: {re})"))
+                        .unwrap_or_default();
+                    Some((-1, "failed", format!("{e}{note}")))
+                }
+            }
+        }
+        "on" | "start" => {
+            if let Err(e) = ops.disarm_proxy_npu() {
+                return Some((-1, "failed", format!("NPU TUN disarm failed: {e}")));
+            }
+            match ops.cmd_up(root) {
+                Ok(out) => {
+                    ops.apply_sec_tuning();
+                    Some((0, "ok", out))
+                }
+                Err(e) => {
+                    let note = ops
+                        .reconcile_proxy_npu()
+                        .err()
+                        .map(|re| format!(" (NPU reconcile failed: {re})"))
+                        .unwrap_or_default();
+                    Some((-1, "failed", format!("{e}{note}")))
+                }
+            }
+        }
+        "off" | "stop" if ipsec_active => {
+            let res = match ops.cmd_down(root) {
+                Ok(out) => (0, "ok", out),
+                Err(e) => (-1, "failed", e),
+            };
+            let _ = ops.reconcile_proxy_npu();
+            ops.stop_swanctl_init(script_str, action == "off");
+            Some(res)
+        }
+        _ => None,
+    }
+}
+
 fn apply_optional_plugin_action_live(
     name: &str,
     action: &str,
@@ -419,46 +521,24 @@ fn apply_optional_plugin_action_live(
 ) -> (i32, &'static str, String) {
     let turn_on = matches!(action, "on" | "start" | "restart");
     let exec_inner = || -> (i32, &'static str, String) {
-        // `swanctl`: delegate to `ipsec-gw-ctl` when present (on `off`/`stop`, only invoke
-        // `ipsec-gw-ctl disable` when IPsec-GW is active so non-IPsec custom dnsmasq
-        // configs are never disturbed, then stop + disable `swanctl` unconditionally).
-        if name == "swanctl" && Path::new("/usr/sbin/ipsec-gw-ctl").exists() {
+        // `swanctl`: delegate directly to `ferro_ipsec` when IPsec-GW is installed
+        // (`restart` -> true `cmd_restart`, `on`/`start` -> disarm NPU + `cmd_up` + `apply_sec_tuning`,
+        // `off`/`stop` -> `cmd_down` + `reconcile_proxy_npu_offload_locked`).
+        if name == "swanctl"
+            && (Path::new("/usr/sbin/ferro-ipsec").exists()
+                || Path::new("/usr/sbin/ipsec-gw-ctl").exists())
+        {
             let ipsec_active = Path::new("/etc/ipsec-gw/enabled").exists()
                 || read_uci_opt_bool(None, "/etc/config/ipsec_gw", "ipsec_gw", "enabled")
                     .unwrap_or(false);
-            if turn_on {
-                let res = match crate::live_hw::run_cmd_capture_timeout(
-                    "/usr/sbin/ipsec-gw-ctl",
-                    &["enable"],
-                    40_000,
-                ) {
-                    Ok((code, out, err)) => (
-                        code,
-                        if code == 0 { "ok" } else { "failed" },
-                        merge_cmd_output(out, err),
-                    ),
-                    Err(e) => (-1, "failed", e),
-                };
-                std::thread::sleep(std::time::Duration::from_millis(150));
-                return res;
-            } else if ipsec_active {
-                let res = match crate::live_hw::run_cmd_capture_timeout(
-                    "/usr/sbin/ipsec-gw-ctl",
-                    &["disable"],
-                    40_000,
-                ) {
-                    Ok((code, out, err)) => (
-                        code,
-                        if code == 0 { "ok" } else { "failed" },
-                        merge_cmd_output(out, err),
-                    ),
-                    Err(e) => (-1, "failed", e),
-                };
-                let _ = crate::live_hw::run_cmd_capture_timeout(script_str, &["stop"], 10_000);
-                if action == "off" {
-                    let _ =
-                        crate::live_hw::run_cmd_capture_timeout(script_str, &["disable"], 8000);
-                }
+            let mut ops = LiveSwanctlIpsecOps;
+            if let Some(res) = apply_swanctl_ipsec_action_locked(
+                Path::new("/"),
+                action,
+                script_str,
+                ipsec_active,
+                &mut ops,
+            ) {
                 std::thread::sleep(std::time::Duration::from_millis(150));
                 return res;
             }
@@ -929,5 +1009,81 @@ mod running_state_tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Default)]
+    struct MockSwanctlOps {
+        events: Vec<String>,
+        fail_cmd: bool,
+    }
+
+    impl SwanctlIpsecOps for MockSwanctlOps {
+        fn disarm_proxy_npu(&mut self) -> Result<(), String> {
+            self.events.push("disarm_npu".to_string());
+            Ok(())
+        }
+        fn reconcile_proxy_npu(&mut self) -> Result<(), String> {
+            self.events.push("reconcile_npu".to_string());
+            Ok(())
+        }
+        fn apply_sec_tuning(&mut self) {
+            self.events.push("apply_sec_tuning".to_string());
+        }
+        fn cmd_up(&mut self, _root: &Path) -> Result<String, String> {
+            self.events.push("cmd_up".to_string());
+            if self.fail_cmd {
+                Err("CONFLICT: ferro_tproxy active".to_string())
+            } else {
+                Ok("up ok".to_string())
+            }
+        }
+        fn cmd_down(&mut self, _root: &Path) -> Result<String, String> {
+            self.events.push("cmd_down".to_string());
+            Ok("down ok".to_string())
+        }
+        fn cmd_restart(&mut self, _root: &Path) -> Result<String, String> {
+            self.events.push("cmd_restart".to_string());
+            Ok("restart ok".to_string())
+        }
+        fn stop_swanctl_init(&mut self, _script_str: &str, disable: bool) {
+            self.events.push(format!("stop_init(disable={disable})"));
+        }
+    }
+
+    #[test]
+    fn swanctl_service_actions_run_true_restart_and_sync_npu_offload() {
+        let root = Path::new("/tmp/nonexistent-swanctl-test");
+
+        // 1. `restart` runs true `cmd_restart` (NOT `cmd_up`), with NPU disarm + apply_sec_tuning
+        let mut ops = MockSwanctlOps::default();
+        let res = apply_swanctl_ipsec_action_locked(root, "restart", "/etc/init.d/swanctl", true, &mut ops);
+        assert_eq!(res, Some((0, "ok", "restart ok".to_string())));
+        assert_eq!(ops.events, vec!["disarm_npu", "cmd_restart", "apply_sec_tuning"]);
+
+        // 2. `on` / `start` calls disarm_npu -> cmd_up -> apply_sec_tuning
+        let mut ops_on = MockSwanctlOps::default();
+        let res_on = apply_swanctl_ipsec_action_locked(root, "start", "/etc/init.d/swanctl", false, &mut ops_on);
+        assert_eq!(res_on, Some((0, "ok", "up ok".to_string())));
+        assert_eq!(ops_on.events, vec!["disarm_npu", "cmd_up", "apply_sec_tuning"]);
+
+        // 3. `on` failure reconciles proxy NPU offload back
+        let mut ops_fail = MockSwanctlOps { fail_cmd: true, ..Default::default() };
+        let res_fail = apply_swanctl_ipsec_action_locked(root, "on", "/etc/init.d/swanctl", false, &mut ops_fail);
+        assert_eq!(res_fail.as_ref().map(|r| (r.0, r.1)), Some((-1, "failed")));
+        assert_eq!(ops_fail.events, vec!["disarm_npu", "cmd_up", "reconcile_npu"]);
+
+        // 4. `off` / `stop` when ipsec_active calls cmd_down -> reconcile_npu -> stop_init
+        let mut ops_off = MockSwanctlOps::default();
+        let res_off = apply_swanctl_ipsec_action_locked(root, "off", "/etc/init.d/swanctl", true, &mut ops_off);
+        assert_eq!(res_off, Some((0, "ok", "down ok".to_string())));
+        assert_eq!(ops_off.events, vec!["cmd_down", "reconcile_npu", "stop_init(disable=true)"]);
+
+        // 5. `off` when ipsec_active == false returns None so standard swanctl init handles it untouched
+        let mut ops_idle = MockSwanctlOps::default();
+        assert_eq!(
+            apply_swanctl_ipsec_action_locked(root, "off", "/etc/init.d/swanctl", false, &mut ops_idle),
+            None
+        );
+        assert!(ops_idle.events.is_empty());
     }
 }

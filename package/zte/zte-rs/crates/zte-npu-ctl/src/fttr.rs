@@ -22,10 +22,11 @@
 //!     `/dev/peripheral` at any time; concurrent acquisition is strictly rejected.
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
+use ferro_common::{atomic_io, flock::FileLock, locks};
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::{kill, realtime_sec, ESRCH};
 use zte_sys::uci::UciPackage;
@@ -34,9 +35,22 @@ use crate::npu_ctl::{env_root_prefix, resolve_root_path};
 use crate::wan_ports::{RealTopologyFs, TopologyFs};
 
 /// Canonical shared lockfile arbitrating exclusive `/dev/peripheral` OLT laser/write ownership.
-pub const OLT_OWNER_LOCK_PATH: &str = "/var/lock/ferro-olt-owner.lock";
+pub const OLT_OWNER_LOCK_PATH: &str = locks::FERRO_OLT_OWNER_LOCK;
+/// Canonical flock sidecar serializing all reads/creates/stale-reclaims/releases of [`OLT_OWNER_LOCK_PATH`].
+pub const OLT_OWNER_FLOCK_PATH: &str = locks::FERRO_OLT_OWNER_FLOCK;
 /// Downstream optical/companion peripheral device protected by the single-owner mutex.
 pub const OLT_PERIPHERAL_DEV_PATH: &str = "/dev/peripheral";
+
+fn resolve_olt_flock_path(root: Option<&Path>) -> PathBuf {
+    let base = root.unwrap_or_else(|| Path::new("/"));
+    locks::resolve_path(base, OLT_OWNER_FLOCK_PATH)
+}
+
+fn acquire_olt_owner_flock(root: Option<&Path>) -> Result<FileLock, OltOwnershipError> {
+    let base = root.unwrap_or_else(|| Path::new("/"));
+    locks::acquire_under(base, OLT_OWNER_FLOCK_PATH)
+        .map_err(|e| OltOwnershipError::IoError(e.to_string()))
+}
 
 const LEGACY_FTTRD_LOCK_DIR: &str = "/var/lock/zte-fttr.lock";
 const LEGACY_ZWRT_OLT_LOCK_DIR: &str = "/var/lock/zwrt-olt.lock";
@@ -604,6 +618,7 @@ impl std::error::Error for OltOwnershipError {}
 #[derive(Debug)]
 pub struct OltOwnerGuard {
     lock_path: PathBuf,
+    flock_path: PathBuf,
     record: OltOwnerRecord,
 }
 
@@ -619,6 +634,7 @@ impl OltOwnerGuard {
 
 impl Drop for OltOwnerGuard {
     fn drop(&mut self) {
+        let _flock = FileLock::lock(&self.flock_path).ok();
         if let Ok(text) = fs::read_to_string(&self.lock_path) {
             if let Some(cur) = OltOwnerRecord::decode(&text) {
                 if cur.owner == self.record.owner && cur.pid == self.record.pid {
@@ -1084,6 +1100,7 @@ pub fn clear_stale_olt_owner_lock_with_root(
     root: Option<&Path>,
     stack: OltControllerStack,
 ) -> Result<bool, OltOwnershipError> {
+    let _flock = acquire_olt_owner_flock(root)?;
     let lock_path = resolve_root_path(root, OLT_OWNER_LOCK_PATH);
     if !lock_path.exists() {
         return Ok(false);
@@ -1117,6 +1134,7 @@ pub fn resolve_olt_conflict_with_root(
     root: Option<&Path>,
     preferred_owner: OltControllerStack,
 ) -> Result<OltConflictResolution, OltOwnershipError> {
+    let _flock = acquire_olt_owner_flock(root)?;
     let mut removed_stale_locks = Vec::new();
     let mut disabled_uci_stacks = Vec::new();
 
@@ -1171,7 +1189,7 @@ pub fn resolve_olt_conflict_with_root(
         }
     }
 
-    let snapshot = inspect_olt_ownership_with_root(root);
+    let snapshot = inspect_olt_ownership_unlocked(root);
     Ok(OltConflictResolution {
         preferred_owner,
         removed_stale_locks,
@@ -1180,8 +1198,7 @@ pub fn resolve_olt_conflict_with_root(
     })
 }
 
-/// Inspect live OLT controller ownership, UCI enabled flags, and legacy locks.
-pub fn inspect_olt_ownership_with_root(root: Option<&Path>) -> OltOwnershipSnapshot {
+fn inspect_olt_ownership_unlocked(root: Option<&Path>) -> OltOwnershipSnapshot {
     let lock_path = resolve_root_path(root, OLT_OWNER_LOCK_PATH);
     let record = fs::read_to_string(&lock_path)
         .ok()
@@ -1227,6 +1244,12 @@ pub fn inspect_olt_ownership_with_root(root: Option<&Path>) -> OltOwnershipSnaps
     }
 }
 
+/// Inspect live OLT controller ownership, UCI enabled flags, and legacy locks.
+pub fn inspect_olt_ownership_with_root(root: Option<&Path>) -> OltOwnershipSnapshot {
+    let _flock = acquire_olt_owner_flock(root).ok();
+    inspect_olt_ownership_unlocked(root)
+}
+
 /// Convenience wrapper honoring `ZTE_SYSROOT`.
 pub fn inspect_olt_ownership() -> OltOwnershipSnapshot {
     let root = env_root_prefix();
@@ -1269,6 +1292,8 @@ pub fn acquire_olt_ownership_with_root(
         }
     }
 
+    let _flock = acquire_olt_owner_flock(root)?;
+
     for other in OltControllerStack::all() {
         if other != requested {
             if let Some(lock_path) = legacy_lock_present(root, other) {
@@ -1282,8 +1307,27 @@ pub fn acquire_olt_ownership_with_root(
     }
 
     let lock_path = resolve_root_path(root, OLT_OWNER_LOCK_PATH);
+    let flock_path = resolve_olt_flock_path(root);
     if let Some(parent) = lock_path.parent() {
         fs::create_dir_all(parent).map_err(|e| OltOwnershipError::IoError(e.to_string()))?;
+    }
+
+    if lock_path.exists() {
+        let existing = fs::read_to_string(&lock_path)
+            .ok()
+            .and_then(|t| OltOwnerRecord::decode(&t));
+        if let Some(cur) = existing {
+            if owner_record_pid_is_alive(root, cur.owner, cur.pid) {
+                return Err(OltOwnershipError::OwnerConflict {
+                    requested,
+                    current_owner: cur.owner,
+                    holder_pid: cur.pid,
+                    peripheral_device: cur.peripheral_device,
+                });
+            }
+        }
+        // Verified dead/zombie/recycled holder or corrupt leftover under exclusive flock: reclaim cleanly.
+        let _ = remove_lock_entry(&lock_path);
     }
 
     let rec = OltOwnerRecord {
@@ -1293,53 +1337,14 @@ pub fn acquire_olt_ownership_with_root(
         acquired_at_sec: realtime_sec(),
     };
     let encoded = rec.encode();
+    atomic_io::write_atomic_str(&lock_path, &encoded, 0o644)
+        .map_err(|e| OltOwnershipError::IoError(e.to_string()))?;
 
-    for attempt in 0..2 {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(mut file) => {
-                if let Err(e) = file.write_all(encoded.as_bytes()).and_then(|_| file.sync_all()) {
-                    let _ = fs::remove_file(&lock_path);
-                    return Err(OltOwnershipError::IoError(e.to_string()));
-                }
-                return Ok(OltOwnerGuard {
-                    lock_path,
-                    record: rec,
-                });
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                let existing = fs::read_to_string(&lock_path)
-                    .ok()
-                    .and_then(|t| OltOwnerRecord::decode(&t));
-                if let Some(cur) = existing {
-                    if owner_record_pid_is_alive(root, cur.owner, cur.pid) {
-                        return Err(OltOwnershipError::OwnerConflict {
-                            requested,
-                            current_owner: cur.owner,
-                            holder_pid: cur.pid,
-                            peripheral_device: cur.peripheral_device,
-                        });
-                    }
-                    // Verified dead holder (ESRCH): remove stale lock once and retry atomically.
-                    if attempt == 0 {
-                        let _ = fs::remove_file(&lock_path);
-                        continue;
-                    }
-                }
-                return Err(OltOwnershipError::IoError(
-                    "existing OLT owner lock could not be parsed or cleared".to_string(),
-                ));
-            }
-            Err(e) => return Err(OltOwnershipError::IoError(e.to_string())),
-        }
-    }
-
-    Err(OltOwnershipError::IoError(
-        "failed to acquire OLT ownership lock after stale recovery".to_string(),
-    ))
+    Ok(OltOwnerGuard {
+        lock_path,
+        flock_path,
+        record: rec,
+    })
 }
 
 /// Produce a deterministic, laser-safe handoff plan between OLT controller stacks (GPT §2.4.3).
@@ -2041,5 +2046,75 @@ mod tests {
         )
         .unwrap());
         assert!(root.0.join("var/lock/ferro-olt-owner.lock").is_file());
+    }
+
+    #[test]
+    fn olt_owner_flock_serializes_three_stack_race_and_reclaims_zombie() {
+        use std::sync::{Arc, Barrier};
+
+        let root = TempFttrRoot::new("olt_flock_race");
+        let caps = FttrCapabilityMatrix::for_board(FttrBoardId::G100s17n3);
+        let my_pid = std::process::id();
+
+        // 1. Seed a zombie lock holder in /proc/<pid>/status -> cleanly reclaimed under flock!
+        root.write("proc/6100/comm", b"zte-fttrd\n");
+        root.write("proc/6100/cmdline", b"/usr/sbin/zte-fttrd\0");
+        root.write("proc/6100/status", b"Name:\tzte-fttrd\nState:\tZ (zombie)\n");
+        root.write(
+            "var/lock/ferro-olt-owner.lock",
+            b"owner=zte-fttrd\npid=6100\nperipheral=/dev/peripheral\nacquired_at=1\n",
+        );
+
+        // Seed current process in mock /proc so the winning guard is verified alive.
+        root.write(&format!("proc/{my_pid}/comm"), b"zte-core\n");
+        root.write(
+            &format!("proc/{my_pid}/cmdline"),
+            b"/usr/sbin/zte-fttrd\0zwrt-olt\0zte-miniolt\0",
+        );
+        root.write(
+            &format!("proc/{my_pid}/status"),
+            b"Name:\tzte-core\nState:\tS (sleeping)\n",
+        );
+
+        // 2. Concurrent 3-stack acquisition race -> strictly 1 winner, 2 OwnerConflict!
+        let barrier = Arc::new(Barrier::new(3));
+        let mut handles = Vec::new();
+        for stack in OltControllerStack::all() {
+            let b = Arc::clone(&barrier);
+            let r = root.0.clone();
+            let c = caps.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let res = acquire_olt_ownership_with_root(Some(&r), &c, stack, my_pid, false);
+                // Keep guard briefly so peers observe the active owner before Drop releases it.
+                if let Ok(guard) = res {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    drop(guard);
+                    Ok(stack)
+                } else {
+                    Err(res.unwrap_err())
+                }
+            }));
+        }
+
+        let mut winners = Vec::new();
+        let mut conflicts = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(s) => winners.push(s),
+                Err(OltOwnershipError::OwnerConflict { .. }) => conflicts += 1,
+                Err(other) => panic!("unexpected error in 3-stack race: {other:?}"),
+            }
+        }
+        assert_eq!(winners.len(), 1, "strictly 1 stack must win the race");
+        assert_eq!(conflicts, 2, "both competing stacks must get OwnerConflict");
+        assert!(
+            root.0.join("var/lock/ferro-olt-owner.lock.flock").exists(),
+            "canonical FERRO_OLT_OWNER_FLOCK sidecar must be used"
+        );
+        assert!(
+            !root.0.join("var/lock/ferro-olt-owner.lock").exists(),
+            "guard Drop must release owner lock under flock"
+        );
     }
 }

@@ -366,6 +366,12 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
         const exSw = chk(cfg.advertise_exit_node, locked);
         const acSw = chk(cfg.accept_routes, locked);
         const dnsSw = chk(cfg.accept_dns === true, locked);
+        const nfRaw = String(cfg.netfilter_mode || d.netfilter_mode || 'off').trim().toLowerCase();
+        const nfSel = sel([
+          ['off', '关闭 · 由 OpenWrt fw4 接管（推荐，兼容 Mihomo / SQM）'],
+          ['nodivert', '仅基础规则 (nodivert)'],
+          ['on', '由 Tailscale 全托管 (on)'],
+        ], ['off', 'nodivert', 'on'].includes(nfRaw) ? nfRaw : 'off', { disabled: locked });
 
         body.appendChild(stk(12,
           h('div', { class: 'soft-panel stack', style: { gap: '8px' } },
@@ -381,6 +387,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
           authF.node,
           stk(8, swRow('作为出口节点 (Exit Node)', '允许对端经本机访问公网', exSw), swRow('接收对端路由 (accept_routes)', '自动接收对端通告子网', acSw)),
           swRow('接管路由器 DNS (accept-dns)', '默认关闭，保留路由器本机解析。与 Mihomo 等透明代理共用时建议保持关闭，避免 DNS 冲突。', dnsSw),
+          fld('防火墙接管模式 (netfilter-mode)', nfSel, '默认关闭以由 OpenWrt fw4 统一管理 tailscale0 区域与 NAT，避免与 Mihomo / SQM 规则冲突。'),
           h('strong', { style: S_F13 }, `对等节点 (${peers.length})`),
           tbl([
             { key: 'hostname', label: '节点', render: (p) => p.hostname || p.name || p.dns_name || '--' },
@@ -390,7 +397,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
           ], peers, '暂无对等节点'),
           lB));
         const upB = dBtn('应用并上线', 'btn-primary', () => {
-          const pl = { action: 'save', hostname: hIn.value.trim(), advertise_routes: rIn.value.trim(), advertise_exit_node: exSw.checked, accept_routes: acSw.checked, accept_dns: dnsSw.checked };
+          const pl = { action: 'save', hostname: hIn.value.trim(), advertise_routes: rIn.value.trim(), advertise_exit_node: exSw.checked, accept_routes: acSw.checked, accept_dns: dnsSw.checked, netfilter_mode: nfSel.value };
           if (authF.input.value.trim()) pl.auth_key = authF.input.value.trim();
           act(pl, 'Tailscale 已应用', upB);
         });

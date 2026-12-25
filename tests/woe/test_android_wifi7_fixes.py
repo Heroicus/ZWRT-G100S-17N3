@@ -20,7 +20,7 @@ WIFI_DEVICE_SCHEMA = (
     ROOT
     / "package/network/config/wifi-scripts/files-ucode/usr/share/schema/wireless.wifi-device.json"
 )
-WIFI_MESH_96 = ROOT / "target/linux/zte/zx279133/base-files/etc/uci-defaults/96-g100s-wifi-mesh"
+FERRO_MIGRATE_WIFI = ROOT / "package/zte/zte-rs/crates/ferro-migrate/src/wifi.rs"
 MRU_HELPER = ROOT / "package/zte/luci-app-zte-sqm/root/usr/sbin/zte-mru"
 ARCHIVE = os.environ.get("MT76_ARCHIVE")
 
@@ -469,8 +469,8 @@ int main(void)
             vals = [props[f"he_mu_edca_ac_{ac}_{field}"]["default"] for ac in ("vo", "vi", "be", "bk")]
             self.assertEqual(vals, sorted(vals), f"Global schema WMM inversion on {field}: {vals}")
 
-        # Device-scoped G100S/G100P dynamic-radio monotonic VO <= VI <= BE <= BK tuning in 96-g100s-wifi-mesh.
-        mesh_src = WIFI_MESH_96.read_text()
+        # Device-scoped G100S/G100P dynamic-radio monotonic VO <= VI <= BE <= BK tuning in ferro-migrate/src/wifi.rs.
+        mesh_src = FERRO_MIGRATE_WIFI.read_text()
         expected_g100 = {
             "vo": {"aifsn": 2, "ecwmin": 3, "ecwmax": 4, "timer": 2},
             "vi": {"aifsn": 3, "ecwmin": 4, "ecwmax": 5, "timer": 2},
@@ -481,7 +481,7 @@ int main(void)
             for field, exp_val in exp.items():
                 self.assertRegex(
                     mesh_src,
-                    rf'set_or_upgrade_wifi_opt\s+"wireless\.\$\{{_dev\}}\.he_mu_edca_ac_{ac}_{field}"\s+{exp_val}\b',
+                    rf'\("he_mu_edca_ac_{ac}_{field}",\s*"{exp_val}"\)',
                 )
             self.assertGreaterEqual(exp["timer"], 1)
             self.assertLessEqual(exp["timer"], 255)
@@ -493,11 +493,11 @@ int main(void)
             self.assertEqual(vals, sorted(vals), f"Non-monotonic {field}: {vals}")
         ecwmax_vals = [expected_g100[ac]["ecwmax"] for ac in ("vo", "vi", "be", "bk")]
         self.assertTrue(ecwmax_vals[0] < ecwmax_vals[1] < ecwmax_vals[2] < ecwmax_vals[3])
-        self.assertIn('append_hostapd_option_if_absent "$_dev" he_twt_responder 0', mesh_src)
-        self.assertIn('uci -q set "wireless.${_dev}.tx_burst=0"', mesh_src)
-        self.assertIn('set_wifi_default "wireless.${_dev}.vht_txop_ps" 0', mesh_src)
-        self.assertIn('set_wifi_default "wireless.${_iface}.dtim_period" 1', mesh_src)
-        self.assertIn('uci -q set "wireless.${_iface}.uapsd=1"', mesh_src)
+        self.assertIn('"he_twt_responder=0"', mesh_src)
+        self.assertIn('w.set(dev, "tx_burst", "0")', mesh_src)
+        self.assertIn('w.set(dev, "vht_txop_ps", "0")', mesh_src)
+        self.assertIn('w.set(iface, "dtim_period", "1")', mesh_src)
+        self.assertIn('w.set(iface, "uapsd", "1")', mesh_src)
 
     def test_p2_2_modparams_zte_mru_and_driver_default_consistency(self):
         params = extract_modparams_mt7996e(MT76_MAKEFILE.read_text())

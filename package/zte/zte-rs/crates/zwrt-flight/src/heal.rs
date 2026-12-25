@@ -188,7 +188,7 @@ pub fn evaluate_heal(
                 reason: format!("Uplink degradation ({}): {}", ev.kind.as_str(), ev.summary),
             },
             command_hint: format!(
-                "zwrt-netd flush-wan {flush_id} && zwrt-netd apply --prefer {target_wan}"
+                "/usr/libexec/zx279133-wan-ports --hotplug {current_wan} ifdown"
             ),
             auto_safe: true,
         });

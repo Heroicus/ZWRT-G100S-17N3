@@ -31,7 +31,7 @@ pub(crate) use proxy::{
     disarm_active_proxy_npu_locked, expire_mihomo_upload, handle_mihomo_upload,
     reconcile_proxy_npu_offload_locked,
     refresh_proxy_npu_cn_ranges_locked, restore_on_boot, spawn_reconcile_if_triggered,
-    with_proxy_ctl_lock, write_reconcile_trigger,
+    with_proxy_ctl_lock, with_proxy_ctl_lock_under, write_reconcile_trigger,
 };
 pub use proxy::render_tproxy_nft;
 pub use shared::sanitize_app_log_line;

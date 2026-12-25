@@ -1,0 +1,6 @@
+[package]
+name = "ferro-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared zero-dependency primitives for FerroOS 6.0 (SHA-256, atomic I/O, flock, JSON, USTAR/PAX tar, gzip stream, lossless UCI, manifests)"

@@ -2,18 +2,23 @@
 //! Roaming conflict guard, unified UCI mutation planner, live apply, and
 //! `GET /api/wireless/{mesh,roaming}` handlers.
 
-use std::fs;
 use std::path::Path;
 
+use ferro_common::uci::UciPackage;
 use zte_sys::json::JsonWriter;
 
 use crate::http::{extract_json_bool, extract_json_string, HttpResponse};
+use crate::infra::tx::{
+    apply_sync_bundle, commit_timed_tx, ReloadHook, TxBundle, TxCommitResult, TxFileChange,
+    DEFAULT_MIN_CONFIRM_MS,
+};
+use crate::infra::tx_schema::validate_wireless_uci;
 use crate::receipt::HwProgrammed;
 use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 
 use super::super::shared::{
-    build_read_receipt, canonical_uci_ref, extract_json_i64_flex, parse_uci_file, run_uci,
-    run_uci_quiet, run_uci_set_kv, spawn_detached, write_board_header, UciSection,
+    build_read_receipt, canonical_uci_ref, extract_json_i64_flex, parse_uci_file, spawn_detached,
+    write_board_header, UciSection,
 };
 use super::lock::{spawn_full_wifi_restart, try_lock_wifi_write, WIFI7_LOCK_PATH};
 use super::mlo::{
@@ -325,18 +330,45 @@ fn plan_wireless_roaming_uci_ops_with_zmesh(
     plan
 }
 
-pub(super) fn apply_live_wireless_roaming(body: &str) -> Result<bool, (u16, &'static str, String)> {
-    let _wifi_lock = try_lock_wifi_write(Path::new(WIFI7_LOCK_PATH), 250)
-        .map_err(|e| (409, "WIFI_BUSY", e))?;
-    let w_uci = parse_uci_file(Path::new("/etc/config/wireless"));
+fn apply_op_to_pkg(pkg: &mut UciPackage, expected_pkg: &str, op: &WirelessUciOp) {
+    match op {
+        WirelessUciOp::Set(k, v) => {
+            let Some(rest) = k.strip_prefix(expected_pkg).and_then(|s| s.strip_prefix('.')) else {
+                return;
+            };
+            if let Some((sec, opt)) = rest.split_once('.') {
+                pkg.set(sec, opt, v);
+            } else {
+                pkg.ensure_named_section(v, rest);
+            }
+        }
+        WirelessUciOp::DeleteQuiet(k) => {
+            let Some(rest) = k.strip_prefix(expected_pkg).and_then(|s| s.strip_prefix('.')) else {
+                return;
+            };
+            if let Some((sec, opt)) = rest.split_once('.') {
+                pkg.delete_option(sec, opt);
+            }
+        }
+        WirelessUciOp::Commit(_) => {}
+    }
+}
+
+pub(super) fn apply_wireless_roaming_tx(
+    body: &str,
+    sysroot: Option<&Path>,
+    live: bool,
+) -> Result<(bool, Option<TxCommitResult>), (u16, &'static str, String)> {
+    let lock_path = resolve_in_sysroot(sysroot, WIFI7_LOCK_PATH);
+    let _wifi_lock =
+        try_lock_wifi_write(&lock_path, 250).map_err(|e| (409, "WIFI_BUSY", e))?;
+    let root = sysroot.unwrap_or_else(|| Path::new("/"));
+    let w_uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/wireless"));
     // Reject explicit ieee80211r=true while managed MLO is active/configured BEFORE touching any UCI!
     check_roaming_mlo_conflict(body, &w_uci)?;
-    if !Path::new("/etc/config/zte_roam").exists() {
-        let _ = fs::write("/etc/config/zte_roam", "");
-    }
-    let has_zmesh = Path::new("/etc/config/zmesh").exists();
+    let has_zmesh = resolve_in_sysroot(sysroot, "/etc/config/zmesh").exists();
     let zmesh_uci = if has_zmesh {
-        parse_uci_file(Path::new("/etc/config/zmesh"))
+        parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/zmesh"))
     } else {
         Vec::new()
     };
@@ -344,52 +376,119 @@ pub(super) fn apply_live_wireless_roaming(body: &str) -> Result<bool, (u16, &'st
         .iter()
         .find(|s| s.name == "global")
         .or_else(|| zmesh_uci.first());
+    let has_zte_mesh = resolve_in_sysroot(sysroot, "/etc/config/zte_mesh").exists();
     let plan = plan_wireless_roaming_uci_ops_with_zmesh(
         body,
         &w_uci,
         has_zmesh,
         zmesh_sec,
-        Path::new("/etc/config/zte_mesh").exists(),
+        has_zte_mesh,
     );
 
+    let mut roam_pkg = UciPackage::load_or_empty(root, "zte_roam")
+        .map_err(|e| (500, "UCI_READ_ERROR", format!("读取 /etc/config/zte_roam 失败: {e}")))?;
+    let mut zmesh_pkg = if plan.zmesh_changed {
+        Some(
+            UciPackage::load_or_empty(root, "zmesh")
+                .map_err(|e| (500, "UCI_READ_ERROR", format!("读取 /etc/config/zmesh 失败: {e}")))?,
+        )
+    } else {
+        None
+    };
+    let mut zte_mesh_pkg = if plan.zte_mesh_changed {
+        Some(
+            UciPackage::load_or_empty(root, "zte_mesh").map_err(|e| {
+                (500, "UCI_READ_ERROR", format!("读取 /etc/config/zte_mesh 失败: {e}"))
+            })?,
+        )
+    } else {
+        None
+    };
+    let mut wireless_pkg = if plan.wireless_changed {
+        Some(
+            UciPackage::load(root, "wireless").map_err(|e| {
+                (500, "UCI_READ_ERROR", format!("读取 /etc/config/wireless 失败: {e}"))
+            })?,
+        )
+    } else {
+        None
+    };
+
     for op in &plan.ops {
-        match op {
-            WirelessUciOp::Set(k, v) => {
-                let _ = run_uci_set_kv(k, v);
-            }
-            WirelessUciOp::DeleteQuiet(k) => {
-                let _ = run_uci_quiet(&["delete", k]);
-            }
-            WirelessUciOp::Commit(pkg) => {
-                if *pkg == "zte_roam" {
-                    run_uci(&["commit", pkg]).map_err(|e| (500, "UCI_APPLY_ERROR", e))?;
-                } else {
-                    let _ = run_uci(&["commit", pkg]);
-                }
-            }
+        apply_op_to_pkg(&mut roam_pkg, "zte_roam", op);
+        if let Some(ref mut zp) = zmesh_pkg {
+            apply_op_to_pkg(zp, "zmesh", op);
+        }
+        if let Some(ref mut tmp) = zte_mesh_pkg {
+            apply_op_to_pkg(tmp, "zte_mesh", op);
+        }
+        if let Some(ref mut wp) = wireless_pkg {
+            apply_op_to_pkg(wp, "wireless", op);
         }
     }
 
-    // Immediately clear cached Wi-Fi 7 / MLO status so `mlo.reason` reflects scrubbed 11r right away.
-    crate::live_hw::invalidate_live_caches_for_pkg("wireless");
+    let mut bundle = TxBundle::new("wireless_core")
+        .with_file(TxFileChange::uci(
+            "zte_roam",
+            "/etc/config/zte_roam",
+            roam_pkg.render(),
+            0,
+        ))
+        .with_hook(ReloadHook::Roaming)
+        .with_min_confirm_ms(if live { DEFAULT_MIN_CONFIRM_MS } else { 0 });
+    if let Some(zp) = zmesh_pkg {
+        bundle = bundle.with_file(TxFileChange::uci("zmesh", "/etc/config/zmesh", zp.render(), 0));
+    }
+    if let Some(tmp) = zte_mesh_pkg {
+        bundle = bundle.with_file(TxFileChange::uci(
+            "zte_mesh",
+            "/etc/config/zte_mesh",
+            tmp.render(),
+            0,
+        ));
+    }
+    if let Some(wp) = wireless_pkg {
+        bundle = bundle
+            .with_file(TxFileChange::uci(
+                "wireless",
+                "/etc/config/wireless",
+                wp.render(),
+                0,
+            ))
+            .with_hook(ReloadHook::Wireless);
+    }
 
-    // Reload daemons ONLY AFTER all UCI packages (`zte_roam`, `zmesh`, `zte_mesh`, `wireless`) are committed.
-    if plan.zmesh_changed
-        && Path::new("/etc/init.d/zmeshd").exists()
-        && crate::zmesh::is_zmeshd_active_engine()
-    {
-        spawn_detached("/etc/init.d/zmeshd", &["reload"]);
-    }
-    if plan.zte_mesh_changed && Path::new("/etc/init.d/zte-meshd").exists() {
-        spawn_detached("/etc/init.d/zte-meshd", &["reload"]);
-    }
+    let reload_fn = || -> Result<(), String> {
+        if live {
+            crate::live_hw::invalidate_live_caches_for_pkg("wireless");
+            if plan.zmesh_changed
+                && Path::new("/etc/init.d/zmeshd").exists()
+                && crate::zmesh::is_zmeshd_active_engine()
+            {
+                spawn_detached("/etc/init.d/zmeshd", &["reload"]);
+            }
+            if plan.zte_mesh_changed && Path::new("/etc/init.d/zte-meshd").exists() {
+                spawn_detached("/etc/init.d/zte-meshd", &["reload"]);
+            }
+            if plan.wireless_changed {
+                spawn_full_wifi_restart();
+            }
+            if Path::new("/etc/init.d/usteer").exists() {
+                spawn_detached("/etc/init.d/usteer", &["reload"]);
+            }
+        }
+        Ok(())
+    };
+
     if plan.wireless_changed {
-        spawn_full_wifi_restart();
+        let tx_res = commit_timed_tx(sysroot, &bundle, validate_wireless_uci, reload_fn)
+            .map_err(|e| e.into_tuple())?;
+        Ok((false, Some(tx_res)))
+    } else {
+        apply_sync_bundle(sysroot, &bundle, |_| Ok(()), reload_fn)
+            .map_err(|e| e.into_tuple())?;
+        Ok((live, None))
     }
-    if Path::new("/etc/init.d/usteer").exists() {
-        spawn_detached("/etc/init.d/usteer", &["reload"]);
-    }
-    Ok(true)
 }
 
 #[cfg(test)]

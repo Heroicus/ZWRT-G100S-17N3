@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use crate::domains_net::find_json_array_body;
-use crate::http::HttpRequest;
+use crate::http::{extract_json_string, HttpRequest};
 use crate::snapshot::BoardCapabilities;
 
 use super::actions::handle_wireless_mesh_post;
@@ -2565,6 +2565,768 @@ fn fttr_node_action_routing_and_non_fttr_reboot_fallback() {
     assert!(rpcs[1].contains(r#""al_mac":"aa:bb:cc:dd:ee:99""#));
     assert!(rpcs[1].contains(r#""action":"reboot""#));
     assert!(rpcs[2].contains(r#""method":"zmesh.nodes.list""#));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pr543_get_live_radio_state_nulls_overrides_mesh_off_and_613ff709_clients() {
+    let dir = tmp_dir("pr543_get");
+    let sys = dir.join("sysroot");
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    fs::create_dir_all(sys.join("tmp")).unwrap();
+    fs::create_dir_all(sys.join("proc/net")).unwrap();
+
+    fs::write(
+        sys.join("etc/config/zmesh"),
+        concat!(
+            "config zmesh 'global'\n",
+            "\toption enabled '1'\n",
+            "\toption arch_mode 'zmesh_hybrid'\n",
+            "\toption role 'controller'\n",
+            "\toption ssid 'FerroHome'\n",
+            "\toption backhaul_policy 'wired'\n",
+            "\toption band_2g_disabled '1'\n",
+            "\toption band_5g_disabled '0'\n\n",
+            "config node 'node_aabbccddeeff'\n",
+            "\toption al_mac 'aa:bb:cc:dd:ee:ff'\n",
+            "\toption band_5g_channel '36'\n",
+            "\toption band_5g_htmode 'HE80'\n",
+            "\toption band_5g_txpower '18'\n",
+        ),
+    )
+    .unwrap();
+
+    // 613ff709 enrichment fixtures: DHCP lease + ARP entry for remote client
+    fs::write(
+        sys.join("tmp/dhcp.leases"),
+        "1799999999 11:22:33:44:55:66 192.168.1.88 Pixel-9-Pro *\n",
+    )
+    .unwrap();
+    fs::write(
+        sys.join("proc/net/arp"),
+        "IP address HW type Flags HW address Mask Device\n192.168.1.88 0x1 0x2 11:22:33:44:55:66 * br-lan\n",
+    )
+    .unwrap();
+
+    fs::write(
+        sys.join("tmp/zmesh_status.json"),
+        r#"{"version":"1.1.0","role":"controller","al_mac":"02:5a:4d:00:00:01","ssid":"FerroHome","l2_active":true}"#,
+    )
+    .unwrap();
+    fs::write(
+        sys.join("tmp/zmesh_nodes.json"),
+        r#"{"count":1,"nodes":[{"node_id":"aa:bb:cc:dd:ee:ff","al_mac":"aa:bb:cc:dd:ee:ff","name":"Bedroom-AP","vendor":"ZWRT","model":"AX3000","proto_id":"zmesh_ext","role":"agent","backhaul_type":"ethernet","hops":1,"managed":true,"online":true,"wsc_m2_sent":true,"capabilities":{"radio_cfg":true,"radio_override":true,"reboot":true,"led":true},"ports":[],"radios":[{"ruid":"aa:bb:cc:dd:ee:01","bssid":"aa:bb:cc:dd:ee:01","band":"2.4G","subband":"2g","live":true,"up":false,"channel":6,"bw_mhz":20,"htmode":"HE20","txpower":17,"power_level":"","txpower_label":"","chan_util_pct":12,"sta_count":0,"disabled":true,"ssid":"FerroHome","cfg_channel":6,"cfg_htmode":"HE20","cfg_txpower":17,"cfg_state":"applied","cfg_error":"","supported_channels":["auto","1","6","11"],"supported_htmodes":["HT20","HE20","HE40"]},{"ruid":"aa:bb:cc:dd:ee:02","bssid":"aa:bb:cc:dd:ee:02","band":"5G","subband":"5g","live":false,"up":false,"channel":null,"bw_mhz":null,"htmode":null,"txpower":null,"power_level":"","txpower_label":"","chan_util_pct":null,"sta_count":null,"disabled":false,"ssid":"FerroHome","cfg_state":"pending","cfg_error":"caps"}],"clients":[{"mac":"11:22:33:44:55:66","bssid":"aa:bb:cc:dd:ee:02","ip":"","hostname":"","conn_type":"wifi","band":"5G","signal":-58,"tx_mbps":866,"rx_mbps":720,"online_sec":42,"roam_count":0,"age_ms":1000}]}]}"#,
+    )
+    .unwrap();
+
+    let board = BoardCapabilities::detect(Some(&sys));
+    let resp = handle_wireless_mesh_get(Some(&sys), &board);
+    assert_eq!(resp.status, 200);
+    let body = String::from_utf8_lossy(&resp.body);
+
+    // Top-level PR #543 fields
+    assert!(body.contains(r#""band_2g_disabled":true"#), "{body}");
+    assert!(body.contains(r#""band_5g_disabled":false"#), "{body}");
+    assert!(body.contains(r#""backhaul_policy":"wired""#), "{body}");
+    assert!(body.contains(r#""node_radio_overrides":{"aa:bb:cc:dd:ee:ff":{"5g":{"channel":"36","htmode":"HE80","txpower":18,"power_level":null,"disabled":null}}}"#), "{body}");
+
+    // Radio live state, null preservation, mesh_off, and requested override
+    assert!(body.contains(r#""subband":"2g""#), "{body}");
+    assert!(body.contains(r#""mesh_off":true"#), "{body}");
+    assert!(body.contains(r#""supported_channels":["auto","1","6","11"]"#), "{body}");
+    assert!(body.contains(r#""supported_htmodes":["HT20","HE20","HE40"]"#), "{body}");
+    assert!(body.contains(r#""channel":null,"bw_mhz":null,"htmode":null,"txpower":null"#), "{body}");
+    assert!(body.contains(r#""cfg_state":"pending","cfg_error":"caps""#), "{body}");
+    assert!(body.contains(r#""mesh_off":false,"requested":{"channel":"36","htmode":"HE80","txpower":18,"power_level":null,"disabled":null}"#), "{body}");
+
+    // 613ff709 remote client DHCP/ARP IP & hostname enrichment strictly preserved
+    assert!(body.contains(r#""ip":"192.168.1.88""#), "{body}");
+    assert!(body.contains(r#""hostname":"Pixel-9-Pro""#), "{body}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pr543_switch_bands_class_a_tx_rollback_guards_and_direct_dispatch() {
+    let dir = tmp_dir("pr543_switch_bands");
+    let sys = dir.join("sysroot");
+    let tx = dir.join("tx");
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    fs::create_dir_all(sys.join("var/run/zmesh")).unwrap();
+    fs::create_dir_all(&tx).unwrap();
+    let board = BoardCapabilities::detect(Some(&sys));
+
+    // 1. Wireless backhaul guard: reject 5G off when enabled + backhaul_policy=wireless
+    let zmesh_wbh = concat!(
+        "config zmesh 'global'\n",
+        "\toption enabled '1'\n",
+        "\toption arch_mode 'zmesh_hybrid'\n",
+        "\toption role 'controller'\n",
+        "\toption ssid 'FerroHome'\n",
+        "\toption backhaul_policy 'wireless'\n",
+    );
+    let orig_wireless = concat!(
+        "config wifi-device 'radio0'\n",
+        "\toption band '2g'\n",
+        "\toption channel '6'\n",
+        "\toption htmode 'EHT40'\n",
+        "\toption disabled '0'\n\n",
+        "config wifi-device 'radio1'\n",
+        "\toption band '5g'\n",
+        "\toption channel '36'\n",
+        "\toption htmode 'EHT160'\n",
+        "\toption disabled '0'\n",
+    );
+    fs::write(sys.join("etc/config/zmesh"), zmesh_wbh).unwrap();
+    fs::write(sys.join("etc/config/wireless"), orig_wireless).unwrap();
+
+    let bad_5g = handle_wireless_mesh_post(
+        &make_req(r#"{"action":"switch_bands","band":"5g","disabled":true}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "sb-wbh",
+    );
+    assert_eq!(bad_5g.status, 400, "{}", String::from_utf8_lossy(&bad_5g.body));
+    assert_eq!(fs::read_to_string(sys.join("etc/config/zmesh")).unwrap(), zmesh_wbh);
+
+    // 2. Managed MLO conflict guard (409 MLO_CONFLICT)
+    let zmesh_wired = concat!(
+        "config zmesh 'global'\n",
+        "\toption enabled '1'\n",
+        "\toption arch_mode 'zmesh_hybrid'\n",
+        "\toption role 'controller'\n",
+        "\toption ssid 'FerroHome'\n",
+        "\toption backhaul_policy 'wired'\n",
+    );
+    let mlo_wireless = format!(
+        "{orig_wireless}\nconfig wifi-iface 'zte_wifi7_mlo'\n\toption zte_owner 'zte-wifi7-v2'\n\toption ifname 'zte-mld0'\n\toption mode 'ap'\n\toption mlo '1'\n\toption disabled '0'\n\tlist device 'radio0'\n\tlist device 'radio1'\n"
+    );
+    fs::write(sys.join("etc/config/zmesh"), zmesh_wired).unwrap();
+    fs::write(sys.join("etc/config/wireless"), &mlo_wireless).unwrap();
+
+    let mlo_err = handle_wireless_mesh_post(
+        &make_req(r#"{"action":"switch_bands","band_5g_disabled":true}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "sb-mlo",
+    );
+    assert_eq!(mlo_err.status, 409, "{}", String::from_utf8_lossy(&mlo_err.body));
+    assert!(String::from_utf8_lossy(&mlo_err.body).contains("MLO_CONFLICT"));
+
+    // 3. Normal Class A switch_bands + direct dispatch to wired owrt_ubus + warning for wifi_4addr peer
+    fs::write(sys.join("etc/config/wireless"), orig_wireless).unwrap();
+    let sock_path = sys.join("var/run/zmesh/zmeshd.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cap_c = Arc::clone(&captured);
+    let srv = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            let mut r = BufReader::new(&stream);
+            r.read_line(&mut line).unwrap();
+            cap_c.lock().unwrap().push(line.clone());
+            let resp = if line.contains("zmesh.nodes.list") {
+                "{\"jsonrpc\":\"2.0\",\"result\":{\"count\":3,\"nodes\":[{\"al_mac\":\"aa:bb:cc:00:00:01\",\"name\":\"Wired-OWRT\",\"proto_id\":\"owrt_ubus\",\"backhaul_type\":\"ethernet\",\"online\":true,\"capabilities\":{\"radio_cfg\":true}},{\"al_mac\":\"aa:bb:cc:00:00:02\",\"name\":\"Wireless-Sat\",\"proto_id\":\"owrt_ubus\",\"backhaul_type\":\"wifi_4addr\",\"online\":true,\"capabilities\":{\"radio_cfg\":true}},{\"al_mac\":\"aa:bb:cc:00:00:03\",\"name\":\"Ext-Agent\",\"proto_id\":\"zmesh_ext\",\"backhaul_type\":\"ethernet\",\"online\":true,\"capabilities\":{\"radio_cfg\":true}}]}}\n"
+            } else {
+                "{\"jsonrpc\":\"2.0\",\"result\":{\"ok\":true,\"al_mac\":\"aa:bb:cc:00:00:01\",\"action\":\"radio_cfg\",\"error\":\"\"}}\n"
+            };
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    let ok_resp = handle_wireless_mesh_post(
+        &make_req(r#"{"action":"switch_bands","band_2g_disabled":true}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "sb-ok",
+    );
+    srv.join().unwrap();
+
+    assert_eq!(ok_resp.status, 200, "{}", String::from_utf8_lossy(&ok_resp.body));
+    let ok_body = String::from_utf8_lossy(&ok_resp.body);
+    assert!(ok_body.contains(r#""tx_id":"tx-"#), "must be Class A tx: {ok_body}");
+    assert!(ok_body.contains(r#""band_2g_disabled":true"#), "{ok_body}");
+    assert!(ok_body.contains(r#""band_5g_disabled":false"#), "{ok_body}");
+    assert!(ok_body.contains(r#""bands_switched":["2g"]"#), "{ok_body}");
+    assert!(ok_body.contains(r#""remote_dispatched":1"#), "{ok_body}");
+    assert!(ok_body.contains("Wireless-Sat"), "must warn about skipped non-wired peer: {ok_body}");
+
+    let rpcs = captured.lock().unwrap();
+    assert_eq!(rpcs.len(), 2, "{rpcs:?}");
+    assert!(rpcs[1].contains(r#""al_mac":"aa:bb:cc:00:00:01""#), "{:?}", rpcs[1]);
+    assert!(rpcs[1].contains(r#""disabled":true"#), "{:?}", rpcs[1]);
+
+    // Verify both UCI files were updated and Class A rollback restores BOTH atomically
+    let zm_after = fs::read_to_string(sys.join("etc/config/zmesh")).unwrap();
+    let wl_after = fs::read_to_string(sys.join("etc/config/wireless")).unwrap();
+    assert!(zm_after.contains("option band_2g_disabled '1'"), "{zm_after}");
+    assert!(wl_after.contains("option disabled '1'"), "{wl_after}");
+
+    let tx_id = extract_json_string(&ok_body, "tx_id").unwrap();
+    crate::infra::tx::rollback_tx(Some(&sys), Some(&tx_id), None).unwrap();
+    assert_eq!(fs::read_to_string(sys.join("etc/config/zmesh")).unwrap(), zmesh_wired);
+    assert_eq!(fs::read_to_string(sys.join("etc/config/wireless")).unwrap(), orig_wireless);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pr543_set_node_radio_remote_class_b_rollback_and_local_class_a() {
+    let dir = tmp_dir("pr543_node_radio");
+    let sys = dir.join("sysroot");
+    let tx = dir.join("tx");
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    fs::create_dir_all(sys.join("var/run/zmesh")).unwrap();
+    fs::create_dir_all(&tx).unwrap();
+    let board = BoardCapabilities::detect(Some(&sys));
+
+    let orig_zmesh = concat!(
+        "config zmesh 'global'\n",
+        "\toption enabled '1'\n",
+        "\toption arch_mode 'zmesh_hybrid'\n",
+        "\toption role 'controller'\n",
+        "\toption ssid 'FerroHome'\n",
+    );
+    let orig_wireless = concat!(
+        "config wifi-device 'radio0'\n",
+        "\toption band '2g'\n",
+        "\toption channel '6'\n",
+        "\toption htmode 'EHT40'\n",
+        "\toption disabled '0'\n\n",
+        "config wifi-device 'radio1'\n",
+        "\toption band '5g'\n",
+        "\toption channel '36'\n",
+        "\toption htmode 'EHT80'\n",
+        "\toption disabled '0'\n",
+    );
+    fs::write(sys.join("etc/config/zmesh"), orig_zmesh).unwrap();
+    fs::write(sys.join("etc/config/wireless"), orig_wireless).unwrap();
+
+    // 1. Validation: 2.4G ch14 + HE40 rejected (400)
+    let bad_ch14 = handle_wireless_mesh_post(
+        &make_req(r#"{"action":"set_node_radio","al_mac":"aa:bb:cc:dd:ee:01","band":"2g","channel":14,"htmode":"HE40"}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "nr-ch14",
+    );
+    assert_eq!(bad_ch14.status, 400, "{}", String::from_utf8_lossy(&bad_ch14.body));
+
+    // Mock UDS server for:
+    //  a) wireless backhaul disable guard (status + nodes.list)
+    //  b) remote Class B success (status + nodes.list + node.action ok)
+    //  c) remote RPC refusal -> UCI rollback (status + nodes.list + node.action fail)
+    //  d) local controller Class A (status)
+    let sock_path = sys.join("var/run/zmesh/zmeshd.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cap_c = Arc::clone(&captured);
+    let srv = thread::spawn(move || {
+        let mut action_calls = 0usize;
+        for _ in 0..9 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            let mut r = BufReader::new(&stream);
+            r.read_line(&mut line).unwrap();
+            cap_c.lock().unwrap().push(line.clone());
+            let resp = if line.contains("zmesh.status") {
+                "{\"jsonrpc\":\"2.0\",\"result\":{\"al_mac\":\"02:5a:4d:00:00:01\",\"role\":\"controller\"}}\n"
+            } else if line.contains("zmesh.nodes.list") {
+                "{\"jsonrpc\":\"2.0\",\"result\":{\"count\":2,\"nodes\":[{\"al_mac\":\"aa:bb:cc:dd:ee:01\",\"name\":\"Wired-Ext\",\"proto_id\":\"zmesh_ext\",\"backhaul_type\":\"ethernet\",\"online\":true},{\"al_mac\":\"aa:bb:cc:dd:ee:02\",\"name\":\"Wireless-Ext\",\"proto_id\":\"zmesh_ext\",\"backhaul_type\":\"wifi_4addr\",\"online\":true}]}}\n"
+            } else {
+                action_calls += 1;
+                if action_calls == 1 {
+                    "{\"jsonrpc\":\"2.0\",\"result\":{\"ok\":true,\"al_mac\":\"aa:bb:cc:dd:ee:01\",\"action\":\"radio_cfg\",\"error\":\"\",\"queued\":true,\"online\":true}}\n"
+                } else {
+                    "{\"jsonrpc\":\"2.0\",\"result\":{\"ok\":false,\"al_mac\":\"aa:bb:cc:dd:ee:01\",\"action\":\"radio_cfg\",\"error\":\"channel not supported\"}}\n"
+                }
+            };
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    // 2. Remote non-wired backhaul disable rejected (400, zero writes)
+    let wbh_dis = handle_wireless_mesh_post(
+        &make_req(r#"{"action":"set_node_radio","al_mac":"aa:bb:cc:dd:ee:02","band":"5g","disabled":true}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "nr-wbh",
+    );
+    assert_eq!(wbh_dis.status, 400, "{}", String::from_utf8_lossy(&wbh_dis.body));
+    assert_eq!(fs::read_to_string(sys.join("etc/config/zmesh")).unwrap(), orig_zmesh);
+
+    // 3. Remote Class B success (NO 90s tx manifest, persists node section, sends replace=true)
+    let rem_ok = handle_wireless_mesh_post(
+        &make_req(r#"{"action":"set_node_radio","al_mac":"aa:bb:cc:dd:ee:01","band":"5g","channel":44,"htmode":"HE80","txpower":18}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "nr-rem-ok",
+    );
+    assert_eq!(rem_ok.status, 200, "{}", String::from_utf8_lossy(&rem_ok.body));
+    let rem_body = String::from_utf8_lossy(&rem_ok.body);
+    assert!(!rem_body.contains(r#""tx_id""#), "remote op must be Class B: {rem_body}");
+    assert!(!sys.join("tmp/ferro-net-tx/manifest.json").exists());
+    assert!(rem_body.contains(r#""is_local":false"#), "{rem_body}");
+    assert!(rem_body.contains(r#""queued":true"#), "{rem_body}");
+    assert!(rem_body.contains(r#""online":true"#), "{rem_body}");
+    assert!(rem_body.contains(r#""remote_dispatched":true"#), "{rem_body}");
+    let after_rem_ok = fs::read_to_string(sys.join("etc/config/zmesh")).unwrap();
+    assert!(after_rem_ok.contains("config node 'node_aabbccddee01'"), "{after_rem_ok}");
+    assert!(after_rem_ok.contains("option band_5g_channel '44'"), "{after_rem_ok}");
+    assert!(after_rem_ok.contains("option band_5g_htmode 'HE80'"), "{after_rem_ok}");
+    assert!(after_rem_ok.contains("option band_5g_txpower '18'"), "{after_rem_ok}");
+
+    // 4. Remote RPC refusal rolls back /etc/config/zmesh byte-for-byte
+    let rem_fail = handle_wireless_mesh_post(
+        &make_req(r#"{"action":"set_node_radio","al_mac":"aa:bb:cc:dd:ee:01","band":"5g","channel":165,"htmode":"HE160"}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "nr-rem-fail",
+    );
+    assert_eq!(rem_fail.status, 400, "{}", String::from_utf8_lossy(&rem_fail.body));
+    assert!(String::from_utf8_lossy(&rem_fail.body).contains("channel not supported"));
+    assert_eq!(fs::read_to_string(sys.join("etc/config/zmesh")).unwrap(), after_rem_ok);
+
+    // 5. Local controller target -> Class A commit_timed_tx bundling zmesh + wireless; rollback restores both!
+    let loc_ok = handle_wireless_mesh_post(
+        &make_req(r#"{"action":"set_node_radio","al_mac":"02:5a:4d:00:00:01","band":"5g","channel":44,"htmode":"EHT160","txpower":20}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "nr-loc-ok",
+    );
+    srv.join().unwrap();
+
+    assert_eq!(loc_ok.status, 200, "{}", String::from_utf8_lossy(&loc_ok.body));
+    let loc_body = String::from_utf8_lossy(&loc_ok.body);
+    assert!(loc_body.contains(r#""is_local":true"#), "{loc_body}");
+    assert!(loc_body.contains(r#""tx_id":"tx-"#), "local controller radio must be Class A: {loc_body}");
+    let wl_after = fs::read_to_string(sys.join("etc/config/wireless")).unwrap();
+    assert!(wl_after.contains("option channel '44'"), "{wl_after}");
+    assert!(wl_after.contains("option htmode 'EHT160'"), "{wl_after}");
+    assert!(wl_after.contains("option txpower '20'"), "{wl_after}");
+
+    let tx_id = extract_json_string(&loc_body, "tx_id").unwrap();
+    crate::infra::tx::rollback_tx(Some(&sys), Some(&tx_id), None).unwrap();
+    assert_eq!(fs::read_to_string(sys.join("etc/config/zmesh")).unwrap(), after_rem_ok);
+    assert_eq!(fs::read_to_string(sys.join("etc/config/wireless")).unwrap(), orig_wireless);
+
+    let rpcs = captured.lock().unwrap();
+    assert!(rpcs.iter().any(|r| r.contains(r#""action":"radio_cfg""#) && r.contains(r#""replace":true"#)), "{rpcs:?}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pr543_sync_single_node_and_node_action_radio_cfg_5gh_power_level() {
+    let dir = tmp_dir("pr543_sync_act");
+    let sys = dir.join("sysroot");
+    let tx = dir.join("tx");
+    fs::create_dir_all(sys.join("var/run/zmesh")).unwrap();
+    fs::create_dir_all(&tx).unwrap();
+    let board = BoardCapabilities::detect(Some(&sys));
+
+    let sock_path = sys.join("var/run/zmesh/zmeshd.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cap_c = Arc::clone(&captured);
+    let srv = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            let mut r = BufReader::new(&stream);
+            r.read_line(&mut line).unwrap();
+            cap_c.lock().unwrap().push(line.clone());
+            let resp = if line.contains("zmesh.sync") {
+                "{\"jsonrpc\":\"2.0\",\"result\":{\"ok\":true,\"tx_id\":9,\"dispatched\":0,\"queued\":1,\"failed\":0,\"not_admitted\":0}}\n"
+            } else {
+                "{\"jsonrpc\":\"2.0\",\"result\":{\"ok\":true,\"al_mac\":\"aa:bb:cc:dd:ee:05\",\"action\":\"radio_cfg\",\"error\":\"\",\"queued\":true,\"online\":false}}\n"
+            };
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    // 1. Single-node sync with al_mac
+    let sync_r = handle_wireless_mesh_post(
+        &make_req(r#"{"action":"sync","al_mac":"aa:bb:cc:dd:ee:05"}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "sync-one",
+    );
+    assert_eq!(sync_r.status, 200, "{}", String::from_utf8_lossy(&sync_r.body));
+    let sync_b = String::from_utf8_lossy(&sync_r.body);
+    assert!(sync_b.contains(r#""queued":1"#), "{sync_b}");
+    assert!(sync_b.contains(r#""failed":0"#), "{sync_b}");
+    assert!(sync_b.contains(r#""not_admitted":0"#), "{sync_b}");
+
+    // 2. Direct node_action radio_cfg with 5gh + channel:"auto" + power_level:"middle" + replace:true
+    let act_r = handle_wireless_mesh_post(
+        &make_req(r#"{"action":"node_action","al_mac":"aa:bb:cc:dd:ee:05","node_action":"radio_cfg","band":"5gh","channel":"auto","power_level":"middle","replace":true}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "act-5gh",
+    );
+    assert_eq!(act_r.status, 200, "{}", String::from_utf8_lossy(&act_r.body));
+    let act_b = String::from_utf8_lossy(&act_r.body);
+    assert!(act_b.contains(r#""queued":true"#), "{act_b}");
+    assert!(act_b.contains(r#""online":false"#), "{act_b}");
+
+    srv.join().unwrap();
+    let rpcs = captured.lock().unwrap();
+    assert_eq!(rpcs.len(), 2, "{rpcs:?}");
+    assert!(rpcs[0].contains(r#""al_mac":"aa:bb:cc:dd:ee:05""#), "{:?}", rpcs[0]);
+    assert!(rpcs[1].contains(r#""band":"5gh""#), "{:?}", rpcs[1]);
+    assert!(rpcs[1].contains(r#""channel":"auto""#), "{:?}", rpcs[1]);
+    assert!(rpcs[1].contains(r#""power_level":"middle""#), "{:?}", rpcs[1]);
+    assert!(rpcs[1].contains(r#""replace":true"#), "{:?}", rpcs[1]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn defer_local_wifi_to_sync_helper_and_class_a_orig_json_rollback() {
+    use super::actions::{
+        should_defer_local_wifi_to_sync, should_defer_local_wifi_to_sync_at,
+        snapshot_deferred_local_wifi_files, validate_zmesh_and_wireless_bundle,
+        LOCAL_WIFI_ORIG_JSON_PATH,
+    };
+    use crate::infra::tx::{commit_timed_tx, rollback_tx, ReloadHook, TxBundle, TxFileChange};
+
+    let dir = tmp_dir("defer_local_wifi_sync");
+    let sys = dir.join("sysroot");
+    let script = dir.join("sync-local-wifi");
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    fs::create_dir_all(sys.join("etc/zmesh")).unwrap();
+    fs::write(&script, "#!/usr/bin/env ucode\n").unwrap();
+
+    // 1. Truth table for should_defer_local_wifi_to_sync(_at)
+    assert!(should_defer_local_wifi_to_sync_at(
+        true,
+        &script,
+        true,
+        "controller",
+        "FerroHome"
+    ));
+    assert!(should_defer_local_wifi_to_sync_at(
+        true,
+        &script,
+        true,
+        "auto",
+        "FerroHome"
+    ));
+    assert!(!should_defer_local_wifi_to_sync_at(
+        false,
+        &script,
+        true,
+        "controller",
+        "FerroHome"
+    ));
+    assert!(!should_defer_local_wifi_to_sync_at(
+        true,
+        &dir.join("missing-sync-script"),
+        true,
+        "controller",
+        "FerroHome"
+    ));
+    assert!(!should_defer_local_wifi_to_sync_at(
+        true,
+        &script,
+        false,
+        "controller",
+        "FerroHome"
+    ));
+    assert!(!should_defer_local_wifi_to_sync_at(
+        true,
+        &script,
+        true,
+        "agent",
+        "FerroHome"
+    ));
+    for bad_ssid in ["", "   ", "ZMesh", "zmesh", "ZWRT", "zwrt"] {
+        assert!(
+            !should_defer_local_wifi_to_sync_at(true, &script, true, "controller", bad_ssid),
+            "placeholder SSID {bad_ssid:?} must not defer"
+        );
+    }
+    // Host-side default path check (live_host=false always false on non-live hosts)
+    assert!(!should_defer_local_wifi_to_sync(
+        false,
+        true,
+        "controller",
+        "FerroHome"
+    ));
+
+    // 2. Class A deferred bundle snapshots /etc/config/wireless unchanged + existing local_wifi_orig.json;
+    //    simulated sync-local-wifi writes are atomically rolled back to pre-tx baselines!
+    let orig_zmesh = concat!(
+        "config zmesh 'global'\n",
+        "\toption enabled '1'\n",
+        "\toption arch_mode 'zmesh_hybrid'\n",
+        "\toption role 'controller'\n",
+        "\toption ssid 'FerroHome'\n",
+    );
+    let new_zmesh = concat!(
+        "config zmesh 'global'\n",
+        "\toption enabled '1'\n",
+        "\toption arch_mode 'zmesh_hybrid'\n",
+        "\toption role 'controller'\n",
+        "\toption ssid 'FerroHome'\n\n",
+        "config node 'node_025a4d000001'\n",
+        "\toption al_mac '02:5a:4d:00:00:01'\n",
+        "\toption band_5g_channel '36'\n",
+        "\toption band_5g_htmode 'HE160'\n",
+    );
+    let orig_wireless = concat!(
+        "config wifi-device 'radio1'\n",
+        "\toption band '5g'\n",
+        "\toption channel '149'\n",
+        "\toption htmode 'HE80'\n",
+        "\toption disabled '0'\n",
+    );
+    let pre_orig_json = r#"{"version":2,"sections":{"radio0":{"orig":{"channel":"6"},"applied":{"channel":"1"}}}}"#;
+    fs::write(sys.join("etc/config/zmesh"), orig_zmesh).unwrap();
+    fs::write(sys.join("etc/config/wireless"), orig_wireless).unwrap();
+    let orig_json_path = sys.join(LOCAL_WIFI_ORIG_JSON_PATH.trim_start_matches('/'));
+    fs::write(&orig_json_path, pre_orig_json).unwrap();
+
+    let bundle = snapshot_deferred_local_wifi_files(
+        Some(&sys),
+        TxBundle::new("wireless_core")
+            .with_file(TxFileChange::uci(
+                "zmesh",
+                "/etc/config/zmesh",
+                new_zmesh,
+                0o600,
+            ))
+            .with_hook(ReloadHook::Zmesh)
+            .with_hook(ReloadHook::Wireless)
+            .with_min_confirm_ms(0),
+    );
+    let mut wireless_at_reload = String::new();
+    let mut orig_json_at_reload = String::new();
+    let tx_res = commit_timed_tx(
+        Some(&sys),
+        &bundle,
+        validate_zmesh_and_wireless_bundle,
+        || {
+            // Before sync-local-wifi runs, wireless & local_wifi_orig.json MUST remain untouched!
+            wireless_at_reload = fs::read_to_string(sys.join("etc/config/wireless")).unwrap();
+            orig_json_at_reload = fs::read_to_string(&orig_json_path).unwrap();
+            // Simulate sync-local-wifi applying the override and recording orig_state v2
+            fs::write(
+                sys.join("etc/config/wireless"),
+                concat!(
+                    "config wifi-device 'radio1'\n",
+                    "\toption band '5g'\n",
+                    "\toption channel '36'\n",
+                    "\toption htmode 'HE160'\n",
+                    "\toption disabled '0'\n",
+                ),
+            )
+            .unwrap();
+            fs::write(
+                &orig_json_path,
+                r#"{"version":2,"sections":{"radio0":{"orig":{"channel":"6"},"applied":{"channel":"1"}},"radio1":{"orig":{"channel":"149","htmode":"HE80"},"applied":{"channel":"36","htmode":"HE160"}}}}"#,
+            )
+            .unwrap();
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(wireless_at_reload, orig_wireless);
+    assert_eq!(orig_json_at_reload, pre_orig_json);
+
+    rollback_tx(Some(&sys), Some(&tx_res.tx_id), None).unwrap();
+    assert_eq!(fs::read_to_string(sys.join("etc/config/zmesh")).unwrap(), orig_zmesh);
+    assert_eq!(fs::read_to_string(sys.join("etc/config/wireless")).unwrap(), orig_wireless);
+    assert_eq!(fs::read_to_string(&orig_json_path).unwrap(), pre_orig_json);
+
+    // 3. When local_wifi_orig.json did NOT exist pre-tx, rollback deletes the file created by sync-local-wifi!
+    fs::remove_file(&orig_json_path).unwrap();
+    let bundle2 = snapshot_deferred_local_wifi_files(
+        Some(&sys),
+        TxBundle::new("wireless_core")
+            .with_file(TxFileChange::uci(
+                "zmesh",
+                "/etc/config/zmesh",
+                new_zmesh,
+                0o600,
+            ))
+            .with_hook(ReloadHook::Zmesh)
+            .with_hook(ReloadHook::Wireless)
+            .with_min_confirm_ms(0),
+    );
+    let tx_res2 = commit_timed_tx(
+        Some(&sys),
+        &bundle2,
+        validate_zmesh_and_wireless_bundle,
+        || {
+            assert!(!orig_json_path.exists());
+            fs::write(
+                &orig_json_path,
+                r#"{"version":2,"sections":{"radio1":{"orig":{"channel":"149"},"applied":{"channel":"36"}}}}"#,
+            )
+            .unwrap();
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(orig_json_path.exists());
+    rollback_tx(Some(&sys), Some(&tx_res2.tx_id), None).unwrap();
+    assert!(
+        !orig_json_path.exists(),
+        "rollback must delete newly created local_wifi_orig.json"
+    );
+    assert_eq!(fs::read_to_string(sys.join("etc/config/wireless")).unwrap(), orig_wireless);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn set_node_radio_local_fallback_replace_true_resets_omitted_fields_and_respects_mlo_and_global_off() {
+    let dir = tmp_dir("local_radio_replace_reset");
+    let sys = dir.join("sysroot");
+    let tx = dir.join("tx");
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    fs::create_dir_all(sys.join("var/run/zmesh")).unwrap();
+    fs::create_dir_all(&tx).unwrap();
+    let board = BoardCapabilities::detect(Some(&sys));
+
+    let zmesh_with_ov = concat!(
+        "config zmesh 'global'\n",
+        "\toption enabled '1'\n",
+        "\toption arch_mode 'zmesh_hybrid'\n",
+        "\toption role 'controller'\n",
+        "\toption ssid 'FerroHome'\n\n",
+        "config node 'node_025a4d000001'\n",
+        "\toption al_mac '02:5a:4d:00:00:01'\n",
+        "\toption band_5g_channel '36'\n",
+        "\toption band_5g_htmode 'HE160'\n",
+        "\toption band_5g_txpower '15'\n",
+        "\toption band_5g_disabled '1'\n",
+    );
+    let wireless_stuck = concat!(
+        "config wifi-device 'radio0'\n",
+        "\toption band '2g'\n",
+        "\toption channel '6'\n",
+        "\toption htmode 'HE40'\n",
+        "\toption disabled '0'\n\n",
+        "config wifi-device 'radio1'\n",
+        "\toption band '5g'\n",
+        "\toption channel '36'\n",
+        "\toption htmode 'HE160'\n",
+        "\toption txpower '15'\n",
+        "\toption disabled '1'\n",
+    );
+    fs::write(sys.join("etc/config/zmesh"), zmesh_with_ov).unwrap();
+    fs::write(sys.join("etc/config/wireless"), wireless_stuck).unwrap();
+
+    // 1. Offline fallback replace:true with all fields omitted resets radio1 cleanly
+    let r1 = handle_wireless_mesh_post(
+        &make_req(r#"{"action":"set_node_radio","al_mac":"02:5a:4d:00:00:01","is_local":true,"band":"5g","replace":true}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "rep-1",
+    );
+    assert_eq!(r1.status, 200, "{}", String::from_utf8_lossy(&r1.body));
+    let zm1 = fs::read_to_string(sys.join("etc/config/zmesh")).unwrap();
+    assert!(!zm1.contains("band_5g_"), "node overrides must be cleared: {zm1}");
+    let wl1 = fs::read_to_string(sys.join("etc/config/wireless")).unwrap();
+    let r1_sec = wl1.split("config wifi-device 'radio1'").nth(1).unwrap();
+    assert!(r1_sec.contains("option channel 'auto'"), "{r1_sec}");
+    assert!(!r1_sec.contains("option htmode"), "htmode must be deleted: {r1_sec}");
+    assert!(!r1_sec.contains("option txpower"), "txpower must be deleted: {r1_sec}");
+    assert!(r1_sec.contains("option disabled '0'"), "{r1_sec}");
+    let tx1 = extract_json_string(&String::from_utf8_lossy(&r1.body), "tx_id").unwrap();
+    crate::infra::tx::confirm_tx(Some(&sys), Some(&tx1), None).unwrap();
+
+    // 2. When band_5g_disabled='1' globally, replace:true without disabled must NOT re-enable radio1
+    let zmesh_global_5g_off = concat!(
+        "config zmesh 'global'\n",
+        "\toption enabled '1'\n",
+        "\toption arch_mode 'zmesh_hybrid'\n",
+        "\toption role 'controller'\n",
+        "\toption ssid 'FerroHome'\n",
+        "\toption band_5g_disabled '1'\n",
+    );
+    fs::write(sys.join("etc/config/zmesh"), zmesh_global_5g_off).unwrap();
+    fs::write(sys.join("etc/config/wireless"), wireless_stuck).unwrap();
+    let r2 = handle_wireless_mesh_post(
+        &make_req(r#"{"action":"set_node_radio","al_mac":"02:5a:4d:00:00:01","is_local":true,"band":"5g","replace":true}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "rep-2",
+    );
+    assert_eq!(r2.status, 200, "{}", String::from_utf8_lossy(&r2.body));
+    let wl2 = fs::read_to_string(sys.join("etc/config/wireless")).unwrap();
+    let r2_sec = wl2.split("config wifi-device 'radio1'").nth(1).unwrap();
+    assert!(r2_sec.contains("option channel 'auto'"), "{r2_sec}");
+    assert!(!r2_sec.contains("option htmode"), "{r2_sec}");
+    assert!(!r2_sec.contains("option txpower"), "{r2_sec}");
+    assert!(
+        r2_sec.contains("option disabled '1'"),
+        "globally disabled 5g band must stay disabled=1: {r2_sec}"
+    );
+    let tx2 = extract_json_string(&String::from_utf8_lossy(&r2.body), "tx_id").unwrap();
+    crate::infra::tx::confirm_tx(Some(&sys), Some(&tx2), None).unwrap();
+
+    // 3. When active Wi-Fi 7 MLO owns radio1, replace:true must NOT force channel='auto'
+    //    or delete EHT htmode (so validate_wireless_uci passes), while still deleting txpower!
+    let wireless_mlo = concat!(
+        "config wifi-device 'radio0'\n",
+        "\toption band '2g'\n",
+        "\toption channel '6'\n",
+        "\toption htmode 'EHT40'\n",
+        "\toption disabled '0'\n\n",
+        "config wifi-device 'radio1'\n",
+        "\toption band '5g'\n",
+        "\toption channel '36'\n",
+        "\toption htmode 'EHT160'\n",
+        "\toption txpower '15'\n",
+        "\toption disabled '0'\n\n",
+        "config wifi-iface 'zte_wifi7_mlo'\n",
+        "\toption zte_owner 'zte-wifi7-v2'\n",
+        "\toption ifname 'zte-mld0'\n",
+        "\toption mode 'ap'\n",
+        "\toption mlo '1'\n",
+        "\toption disabled '0'\n",
+        "\tlist device 'radio0'\n",
+        "\tlist device 'radio1'\n",
+    );
+    fs::write(sys.join("etc/config/zmesh"), zmesh_with_ov).unwrap();
+    fs::write(sys.join("etc/config/wireless"), wireless_mlo).unwrap();
+    let r3 = handle_wireless_mesh_post(
+        &make_req(r#"{"action":"set_node_radio","al_mac":"02:5a:4d:00:00:01","is_local":true,"band":"5g","replace":true}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "rep-3",
+    );
+    assert_eq!(r3.status, 200, "{}", String::from_utf8_lossy(&r3.body));
+    let wl3 = fs::read_to_string(sys.join("etc/config/wireless")).unwrap();
+    let r3_sec = wl3
+        .split("config wifi-device 'radio1'")
+        .nth(1)
+        .unwrap()
+        .split("config wifi-iface")
+        .next()
+        .unwrap();
+    assert!(r3_sec.contains("option channel '36'"), "MLO must not reset channel to auto: {r3_sec}");
+    assert!(r3_sec.contains("option htmode 'EHT160'"), "MLO must preserve EHT htmode: {r3_sec}");
+    assert!(!r3_sec.contains("option txpower"), "txpower must still be deleted: {r3_sec}");
+    assert!(r3_sec.contains("option disabled '0'"), "{r3_sec}");
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -31,6 +31,7 @@ const LOCK: &str = "/tmp/zte-ota/transaction.lock";
 const CANCEL: &str = "/tmp/zte-ota/cancel";
 pub const HANDOFF: &str = "/tmp/zte-ota/handoff.json";
 pub const RECEIPT: &str = "/overlay/.zwrt/upgrade-receipt.json";
+pub const CONFIG_RESTORED_MARKER: &str = "/overlay/.zwrt/config-restored.json";
 pub const BOOT_CONFIRM_FAILURE_MARKER: &str = "/overlay/.zwrt/upgrade-confirm-failed.json";
 const MANIFEST: &str = "/tmp/zte-ota/latest.json";
 const SIGNATURE: &str = "/tmp/zte-ota/latest.json.sig";
@@ -937,11 +938,26 @@ fn verify_boot_invariants(
     }
     if keep
         && (receipt.get_bool("backup_verified") != Some(true)
-            || line(root, "/tmp/zwrt-config-restored")? != "ok")
+            || !is_config_restore_confirmed(root))
     {
         return Err("新固件已启动，但原有配置未确认恢复".into());
     }
     Ok((boot, device))
+}
+
+fn is_config_restore_confirmed(root: Option<&Path>) -> bool {
+    // 1. Check volatile preinit status first so an explicit "failed" is never masked.
+    if let Ok(tmp_status) = line(root, "/tmp/zwrt-config-restored") {
+        return tmp_status == "ok";
+    }
+    // 2. Fallback to persistent marker (survives reboot between S95done and S99boot-confirm).
+    let Ok(raw) = read(root, CONFIG_RESTORED_MARKER, 4096) else {
+        return false;
+    };
+    let Ok(val) = parse_json(&raw) else {
+        return false;
+    };
+    val.get_str("status") == Some("ok")
 }
 
 fn check_receipt_with_probe(
@@ -997,6 +1013,7 @@ fn write_confirmed_state(
     state.save(root).map_err(|e| e.to_string())?;
     remove(root, RECEIPT)?;
     let _ = remove(root, BOOT_CONFIRM_FAILURE_MARKER);
+    let _ = remove(root, CONFIG_RESTORED_MARKER);
     Ok(state.to_json())
 }
 
@@ -1342,6 +1359,79 @@ mod tests {
         let (_, dev) = verify_boot_invariants(Some(&root), &receipt).expect("legacy receipt should pass");
         assert_eq!(dev.board, "zte,g100s-17n3");
         assert_eq!(dev.compat_version.as_deref(), Some("2.0"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_boot_invariants_accepts_persistent_config_restored_marker_and_cleans_on_confirm() {
+        let mtd_512m = "mtd4: 01000000 00040000 \"kernel\"\nmtd5: 1d000000 00040000 \"ubi\"\n";
+        let root = make_boot_fixture(
+            "persistent-marker",
+            "zte,g100s-17n3",
+            mtd_512m,
+            "zte,g100s-17n3",
+            Some("2.0"),
+        );
+        fs::create_dir_all(root.join("tmp")).unwrap();
+        let keep_receipt = format!(
+            r#"{{"transaction_id":"dddddddd-dddd-dddd-dddd-dddddddddddd","boot_id_before":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","target_version":"4.3.0","target_build_id":"{}","release_sequence":430,"image_sha256":"{}","keep_config":true,"backup_verified":true,"board":"zte,g100s-17n3","compat_version":"2.0"}}"#,
+            "b".repeat(40),
+            "c".repeat(64)
+        );
+        fs::write(root.join("overlay/.zwrt/upgrade-receipt.json"), &keep_receipt).unwrap();
+        let receipt = parse_json(&keep_receipt).unwrap();
+
+        // Neither /tmp/zwrt-config-restored nor persistent marker -> fails
+        assert!(verify_boot_invariants(Some(&root), &receipt).is_err());
+
+        // Simulated reboot between S95done and S99boot-confirm:
+        // /tmp/zwrt-config-restored is gone, persistent /overlay/.zwrt/config-restored.json == "ok" -> passes!
+        let marker_path = root.join("overlay/.zwrt/config-restored.json");
+        fs::write(
+            &marker_path,
+            format!(
+                r#"{{"status":"ok","boot_id":"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb","archive_sha256":"{}"}}"#,
+                "e".repeat(64)
+            ),
+        )
+        .unwrap();
+        assert!(verify_boot_invariants(Some(&root), &receipt).is_ok());
+
+        // Explicit /tmp/zwrt-config-restored == "failed" must NOT be masked by persistent marker
+        fs::write(root.join("tmp/zwrt-config-restored"), "failed\n").unwrap();
+        assert!(verify_boot_invariants(Some(&root), &receipt).is_err());
+        fs::remove_file(root.join("tmp/zwrt-config-restored")).unwrap();
+
+        // Persistent marker status == "failed" -> fails
+        fs::write(
+            &marker_path,
+            r#"{"status":"failed","boot_id":"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb","archive_sha256":""}"#,
+        )
+        .unwrap();
+        assert!(verify_boot_invariants(Some(&root), &receipt).is_err());
+
+        // Restore valid persistent marker and verify write_confirmed_state cleans it up
+        fs::write(
+            &marker_path,
+            r#"{"status":"ok","boot_id":"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb","archive_sha256":""}"#,
+        )
+        .unwrap();
+        let ops = crate::engine::LinuxOtaOps;
+        let report = HealthProbeReport {
+            backend: ProbeBackend::LocalControlPlaneMarker,
+            healthy: true,
+            control_plane_ready: true,
+            pon_interface_ready: None,
+            management_lan_ready: None,
+            head_valid: None,
+            used_legacy_fallback: false,
+            detail: "ok".to_string(),
+        };
+        let (_, dev) = verify_boot_invariants(Some(&root), &receipt).unwrap();
+        write_confirmed_state(Some(&root), &ops, &receipt, &report, &dev).unwrap();
+        assert!(!marker_path.exists(), "config-restored.json must be removed on boot_confirm");
+        assert!(!root.join("overlay/.zwrt/upgrade-receipt.json").exists());
+
         let _ = fs::remove_dir_all(&root);
     }
 }

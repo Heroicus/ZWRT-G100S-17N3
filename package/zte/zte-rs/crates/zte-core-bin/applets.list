@@ -1,5 +1,10 @@
 # feature name Rust-entry core-owned-usr-link (other packages own their own links)
 ferro-api ferro-apid ferro_apid::run_cli sbin
+production ferro-upgrade ferro_upgrade::run_cli sbin
+production ferro-migrate ferro_migrate::run_cli sbin
+production ferro-pkg-restore ferro_pkg_restore::run_cli sbin
+production ferro-ipsec ferro_ipsec::run_cli sbin
+production ferro-ops ferro_ops::run_cli sbin
 production zte-ota zte_ota::run_cli sbin
 production zwrt-olt zwrt_olt::run_cli sbin
 production npu-qos zte_npu_ctl::main_npu_qos -

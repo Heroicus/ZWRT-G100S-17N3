@@ -35,7 +35,10 @@ typedef enum {
 	ZMESH_ERR_UNSUPPORTED   = -8,
 	ZMESH_ERR_IO            = -9,
 	ZMESH_ERR_PARSE         = -10,
-	ZMESH_ERR_AUTH          = -11
+	ZMESH_ERR_AUTH          = -11,
+	ZMESH_ERR_CHANNEL       = -12,	/* not a channel of this radio */
+	ZMESH_ERR_MODE          = -13,	/* mode or width not possible on it */
+	ZMESH_ERR_NOT_READY     = -14	/* the radio has not reported what it can do */
 } zmesh_err_t;
 
 struct zmesh_tlv_span {

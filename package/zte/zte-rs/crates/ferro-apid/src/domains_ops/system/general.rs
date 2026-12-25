@@ -11,10 +11,9 @@ use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::{monotonic_ms, realtime_sec};
 
 use super::super::shared::{
-    extract_json_bool_flex, extract_json_string_list, extract_json_u64_flex,
-    find_live_uci_section_ref, is_live_openwrt_for_tx, is_live_openwrt_sysroot, is_safe_uci_value,
-    read_sys_str, run_uci_cmd, spawn_detached_shell_cmd, uci_add_list, uci_add_section,
-    uci_commit_and_reload, uci_delete_quiet, uci_set,
+    apply_uci_sync, extract_json_bool_flex, extract_json_string_list, extract_json_u64_flex,
+    is_live_openwrt_for_tx, is_live_openwrt_sysroot, is_safe_uci_value, read_sys_str,
+    resolve_tx_target, spawn_detached_shell_cmd,
 };
 use crate::crypto::{bytes_to_hex, sha256};
 use crate::domains_net::{
@@ -23,11 +22,12 @@ use crate::domains_net::{
 };
 use crate::http::{extract_json_string, HttpRequest, HttpResponse};
 use crate::infra::sys::write_file_atomic;
+use crate::infra::tx::tx_ledger;
+use crate::infra::uci::{UciDoc, UciDocSection};
 use crate::receipt::{
     EvidenceLevel, ExecutionStage, Freshness, HealthStatus, HwProgrammed, Receipt5D, SupportLevel,
 };
 use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
-use crate::wan_mode::{net_tx_status, NET_TX_TIMEOUT_SECS};
 
 /// Strict RFC 1123 hostname validation (forbids `_`, leading/trailing `-`, empty labels).
 fn is_valid_rfc1123_hostname(s: &str) -> bool {
@@ -505,60 +505,54 @@ fn handle_system_set_cpufreq(
         }
     }
 
-    let after = if live {
-        let apply = (|| -> Result<(), String> {
-            let sec_ref = find_live_uci_section_ref("cpufreq", "cpufreq", |_| true)
-                .or_else(|| find_live_uci_section_ref("cpufreq", "settings", |_| true))
-                .or_else(|| {
-                    let secs = parse_uci_file(Path::new("/etc/config/cpufreq"));
-                    secs.first().map(|s| {
-                        if !s.name.is_empty() && !s.name.starts_with('@') {
-                            format!("cpufreq.{}", s.name)
-                        } else {
-                            format!("cpufreq.@{}[0]", s.stype)
-                        }
-                    })
-                })
-                .map(Ok)
-                .unwrap_or_else(|| uci_add_section("cpufreq", "cpufreq"))?;
-
-            uci_set(&format!("{sec_ref}.governor"), &governor)?;
-            uci_set(&format!("{sec_ref}.minfreq"), &min_khz.to_string())?;
-            uci_set(&format!("{sec_ref}.maxfreq"), &max_khz.to_string())?;
-            uci_set(&format!("{sec_ref}.zwrt_gov_migrated"), "1")?;
-            uci_set(&format!("{sec_ref}.zwrt_maxfreq_migrated"), "1")?;
-            if governor == "userspace" {
-                uci_set(&format!("{sec_ref}.speed"), &max_khz.to_string())?;
-            }
-            run_uci_cmd(&["commit", "cpufreq"])?;
-
-            if Path::new("/etc/init.d/cpufreq").exists() {
-                let _ = crate::live_hw::run_cmd_capture_timeout(
-                    "/etc/init.d/cpufreq",
-                    &["enable"],
-                    4000,
-                );
-                let (code, _, stderr) = crate::live_hw::run_cmd_capture_timeout(
-                    "/etc/init.d/cpufreq",
-                    &["restart"],
-                    4000,
-                )?;
-                if code != 0 {
-                    let msg = stderr.trim();
-                    return Err(if msg.is_empty() {
-                        format!("/etc/init.d/cpufreq restart exited with code {code}")
-                    } else {
-                        format!("/etc/init.d/cpufreq restart failed: {msg}")
-                    });
-                }
-            }
-            crate::live_hw::invalidate_all_live_caches();
-            Ok(())
-        })();
-        if let Err(e) = apply {
-            return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+    let target = resolve_tx_target(tx_state_dir);
+    let after = if target.is_uci_backed() {
+        let sysroot_opt = target.sysroot_opt();
+        let cpufreq_path = resolve_in_sysroot(sysroot_opt, "/etc/config/cpufreq");
+        let raw = fs::read_to_string(&cpufreq_path).unwrap_or_default();
+        let mut doc = UciDoc::parse(&raw);
+        let idx = doc
+            .sections
+            .iter()
+            .position(|s| s.stype == "cpufreq")
+            .or_else(|| doc.sections.iter().position(|s| s.stype == "settings"))
+            .or_else(|| (!doc.sections.is_empty()).then_some(0))
+            .unwrap_or_else(|| {
+                doc.sections.push(UciDocSection::new_unnamed("cpufreq"));
+                doc.sections.len() - 1
+            });
+        let sec = &mut doc.sections[idx];
+        sec.set_option("governor", &governor);
+        sec.set_option("minfreq", &min_khz.to_string());
+        sec.set_option("maxfreq", &max_khz.to_string());
+        sec.set_option("zwrt_gov_migrated", "1");
+        sec.set_option("ferro40_gov_migrated", "1");
+        sec.set_option("zwrt_maxfreq_migrated", "1");
+        if governor == "userspace" {
+            sec.set_option("speed", &max_khz.to_string());
         }
-        read_cpufreq_snapshot(None)
+        let reloads: &[(&str, &[&str])] = &[
+            ("/etc/init.d/cpufreq", &["enable"]),
+            ("/etc/init.d/cpufreq", &["restart"]),
+        ];
+        if let Err(e) = apply_uci_sync(
+            sysroot_opt,
+            "system_general",
+            "cpufreq",
+            doc.render(),
+            0o644,
+            Vec::new(),
+            reloads,
+            |_| Ok(()),
+        ) {
+            return e.to_http_response(request_id);
+        }
+        if live {
+            crate::live_hw::invalidate_all_live_caches();
+            read_cpufreq_snapshot(None)
+        } else {
+            read_cpufreq_snapshot(sysroot_opt)
+        }
     } else {
         let path = tx_state_dir.join("cpufreq.tsv");
         let mut map = load_tsv_map(&path);
@@ -566,6 +560,7 @@ fn handle_system_set_cpufreq(
         map.insert("minfreq".to_string(), min_khz.to_string());
         map.insert("maxfreq".to_string(), max_khz.to_string());
         map.insert("zwrt_gov_migrated".to_string(), "1".to_string());
+        map.insert("ferro40_gov_migrated".to_string(), "1".to_string());
         map.insert("zwrt_maxfreq_migrated".to_string(), "1".to_string());
         if let Err(e) = save_tsv_map(&path, &map) {
             return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
@@ -687,56 +682,82 @@ pub fn handle_system_general_post(
         }
     }
 
-    let live = is_live_openwrt_for_tx(tx_state_dir);
-    if live {
-        let sec_ref = find_live_uci_section_ref("system", "system", |_| true)
-            .unwrap_or_else(|| "system.@system[0]".to_string());
-        let apply = (|| -> Result<(), String> {
+    let target = resolve_tx_target(tx_state_dir);
+    let live = target.is_live();
+    let sysroot_opt = target.sysroot_opt();
+    if target.is_uci_backed() {
+        let sys_path = resolve_in_sysroot(sysroot_opt, "/etc/config/system");
+        let raw = fs::read_to_string(&sys_path).unwrap_or_default();
+        let mut doc = UciDoc::parse(&raw);
+        let sys_idx = match doc.sections.iter().position(|s| s.stype == "system") {
+            Some(i) => i,
+            None => {
+                doc.sections.insert(0, UciDocSection::new_unnamed("system"));
+                0
+            }
+        };
+        let sec = &mut doc.sections[sys_idx];
+        if let Some(ref h) = hostname {
+            sec.set_option("hostname", h.trim());
+        }
+        if let Some(ref tz) = timezone {
+            if !tz.trim().is_empty() {
+                sec.set_option("timezone", tz.trim());
+            }
+        }
+        if let Some(ref zn) = zonename {
+            if !zn.trim().is_empty() {
+                sec.set_option("zonename", zn.trim());
+            }
+        }
+        let touch_ntp = ntp_enabled.is_some() || ntp_servers.is_some();
+        if touch_ntp {
+            let ntp_idx = doc
+                .sections
+                .iter()
+                .position(|s| s.stype == "timeserver" && s.name.as_deref() == Some("ntp"))
+                .or_else(|| doc.sections.iter().position(|s| s.stype == "timeserver"))
+                .unwrap_or_else(|| {
+                    doc.sections.push(UciDocSection::new_named("timeserver", "ntp"));
+                    doc.sections.len() - 1
+                });
+            let ntp_sec = &mut doc.sections[ntp_idx];
+            if let Some(en) = ntp_enabled {
+                ntp_sec.set_option("enabled", if en { "1" } else { "0" });
+            }
+            if let Some(ref servers) = ntp_servers {
+                let clean: Vec<String> = servers
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                ntp_sec.set_list("server", &clean);
+            }
+        }
+        let reloads: &[(&str, &[&str])] = if touch_ntp && Path::new("/etc/init.d/sysntpd").exists() {
+            &[
+                ("/etc/init.d/system", &["reload"]),
+                ("/etc/init.d/sysntpd", &["restart"]),
+            ]
+        } else {
+            &[("/etc/init.d/system", &["reload"])]
+        };
+        if let Err(e) = apply_uci_sync(
+            sysroot_opt,
+            "system_general",
+            "system",
+            doc.render(),
+            0o644,
+            Vec::new(),
+            reloads,
+            |_| Ok(()),
+        ) {
+            return e.to_http_response(request_id);
+        }
+        if live {
             if let Some(ref h) = hostname {
-                let clean = h.trim();
-                uci_set(&format!("{sec_ref}.hostname"), clean)?;
-                let _ = fs::write("/proc/sys/kernel/hostname", clean);
+                let _ = fs::write("/proc/sys/kernel/hostname", h.trim());
             }
-            if let Some(ref tz) = timezone {
-                if !tz.trim().is_empty() {
-                    uci_set(&format!("{sec_ref}.timezone"), tz.trim())?;
-                }
-            }
-            if let Some(ref zn) = zonename {
-                if !zn.trim().is_empty() {
-                    uci_set(&format!("{sec_ref}.zonename"), zn.trim())?;
-                }
-            }
-            let touch_ntp = ntp_enabled.is_some() || ntp_servers.is_some();
-            if touch_ntp {
-                let ntp_ref = find_live_uci_section_ref("system", "timeserver", |s| s.name == "ntp")
-                    .or_else(|| find_live_uci_section_ref("system", "timeserver", |_| true))
-                    .map(Ok)
-                    .unwrap_or_else(|| uci_set("system.ntp", "timeserver").map(|_| "system.ntp".to_string()))?;
-                if let Some(en) = ntp_enabled {
-                    uci_set(&format!("{ntp_ref}.enabled"), if en { "1" } else { "0" })?;
-                }
-                if let Some(ref servers) = ntp_servers {
-                    uci_delete_quiet(&format!("{ntp_ref}.server"));
-                    for srv in servers {
-                        uci_add_list(&format!("{ntp_ref}.server"), srv.trim())?;
-                    }
-                }
-            }
-            if touch_ntp && Path::new("/etc/init.d/sysntpd").exists() {
-                uci_commit_and_reload(
-                    "system",
-                    &[
-                        ("/etc/init.d/system", &["reload"]),
-                        ("/etc/init.d/sysntpd", &["restart"]),
-                    ],
-                )
-            } else {
-                uci_commit_and_reload("system", &[("/etc/init.d/system", &["reload"])])
-            }
-        })();
-        if let Err(e) = apply {
-            return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
         }
     } else {
         let path = tx_state_dir.join("system_general.tsv");
@@ -1104,80 +1125,6 @@ pub fn handle_system_logs(
     HttpResponse::json(200, w.into_string())
 }
 
-pub fn handle_system_packages(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResponse {
-    let db_path = resolve_in_sysroot(sysroot, "/lib/apk/db/installed");
-    let raw = fs::read_to_string(&db_path).unwrap_or_default();
-    let mut pkgs = Vec::new();
-    let mut cur_name = String::new();
-    let mut cur_ver = String::new();
-    let mut cur_desc = String::new();
-    for line in raw.lines() {
-        if line.is_empty() {
-            if !cur_name.is_empty() {
-                pkgs.push((cur_name.clone(), cur_ver.clone(), cur_desc.clone()));
-                cur_name.clear();
-                cur_ver.clear();
-                cur_desc.clear();
-            }
-            continue;
-        }
-        if let Some(v) = line.strip_prefix("P:") {
-            cur_name = v.to_string();
-        } else if let Some(v) = line.strip_prefix("V:") {
-            cur_ver = v.to_string();
-        } else if let Some(v) = line.strip_prefix("T:") {
-            cur_desc = v.to_string();
-        }
-    }
-    if !cur_name.is_empty() {
-        pkgs.push((cur_name, cur_ver, cur_desc));
-    }
-
-    let repos_dir = resolve_in_sysroot(sysroot, "/etc/apk/repositories.d");
-    let mut repos = Vec::new();
-    if let Ok(rd) = fs::read_dir(&repos_dir) {
-        for ent in rd.flatten() {
-            if let Ok(txt) = fs::read_to_string(ent.path()) {
-                for l in txt.lines() {
-                    let t = l.trim();
-                    if !t.is_empty() && !t.starts_with('#') {
-                        repos.push(t.to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    let receipt = build_read_receipt(
-        board,
-        db_path.exists() || !repos.is_empty(),
-        HwProgrammed::NotApplicable,
-        "OpenWrt 25.12 APK package & repository inventory",
-    );
-    let mut w = JsonWriter::with_capacity(2048);
-    w.begin_obj();
-    write_board_header(&mut w, board);
-    w.kv_str("package_manager", "apk");
-    w.key_arr("packages");
-    for (n, v, d) in pkgs.iter().take(256) {
-        w.begin_obj();
-        w.kv_str("name", n);
-        w.kv_str("version", v);
-        w.kv_str("description", d);
-        w.end_obj();
-    }
-    w.end_arr();
-    w.key_arr("repositories");
-    for r in &repos {
-        w.val_str(r);
-    }
-    w.end_arr();
-    w.key("receipt");
-    receipt.write_json(&mut w);
-    w.end_obj();
-    HttpResponse::json(200, w.into_string())
-}
-
 const UCI_SENSITIVE_KEYS: &[&str] = &[
     "key",
     "password",
@@ -1387,60 +1334,83 @@ pub fn handle_system_backup_status(
 
 pub fn handle_tx_ledger(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResponse {
     let snap = read_native_uci_snapshot(sysroot);
-    let pending = net_tx_status(sysroot);
-    let current_phase = pending
-        .as_ref()
-        .map(|p| p.phase.as_str())
-        .unwrap_or("idle");
-    let has_source = !snap.packages.is_empty() || pending.is_some();
+    let ledger = tx_ledger(sysroot);
+    let st = &ledger.current;
+    let current_phase = if st.pending {
+        st.state.as_str()
+    } else {
+        st.phase.as_str()
+    };
+    let has_source = !snap.packages.is_empty() || st.pending || ledger.last_outcome.is_some();
     let summary = if !snap.failed_packages.is_empty() {
         format!(
             "partial native /etc/config UCI baseline ({} unreadable: {})",
             snap.failed_packages.len(),
             snap.failed_packages.join(", ")
         )
-    } else if let Some(ref pt) = pending {
+    } else if st.pending {
         format!(
-            "native /etc/config UCI baseline with active ferro-net-tx '{}' ({}s remaining)",
-            pt.tx_id, pt.remaining_sec
+            "native /etc/config UCI baseline with active ferro-tx '{}' ({}s remaining)",
+            st.tx_id, st.deadline_remaining_s
         )
     } else if !snap.packages.is_empty() {
         format!(
-            "native /etc/config UCI baseline ({} packages, no active network rollback tx)",
+            "native /etc/config UCI baseline ({} packages, no active rollback tx)",
             snap.packages.len()
         )
     } else {
-        "no readable /etc/config UCI baseline or active network rollback tx".to_string()
+        "no readable /etc/config UCI baseline or active rollback tx".to_string()
     };
     let mut receipt = build_read_receipt(board, has_source, HwProgrammed::NotApplicable, summary);
-    if !snap.failed_packages.is_empty() {
+    if !snap.failed_packages.is_empty() || st.phase == "rollback_failed" {
         receipt.health = HealthStatus::Degraded;
     }
 
-    let mut w = JsonWriter::with_capacity(1024);
+    let mut w = JsonWriter::with_capacity(1280);
     w.begin_obj();
     write_board_header(&mut w, board);
     w.kv_str("config_source", "native_uci");
     w.kv_u64("package_count", snap.packages.len() as u64);
     w.kv_str("live_config_sha256", &snap.uci_sha256);
     w.kv_str("current_phase", current_phase);
-    if let Some(ref pt) = pending {
+    if st.pending {
         w.key_obj("pending_tx");
-        w.kv_str("tx_id", &pt.tx_id);
-        w.kv_str("phase", &pt.phase);
-        w.kv_u64("deadline_sec", pt.deadline_sec);
-        w.kv_u64("remaining_sec", pt.remaining_sec);
-        w.kv_u64("rollback_timeout_s", NET_TX_TIMEOUT_SECS);
-        if let Some(ref detail) = pt.detail {
-            w.kv_str("detail", detail);
-        } else {
-            w.kv_null("detail");
+        w.kv_str("tx_id", &st.tx_id);
+        w.kv_str("phase", &st.state);
+        w.kv_u64("deadline_sec", st.deadline_sec);
+        w.kv_u64("remaining_sec", st.deadline_remaining_s);
+        w.kv_u64("rollback_timeout_s", st.rollback_timeout_s);
+        w.key_arr("domains");
+        for d in &st.domains {
+            w.val_str(d);
+        }
+        w.end_arr();
+        match &st.redirect_url {
+            Some(u) => w.kv_str("redirect_url", u),
+            None => w.kv_null("redirect_url"),
+        }
+        match &st.detail {
+            Some(detail) => w.kv_str("detail", detail),
+            None => w.kv_null("detail"),
         }
         w.end_obj();
     } else {
         w.kv_null("pending_tx");
     }
     w.key_arr("entries");
+    if let Some(ref lo) = ledger.last_outcome {
+        w.begin_obj();
+        w.kv_str("tx_id", &lo.tx_id);
+        w.kv_str("phase", lo.phase.as_str());
+        w.kv_str("detail", &lo.detail);
+        w.kv_u64("mono_ms", lo.mono_ms);
+        w.key_arr("domains");
+        for d in &lo.domains {
+            w.val_str(d);
+        }
+        w.end_arr();
+        w.end_obj();
+    }
     w.end_arr();
     w.key("receipt");
     receipt.write_json(&mut w);

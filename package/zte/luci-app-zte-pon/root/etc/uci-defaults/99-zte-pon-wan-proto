@@ -1,9 +1,0 @@
-#!/bin/sh
-# Repair WAN interfaces left without a proto by older zte-pon UI builds.
-# The UI created network.wan and saved username/password/device, but did not
-# save the default proto; netifd then ignored the interface entirely.
-[ "$(uci -q get network.wan)" = "interface" ] || exit 0
-[ -n "$(uci -q get network.wan.proto)" ] && exit 0
-[ -n "$(uci -q get network.wan.username)" ] || exit 0
-uci -q set network.wan.proto='pppoe' && uci -q commit network
-exit 0

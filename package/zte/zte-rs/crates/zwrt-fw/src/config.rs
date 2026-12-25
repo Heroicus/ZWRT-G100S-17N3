@@ -421,26 +421,26 @@ impl Default for FirewallConfig {
 }
 
 /// Map an HQoS queue/intent target to the exact ZX279133 NPU 8-queue `ct mark` value
-/// matching `zte-sqm-ctl` (`0x5351_xxxx` signature).
+/// matching `zte-sqm-ctl` (`0x5300_xxxx` signature, zero overlap with Tailscale `0x00ff_0000`).
 pub fn hqos_target_ctmark(target: &str) -> Option<u32> {
     let t = target.trim();
     if t.eq_ignore_ascii_case("exempt") {
-        return Some(0x5351_00c8);
+        return Some(0x5300_00c8);
     }
     if t.eq_ignore_ascii_case("voice") || t.eq_ignore_ascii_case("voip") {
-        return Some(0x5351_08d0);
+        return Some(0x5300_08d0);
     }
     if t.eq_ignore_ascii_case("game") || t.eq_ignore_ascii_case("gaming") {
-        return Some(0x5351_28d1);
+        return Some(0x5300_28d1);
     }
     if t.eq_ignore_ascii_case("vip") || t.eq_ignore_ascii_case("priority") {
-        return Some(0x5351_38d9);
+        return Some(0x5300_38d9);
     }
     if t.eq_ignore_ascii_case("bulk") {
-        return Some(0x5351_3ce6);
+        return Some(0x5300_3ce6);
     }
     if t.eq_ignore_ascii_case("bt") || t.eq_ignore_ascii_case("p2p") {
-        return Some(0x5351_38e7);
+        return Some(0x5300_38e7);
     }
     let b = t.as_bytes();
     if b.len() == 2 && (b[0] == b'q' || b[0] == b'Q') && (b'0'..=b'7').contains(&b[1]) {
@@ -452,11 +452,11 @@ pub fn hqos_target_ctmark(target: &str) -> Option<u32> {
     None
 }
 
-/// Encode NPU hardware queue index `0..=7` into the ZX279133 `0x5351_xxxx` ct mark.
+/// Encode NPU hardware queue index `0..=7` into the ZX279133 `0x5300_xxxx` ct mark.
 pub fn hqos_queue_ctmark(queue: u8) -> u32 {
     let q = (queue & 7) as u32;
     let meta = if q == 6 { 0x0400 } else { 0 };
-    0x5351_00d0 | meta | q
+    0x5300_00d0 | meta | q
 }
 
 /// Validate a Linux interface name (no shell/nft injection characters, 1..=15 chars).

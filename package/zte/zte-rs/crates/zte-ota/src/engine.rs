@@ -6,8 +6,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ferro_common::locks::{self, FERRO_OTA_CHECK_LOCK};
 use zte_sys::json::JsonWriter;
 
 use crate::board::{
@@ -19,9 +21,26 @@ use crate::json::{JsonValue, OtaManifest};
 use crate::semver::SemVer;
 use crate::sha256::{is_valid_sha256_hex, sha256_file, sha256_hex_eq};
 use crate::state::{
-    cancel as cancel_state, cleanup_staged_files, is_pid_alive, CheckCache,
+    atomic_write, cancel as cancel_state, cleanup_staged_files, is_pid_alive, CheckCache,
     OtaState, Phase, FIRMWARE_PART_PATH, FIRMWARE_READY_PATH,
 };
+
+pub const MIN_VALID_UNIX_TIME: u64 = 1_735_689_600;
+pub const CHECK_DEBOUNCE_PATH: &str = "/var/run/zte-ota/check.debounce";
+pub const CHECK_DEBOUNCE_SECS: u64 = 10;
+
+/// Exponential failure backoff (`60s -> 300s -> 900s -> 3600s`), capped by `check_interval_hours`.
+pub fn check_error_backoff_secs(error_count: u32, check_interval_hours: u32) -> u64 {
+    let raw = match error_count {
+        0 => 0,
+        1 => 60,
+        2 => 300,
+        3 => 900,
+        _ => 3600,
+    };
+    let cap = (check_interval_hours.max(1) as u64).saturating_mul(3600);
+    raw.min(cap)
+}
 
 use crate::transaction::ControlPlaneHealthProbe;
 use crate::{transaction, transport};
@@ -227,6 +246,8 @@ pub struct CheckRequest {
     pub force: bool,
     pub background: bool,
     pub channel: Option<String>,
+    pub hotplug: bool,
+    pub is_worker: bool,
 }
 
 /// Request options for `download`.
@@ -377,9 +398,52 @@ fn format_check_response(device: &DeviceInfo, cache: &CheckCache, cached: bool) 
     jw.into_string()
 }
 
+fn format_check_skipped_response(
+    device: &DeviceInfo,
+    cache: &CheckCache,
+    reason: &str,
+) -> String {
+    let mut jw = JsonWriter::with_capacity(1536);
+    jw.begin_obj();
+    jw.kv_bool("ok", true);
+    jw.kv_bool("cached", true);
+    jw.kv_str("skipped", reason);
+    jw.kv_bool("update_available", cache.update_available);
+    jw.kv_str("current_version", &device.current_version);
+    jw.kv_opt_str("latest_version", cache.latest_version.as_deref());
+    jw.key("device");
+    write_device_json(&mut jw, device);
+    jw.key("check");
+    cache.write_json(&mut jw);
+    jw.end_obj();
+    jw.into_string()
+}
+
+fn read_debounce_ts(sysroot: Option<&Path>) -> Option<u64> {
+    let p = resolve_sysroot(sysroot, CHECK_DEBOUNCE_PATH);
+    fs::read_to_string(p).ok()?.trim().parse::<u64>().ok()
+}
+
+fn write_debounce_ts(sysroot: Option<&Path>, now: u64) {
+    let p = resolve_sysroot(sysroot, CHECK_DEBOUNCE_PATH);
+    let _ = atomic_write(&p, format!("{now}\n").as_bytes());
+}
+
+fn acquire_check_lock_for_worker(root_path: &Path) -> Result<Option<ferro_common::flock::FileLock>, String> {
+    // Allow brief handoff window if parent just spawned `_check-worker` before dropping its guard.
+    for _ in 0..20 {
+        match locks::try_acquire_under(root_path, FERRO_OTA_CHECK_LOCK) {
+            Ok(Some(g)) => return Ok(Some(g)),
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(e) => return Err(format!("failed acquiring OTA check lock: {e}")),
+        }
+    }
+    Ok(None)
+}
+
 /// Passive update check against `ota/latest.json` (NEVER downloads or flashes).
 pub fn check(sysroot: Option<&Path>, ops: &dyn OtaOps, req: CheckRequest) -> Result<String, String> {
-    let _guard = transaction::writable(sysroot)?;
+    let root_path = sysroot.unwrap_or_else(|| Path::new("/"));
     let config = OtaConfig::load(sysroot);
     let eff_channel = match req.channel.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(ch) => {
@@ -391,37 +455,105 @@ pub fn check(sysroot: Option<&Path>, ops: &dyn OtaOps, req: CheckRequest) -> Res
     let device = detect_device(sysroot);
     let now = ops.now_sec();
 
+    let fallback_cache = || {
+        let mut cache = CheckCache::load(sysroot).unwrap_or_else(|| CheckCache {
+            channel: eff_channel.clone(),
+            board: device.board.clone(),
+            compat_version: device.compat_version.clone(),
+            current_version: device.current_version.clone(),
+            ..CheckCache::default()
+        });
+        if cache.channel != eff_channel
+            || cache.board != device.board
+            || cache.current_version != device.current_version
+        {
+            cache.update_available = false;
+        }
+        cache
+    };
+
     if !req.force {
         if !config.enabled {
-            let mut cache = CheckCache::load(sysroot).unwrap_or_else(|| CheckCache {
-                channel: eff_channel.clone(),
-                board: device.board.clone(),
-                compat_version: device.compat_version.clone(),
-                current_version: device.current_version.clone(),
-                ..CheckCache::default()
-            });
-            if cache.channel != eff_channel
-                || cache.board != device.board
-                || cache.current_version != device.current_version
-            {
-                cache.update_available = false;
-            }
-            return Ok(format_check_response(&device, &cache, true));
+            return Ok(format_check_response(&device, &fallback_cache(), true));
+        }
+        // Pre-NTP guard: silently skip network I/O before wall clock sync without
+        // incrementing `error_count` or polluting `check.json`.
+        if now < MIN_VALID_UNIX_TIME && (req.hotplug || sysroot.is_none()) {
+            return Ok(format_check_skipped_response(
+                &device,
+                &fallback_cache(),
+                "pre_ntp",
+            ));
         }
         if let Some(existing) = CheckCache::load(sysroot) {
+            if existing.error.is_some()
+                && existing.channel == eff_channel
+                && existing.board == device.board
+                && existing.next_retry_at > now
+            {
+                return Ok(format_check_skipped_response(&device, &existing, "backoff"));
+            }
             if is_cache_fresh(
                 &existing,
                 &device,
                 &eff_channel,
                 config.check_interval_hours,
                 now,
-            ) && transaction::release(sysroot, ops, &existing).is_ok() {
+            ) && transaction::release(sysroot, ops, &existing).is_ok()
+            {
                 return Ok(format_check_response(&device, &existing, true));
             }
         }
     }
 
+    // Dedicated OTA check lock: held by `_check-worker` for the entire network check
+    // and checked non-blockingly on `--hotplug` bursts to prevent parallel curl storms.
+    let check_lock = if req.is_worker {
+        match acquire_check_lock_for_worker(root_path)? {
+            Some(g) => Some(g),
+            None => {
+                return Ok(format_check_skipped_response(
+                    &device,
+                    &fallback_cache(),
+                    "in_flight",
+                ));
+            }
+        }
+    } else if req.hotplug {
+        match locks::try_acquire_under(root_path, FERRO_OTA_CHECK_LOCK)
+            .map_err(|e| format!("failed acquiring OTA check lock: {e}"))?
+        {
+            Some(g) => Some(g),
+            None => {
+                return Ok(format_check_skipped_response(
+                    &device,
+                    &fallback_cache(),
+                    "in_flight",
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
+    if req.hotplug && !req.force && !req.is_worker {
+        if let Some(last_ts) = read_debounce_ts(sysroot) {
+            if now >= last_ts && now - last_ts < CHECK_DEBOUNCE_SECS {
+                return Ok(format_check_skipped_response(
+                    &device,
+                    &fallback_cache(),
+                    "debounced",
+                ));
+            }
+        }
+    }
+
+    let _guard = transaction::writable(sysroot)?;
+
     if req.background {
+        if req.hotplug {
+            write_debounce_ts(sysroot, now);
+        }
         let mut worker_args = vec![
             "_check-worker".to_string(),
             "--channel".to_string(),
@@ -430,6 +562,13 @@ pub fn check(sysroot: Option<&Path>, ops: &dyn OtaOps, req: CheckRequest) -> Res
         if req.force {
             worker_args.push("--force".to_string());
         }
+        if req.hotplug {
+            worker_args.push("--hotplug".to_string());
+        }
+        // Release check_lock before spawning so `_check-worker` can immediately acquire
+        // and hold `FERRO_OTA_CHECK_LOCK` for the entire check; `check.debounce` is already
+        // persisted so any concurrent `wan6` event is coalesced cleanly.
+        drop(check_lock);
         let pid = ops.spawn_background_worker(&worker_args)?;
         let mut jw = JsonWriter::with_capacity(256);
         jw.begin_obj();
@@ -442,7 +581,12 @@ pub fn check(sysroot: Option<&Path>, ops: &dyn OtaOps, req: CheckRequest) -> Res
         return Ok(jw.into_string());
     }
 
+    if req.hotplug && !req.is_worker {
+        write_debounce_ts(sysroot, now);
+    }
+
     let cache = run_check_sync(sysroot, ops, &config, &device, &eff_channel)?;
+    drop(check_lock);
     Ok(format_check_response(&device, &cache, false))
 }
 
@@ -491,9 +635,15 @@ fn run_check_sync(
             errors.join("; ")
         );
         if let Some(mut existing) = CheckCache::load(sysroot) {
+            let next_err_count = existing.error_count.saturating_add(1);
+            let backoff = check_error_backoff_secs(next_err_count, config.check_interval_hours);
+            existing.checked_at = now;
             existing.error = Some(err_msg.clone());
+            existing.error_count = next_err_count;
+            existing.next_retry_at = now.saturating_add(backoff);
             let _ = existing.save(sysroot);
         } else {
+            let backoff = check_error_backoff_secs(1, config.check_interval_hours);
             let err_cache = CheckCache {
                 checked_at: now,
                 channel: channel.to_string(),
@@ -503,6 +653,8 @@ fn run_check_sync(
                 compat_version: device.compat_version.clone(),
                 current_version: device.current_version.clone(),
                 error: Some(err_msg.clone()),
+                error_count: 1,
+                next_retry_at: now.saturating_add(backoff),
                 ..CheckCache::default()
             };
             let _ = err_cache.save(sysroot);
@@ -1953,6 +2105,7 @@ mod tests {
                     force: true,
                     background: true,
                     channel: Some("beta".to_string()),
+                    ..CheckRequest::default()
                 },
             )
             .unwrap(),
@@ -2311,7 +2464,7 @@ mod tests {
         cfg.save(root).unwrap();
 
         let passive = parse_json(
-            &check(root, &ops, CheckRequest { force: false, background: true, channel: None }).unwrap(),
+            &check(root, &ops, CheckRequest { force: false, background: true, channel: None, ..CheckRequest::default() }).unwrap(),
         )
         .unwrap();
         assert_eq!(passive.get_bool("ok"), Some(true));
@@ -2333,7 +2486,7 @@ mod tests {
             )),
         );
         let forced = parse_json(
-            &check(root, &ops, CheckRequest { force: true, background: false, channel: None }).unwrap(),
+            &check(root, &ops, CheckRequest { force: true, background: false, channel: None, ..CheckRequest::default() }).unwrap(),
         )
         .unwrap();
         assert_eq!(forced.get_bool("ok"), Some(true));
@@ -2716,6 +2869,174 @@ mod tests {
         h_boot.join().unwrap();
         let _ = fs::remove_file(&sock_boot);
         assert!(err_boot.contains("boot_id"));
+    }
+
+    #[test]
+    fn hotplug_check_coalesces_wan_wan6_burst_skips_pre_ntp_and_applies_error_backoff() {
+        let fx = TestFixture::new("hotplug-backoff", "zte,g100s-17n3", MTD_G100S_464M, 260_000, "2.0.0");
+        let root = Some(fx.root.as_path());
+
+        // 1. Pre-NTP (`now < 1_735_689_600`): silent skip, zero workers, zero error_count bump
+        let pre_ntp_ops = MockOtaOps::new(1_700_000_000);
+        let pre_res = parse_json(
+            &check(
+                root,
+                &pre_ntp_ops,
+                CheckRequest {
+                    background: true,
+                    hotplug: true,
+                    ..CheckRequest::default()
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pre_res.get_str("skipped"), Some("pre_ntp"));
+        assert_eq!(pre_ntp_ops.bg_calls.borrow().len(), 0);
+        assert!(CheckCache::load(root).is_none());
+
+        // 2. Concurrent `wan` + `wan6` burst at T=1_760_000_000 -> strictly 1 worker spawned (2nd debounced)
+        let burst_ops = MockOtaOps::new(1_760_000_000);
+        let r1 = parse_json(
+            &check(
+                root,
+                &burst_ops,
+                CheckRequest {
+                    background: true,
+                    hotplug: true,
+                    ..CheckRequest::default()
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r1.get_bool("started"), Some(true));
+        let r2 = parse_json(
+            &check(
+                root,
+                &burst_ops,
+                CheckRequest {
+                    background: true,
+                    hotplug: true,
+                    ..CheckRequest::default()
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r2.get_str("skipped"), Some("debounced"));
+        assert_eq!(burst_ops.bg_calls.borrow().len(), 1);
+        assert!(
+            burst_ops.bg_calls.borrow()[0].iter().any(|a| a == "--hotplug"),
+            "spawned _check-worker args must include --hotplug"
+        );
+
+        // 2a. Spawned `_check-worker --channel stable --hotplug` running immediately at the
+        // EXACT same timestamp `now` MUST NOT self-debounce on its parent's `check.debounce`!
+        let fw_sha = sha256_hex(b"fw-hotplug");
+        let worker_ops = MockOtaOps::new(1_760_000_000);
+        worker_ops.manifests.borrow_mut().insert(
+            crate::config::DEFAULT_MANIFEST_URL.to_string(),
+            Ok(sample_manifest(
+                "2.0.1",
+                "zte,g100s-17n3",
+                "2.0",
+                2,
+                &fw_sha,
+                "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.0.1/fw.bin",
+            )),
+        );
+        let worker_res = parse_json(
+            &check(
+                root,
+                &worker_ops,
+                CheckRequest {
+                    force: false,
+                    background: false,
+                    channel: Some("stable".to_string()),
+                    hotplug: true,
+                    is_worker: true,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(worker_res.get_bool("ok"), Some(true));
+        assert_eq!(worker_res.get_bool("cached"), Some(false));
+        assert_eq!(worker_res.get_str("skipped"), None);
+        assert_eq!(worker_res.get_bool("update_available"), Some(true));
+        assert!(
+            !worker_ops.fetch_calls.borrow().is_empty(),
+            "_check-worker must actually fetch the manifest, never self-debounce"
+        );
+        // Clear fresh check cache so subsequent lock & failure-backoff checks exercise fetch path
+        let _ = fs::remove_file(fx.root.join("var/run/zte-ota/check.json"));
+
+        // 2b. While `_check-worker` holds FERRO_OTA_CHECK_LOCK, even after 10s debounce expires,
+        // another hotplug trigger returns skipped="in_flight" and spawns 0 workers
+        let held = locks::acquire_under(&fx.root, FERRO_OTA_CHECK_LOCK).unwrap();
+        let after_debounce_ops = MockOtaOps::new(1_760_000_020);
+        let r3 = parse_json(
+            &check(
+                root,
+                &after_debounce_ops,
+                CheckRequest {
+                    background: true,
+                    hotplug: true,
+                    ..CheckRequest::default()
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r3.get_str("skipped"), Some("in_flight"));
+        assert_eq!(after_debounce_ops.bg_calls.borrow().len(), 0);
+        drop(held);
+
+        // 3. Failure exponential backoff: 60s -> 300s -> 900s -> 3600s (capped by check_interval_hours)
+        assert_eq!(check_error_backoff_secs(1, 4), 60);
+        assert_eq!(check_error_backoff_secs(2, 4), 300);
+        assert_eq!(check_error_backoff_secs(3, 4), 900);
+        assert_eq!(check_error_backoff_secs(4, 4), 3600);
+        assert_eq!(check_error_backoff_secs(9, 1), 3600);
+
+        let mut now = 1_760_001_000u64;
+        for (attempt, expected_backoff) in [(1u32, 60u64), (2, 300), (3, 900), (4, 3600)] {
+            let fail_ops = MockOtaOps::new(now);
+            let err = check(
+                root,
+                &fail_ops,
+                CheckRequest {
+                    is_worker: true,
+                    ..CheckRequest::default()
+                },
+            )
+            .unwrap_err();
+            assert!(err.contains("未能取得可信的更新信息"));
+            let cache = CheckCache::load(root).unwrap();
+            assert_eq!(cache.error_count, attempt);
+            assert_eq!(cache.next_retry_at, now + expected_backoff);
+
+            // Attempt 1s BEFORE next_retry_at -> skipped="backoff", zero fetch calls!
+            let early_ops = MockOtaOps::new(now + expected_backoff - 1);
+            let skipped = parse_json(
+                &check(
+                    root,
+                    &early_ops,
+                    CheckRequest {
+                        background: true,
+                        hotplug: true,
+                        ..CheckRequest::default()
+                    },
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(skipped.get_str("skipped"), Some("backoff"));
+            assert_eq!(early_ops.fetch_calls.borrow().len(), 0);
+
+            now += expected_backoff + 1;
+        }
     }
 
 }

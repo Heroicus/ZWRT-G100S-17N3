@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 5.0.10 Clean Single-Level Shell (On-Demand Per-Route SSE Push Across All Pages)
+// FerroOS 6.0.0 Clean Single-Level Shell (On-Demand Per-Route SSE Push Across All Pages)
 
-import { h, clearEl as clear, ponInfo, renderAlert, fmtDuration, fmtTimestamp, renderForgeField, isUserBusyIn, preserveUiState } from '../lib/ui-kit.js';
+import { h, clearEl as clear, ponInfo, renderAlert, fmtDuration, fmtSpeedPair, fmtTimestamp, renderForgeField, isUserBusyIn, preserveUiState } from '../lib/ui-kit.js';
+import { normalizeTxPayload, isTxPending, isTxFailed, formatTxDomains } from '../lib/api.js';
 import {
   NAV_DOMAINS,
   SIDEBAR_SUBMENUS,
@@ -132,19 +133,39 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
   let txTickTimer = null;
   let txExpireRetryTimer = null;
   let txExpireRetries = 0;
+  let txExpireExhausted = false;
   let shellDestroyed = false;
   let txRemainingLocal = 0;
+  let txTotalLocal = 90;
+  let txDeadlineAtMs = 0;
   let txBannerKey = '';
+  let lastSyncedTxRef = null;
   let txExpireRefreshSent = false;
   let txPendingWaitUsed = false;
   let txWasPending = false;
   let txConfirmSucceeded = false;
+  let txActionInFlight = false;
+  let txConfirmBtnEl = null;
+  let txRollbackBtnEl = null;
+  let txProgressBarEl = null;
+  let txFormatText = null;
+  let cmdkClientsCache = null;
+  let viewEnterTimer = null;
+  const syncTxProgress = (rem) => {
+    if (!txProgressBarEl) return;
+    const tot = Math.max(1, txTotalLocal || 90);
+    const pct = Math.max(0, Math.min(100, (Math.max(0, rem) / tot) * 100));
+    txProgressBarEl.style.width = `${pct.toFixed(1)}%`;
+  };
   const clearTxRetryTimer = (resetCount = true) => {
     if (txExpireRetryTimer) {
       clearTimeout(txExpireRetryTimer);
       txExpireRetryTimer = null;
     }
-    if (resetCount) txExpireRetries = 0;
+    if (resetCount) {
+      txExpireRetries = 0;
+      txExpireExhausted = false;
+    }
   };
   const clearTxTimer = (resetRetry = true) => {
     if (txTickTimer) {
@@ -153,11 +174,32 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     }
     if (resetRetry) clearTxRetryTimer();
   };
-  const scheduleTxExpireRetry = (fn) => {
+  const scheduleTxExpireRetry = (fn, onExhausted = null) => {
     clearTxRetryTimer(false);
-    if (shellDestroyed || txTickTimer || txExpireRetries >= 5) return;
+    if (shellDestroyed || txTickTimer) return;
+    if (txExpireRetries >= 5) {
+      txExpireExhausted = true;
+      onExhausted?.();
+      return;
+    }
     txExpireRetries += 1;
     txExpireRetryTimer = setTimeout(fn, 3000);
+  };
+  const canRefreshActiveViewOnRevert = () => {
+    if (shellDestroyed || !shellMounted || !viewHost) return false;
+    const st = store.getState();
+    if (!st.auth?.authenticated || st.viewMode === 'replay') return false;
+    if (st.modal?.open || st.drawer?.open || st.cmdkOpen) return false;
+    if (viewDirty || Boolean(viewHost.firstChild?._sseBusy?.())) return false;
+    if (typeof document !== 'undefined' && document.activeElement) {
+      const ae = document.activeElement;
+      const tag = String(ae.tagName || '').toUpperCase();
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+        const inView = typeof viewHost.contains === 'function' ? viewHost.contains(ae) : true;
+        if (inView) return false;
+      }
+    }
+    return true;
   };
   const notifyTxReverted = () => {
     if (!txWasPending || txConfirmSucceeded) {
@@ -167,7 +209,17 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     }
     txWasPending = false;
     txConfirmSucceeded = false;
-    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+    api?.clearCache?.();
+    const canRefresh = canRefreshActiveViewOnRevert();
+    if (canRefresh) {
+      Promise.resolve(renderActiveView(true, { animate: false })).catch(() => {});
+    }
+    if (
+      (!shellMounted || canRefresh)
+      && typeof window !== 'undefined'
+      && typeof window.dispatchEvent === 'function'
+      && typeof CustomEvent === 'function'
+    ) {
       window.dispatchEvent(new CustomEvent('ferro:tx-reverted'));
     }
   };
@@ -196,6 +248,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
   let loginSubEl, loginModelEl, loginArt;
   let sbClientCountEl = null, sbModelEl = null, sbUptimeEl = null;
   let tbStatusEl = null, tbStatusTextEl = null, tbRttEl = null, tbSepEl = null, tbUptimeEl = null;
+  let tbRateSepEl = null, tbRateEl = null, tbRateDnEl = null, tbRateUpEl = null;
   let txCountdownEl = null;
 
   function syncLoginBoard(st) {
@@ -545,7 +598,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     clear(rootEl);
     sidebarHost = h('aside', { class: 'wb-sidebar', 'aria-label': '主导航' });
     topbarHost = h('header', { class: 'wb-topbar' });
-    bannerHost = h('div', null);
+    bannerHost = h('div', { class: 'wb-banners' });
     viewHost = h('main', { class: 'view-host' });
     const markViewDirty = (ev) => {
       const t = ev?.target;
@@ -595,7 +648,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       sbModelEl.textContent = board.model;
     }
     if (sbUptimeEl) {
-      const upTxt = uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 5.0.10';
+      const upTxt = uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 6.0.0';
       if (sbUptimeEl.textContent !== upTxt) sbUptimeEl.textContent = upTxt;
     }
   }
@@ -624,7 +677,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       { class: 'sb-brand' },
       renderBrandLogoSvg(),
       h('strong', null, 'FerroOS'),
-      h('span', { class: 'sb-ver' }, '5.0.10')
+      h('span', { class: 'sb-ver' }, '6.0.0')
     );
 
     const groups = [
@@ -702,7 +755,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     }
 
     sbModelEl = h('b', null, board.model);
-    sbUptimeEl = h('small', null, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 5.0.10');
+    sbUptimeEl = h('small', null, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 6.0.0');
     const deviceCard = h(
       'div',
       { class: 'sb-device-wrap' },
@@ -768,6 +821,23 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
         if (tbUptimeEl.style.display !== 'none') tbUptimeEl.style.display = 'none';
       }
     }
+    if (tbRateEl && tbRateSepEl && tbRateDnEl && tbRateUpEl) {
+      const wan = home?.wan || null;
+      const hasRate = Boolean(wan && (wan.rx_bps != null || wan.tx_bps != null));
+      if (hasRate) {
+        const dn = fmtSpeedPair(wan.rx_bps || 0);
+        const up = fmtSpeedPair(wan.tx_bps || 0);
+        const dnTxt = `↓ ${dn.val} ${dn.unit}`;
+        const upTxt = `↑ ${up.val} ${up.unit}`;
+        if (tbRateDnEl.textContent !== dnTxt) tbRateDnEl.textContent = dnTxt;
+        if (tbRateUpEl.textContent !== upTxt) tbRateUpEl.textContent = upTxt;
+        if (tbRateSepEl.style.display === 'none') tbRateSepEl.style.display = '';
+        if (tbRateEl.style.display === 'none') tbRateEl.style.display = '';
+      } else {
+        if (tbRateSepEl.style.display !== 'none') tbRateSepEl.style.display = 'none';
+        if (tbRateEl.style.display !== 'none') tbRateEl.style.display = 'none';
+      }
+    }
   }
 
   function renderTopbar() {
@@ -796,9 +866,27 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     tbStatusEl = h('span', { class: 'tb-status is-warn' }, h('i', { class: 'tb-dot' }), tbStatusTextEl, tbRttEl);
     tbSepEl = h('span', { class: 'tb-sep', style: { display: 'none' } });
     tbUptimeEl = h('span', { class: 'tb-uptime', style: { display: 'none' } }, '');
+    tbRateSepEl = h('span', { class: 'tb-sep tb-rate-sep', style: { display: 'none' } });
+    tbRateDnEl = h('span', { class: 'tb-rate-dn' }, '↓ 0 bps');
+    tbRateUpEl = h('span', { class: 'tb-rate-up' }, '↑ 0 bps');
+    tbRateEl = h(
+      'button',
+      {
+        type: 'button',
+        class: 'tb-rate mono',
+        title: '实时宽带吞吐 · 点击查看网络总览',
+        style: { display: 'none' },
+        onClick: () => { store.setMobileNav(false); store.navigate('overview'); },
+      },
+      tbRateDnEl,
+      h('span', { class: 'tb-rate-dot' }, '·'),
+      tbRateUpEl
+    );
     topbarHost.appendChild(tbStatusEl);
     topbarHost.appendChild(tbSepEl);
     topbarHost.appendChild(tbUptimeEl);
+    topbarHost.appendChild(tbRateSepEl);
+    topbarHost.appendChild(tbRateEl);
     patchTopbarLive(st);
 
     const tools = h(
@@ -921,28 +1009,31 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       );
     }
 
-    const tx = st.txStatus;
-    const isFailed = Boolean(tx && (tx.phase === 'reload_failed' || tx.phase === 'rollback_failed'));
-    const isPending = Boolean(
-      !isFailed && tx && (
-        tx.phase === 'pending_confirm'
-        || tx.phase === 'applied'
-        || tx.state === 'applied'
-        || tx.status === 'pending'
-      )
-    );
+    const rawTx = st.txStatus;
+    const tx = normalizeTxPayload(rawTx);
+    const isFailed = Boolean(tx && isTxFailed(tx));
+    const isPending = Boolean(!isFailed && tx && isTxPending(tx));
+    txConfirmBtnEl = null;
+    txRollbackBtnEl = null;
+    txProgressBarEl = null;
+    txFormatText = null;
     if (isFailed) {
       txBannerKey = '';
+      lastSyncedTxRef = null;
+      txDeadlineAtMs = 0;
       txRemainingLocal = 0;
+      txTotalLocal = 90;
       txExpireRefreshSent = false;
       txPendingWaitUsed = false;
       txWasPending = false;
       txConfirmSucceeded = false;
+      txActionInFlight = false;
       clearTxTimer();
-      const errTitle = tx.phase === 'reload_failed' ? '网络配置重载失败' : '网络配置回滚失败';
+      const scopeLabel = formatTxDomains(tx) || '配置';
+      const errTitle = tx.phase === 'reload_failed' ? `${scopeLabel}重载失败` : `${scopeLabel}回滚失败`;
       const errDetail = String(tx.detail || tx.message || tx.error || '').trim();
       const errMeta = tx.tx_id ? `（事务 ${tx.tx_id}）` : '';
-      const errBody = errDetail ? `${errDetail}${errMeta}` : `后台报告${errTitle}${errMeta}，请立即核验网络状态与备份。`;
+      const errBody = errDetail ? `${errDetail}${errMeta}` : `后台报告${errTitle}${errMeta}，请立即核验当前状态与备份。`;
       bannerHost.appendChild(
         h(
           'div',
@@ -965,76 +1056,136 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       );
     } else if (isPending) {
       txWasPending = true;
-      txConfirmSucceeded = false;
-      const remField = tx.deadline_remaining_s ?? tx.remaining_secs;
+      if (!txActionInFlight) txConfirmSucceeded = false;
       const cleanTxId = String(tx.tx_id || '').trim();
       const cleanTxKind = String(tx.tx_kind || '').trim();
-      const key = `${cleanTxKind}:${cleanTxId}:${tx.generation ?? ''}:${tx.phase ?? tx.state ?? tx.status ?? ''}`;
+      const key = `${cleanTxKind}:${cleanTxId}:${tx.generation ?? ''}`;
+      const serverRem = Number.isFinite(Number(tx.deadline_remaining_s))
+        ? Math.max(0, Math.round(Number(tx.deadline_remaining_s)))
+        : 90;
       if (key !== txBannerKey) {
         txBannerKey = key;
-        const rawRem = remField == null || remField === '' ? NaN : Number(remField);
-        txRemainingLocal = Number.isFinite(rawRem) ? Math.max(0, Math.round(rawRem)) : 60;
+        lastSyncedTxRef = rawTx;
+        txDeadlineAtMs = Date.now() + serverRem * 1000;
+        txRemainingLocal = serverRem;
+        txTotalLocal = Math.max(1, Number(tx.deadline_total_s || tx.timeout_s || serverRem || 90), serverRem);
         txExpireRefreshSent = false;
         txPendingWaitUsed = false;
+        txActionInFlight = false;
         clearTxRetryTimer();
+      } else if (rawTx !== lastSyncedTxRef) {
+        lastSyncedTxRef = rawTx;
+        if (!txExpireRefreshSent) {
+          txDeadlineAtMs = Date.now() + serverRem * 1000;
+          txRemainingLocal = serverRem;
+          if (serverRem > txTotalLocal) txTotalLocal = serverRem;
+        }
+      } else {
+        txRemainingLocal = txDeadlineAtMs > 0
+          ? Math.max(0, Math.ceil((txDeadlineAtMs - Date.now()) / 1000))
+          : 0;
       }
       const txPayload = {
         tx_id: cleanTxId,
         ...(cleanTxKind ? { tx_kind: cleanTxKind } : {}),
       };
-      const formatTxText = (sec) => (
+      const scopeLabel = formatTxDomains(tx) || '新配置';
+      const formatTxText = (sec, exhausted = txExpireExhausted) => (
         sec <= 0
-          ? '确认已超时，正在核验自动恢复状态…'
-          : `新配置正在生效确认期（剩余 ${sec} 秒），如网络正常请点击确认；若失联请勿断电，倒计时结束自动恢复。`
+          ? (exhausted
+            ? `${scopeLabel}自动恢复核验超时，请点击「重新检测」重新确认状态。`
+            : `${scopeLabel}确认已超时，正在核验自动恢复状态…`)
+          : `${scopeLabel}正在生效确认期（剩余 ${sec} 秒），如连接正常请点击确认；若失联请勿断电，倒计时结束自动恢复。`
       );
-      txCountdownEl = h('span', null, formatTxText(txRemainingLocal));
+      txFormatText = formatTxText;
+      txCountdownEl = h('span', null, formatTxText(txRemainingLocal, txExpireExhausted));
+      txProgressBarEl = h('i', null);
+      syncTxProgress(txRemainingLocal);
+      const txProgressWrap = h('div', { class: 'tx-banner-progress', 'aria-hidden': 'true' }, txProgressBarEl);
       const confirmBtn = h('button', { type: 'button', class: 'btn btn-sm btn-primary' }, '确认保留');
       const rollbackBtn = h('button', { type: 'button', class: 'btn btn-sm btn-danger' }, '立即恢复');
+      txConfirmBtnEl = confirmBtn;
+      txRollbackBtnEl = rollbackBtn;
+      confirmBtn.disabled = rollbackBtn.disabled = txActionInFlight || txRemainingLocal <= 0;
+      const redirectLink = tx.redirect_url
+        ? h('a', { class: 'btn btn-sm', href: tx.redirect_url }, '前往新管理地址 ↗')
+        : null;
+      const actionsRow = h('div', { class: 'row' }, redirectLink, confirmBtn, rollbackBtn);
+      let retryBtn = null;
+      const checkKey = txBannerKey;
+      let runExpireCheck = null;
+      const ensureRetryBtn = () => {
+        if (shellDestroyed || txBannerKey !== checkKey) return;
+        if (txCountdownEl) txCountdownEl.textContent = formatTxText(0, true);
+        if (!retryBtn) {
+          retryBtn = h('button', {
+            type: 'button',
+            class: 'btn btn-sm',
+            onClick: () => {
+              if (shellDestroyed || txBannerKey !== checkKey || !runExpireCheck) return;
+              txExpireRetries = 0;
+              txExpireExhausted = false;
+              txPendingWaitUsed = false;
+              retryBtn.disabled = true;
+              retryBtn.textContent = '检测中…';
+              if (txCountdownEl) txCountdownEl.textContent = formatTxText(0, false);
+              runExpireCheck();
+            },
+          }, '重新检测');
+          actionsRow.appendChild(retryBtn);
+        } else {
+          retryBtn.disabled = false;
+          retryBtn.textContent = '重新检测';
+        }
+      };
+      runExpireCheck = () => {
+        txExpireRetryTimer = null;
+        if (shellDestroyed || txBannerKey !== checkKey || txTickTimer) return;
+        const prevTx = store.getState().txStatus;
+        let p;
+        try { p = Promise.resolve(store.refreshTxStatus?.()); } catch (err) { p = Promise.reject(err); }
+        p.then((res) => {
+          if (shellDestroyed || txBannerKey !== checkKey) return;
+          if (res === false) throw new Error('tx refresh failed');
+          const curRaw = store.getState().txStatus;
+          const cur = normalizeTxPayload(curRaw);
+          const stillPending = Boolean(cur && isTxPending(cur));
+          if (!stillPending || cur?.phase === 'rolled_back' || cur?.phase === 'reverted' || cur?.phase === 'expired') {
+            clearTxRetryTimer();
+            notifyTxReverted();
+            return;
+          }
+          const srcRaw = (res && typeof res === 'object') ? res : (res !== null && curRaw !== prevTx ? curRaw : null);
+          const src = normalizeTxPayload(srcRaw);
+          const nextRem = src ? Number(src.deadline_remaining_s) : NaN;
+          if (Number.isFinite(nextRem) && nextRem > 0 && !txPendingWaitUsed) {
+            txPendingWaitUsed = true;
+            const waitSec = Math.max(1, Math.round(nextRem));
+            txDeadlineAtMs = Date.now() + waitSec * 1000;
+            txRemainingLocal = waitSec;
+            txExpireRefreshSent = false;
+            txExpireExhausted = false;
+            clearTxRetryTimer(false);
+            renderBanners();
+          } else {
+            scheduleTxExpireRetry(runExpireCheck, ensureRetryBtn);
+          }
+        }).catch(() => {
+          if (shellDestroyed || txBannerKey !== checkKey) return;
+          scheduleTxExpireRetry(runExpireCheck, ensureRetryBtn);
+        });
+      };
       const expireTxBanner = () => {
         confirmBtn.disabled = rollbackBtn.disabled = true;
-        if (txCountdownEl) txCountdownEl.textContent = formatTxText(0);
+        if (txCountdownEl) txCountdownEl.textContent = formatTxText(0, txExpireExhausted);
+        syncTxProgress(0);
         clearTxTimer(false);
+        if (txExpireExhausted) {
+          ensureRetryBtn();
+          return;
+        }
         if (!txExpireRefreshSent) {
           txExpireRefreshSent = true;
-          const checkKey = txBannerKey;
-          const runExpireCheck = () => {
-            txExpireRetryTimer = null;
-            if (shellDestroyed || txBannerKey !== checkKey || txTickTimer) return;
-            const prevTx = store.getState().txStatus;
-            let p;
-            try { p = Promise.resolve(store.refreshTxStatus?.()); } catch (err) { p = Promise.reject(err); }
-            p.then((res) => {
-              if (shellDestroyed || txBannerKey !== checkKey) return;
-              if (res === false) throw new Error('tx refresh failed');
-              const cur = store.getState().txStatus;
-              const stillPending = Boolean(cur && (
-                cur.phase === 'pending_confirm'
-                || cur.phase === 'applied'
-                || cur.state === 'applied'
-                || cur.status === 'pending'
-              ));
-              if (!stillPending || cur?.phase === 'rolled_back' || cur?.phase === 'reverted' || cur?.phase === 'expired') {
-                clearTxRetryTimer();
-                notifyTxReverted();
-                return;
-              }
-              const src = (res && typeof res === 'object') ? res : (res !== null && cur !== prevTx ? cur : null);
-              const rawNextRem = src ? (src.deadline_remaining_s ?? src.remaining_secs) : undefined;
-              const nextRem = rawNextRem == null || rawNextRem === '' ? NaN : Number(rawNextRem);
-              if (Number.isFinite(nextRem) && nextRem > 0 && !txPendingWaitUsed) {
-                txPendingWaitUsed = true;
-                txRemainingLocal = Math.max(1, Math.round(nextRem));
-                txExpireRefreshSent = false;
-                clearTxRetryTimer(false);
-                renderBanners();
-              } else {
-                scheduleTxExpireRetry(runExpireCheck);
-              }
-            }).catch(() => {
-              if (shellDestroyed || txBannerKey !== checkKey) return;
-              scheduleTxExpireRetry(runExpireCheck);
-            });
-          };
           runExpireCheck();
         }
       };
@@ -1043,35 +1194,83 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
         expireTxBanner();
       } else {
         txTickTimer = setInterval(() => {
-          if (txRemainingLocal > 0) txRemainingLocal -= 1;
+          txRemainingLocal = txDeadlineAtMs > 0
+            ? Math.max(0, Math.ceil((txDeadlineAtMs - Date.now()) / 1000))
+            : 0;
           if (txRemainingLocal <= 0) expireTxBanner();
-          else if (txCountdownEl) txCountdownEl.textContent = formatTxText(txRemainingLocal);
+          else {
+            if (txCountdownEl) txCountdownEl.textContent = formatTxText(txRemainingLocal, false);
+            syncTxProgress(txRemainingLocal);
+          }
         }, 1000);
       }
       const sendTxAction = (url, okMsg, tone, errPrefix) => async () => {
-        if (txRemainingLocal <= 0) return;
+        if (txActionInFlight || txRemainingLocal <= 0) return;
+        const isConfirm = url === '/api/tx/confirm';
+        const isRollback = url === '/api/tx/rollback';
+        txActionInFlight = true;
+        if (isConfirm) txConfirmSucceeded = true;
         confirmBtn.disabled = rollbackBtn.disabled = true;
         try {
-          await api.post(url, txPayload);
-          const isRollback = url === '/api/tx/rollback';
-          if (url === '/api/tx/confirm') txConfirmSucceeded = true;
+          const res = await api.post(url, txPayload);
+          txActionInFlight = false;
+          const normRes = normalizeTxPayload(res);
+          if (normRes && isTxFailed(normRes)) {
+            if (isConfirm) txConfirmSucceeded = false;
+            if (store.getState().txStatus !== normRes) {
+              store.setState({ txStatus: normRes });
+            }
+            store.toast(`${errPrefix}：${normRes.detail || normRes.phase}`, 'danger');
+            return;
+          }
           store.toast(okMsg, tone);
-          await store.refreshTxStatus();
+          if (isTxPending(store.getState().txStatus)) {
+            const term = normRes && !normRes.pending
+              ? normRes
+              : normalizeTxPayload({
+                  tx_id: cleanTxId,
+                  ...(cleanTxKind ? { tx_kind: cleanTxKind } : {}),
+                  phase: isConfirm ? 'confirmed' : 'rolled_back',
+                  confirmed: isConfirm,
+                  rolled_back: isRollback,
+                });
+            store.setState({ txStatus: term });
+          }
+          try {
+            await store.refreshTxStatus?.();
+          } catch (_) {
+            // Rollback/confirm already settled txStatus from POST response; ignore transient reload drop.
+          }
           if (isRollback) notifyTxReverted();
         } catch (err) {
-          if (txRemainingLocal > 0) confirmBtn.disabled = rollbackBtn.disabled = false;
+          txActionInFlight = false;
+          if (isConfirm) txConfirmSucceeded = false;
+          const stillAlive = txDeadlineAtMs > 0
+            ? Math.max(0, Math.ceil((txDeadlineAtMs - Date.now()) / 1000)) > 0
+            : txRemainingLocal > 0;
+          if (stillAlive) {
+            confirmBtn.disabled = rollbackBtn.disabled = false;
+            if (txConfirmBtnEl) txConfirmBtnEl.disabled = false;
+            if (txRollbackBtnEl) txRollbackBtnEl.disabled = false;
+          }
           store.toast(`${errPrefix}：${err?.message || err}`, 'danger');
         }
       };
       confirmBtn.addEventListener('click', sendTxAction('/api/tx/confirm', '配置已确认生效', 'ok', '确认失败'));
       rollbackBtn.addEventListener('click', sendTxAction('/api/tx/rollback', '已撤销并恢复原配置', 'warn', '恢复失败'));
       bannerHost.appendChild(
-        h('div', { class: 'tx-banner' }, txCountdownEl, h('div', { class: 'row' }, confirmBtn, rollbackBtn))
+        h('div', { class: 'tx-banner' }, txCountdownEl, actionsRow, txProgressWrap)
       );
     } else {
       txBannerKey = '';
+      lastSyncedTxRef = null;
+      txDeadlineAtMs = 0;
+      txRemainingLocal = 0;
+      txTotalLocal = 90;
+      txProgressBarEl = null;
       txExpireRefreshSent = false;
       txPendingWaitUsed = false;
+      txActionInFlight = false;
       clearTxTimer();
       notifyTxReverted();
     }
@@ -1159,27 +1358,88 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     let currentHits = [];
     let selectedIdx = 0;
     let itemEls = [];
+    let alive = true;
+
+    const getCachedClients = () => {
+      const st = store.getState();
+      const raw = Array.isArray(st.clients) ? st.clients
+        : Array.isArray(st.overview?.home?.clients?.list) ? st.overview.home.clients.list
+        : Array.isArray(cmdkClientsCache) ? cmdkClientsCache : [];
+      return raw.filter((c) => c && c.online !== false);
+    };
+
+    const quickActions = [
+      {
+        kind: 'action',
+        title: store.getState().theme === 'dark' ? '切换浅色外观（极昼珍珠白）' : '切换深色外观（极夜黑曜石）',
+        sub: '即时切换明暗主题',
+        badge: '快捷操作',
+        keywords: '切换深色 浅色 外观 主题 暗黑 dark light theme',
+        run: () => {
+          const cur = store.getState().theme;
+          store.setTheme(cur === 'dark' ? 'light' : 'dark');
+        },
+      },
+      {
+        kind: 'action',
+        title: '查看 6.0 事务账本',
+        sub: '查看 8 域配置变更记录与一键回滚',
+        badge: 'FerroOS 6.0',
+        keywords: '事务 账本 回滚 6.0 ledger tx 保护 8域',
+        run: () => store.navigate('system/ledger'),
+      },
+      {
+        kind: 'action',
+        title: '运行 6.0 全链路体检',
+        sub: '光路 / NPU / WOE / SEC / MLO / 延迟 / 事务护盾 7 项实时评分',
+        badge: '全链路诊断',
+        keywords: '体检 健康 评分 诊断 全链路 6.0 health audit check',
+        run: () => {
+          const st = store.getState();
+          if (typeof window !== 'undefined') {
+            if (st.route?.domain === 'overview' && (!st.route?.subRoute || st.route.subRoute === 'overview')) {
+              if (typeof CustomEvent === 'function') window.dispatchEvent(new CustomEvent('ferro:open-health-audit'));
+              return;
+            }
+            window.__ferroPendingHealthAudit = true;
+          }
+          store.navigate('overview');
+        },
+      },
+    ];
 
     function selectIndex(idx) {
       if (!itemEls.length) return;
       selectedIdx = (idx + itemEls.length) % itemEls.length;
       for (let i = 0; i < itemEls.length; i++) {
-        itemEls[i].classList.toggle('is-selected', i === selectedIdx);
+        itemEls[i].className = i === selectedIdx ? 'cmdk-item is-selected' : 'cmdk-item';
       }
       try { itemEls[selectedIdx]?.scrollIntoView?.({ block: 'nearest' }); } catch (_) {}
     }
 
-    function openHit(r) {
-      if (!r) return;
+    function openHit(hit) {
+      if (!hit) return;
+      alive = false;
       store.setCmdkOpen(false);
       store.setMobileNav(false);
-      store.navigate(r.route);
+      if (hit.kind === 'action') {
+        hit.run?.();
+      } else if (hit.kind === 'client') {
+        const term = hit.searchTerm || '';
+        try { if (typeof sessionStorage !== 'undefined') sessionStorage.setItem('ferro_client_search', term); } catch (_) {}
+        if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+          window.dispatchEvent(new CustomEvent('ferro:client-search', { detail: { q: term, mac: hit.mac || '' } }));
+        }
+        store.navigate(term ? `clients/list?q=${encodeURIComponent(term)}` : 'clients/list');
+      } else {
+        store.navigate(hit.route);
+      }
     }
 
     const input = h('input', {
       type: 'text',
       class: 'cmdk-input',
-      placeholder: '输入功能名称快速跳转（↑↓ 选择，Enter 跳转）…',
+      placeholder: '搜索功能、在线设备 (名称/IP/MAC) 或快捷操作…',
       onInput: () => populate(input.value),
       onKeydown: (ev) => {
         if (ev.key === 'ArrowDown') { ev.preventDefault(); selectIndex(selectedIdx + 1); }
@@ -1191,40 +1451,107 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       },
     });
 
-    function populate(q) {
-      clear(listEl);
-      itemEls = [];
-      selectedIdx = 0;
-      const kw = String(q || '').trim().toLowerCase();
-      currentHits = allRoutes.filter((r) => !kw || `${r.domainTitle} ${r.title} ${r.route} ${r.keywords || ''}`.toLowerCase().includes(kw)).slice(0, 18);
-      if (!currentHits.length) {
-        listEl.appendChild(h('div', { class: 'empty-box', style: { margin: '8px' } }, '未找到匹配的功能'));
-        return;
-      }
-      currentHits.forEach((r, i) => {
+    const appendGroup = (label, items) => {
+      if (!items.length) return;
+      listEl.appendChild(h('div', { class: 'cmdk-group' }, label));
+      for (const hit of items) {
+        const idx = currentHits.length;
+        currentHits.push(hit);
         const btn = h(
           'button',
           {
             type: 'button',
-            class: `cmdk-item${i === 0 ? ' is-selected' : ''}`,
-            onMouseenter: () => selectIndex(i),
-            onClick: () => openHit(r),
+            class: idx === 0 ? 'cmdk-item is-selected' : 'cmdk-item',
+            onMouseenter: () => selectIndex(idx),
+            onClick: () => openHit(hit),
           },
-          h('span', null, r.title),
-          h('small', null, r.domainTitle)
+          h(
+            'div',
+            { class: 'cmdk-item-main' },
+            h('span', { class: 'cmdk-item-title' }, hit.title),
+            hit.sub ? h('span', { class: `cmdk-item-sub${hit.monoSub ? ' mono' : ''}` }, hit.sub) : null
+          ),
+          h('small', { class: hit.kind === 'action' ? 'cmdk-tag is-act' : hit.kind === 'client' ? 'cmdk-tag is-cli' : 'cmdk-tag' }, hit.badge)
         );
         itemEls.push(btn);
         listEl.appendChild(btn);
-      });
+      }
+    };
+
+    function populate(q) {
+      clear(listEl);
+      currentHits = [];
+      itemEls = [];
+      selectedIdx = 0;
+      const kw = String(q || '').trim().toLowerCase();
+
+      const actionHits = quickActions.filter((a) => !kw || `${a.title} ${a.sub} ${a.keywords}`.toLowerCase().includes(kw));
+      const clientHits = getCachedClients()
+        .map((c) => {
+          const name = (c.display_name && c.display_name !== '*') ? c.display_name
+            : (c.hostname && c.hostname !== '*') ? c.hostname : (c.ip || c.mac || '在线终端');
+          const ip = String(c.ip || '').trim();
+          const mac = String(c.mac || '').trim();
+          const meta = [ip, mac, c.vendor || c.device_model || ''].filter(Boolean).join(' · ');
+          const badge = c.mld_sta ? 'Wi-Fi 7 MLO' : (c.access || c.wifi_standard || '在线终端');
+          return {
+            kind: 'client',
+            title: name,
+            sub: meta || '在线设备',
+            monoSub: true,
+            badge,
+            mac,
+            searchTerm: (c.hostname && c.hostname !== '*') ? c.hostname : (ip || mac),
+            hay: `${name} ${c.hostname || ''} ${ip} ${mac} ${c.vendor || ''} ${c.device_model || ''} ${badge}`.toLowerCase(),
+          };
+        })
+        .filter((c) => !kw || c.hay.includes(kw))
+        .slice(0, kw ? 8 : 4);
+      const routeHits = allRoutes
+        .filter((r) => !kw || `${r.domainTitle} ${r.title} ${r.route} ${r.keywords || ''}`.toLowerCase().includes(kw))
+        .slice(0, kw ? 12 : 10)
+        .map((r) => ({ kind: 'route', title: r.title, sub: '', badge: r.domainTitle, route: r.route }));
+
+      if (kw) {
+        appendGroup('在线终端', clientHits);
+        appendGroup('快捷操作', actionHits);
+        appendGroup('功能页面', routeHits);
+      } else {
+        appendGroup('快捷操作', actionHits);
+        appendGroup('在线终端', clientHits);
+        appendGroup('常用页面', routeHits);
+      }
+
+      if (!currentHits.length) {
+        listEl.appendChild(h('div', { class: 'empty-box', style: { margin: '8px' } }, '未找到匹配的功能、设备或操作'));
+      }
     }
     populate('');
 
-    cmdkHost.appendChild(h('div', { class: 'overlay-backdrop', onClick: () => store.setCmdkOpen(false) }));
+    if (!getCachedClients().length && typeof api?.get === 'function') {
+      api.get('/api/clients/list').then((res) => {
+        const list = Array.isArray(res?.clients) ? res.clients : Array.isArray(res) ? res : [];
+        if (list.length) {
+          cmdkClientsCache = list;
+          if (!Array.isArray(store.getState().clients)) store.setState({ clients: list });
+          if (alive && store.getState().cmdkOpen) populate(input.value);
+        }
+      }).catch(() => {});
+    }
+
+    const closeCmdk = () => { alive = false; store.setCmdkOpen(false); };
+    cmdkHost.appendChild(h('div', { class: 'overlay-backdrop', onClick: closeCmdk }));
     cmdkHost.appendChild(
       h(
         'div',
-        { class: 'modal-wrap', style: { alignItems: 'start', paddingTop: '12vh' }, onClick: (ev) => { if (ev.target === ev.currentTarget) store.setCmdkOpen(false); } },
-        h('div', { class: 'cmdk-box' }, input, listEl)
+        { class: 'modal-wrap', style: { alignItems: 'start', paddingTop: '11vh' }, onClick: (ev) => { if (ev.target === ev.currentTarget) closeCmdk(); } },
+        h(
+          'div',
+          { class: 'cmdk-box' },
+          input,
+          listEl,
+          h('div', { class: 'cmdk-foot' }, h('span', null, '↑↓ 选择 · Enter 执行 · Esc 关闭'), h('span', { class: 'mono' }, 'FerroOS 6.0 ⌘K'))
+        )
       )
     );
     setTimeout(() => { try { input.focus(); } catch (_) {} }, 20);
@@ -1238,7 +1565,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     }
   }
 
-  async function renderActiveView(force = false) {
+  async function renderActiveView(force = false, { animate = true } = {}) {
     if (!viewHost) return;
     const st = store.getState();
     const key = `${st.route.domain}/${st.route.subRoute}`;
@@ -1251,19 +1578,28 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     viewDirty = false;
     sse?.setTopics?.(topicsForRoute(st.route));
     const seq = ++renderSeq;
+    if (viewEnterTimer) { clearTimeout(viewEnterTimer); viewEnterTimer = null; }
     for (const ch of viewHost.children || []) ch?._cleanup?.();
     clear(viewHost);
     viewHost.appendChild(h('div', { class: 'empty-box' }, '正在加载…'));
     const node = await renderDomainRoute(buildCtx(), st.route.domain, st.route.subRoute);
-    if (seq !== renderSeq) {
+    if (seq !== renderSeq || shellDestroyed) {
       node?._cleanup?.();
       return;
     }
     clear(viewHost);
     if (node) {
-      viewHost.setAttribute('data-enter', '');
-      viewHost.appendChild(node);
-      setTimeout(() => { if (seq === renderSeq) viewHost.removeAttribute('data-enter'); }, 620);
+      if (animate) {
+        viewHost.setAttribute('data-enter', '');
+        viewHost.appendChild(node);
+        viewEnterTimer = setTimeout(() => {
+          viewEnterTimer = null;
+          if (seq === renderSeq && !shellDestroyed) viewHost.removeAttribute('data-enter');
+        }, 620);
+      } else {
+        viewHost.removeAttribute?.('data-enter');
+        viewHost.appendChild(node);
+      }
     }
   }
 
@@ -1353,15 +1689,49 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
   function onOtaUpdated(ev) {
     if (ev?.detail) { otaInfo = ev.detail; if (shellMounted) renderTopbar(); }
   }
+  function onDocVisibility() {
+    if (shellDestroyed || !shellMounted) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible' && txDeadlineAtMs > 0 && txTickTimer) {
+      const rem = Math.max(0, Math.ceil((txDeadlineAtMs - Date.now()) / 1000));
+      txRemainingLocal = rem;
+      if (rem <= 0) renderBanners();
+      else {
+        if (txCountdownEl && txFormatText) txCountdownEl.textContent = txFormatText(rem, false);
+        syncTxProgress(rem);
+      }
+    }
+  }
   if (typeof window !== 'undefined') {
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('ferro:setup-done', onSetupDone);
     window.addEventListener('ferro:ota-updated', onOtaUpdated);
     window.addEventListener('resize', onResize);
   }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', onDocVisibility);
+  }
 
   const unsub = store.subscribe((st, changed) => {
     if (!st.auth.authenticated) {
+      clearTxTimer();
+      txBannerKey = '';
+      lastSyncedTxRef = null;
+      txDeadlineAtMs = 0;
+      txRemainingLocal = 0;
+      txTotalLocal = 90;
+      txExpireRefreshSent = false;
+      txPendingWaitUsed = false;
+      txWasPending = false;
+      txConfirmSucceeded = false;
+      txActionInFlight = false;
+      txConfirmBtnEl = null;
+      txRollbackBtnEl = null;
+      txProgressBarEl = null;
+      txFormatText = null;
+      cmdkClientsCache = null;
+      if (st.cmdkOpen) store.setCmdkOpen(false);
+      if (otaProbeTimer) { clearTimeout(otaProbeTimer); otaProbeTimer = null; }
+      if (viewEnterTimer) { clearTimeout(viewEnterTimer); viewEnterTimer = null; }
       setupAuditProbed = false;
       setupDismissedInSession = false;
       showSetupPill = false;
@@ -1370,8 +1740,14 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       otaInfo = null;
       otaProbed = false;
       otaPromptShown = false;
-      if (changed.includes('auth')) renderLoginScreen();
-      else if (changed.includes('health')) syncLoginBoard(st);
+      if (changed.includes('auth')) {
+        if (shellMounted && viewHost) {
+          for (const ch of viewHost.children || []) ch?._cleanup?.();
+        }
+        renderLoginScreen();
+      } else if (changed.includes('health')) {
+        syncLoginBoard(st);
+      }
       return;
     }
     const wasUnmounted = !shellMounted;
@@ -1419,6 +1795,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     destroy: () => {
       shellDestroyed = true;
       if (otaProbeTimer) { clearTimeout(otaProbeTimer); otaProbeTimer = null; }
+      if (viewEnterTimer) { clearTimeout(viewEnterTimer); viewEnterTimer = null; }
       if (sseTopicUnsub) { sseTopicUnsub(); sseTopicUnsub = null; }
       unsub();
       if (viewHost) for (const ch of viewHost.children || []) ch?._cleanup?.();
@@ -1428,6 +1805,9 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
         window.removeEventListener('ferro:setup-done', onSetupDone);
         window.removeEventListener('ferro:ota-updated', onOtaUpdated);
         window.removeEventListener('resize', onResize);
+      }
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onDocVisibility);
       }
     },
   };

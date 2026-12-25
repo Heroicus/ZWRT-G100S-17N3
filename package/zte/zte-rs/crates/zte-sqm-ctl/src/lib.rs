@@ -5,6 +5,7 @@
 pub mod actions;
 pub mod hist;
 pub mod home_snapshot;
+pub mod hotplug;
 pub mod hw_slots;
 pub mod io_adapter;
 pub mod json_views;
@@ -27,6 +28,7 @@ pub use policy::{
 };
 
 use crate::actions::{cmd_apply_policy, cmd_oaf_reload, cmd_stop_policy, sync_mac_policy_runtime};
+use crate::hotplug::cmd_hotplug_sync;
 use crate::io_adapter::{CtlIo, LinuxCtlIo};
 use crate::json_views::{cmd_connections_json, cmd_mac_snap_json, cmd_status_json};
 use crate::limits_cmd::{
@@ -77,12 +79,14 @@ pub fn run_sqm_npu_ctl(io: &dyn CtlIo, args: &[String]) -> i32 {
         "whitelist-add" if args.len() >= 3 => cmd_whitelist_add(io, &args[2]),
         "whitelist-del" if args.len() >= 3 => cmd_whitelist_del(io, &args[2]),
         "reset-stats" => cmd_reset_stats(io),
+        "hotplug-sync" => cmd_hotplug_sync(io, args),
         _ => {
             io.write_stderr(
                 "Usage: sqm-npu-ctl <status|mac-snap [start end]|mac-clear [mac|all]|\
                  hist-flush [--force] [--quiet] [--if-active]|hist-clear <all|before date|start [end]>|\
                  sync-mac-policy|connections|apply|start|stop|oaf-reload|set-weights|\
-                 flow-limit|app-limit|host-limit|unlearn|whitelist-add|whitelist-del|reset-stats>\n",
+                 flow-limit|app-limit|host-limit|unlearn|whitelist-add|whitelist-del|reset-stats|\
+                 hotplug-sync --kind <iface|net> --name <dev> --action <act>>\n",
             );
             2
         }

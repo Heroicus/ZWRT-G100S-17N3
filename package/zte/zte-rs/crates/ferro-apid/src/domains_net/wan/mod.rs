@@ -15,4 +15,4 @@ pub use interfaces_set::{handle_wan_interfaces_set, handle_wan_interfaces_set_wi
 pub use iptv::{handle_wan_iptv_get, handle_wan_iptv_set};
 
 pub(crate) use dial::execute_wan_redial;
-pub(crate) use ubus::fetch_live_ubus_interfaces;
+pub(crate) use ubus::{fetch_live_ubus_interfaces, parse_firewall_zone_map};

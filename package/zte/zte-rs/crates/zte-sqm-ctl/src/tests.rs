@@ -939,19 +939,22 @@ fn test_mac_schedule_dscp_ports_and_ctmark() {
     assert!(valid_nft_addr_expr("::1/::ffff", true));
     assert!(valid_nft_addr_expr("@zte_game4", false));
 
-    assert_eq!(rule_target_ctmark("exempt"), 0x5351_00c8);
-    assert_eq!(rule_target_ctmark("game"), 0x5351_28d1);
-    assert_eq!(rule_target_ctmark("bt"), 0x5351_38e7);
-    assert_eq!(rule_target_ctmark("bulk"), 0x5351_3ce6);
-    assert_eq!(rule_target_ctmark("q6"), 0x5351_04d6);
-    assert_eq!(rule_target_ctmark("q1"), 0x5351_00d1);
+    assert_eq!(rule_target_ctmark("exempt"), 0x5300_00c8);
+    assert_eq!(rule_target_ctmark("game"), 0x5300_28d1);
+    assert_eq!(rule_target_ctmark("bt"), 0x5300_38e7);
+    assert_eq!(rule_target_ctmark("bulk"), 0x5300_3ce6);
+    assert_eq!(rule_target_ctmark("q6"), 0x5300_04d6);
+    assert_eq!(rule_target_ctmark("q1"), 0x5300_00d1);
 
-    assert_eq!(decode_sqm_ct_mark(0x5351_4d02), (2, "pinned"));
-    assert_eq!(decode_sqm_ct_mark(0x5351_28d1), (1, "pinned"));
-    assert_eq!(decode_sqm_ct_mark(0x5351_18c3), (3, "sni"));
-    assert_eq!(decode_sqm_ct_mark(0x5351_20c1), (1, "oaf_sig"));
-    assert_eq!(decode_sqm_ct_mark(0x5351_0001), (1, "observing"));
+    assert_eq!(decode_sqm_ct_mark(0x5300_4d02), (2, "pinned"));
+    assert_eq!(decode_sqm_ct_mark(0x5300_28d1), (1, "pinned"));
+    assert_eq!(decode_sqm_ct_mark(0x5300_18c3), (3, "sni"));
+    assert_eq!(decode_sqm_ct_mark(0x5300_20c1), (1, "oaf_sig"));
+    assert_eq!(decode_sqm_ct_mark(0x5300_0001), (1, "observing"));
     assert_eq!(decode_sqm_ct_mark(0), (4, "default"));
+    // Legacy colliding 0x5351_xxxx prefix is no longer treated as a valid SQM ct mark
+    assert_eq!(decode_sqm_ct_mark(0x5351_28d1), (4, "default"));
+    assert_eq!(decode_sqm_ct_mark(0x5351_4d02), (4, "default"));
 }
 
 #[test]
@@ -3070,14 +3073,18 @@ fn p006_cli_host_limit_rejects_33rd_mac_without_mutating_kernel_or_uci() {
 
 #[test]
 fn p004_sqm_nft_table_only_writes_patch317_ctmark_and_never_touches_meta_mark() {
-    use crate::policy::{audit_sqm_nft_ct_mark_isolation, is_valid_patch317_sqm_ctmark};
+    use crate::policy::{
+        audit_sqm_nft_ct_mark_isolation, build_nft_table_with_app_blocks,
+        is_valid_patch317_sqm_ctmark, BlockedPortRule, TAILSCALE_CT_MARK_MASK,
+    };
 
     // Build UCI doc with explicit rules spanning all queues Q0..Q7 + exempt + game + bt + bulk
     let mut uci_text = String::from(
         "config wan 'wan'\n\toption enabled '1'\n\toption profile 'smart'\n\toption enable_dns_sets '1'\n",
     );
     for (idx, tgt) in [
-        "q0", "q1", "q2", "q3", "q4", "q5", "q6", "q7", "exempt", "game", "bt", "bulk",
+        "q0", "q1", "q2", "q3", "q4", "q5", "q6", "q7", "exempt", "game", "bt", "bulk", "",
+        "unknown",
     ]
     .iter()
     .enumerate()
@@ -3085,19 +3092,41 @@ fn p004_sqm_nft_table_only_writes_patch317_ctmark_and_never_touches_meta_mark() 
         let mark = rule_target_ctmark(tgt);
         assert!(
             is_valid_patch317_sqm_ctmark(mark),
-            "target {tgt} produced non-0x5351 ct mark 0x{mark:08x}"
+            "target {tgt} produced non-0x5300 ct mark 0x{mark:08x}"
         );
-        uci_text.push_str(&format!(
-            "config rule 'r{idx}'\n\toption enabled '1'\n\toption name 'Test_{tgt}'\n\toption proto 'udp'\n\toption dst_port '{}'\n\toption target '{tgt}'\n",
-            30000 + idx
-        ));
+        assert_eq!(
+            mark & TAILSCALE_CT_MARK_MASK,
+            0,
+            "Issue #50: target {tgt} ct mark 0x{mark:08x} MUST NOT collide with Tailscale 0x00ff0000 mask"
+        );
+        if !tgt.is_empty() && *tgt != "unknown" {
+            uci_text.push_str(&format!(
+                "config rule 'r{idx}'\n\toption enabled '1'\n\toption name 'Test_{tgt}'\n\toption proto 'udp'\n\toption dst_port '{}'\n\toption target '{tgt}'\n",
+                30000 + idx
+            ));
+        }
     }
     let doc = UciDoc::parse(&uci_text);
     let wan = doc.find_named(Some("wan"), Some("wan"));
     let mut stderr_buf = String::new();
-    let nft = build_nft_table(Some(&doc), wan, true, &[], &[], &[], &[], &mut |s| {
-        stderr_buf.push_str(s)
-    });
+    let blocked = [BlockedPortRule {
+        proto: 17,
+        sp_lo: 0,
+        sp_hi: 0,
+        dp_lo: 1935,
+        dp_hi: 1936,
+    }];
+    let nft = build_nft_table_with_app_blocks(
+        Some(&doc),
+        wan,
+        true,
+        &[],
+        &[],
+        &[],
+        &[],
+        &blocked,
+        &mut |s| stderr_buf.push_str(s),
+    );
     assert!(stderr_buf.is_empty());
 
     let audit = audit_sqm_nft_ct_mark_isolation(&nft)
@@ -3106,12 +3135,34 @@ fn p004_sqm_nft_table_only_writes_patch317_ctmark_and_never_touches_meta_mark() 
     assert!(audit.ct_mark_writes >= 12);
     // All 8 queues Q0..Q7 were covered
     assert_eq!(audit.queues_referenced_mask, 0xFF);
+    // Prove zero emitted ct mark literals collide with Tailscale's 0x00ff_0000 mask
+    assert!(
+        !nft.contains("0x5351"),
+        "generated zte_sqm nftables MUST contain zero legacy 0x5351 marks:\n{nft}"
+    );
+    for line in nft.lines() {
+        for tok in line.split_whitespace() {
+            if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+                if let Ok(v) = u32::from_str_radix(hex.trim_end_matches(';'), 16) {
+                    if (v & 0xFFFF_0000) != 0 {
+                        assert_eq!(
+                            v & TAILSCALE_CT_MARK_MASK,
+                            0,
+                            "Issue #50: nft ct mark 0x{v:08x} collides with Tailscale mask in line: {line}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
-    // Negative test: injecting a meta mark write or non-0x5351 ct mark MUST fail audit
-    let bad_nft = "\t\tmeta mark set 0x00000001\n\t\tct mark set 0x00000100\n";
+    // Negative test: injecting a meta mark write, non-0x5300 ct mark, or colliding 0x5351 ct mark MUST fail audit
+    let bad_nft = "\t\tmeta mark set 0x00000001\n\t\tct mark set 0x00000100\n\t\tct mark set 0x535138d9\n";
     let errs = audit_sqm_nft_ct_mark_isolation(bad_nft).unwrap_err();
     assert!(errs.iter().any(|e| e.contains("must never write packet-level meta mark")));
-    assert!(errs.iter().any(|e| e.contains("non-Patch-317 ct mark")));
+    assert!(errs.iter().any(|e| e.contains("0x00000100")));
+    assert!(errs.iter().any(|e| e.contains("0x535138d9")));
+    assert!(!is_valid_patch317_sqm_ctmark(0x5351_38d9));
 }
 
 #[test]

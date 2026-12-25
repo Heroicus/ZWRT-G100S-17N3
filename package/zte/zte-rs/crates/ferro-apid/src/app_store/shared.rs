@@ -33,12 +33,40 @@ static APP_STORE_LOCK: Mutex<()> = Mutex::new(());
 /// Serializes live transparent proxy start/stop/tproxy switching without blocking other apps or GETs.
 static PROXY_CTL_LOCK: Mutex<()> = Mutex::new(());
 
+/// Combined in-process mutex + cross-process `flock(2)` guard for [`ferro_common::locks::FERRO_PROXY_CTL_LOCK`].
+/// Drop order guarantees the cross-process flock is released before the in-process mutex.
+pub(crate) struct ProxyCtlLockGuard {
+    _flock: Option<ferro_common::flock::FileLock>,
+    _mutex: MutexGuard<'static, ()>,
+}
+
 pub(super) fn lock_store() -> MutexGuard<'static, ()> {
     APP_STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub(super) fn lock_proxy_ctl() -> MutexGuard<'static, ()> {
-    PROXY_CTL_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+pub(super) fn lock_proxy_ctl() -> ProxyCtlLockGuard {
+    let mutex = PROXY_CTL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Best-effort cross-process lock: always active as root on OpenWrt (/var/lock/ferro-proxy-ctl.lock);
+    // gracefully degrades to in-process mutex on unprivileged macOS/Linux host unit tests where /var/lock is read-only.
+    let flock = ferro_common::locks::acquire(ferro_common::locks::FERRO_PROXY_CTL_LOCK).ok();
+    ProxyCtlLockGuard {
+        _flock: flock,
+        _mutex: mutex,
+    }
+}
+
+pub(crate) fn lock_proxy_ctl_under(sysroot: Option<&Path>) -> ProxyCtlLockGuard {
+    let mutex = PROXY_CTL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let flock = match sysroot {
+        Some(root) => {
+            ferro_common::locks::acquire_under(root, ferro_common::locks::FERRO_PROXY_CTL_LOCK).ok()
+        }
+        None => ferro_common::locks::acquire(ferro_common::locks::FERRO_PROXY_CTL_LOCK).ok(),
+    };
+    ProxyCtlLockGuard {
+        _flock: flock,
+        _mutex: mutex,
+    }
 }
 
 

@@ -308,7 +308,7 @@ CONFIG_PACKAGE_libuv=y
 CONFIG_PACKAGE_libwebsockets-full=y
 CONFIG_PACKAGE_libzstd=y
 CONFIG_PACKAGE_lsblk=y
-# --- Pure FerroOS 5.0.10 UI & Control Plane (Zero LuCI / Zero iStoreOS) ---
+# --- Pure FerroOS 6.0.0 UI & Control Plane (Zero LuCI / Zero iStoreOS) ---
 CONFIG_PACKAGE_ferro-base-defaults=y
 CONFIG_PACKAGE_ferro-web=y
 CONFIG_PACKAGE_zte-core=y
@@ -587,11 +587,11 @@ CONFIG_PACKAGE_iptables-mod-conntrack-extra=m
 CONFIG_PACKAGE_iptables-mod-ipopt=m
 CONFIG_PACKAGE_iptables-mod-filter=m
 
-# --- FerroOS 5.0.10 Release Version Metadata ---
+# --- FerroOS 6.0.0 Release Version Metadata ---
 CONFIG_IMAGEOPT=y
 CONFIG_VERSIONOPT=y
 CONFIG_VERSION_DIST="FerroOS"
-CONFIG_VERSION_CODE="FerroOS-5.0.10"
+CONFIG_VERSION_CODE="FerroOS-6.0.0"
 CONFIG_VERSION_HOME_URL="https://github.com/Heroicus/ZWRT-G100S-17N3"
 CONFIG_VERSION_BUG_URL="https://github.com/Heroicus/ZWRT-G100S-17N3/issues"
 # CONFIG_VERSION_FILENAMES is not set

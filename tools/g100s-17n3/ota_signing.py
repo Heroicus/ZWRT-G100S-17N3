@@ -22,7 +22,7 @@ LAYOUTS = {
     "zte,g100p-17n3-256m": "1.0",
     "zte,g100p-17n6": "2.0",
 }
-DEFAULT_RELEASE_VERSION = "5.0.10"
+DEFAULT_RELEASE_VERSION = "6.0.0"
 ASSET_BASES = {
     "zte,g100s-17n3": ("FerroOS-G100-17N3", ""),
     "zte,g100p-17n6": ("FerroOS-G100-17N6", ""),
@@ -32,9 +32,9 @@ ASSET_BASES = {
 
 def format_release_version(version):
     norm = normalize_version(version)
-    match = re.fullmatch(r"(\d+\.\d+)\.0(-[0-9A-Za-z.-]+)?", norm)
-    if match:
-        return f"{match.group(1)}{match.group(2) or ''}"
+    match = re.fullmatch(r"((\d+)\.\d+)\.0(-[0-9A-Za-z.-]+)?", norm)
+    if match and int(match.group(2)) < 6:
+        return f"{match.group(1)}{match.group(3) or ''}"
     return norm
 
 

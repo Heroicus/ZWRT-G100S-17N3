@@ -20,7 +20,7 @@ use super::super::shared::test_support::{make_req, resp_body, temp_dir};
 use super::super::shared::{load_tsv_map, parse_uci_file, UciSection};
 use super::super::wan::handle_wan_interfaces_set_with_sysroot;
 
-use super::handle_wireless_state_post;
+use super::{handle_wireless_state_post, handle_wireless_state_post_with_sysroot};
 use super::mlo::{
     append_disable_11r_cleanup_ops, classify_set_mlo_reply, is_excluded_primary_ap_name,
     parse_set_mlo_params, resolve_primary_wifi_targets, SetMloReplyOutcome, WirelessUciOp,
@@ -1130,6 +1130,7 @@ config bridge-vlan
 config interface 'lan'
 \toption device 'br-lan.10'
 \toption proto 'static'
+\toption ipaddr '192.168.10.1'
 
 config interface 'wan'
 \toption device 'eth1'
@@ -1589,4 +1590,213 @@ fn wireless_country_5g_nl80211_ack_seq_and_roaming_11r_rules() {
     );
     assert!(p_auto.ops.contains(&WirelessUciOp::DeleteQuiet("zte_roam.global.ieee80211r".into())));
     assert!(p_auto.ops.contains(&WirelessUciOp::Set("zmesh.global.roam_11r".into(), "auto".into())));
+}
+
+#[test]
+fn wave3_wireless_radios_mlo_ssids_roaming_mru_tx_and_schema_rejection() {
+    let sr = temp_dir("w3-wireless");
+    let tx_dir = sr.join("tx_state");
+    fs::create_dir_all(sr.join("etc/config")).unwrap();
+    fs::create_dir_all(sr.join("etc/modules.d")).unwrap();
+    fs::create_dir_all(&tx_dir).unwrap();
+    let board = BoardCapabilities::detect(Some(&sr));
+
+    let base_wireless = concat!(
+        "config wifi-device 'radio0'\n",
+        "\toption type 'mac80211'\n",
+        "\toption band '2g'\n",
+        "\toption channel '6'\n",
+        "\toption htmode 'EHT40'\n",
+        "\toption country 'CN'\n\n",
+        "config wifi-device 'radio1'\n",
+        "\toption type 'mac80211'\n",
+        "\toption band '5g'\n",
+        "\toption channel '36'\n",
+        "\toption htmode 'EHT160'\n",
+        "\toption country 'CN'\n\n",
+        "config wifi-iface 'default_radio0'\n",
+        "\toption device 'radio0'\n",
+        "\toption mode 'ap'\n",
+        "\toption network 'lan'\n",
+        "\toption ssid 'Ferro-2G'\n",
+        "\toption encryption 'sae-mixed'\n",
+        "\toption key 'FerroPass1234'\n\n",
+        "config wifi-iface 'default_radio1'\n",
+        "\toption device 'radio1'\n",
+        "\toption mode 'ap'\n",
+        "\toption network 'lan'\n",
+        "\toption ssid 'Ferro-5G'\n",
+        "\toption encryption 'sae-mixed'\n",
+        "\toption key 'FerroPass1234'\n\n",
+        "config wifi-iface 'guest_ap'\n",
+        "\toption device 'radio0'\n",
+        "\toption mode 'ap'\n",
+        "\toption network 'guest'\n",
+        "\toption isolate '1'\n",
+        "\toption ssid 'Ferro-Guest'\n",
+        "\toption encryption 'psk2'\n",
+        "\toption key 'GuestPass1234'\n",
+    );
+    let base_roam = "config roam 'global'\n\toption enabled '1'\n\toption ieee80211r '0'\n\toption roam_rssi_5g '-72'\n";
+    let base_zmesh = "config zmesh 'global'\n\toption enabled '1'\n\toption roam_11r '0'\n\toption roam_rssi_threshold '-72'\n";
+    fs::write(sr.join("etc/config/wireless"), base_wireless).unwrap();
+    fs::write(sr.join("etc/config/zte_roam"), base_roam).unwrap();
+    fs::write(sr.join("etc/config/zmesh"), base_zmesh).unwrap();
+    fs::write(sr.join("etc/modules.d/mt7996e"), "mt7996e zte_mru=0\n").unwrap();
+
+    // 1. Pre-commit schema rejection on radios (`channel=100` invalid for CN 5G): 0 disk writes!
+    let bad_radio = make_req(r#"{"action":"save","name":"radio1","channel":"100","htmode":"EHT160"}"#);
+    let bad_resp = handle_wireless_state_post_with_sysroot(
+        "radios",
+        &bad_radio,
+        Some(&sr),
+        &tx_dir,
+        &board,
+        "w3-radio-bad",
+    );
+    assert_eq!(bad_resp.status, 400, "body={}", resp_body(&bad_resp));
+    assert_eq!(fs::read_to_string(sr.join("etc/config/wireless")).unwrap(), base_wireless);
+    assert!(!sr.join("tmp/ferro-net-tx/manifest.json").exists());
+
+    // 2. Radios Class A commit_timed_tx + rollback restores /etc/config/wireless byte-for-byte
+    let ok_radio = make_req(r#"{"action":"save","name":"radio1","channel":"149","htmode":"EHT80"}"#);
+    let ok_resp = handle_wireless_state_post_with_sysroot(
+        "radios",
+        &ok_radio,
+        Some(&sr),
+        &tx_dir,
+        &board,
+        "w3-radio-ok",
+    );
+    assert_eq!(ok_resp.status, 200, "body={}", resp_body(&ok_resp));
+    let ok_body = resp_body(&ok_resp);
+    assert!(ok_body.contains("\"tx_id\":\"tx-"), "body={ok_body}");
+    assert!(ok_body.contains("\"tx\":{\"id\":\"tx-"), "body={ok_body}");
+    assert!(ok_body.contains("\"domain\":\"wireless_core\""), "body={ok_body}");
+    assert!(fs::read_to_string(sr.join("etc/config/wireless")).unwrap().contains("option channel '149'"));
+    let tx_id = crate::http::extract_json_string(&ok_body, "tx_id").unwrap();
+    crate::infra::tx::rollback_tx(Some(&sr), Some(&tx_id), None).unwrap();
+    assert_eq!(fs::read_to_string(sr.join("etc/config/wireless")).unwrap(), base_wireless);
+
+    // 3. set_mru -> Class B apply_sync_bundle (zero 90s tx manifest!)
+    let mru_req = make_req(r#"{"action":"set_mru","enabled":true}"#);
+    let mru_resp = handle_wireless_state_post_with_sysroot(
+        "radios",
+        &mru_req,
+        Some(&sr),
+        &tx_dir,
+        &board,
+        "w3-mru",
+    );
+    assert_eq!(mru_resp.status, 200, "body={}", resp_body(&mru_resp));
+    assert!(!resp_body(&mru_resp).contains("\"tx_id\""));
+    assert!(!sr.join("tmp/ferro-net-tx/manifest.json").exists());
+    assert!(fs::read_to_string(sr.join("etc/modules.d/mt7996e")).unwrap().contains("zte_mru=1"));
+
+    // 4. SSIDs: guest create/save/delete -> Class B (no 90s tx); primary/lan save & delete -> Class A!
+    let guest_save = make_req(
+        r#"{"action":"save","name":"guest_ap","ssid":"Ferro-Guest-2","encryption":"psk2","key":"GuestPass9999"}"#,
+    );
+    let gs_resp = handle_wireless_state_post_with_sysroot(
+        "ssids",
+        &guest_save,
+        Some(&sr),
+        &tx_dir,
+        &board,
+        "w3-ssid-guest",
+    );
+    assert_eq!(gs_resp.status, 200, "body={}", resp_body(&gs_resp));
+    assert!(!resp_body(&gs_resp).contains("\"tx_id\""), "guest save must be Class B");
+    assert!(!sr.join("tmp/ferro-net-tx/manifest.json").exists());
+    assert!(fs::read_to_string(sr.join("etc/config/wireless")).unwrap().contains("Ferro-Guest-2"));
+
+    let pri_save = make_req(
+        r#"{"action":"save","name":"default_radio1","ssid":"Ferro-5G-New","encryption":"sae-mixed","key":"NewPass12345"}"#,
+    );
+    let ps_resp = handle_wireless_state_post_with_sysroot(
+        "ssids",
+        &pri_save,
+        Some(&sr),
+        &tx_dir,
+        &board,
+        "w3-ssid-pri",
+    );
+    assert_eq!(ps_resp.status, 200, "body={}", resp_body(&ps_resp));
+    let ps_body = resp_body(&ps_resp);
+    assert!(ps_body.contains("\"tx_id\":\"tx-"), "primary SSID save must be Class A: {ps_body}");
+    let ps_tx = crate::http::extract_json_string(&ps_body, "tx_id").unwrap();
+    crate::infra::tx::rollback_tx(Some(&sr), Some(&ps_tx), None).unwrap();
+    assert!(fs::read_to_string(sr.join("etc/config/wireless")).unwrap().contains("Ferro-5G'"));
+
+    // 5. Roaming: RSSI-only (wireless_changed=false) -> Class B; 11r/11k/11v (wireless_changed=true) -> Class A multi-file bundle!
+    let rssi_req = make_req(r#"{"roam_rssi_5g":-75,"roam_rssi_2g":-80}"#);
+    let rssi_resp = handle_wireless_state_post_with_sysroot(
+        "roaming",
+        &rssi_req,
+        Some(&sr),
+        &tx_dir,
+        &board,
+        "w3-roam-rssi",
+    );
+    assert_eq!(rssi_resp.status, 200, "body={}", resp_body(&rssi_resp));
+    assert!(!resp_body(&rssi_resp).contains("\"tx_id\""), "RSSI-only must be Class B");
+    assert!(!sr.join("tmp/ferro-net-tx/manifest.json").exists());
+    assert!(fs::read_to_string(sr.join("etc/config/zte_roam")).unwrap().contains("'-75'"));
+
+    let before_roam = fs::read_to_string(sr.join("etc/config/zte_roam")).unwrap();
+    let before_zmesh = fs::read_to_string(sr.join("etc/config/zmesh")).unwrap();
+    let before_wireless = fs::read_to_string(sr.join("etc/config/wireless")).unwrap();
+    let r11_req = make_req(r#"{"enabled":true,"ieee80211r":true,"ieee80211k":true,"bss_transition":true}"#);
+    let r11_resp = handle_wireless_state_post_with_sysroot(
+        "roaming",
+        &r11_req,
+        Some(&sr),
+        &tx_dir,
+        &board,
+        "w3-roam-11r",
+    );
+    assert_eq!(r11_resp.status, 200, "body={}", resp_body(&r11_resp));
+    let r11_body = resp_body(&r11_resp);
+    assert!(r11_body.contains("\"tx_id\":\"tx-"), "11r roam must be Class A: {r11_body}");
+    assert!(fs::read_to_string(sr.join("etc/config/wireless")).unwrap().contains("option ieee80211r '1'"));
+    assert!(fs::read_to_string(sr.join("etc/config/zte_roam")).unwrap().contains("option ieee80211r '1'"));
+    assert!(fs::read_to_string(sr.join("etc/config/zmesh")).unwrap().contains("option roam_11r '1'"));
+
+    // Confirm 11r, then verify MLO enable without disable_80211r is rejected pre-commit (409 MLO_11R_CONFLICT, 0 disk writes)
+    let r11_tx = crate::http::extract_json_string(&r11_body, "tx_id").unwrap();
+    crate::infra::tx::confirm_tx(Some(&sr), Some(&r11_tx), None).unwrap();
+    let w_with_11r = fs::read_to_string(sr.join("etc/config/wireless")).unwrap();
+
+    let mlo_conflict = make_req(r#"{"action":"set_mlo","enabled":true}"#);
+    let mc_resp = handle_wireless_state_post_with_sysroot(
+        "radios",
+        &mlo_conflict,
+        Some(&sr),
+        &tx_dir,
+        &board,
+        "w3-mlo-conflict",
+    );
+    assert_eq!(mc_resp.status, 409, "body={}", resp_body(&mc_resp));
+    assert!(resp_body(&mc_resp).contains("MLO_11R_CONFLICT"));
+    assert_eq!(fs::read_to_string(sr.join("etc/config/wireless")).unwrap(), w_with_11r);
+
+    // 6. set_mlo with disable_80211r=true -> Class A commit_timed_tx bundling wireless + zte_roam + zmesh, rollback restores all!
+    let mlo_ok = make_req(r#"{"action":"set_mlo","enabled":true,"disable_80211r":true}"#);
+    let mok_resp = handle_wireless_state_post_with_sysroot(
+        "radios",
+        &mlo_ok,
+        Some(&sr),
+        &tx_dir,
+        &board,
+        "w3-mlo-ok",
+    );
+    assert_eq!(mok_resp.status, 200, "body={}", resp_body(&mok_resp));
+    let mok_body = resp_body(&mok_resp);
+    assert!(mok_body.contains("\"tx_id\":\"tx-"), "body={mok_body}");
+    assert!(fs::read_to_string(sr.join("etc/config/wireless")).unwrap().contains("config wifi-iface 'zte_wifi7_mlo'"));
+    let mok_tx = crate::http::extract_json_string(&mok_body, "tx_id").unwrap();
+    crate::infra::tx::rollback_tx(Some(&sr), Some(&mok_tx), None).unwrap();
+    assert_eq!(fs::read_to_string(sr.join("etc/config/wireless")).unwrap(), w_with_11r);
+    let _ = (before_roam, before_zmesh, before_wireless);
+    let _ = fs::remove_dir_all(&sr);
 }

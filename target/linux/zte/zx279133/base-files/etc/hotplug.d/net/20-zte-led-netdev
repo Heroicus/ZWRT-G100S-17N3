@@ -1,13 +1,16 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# Re-apply UCI netdev LED trigger settings when a network interface probes or
-# is renamed after /etc/init.d/led (START=96) has already executed. This covers
-# late-probed PHYs / deferred netdevs and ensures speed-specific sysfs toggles
-# (link_10/100/1000/2500) are written once ledtrig-netdev exposes them.
+# Re-apply UCI netdev LED trigger settings when a physical network interface
+# probes or is renamed after /etc/init.d/led (START=96) has already executed.
+# Port allowlist filters out virtual netdevs (veth/phy/pppoe/br/tun), and flock
+# serializes /etc/init.d/led to prevent /var/run/led.state.new race corruption.
 
 [ "$ACTION" = "add" ] || [ "$ACTION" = "move" ] || exit 0
-[ -n "$INTERFACE" ] || exit 0
+case "${INTERFACE:-}" in
+	lan[0-9]*|wan|wan[0-9]*|eth[0-9]*|pon|pon[0-9]*|fttr[0-9]*|sfp*) ;;
+	*) exit 0 ;;
+esac
 [ -s /var/run/led.state ] || exit 0
 [ -x /etc/init.d/led ] || exit 0
 
@@ -24,7 +27,15 @@ rebind_netdev_led() {
 	config_get sysfs "$cfg" sysfs
 	[ -n "$sysfs" ] && [ -e "/sys/class/leds/$sysfs/brightness" ] || return 0
 
-	/etc/init.d/led start "$sysfs" >/dev/null 2>&1
+	mkdir -p /var/lock 2>/dev/null || true
+	if command -v flock >/dev/null 2>&1; then
+		(
+			flock -w 5 9 || exit 0
+			/etc/init.d/led start "$sysfs" >/dev/null 2>&1
+		) 9>/var/lock/zte-led-netdev.lock
+	else
+		/etc/init.d/led start "$sysfs" >/dev/null 2>&1
+	fi
 }
 
 config_load system

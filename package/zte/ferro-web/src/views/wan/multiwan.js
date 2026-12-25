@@ -2,10 +2,11 @@
 // FerroOS 4.2 Unified WAN Mode, Multi-WAN Dial, Load Balancing & Policy Routing Console
 
 import {
-  h, createAutoRefresh, preserveUiState, fmtBytes, fmtDuration, renderAlert, renderBadge, renderButton, renderCard,
+  h, createAutoRefresh, isUserBusyIn, preserveUiState, fmtBytes, fmtDuration, renderAlert, renderBadge, renderButton, renderCard,
   renderDataTable, renderField, renderModalActions, renderPasswordToggle,
   renderSelect, renderStatTile, renderSwitchRow,
 } from '../../lib/ui-kit.js';
+import { normalizeTxPayload, isTxPending } from '../../lib/api.js';
 import {
   IPV4_RE, WAN_WRITE_TIMEOUT_MS, clearEl, isDialWanLine, isValidIpv4OrCidr,
   mkActionFoot, mkChoice, mkHead, mkIn, openConfirmModal, openDialLogModal,
@@ -115,12 +116,9 @@ function openWanModeModal(ctx, target, wm, onReload) {
       if (res?.ok === false || res?.error) throw new Error(res.message || res.error || '切换失败');
       ctx.store.closeModal();
       const baseMsg = toBr ? `已切换为桥接模式（${pShort(bPort)}）` : '已切回路由模式';
-      if (res?.confirm_required === true || (res?.tx_id && res?.confirmed !== true && res?.confirm_required !== false)) {
-        const raw = res.deadline_remaining_s ?? res.rollback_timeout_s;
-        const rem = raw != null && raw !== '' && Number.isFinite(Number(raw)) ? Math.max(0, Math.round(Number(raw))) : 90;
-        const txId = String(res.tx_id || '').trim();
-        const txKind = String(res.tx_kind || 'net_tx').trim() || 'net_tx';
-        ctx.store.setState?.({ txStatus: { tx_id: txId, tx_kind: txKind, phase: 'pending_confirm', state: 'applied', deadline_remaining_s: rem } });
+      const tx = normalizeTxPayload(res);
+      if (isTxPending(tx)) {
+        const rem = tx.deadline_remaining_s || 90;
         ctx.store.toast(`${baseMsg}，请在 ${rem} 秒内点击顶部横幅确认保留，超时将自动恢复`, 'warn', 8000);
       } else {
         ctx.store.toast(baseMsg, 'ok');
@@ -602,6 +600,7 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
 
   const onTxReverted = () => {
     if (wrap.isConnected === false) { wrap._cleanup?.(); return; }
+    if (isUserBusyIn(wrap, ctx)) return;
     loadAll();
   };
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {

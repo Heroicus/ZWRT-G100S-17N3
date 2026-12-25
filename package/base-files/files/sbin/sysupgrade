@@ -9,6 +9,7 @@ CONF_TAR=/tmp/sysupgrade.tgz
 ETCBACKUP_DIR=/etc/backup
 INSTALLED_PACKAGES=${ETCBACKUP_DIR}/installed_packages.txt
 COMMAND=/lib/upgrade/do_stage2
+FERRO_UPGRADE=/usr/sbin/ferro-upgrade
 
 # File-local globals
 ADD_PROVISIONING=0
@@ -135,359 +136,102 @@ fi
 # prevent messages from clobbering the tarball when using stdout
 [ "$CONF_BACKUP" = "-" ] && export VERBOSE=0
 
-
-list_conffiles() {
-	if [ -f /usr/lib/opkg/status ]; then
-		awk '
-			BEGIN { conffiles = 0 }
-			/^Conffiles:/ { conffiles = 1; next }
-			!/^ / { conffiles = 0; next }
-			conffiles == 1 { print }
-		' /usr/lib/opkg/status
-	elif [ -d /lib/apk/packages ]; then
-		conffiles=""
-		for file in $(find /lib/apk/packages -name "*.conffiles_static" -type f); do
-			conffiles="$(echo -e "$(cat $file)\n$conffiles")"
-		done
-		echo "$conffiles"
-	fi
-}
-
-list_changed_conffiles() {
-	# Cannot handle spaces in filenames - but opkg cannot either...
-	list_conffiles | while read file csum; do
-		[ -r "$file" ] || continue
-
-		echo "${csum}  ${file}" | busybox sha256sum -sc - || echo "$file"
-	done
-}
-
-list_static_conffiles() {
-	local filter=$1
-
-	find $(sed -ne '/^[[:space:]]*$/d; /^#/d; p' \
-		/etc/sysupgrade.conf /lib/upgrade/keep.d/* 2>/dev/null) \
-		\( -type f -o -type l \) $filter 2>/dev/null
-}
-
-build_list_of_backup_config_files() {
-	local file="$1"
-
-	( list_static_conffiles "$find_filter"; list_changed_conffiles ) |
-		sed \
-			-e "\,^$INSTALLED_PACKAGES$,d" \
-			-e '\,^/etc/backup/user_world_packages\.txt$,d' \
-			-e '\,^/etc/backup/restore-user-packages\.done$,d' \
-			-e '\,^/etc/backup/restore-user-packages\.failed$,d' |
-		sort -u > "$file"
-	return 0
-}
-
-build_list_of_backup_overlay_files() {
-	local file="$1"
-
-	local packagesfiles=$1.packagesfiles
-	touch "$packagesfiles"
-
-	if [ "$SAVE_OVERLAY_PATH" = / ]; then
-		local conffiles=$1.conffiles
-		local keepfiles=$1.keepfiles
-
-		list_conffiles | awk 'NF {print $1}' | sort -u > "$conffiles"
-
-		# backup files from /etc/sysupgrade.conf and /lib/upgrade/keep.d, but
-		# ignore those aready controlled by opkg conffiles
-		list_static_conffiles | sort -u |
-			grep -h -v -x -F -f $conffiles > "$keepfiles"
-
-		# backup conffiles, but only those changed if '-u'
-		[ $SKIP_UNCHANGED = 1 ] &&
-			list_changed_conffiles | sort -u > "$conffiles"
-
-		# do not backup files from packages, except those listed
-		# in conffiles and keep.d
-		if [ -f /usr/lib/opkg/status ]; then
-			find /usr/lib/opkg/info -type f -name "*.list" -exec cat {} \;
-			find /usr/lib/opkg/info -type f -name "*.control" -exec sed \
-				-ne '/^Alternatives/{s/^Alternatives: //;s/, /\n/g;p}' {} \; |
-				cut -f2 -d:
-		elif [ -d /lib/apk/packages ]; then
-			find /lib/apk/packages -type f -name "*.list" -exec cat {} \;
-			find /lib/apk/packages -type f -name "*.alternatives" -exec cat {} \; |
-				tr ' ' '\n' |
-				cut -f2 -d:
-		fi |  grep -v -x -F -f $conffiles |
-		     grep -v -x -F -f $keepfiles | sort -u > "$packagesfiles"
-		rm -f "$keepfiles" "$conffiles"
-	fi
-
-	# busybox grep bug when file is empty
-	[ -s "$packagesfiles" ] || echo > $packagesfiles
-
-	( cd /overlay/upper/; find .$SAVE_OVERLAY_PATH \( -type f -o -type l \) $find_filter | sed \
-		-e 's,^\.,,' \
-		-e '\,^/etc/board.json$,d' \
-		-e '\,^/etc/luci-uploads/\.placeholder,d' \
-		-e '\,/[^/]*-opkg$,d' \
-		-e '\,^/etc/urandom.seed$,d' \
-		-e '\,^/etc/apk/world$,d' \
-		-e "\,^$INSTALLED_PACKAGES$,d" \
-		-e '\,^/etc/backup/user_world_packages\.txt$,d' \
-		-e '\,^/etc/backup/restore-user-packages\.done$,d' \
-		-e '\,^/etc/backup/restore-user-packages\.failed$,d' \
-		-e '\,^/usr/lib/opkg/.*,d' \
-		-e '\,^/lib/apk/.*,d' \
-		-e '\,^/run$,d' \
-	) | grep -v -x -F -f $packagesfiles > "$file"
-
-	rm -f "$packagesfiles"
-
-	return 0
-}
-
 if [ $SAVE_OVERLAY = 1 ]; then
 	[ ! -d /overlay/upper/etc ] && {
 		echo "Cannot find '/overlay/upper/etc', required for '-c' or '-o'" >&2
 		exit 1
 	}
-	sysupgrade_init_conffiles="build_list_of_backup_overlay_files"
-else
-	sysupgrade_init_conffiles="build_list_of_backup_config_files"
 fi
 
-find_filter=""
 if [ $SKIP_UNCHANGED = 1 ]; then
 	[ ! -d /rom/ ] && {
-		echo "'/rom/' is required by '-u'"
+		echo "'/rom/' is required by '-u'" >&2
 		exit 1
 	}
-	find_filter='( ( -exec test -e /rom/{} ; -exec cmp -s /{} /rom/{} ; ) -o -print )'
 fi
 
 include /lib/upgrade
 
-append_upgrade_preserved_binaries() {
-	local file="$1"
-	local p bin rc_link bin_kb tmp_free_kb mem_kb packed_kb reason
-	local selected_kb=0 reserve_kb=24576 max_kb=81920
-	local report=/etc/backup/upgrade-preserved-skipped.txt
-	rm -f "$report" || return 1
-
-	# Preserve generated/manual init scripts & enable links for bare-binary apps
-	# only during real firmware sysupgrade (never in `sysupgrade -b` Web backups).
-	for p in /etc/init.d/mihomo /etc/init.d/lucky; do
-		if [ -f "$p" ] || [ -L "$p" ]; then
-			if [ ! -e "/rom$p" ] || ! cmp -s "$p" "/rom$p" 2>/dev/null; then
-				echo "$p" >> "$file"
-			fi
-		fi
-	done
-	for rc_link in /etc/rc.d/S*mihomo /etc/rc.d/S*lucky; do
-		if [ -L "$rc_link" ] || [ -f "$rc_link" ]; then
-			[ -e "/rom$rc_link" ] || echo "$rc_link" >> "$file"
-		fi
-	done
-
-	# /tmp is tmpfs. Charge the whole selection against BOTH free blocks and
-	# MemAvailable; leave room for configs, tar padding, gzip and running services.
-	tmp_free_kb="$(df -Pk /tmp 2>/dev/null | awk 'NR==2 {print $4}')"
-	case "$tmp_free_kb" in ''|*[!0-9]*) tmp_free_kb=0 ;; esac
-	mem_kb="$(awk '/^MemAvailable:/ {print $2; exit}' /proc/meminfo 2>/dev/null)"
-	case "$mem_kb" in
-		''|*[!0-9]*) ;;
-		*) [ "$mem_kb" -ge "$tmp_free_kb" ] || tmp_free_kb="$mem_kb" ;;
-	esac
-
-	for bin in $(upgrade_preserved_paths); do
-		[ -f "$bin" ] && [ ! -L "$bin" ] || continue
-		if [ -f "/rom$bin" ] && cmp -s "$bin" "/rom$bin" 2>/dev/null; then
-			continue
-		fi
-		reason=""
-		bin_kb="$(wc -c < "$bin" 2>/dev/null | awk '{print int(($1 + 1023) / 1024)}')"
-		case "$bin_kb" in
-			''|*[!0-9]*) reason="cannot determine size" ;;
-			0) continue ;;
-			*)
-				if [ "$bin_kb" -gt "$max_kb" ]; then
-					reason="size ${bin_kb} KiB exceeds ${max_kb} KiB limit"
-				elif [ "$tmp_free_kb" -le $((selected_kb + reserve_kb)) ]; then
-					reason="low /tmp or RAM: ${tmp_free_kb} KiB available, ${selected_kb} selected + ${reserve_kb} reserve KiB"
-				else
-					# Measure the actual gzip stream without storing a second archive.
-					# Already-compressed Geo data may be almost incompressible.
-					packed_kb="$(
-						# BusyBox ash supports pipefail; some host /bin/sh versions do not.
-						if (set -o pipefail) 2>/dev/null; then set -o pipefail; fi
-						gzip -c < "$bin" | wc -c | awk '{print int(($1 + 1023) / 1024)}'
-					)" ||
-						packed_kb=$((bin_kb + bin_kb / 100 + 1))
-					case "$packed_kb" in ''|0|*[!0-9]*) packed_kb=$((bin_kb + bin_kb / 100 + 1)) ;; esac
-					packed_kb=$((packed_kb + 2))
-					if [ $((selected_kb + packed_kb + reserve_kb)) -gt "$tmp_free_kb" ]; then
-						reason="low /tmp or RAM: ${tmp_free_kb} KiB available, ${selected_kb} selected + ${packed_kb} gzip + ${reserve_kb} reserve KiB"
-					fi
-				fi
-				;;
-		esac
-		if [ -n "$reason" ]; then
-			reason="Skipping offline preserve for $bin: $reason"
-			logger -t sysupgrade -p user.warn "$reason" || :
-			printf '%s\n' "$reason" >&2
-			mkdir -p "${report%/*}" && printf '%s\n' "$reason" >> "$report" || return 1
-			continue
-		fi
-		selected_kb=$((selected_kb + packed_kb))
-		echo "$bin" >> "$file" || return 1
-	done
-	if [ -s "$report" ]; then
-		echo "$report" >> "$file" || return 1
+resolve_ferro_upgrade() {
+	if [ -x "$FERRO_UPGRADE" ]; then
+		printf '%s\n' "$FERRO_UPGRADE"
+		return 0
 	fi
-	sort -u "$file" > "${file}.tmp" && mv -f "${file}.tmp" "$file"
-}
-
-upgrade_preserved_paths() {
-	printf '%s\n' /usr/bin/mihomo /usr/sbin/mihomo /usr/bin/lucky /usr/sbin/lucky \
-		/etc/mihomo/country.mmdb /etc/mihomo/Country.mmdb /etc/mihomo/geoip.metadb \
-		/etc/mihomo/geoip.dat /etc/mihomo/geosite.dat /etc/mihomo/ASN.mmdb \
-		/etc/sing-box/geoip.db /etc/sing-box/geosite.db /etc/xray/geoip.dat /etc/xray/geosite.dat
-}
-
-# Broad keep.d entries, -c/-o and old reports must not bypass the flash-only
-# budget or leak large files into the 8 MiB Web backup.
-filter_upgrade_preserved() {
-	local file="$1"
-	upgrade_preserved_paths | awk '
-		NR == FNR { omit[$0] = 1; next }
-		{ path = "/" $0; gsub(/\/+/, "/", path); gsub(/\/\.\//, "/", path) }
-		path != "/etc/backup/upgrade-preserved-skipped.txt" && !(path in omit)
-	' - "$file" > "${file}.tmp" && mv -f "${file}.tmp" "$file"
+	command -v ferro-upgrade 2>/dev/null && return 0
+	echo "Required tool '$FERRO_UPGRADE' not found." >&2
+	return 1
 }
 
 create_backup_archive() {
 	local conf_tar="$1"
 	local include_upgrade_bins="${2:-0}"
-	local disabled
-	local user_world_pkgs
-	local err
+	local tool profile staged_bytes=0 err
 
 	[ "$(rootfs_type)" = "tmpfs" ] && {
 		echo "Cannot save config while running from ramdisk." >&2
-		ask_bool 0 "Abort" && exit
+		ask_bool 0 "Abort" && exit 1
 		return 0
 	}
-	run_hooks "$CONFFILES" $sysupgrade_init_conffiles
-	ask_bool 0 "Edit config file list" && vi "$CONFFILES"
-	filter_upgrade_preserved "$CONFFILES" || return 1
+
+	tool="$(resolve_ferro_upgrade)" || return 1
 	if [ "$include_upgrade_bins" -eq 1 ]; then
-		append_upgrade_preserved_binaries "$CONFFILES" || return 1
+		profile="upgrade"
+	else
+		profile="web-config"
 	fi
 
-	[ "$conf_tar" != "-" ] || conf_tar=""
+	set -- --profile "$profile"
+	[ "$SAVE_OVERLAY" -eq 1 ] && set -- "$@" --overlay "$SAVE_OVERLAY_PATH"
+	[ "$SKIP_UNCHANGED" -eq 1 ] && set -- "$@" --skip-unchanged
+
+	if [ "$INTERACTIVE" -eq 1 ] && ask_bool 0 "Edit config file list"; then
+		"$tool" list "$@" > "$CONFFILES" || {
+			rm -f "$CONFFILES"
+			return 1
+		}
+		vi "$CONFFILES"
+		set -- "$@" --conffiles "$CONFFILES"
+	fi
+
+	if [ "$profile" = "upgrade" ] && [ -n "$IMAGE" ] && [ -f "$IMAGE" ]; then
+		staged_bytes="$(wc -c < "$IMAGE" 2>/dev/null | tr -d '[:space:]')"
+		case "$staged_bytes" in
+			''|*[!0-9]*) staged_bytes=0 ;;
+		esac
+		[ "$staged_bytes" -gt 0 ] && set -- "$@" --staged-fw-bytes "$staged_bytes"
+	fi
 
 	v "Saving config files..."
-	[ "$VERBOSE" -gt 1 ] && TAR_V="v" || TAR_V=""
-	sed -i -e 's,^/,,' "$CONFFILES"
-	set -o pipefail
-	{
-		local ret=0
-
-		if [ $ret -eq 0 ]; then
-			for service in /etc/init.d/*; do
-				if ! $service enabled >/dev/null 2>&1; then
-				disabled="$disabled$service disable\n"
-				fi
-			done
-			disabled="$disabled\nexit 0"
-			tar_print_member "/etc/uci-defaults/10_disable_services" "$(echo -e $disabled)" "$(date -r /etc/rc.d "+%s")" || ret=1
-		fi
-
-		# Part of archive with installed packages info.
-		# Always saved (no -k needed): the first boot after the upgrade uses it
-		# to reinstall overlay-installed packages (restore-user-packages).
-		if [ $ret -eq 0 ]; then
-			# Format: pkg-name<TAB>{rom,overlay,unknown}
-			# rom is used for pkgs in /rom, even if updated later
-			if [ -d "/usr/lib/opkg/info" ]; then
-				tar_print_member "$INSTALLED_PACKAGES" "$(find /usr/lib/opkg/info -name "*.control" \( \
-					\( -exec test -f /rom/{} \; -exec echo {} rom \; \) -o \
-					\( -exec test -f /overlay/upper/{} \; -exec echo {} overlay \; \) -o \
-					\( -exec echo {} unknown \; \) \
-					\) | sed -e 's,.*/,,;s/\.control /\t/')" || ret=1
-			elif [ -f "/lib/apk/db/installed" ] && [ -f "/rom/lib/apk/db/installed" ]; then
-				# Authoritative APK diff: compare /lib/apk/db/installed against /rom/lib/apk/db/installed
-				# (and union /lib/apk/packages/*.list) so overlay packages without .list files are never missed.
-				tar_print_member "$INSTALLED_PACKAGES" "$(awk -F: '
-					FNR == NR {
-						if ($1 == "P" && $2 != "") rom[$2] = 1
-						next
-					}
-					$1 == "P" && $2 != "" {
-						if (!seen[$2]++) {
-							printf "%s\t%s\n", $2, ($2 in rom ? "rom" : "overlay")
-						}
-					}
-				' /rom/lib/apk/db/installed /lib/apk/db/installed)" || ret=1
-				if [ $ret -eq 0 ] && [ -f "/etc/apk/world" ]; then
-					user_world_pkgs="$(awk '
-						FNR == NR {
-							if ($0 ~ /^P:/ && length($0) > 2) rom[substr($0, 3)] = 1
-							next
-						}
-						{
-							gsub(/^[[:space:]]+|[[:space:]]+$/, "")
-							sub(/[<>=~].*$/, "")
-							if ($0 != "" && !($0 in rom) && !seen[$0]++) print $0
-						}
-					' /rom/lib/apk/db/installed /etc/apk/world)" || ret=1
-					if [ $ret -eq 0 ] && [ -n "$user_world_pkgs" ]; then
-						tar_print_member "/etc/backup/user_world_packages.txt" "$user_world_pkgs" || ret=1
-					fi
-				fi
-			elif [ -d "/lib/apk/packages" ]; then
-				tar_print_member "$INSTALLED_PACKAGES" "$(find /lib/apk/packages -name "*.list" \( \
-					\( -exec test -f /rom/{} \; -exec echo {} rom \; \) -o \
-					\( -exec test -f /overlay/upper/{} \; -exec echo {} overlay \; \) -o \
-					\( -exec echo {} unknown \; \) \
-					\) | sed -e 's,.*/,,;s/\.list /\t/')" || ret=1
-			else
-				echo "Failed to detect installed packages metadata files." >&2
-				ret=1
-			fi
-		fi
-
-		# Rest of archive with config files and ending padding
-		if [ $ret -eq 0 ]; then
-			tar c${TAR_V} -C / -T "$CONFFILES" || ret=1
-		fi
-
-		[ $ret -eq 0 ]
-	} | gzip > "${conf_tar:-/proc/self/fd/1}"
+	"$tool" pack "$@" --output "${conf_tar:-"-"}"
 	err=$?
-	set +o pipefail
 
 	if [ "$err" -ne 0 ]; then
-		echo "Failed to create the configuration backup."
-		[ -f "$conf_tar" ] && rm -f "$conf_tar"
+		echo "Failed to create the configuration backup." >&2
+		[ -n "$conf_tar" ] && [ "$conf_tar" != "-" ] && rm -f "$conf_tar"
 	fi
 
 	rm -f "$CONFFILES"
-
 	return "$err"
 }
 
 if [ $CONF_BACKUP_LIST -eq 1 ]; then
-	run_hooks "$CONFFILES" $sysupgrade_init_conffiles
-	filter_upgrade_preserved "$CONFFILES" || exit 1
-	[ "$SAVE_INSTALLED_PKGS" -eq 1 ] && echo ${INSTALLED_PACKAGES} >> "$CONFFILES"
+	tool="$(resolve_ferro_upgrade)" || exit 1
+	set -- --profile web-config
+	[ "$SAVE_OVERLAY" -eq 1 ] && set -- "$@" --overlay "$SAVE_OVERLAY_PATH"
+	[ "$SKIP_UNCHANGED" -eq 1 ] && set -- "$@" --skip-unchanged
+	"$tool" list "$@" > "$CONFFILES" || {
+		rm -f "$CONFFILES"
+		exit 1
+	}
+	grep -Fxq "$INSTALLED_PACKAGES" "$CONFFILES" 2>/dev/null || echo "$INSTALLED_PACKAGES" >> "$CONFFILES"
 	cat "$CONFFILES"
 	rm -f "$CONFFILES"
 	exit 0
 fi
 
 if [ -n "$CONF_BACKUP" ]; then
-	create_backup_archive "$CONF_BACKUP"
-	exit
+	create_backup_archive "$CONF_BACKUP" 0
+	exit $?
 fi
 
 if [ -n "$CONF_RESTORE" ]; then
@@ -498,18 +242,12 @@ if [ -n "$CONF_RESTORE" ]; then
 
 	[ "$VERBOSE" -gt 1 ] && TAR_V="v" || TAR_V=""
 	v "Restoring config files..."
-	if [ "$(type -t platform_restore_backup)" == 'platform_restore_backup' ]; then
+	if [ "$(type -t platform_restore_backup)" = 'platform_restore_backup' ]; then
 		platform_restore_backup "$TAR_V"
-	else
-		case "$(tar --version 2>/dev/null)" in
-			*"GNU tar"*)
-				tar --ignore-zeros -C / -x${TAR_V}zf "$CONF_RESTORE"
-				;;
-			*)
-				tar -C / -x${TAR_V}zf "$CONF_RESTORE"
-				;;
-		esac
+		exit $?
 	fi
+	tool="$(resolve_ferro_upgrade)" || exit 1
+	"$tool" unpack --mode live-restore --target / "$CONF_RESTORE"
 	exit $?
 fi
 
@@ -536,13 +274,16 @@ case "$IMAGE" in
 	/tmp/*)	;;
 	*)
 		v "Image not in /tmp, copying..."
-		cp -f "$IMAGE" /tmp/sysupgrade.img
+		cp -f "$IMAGE" /tmp/sysupgrade.img || {
+			echo "Failed to copy image to /tmp/sysupgrade.img." >&2
+			exit 1
+		}
 		IMAGE=/tmp/sysupgrade.img
 		;;
 esac
 
 json_load "$(/usr/libexec/validate_firmware_image "$IMAGE")" || {
-	echo "Failed to check image"
+	echo "Failed to check image" >&2
 	exit 1
 }
 json_get_var valid "valid"
@@ -565,10 +306,56 @@ if [ -n "$CONF_IMAGE" ]; then
 			exit 1
 		;;
 	esac
-	get_image "$CONF_IMAGE" "cat" > "$CONF_TAR"
+	tool="$(resolve_ferro_upgrade 2>/dev/null)" || tool=""
+	if [ -n "$tool" ]; then
+		if [ $TEST -eq 1 ]; then
+			if [ -f "$CONF_IMAGE" ]; then
+				"$tool" verify --mode upgrade "$CONF_IMAGE" || exit 1
+			else
+				get_image "$CONF_IMAGE" "cat" | "$tool" verify --mode upgrade - || exit 1
+			fi
+		else
+			CONF_TMP="${CONF_TAR}.new.$$"
+			get_image "$CONF_IMAGE" "cat" > "$CONF_TMP" || {
+				rm -f "$CONF_TMP"
+				echo "Failed to stage config archive." >&2
+				exit 1
+			}
+			"$tool" verify --mode upgrade "$CONF_TMP" || {
+				rm -f "$CONF_TMP"
+				echo "Invalid config archive '$CONF_IMAGE'." >&2
+				exit 1
+			}
+			mv -f "$CONF_TMP" "$CONF_TAR" || {
+				rm -f "$CONF_TMP"
+				exit 1
+			}
+		fi
+	else
+		# Minimal fallback for RAM rescue transit.itb (which excludes zte-core/ferro-upgrade)
+		CONF_TMP="${CONF_TAR}.new.$$"
+		get_image "$CONF_IMAGE" "cat" > "$CONF_TMP" || {
+			rm -f "$CONF_TMP"
+			echo "Failed to stage config archive." >&2
+			exit 1
+		}
+		if ! gunzip -t "$CONF_TMP" 2>/dev/null || ! tar tzf "$CONF_TMP" >/dev/null 2>&1; then
+			rm -f "$CONF_TMP"
+			echo "Invalid config archive '$CONF_IMAGE'." >&2
+			exit 1
+		fi
+		if [ $TEST -eq 1 ]; then
+			rm -f "$CONF_TMP"
+		else
+			mv -f "$CONF_TMP" "$CONF_TAR" || {
+				rm -f "$CONF_TMP"
+				exit 1
+			}
+		fi
+	fi
 	export SAVE_CONFIG=1
 elif ask_bool $SAVE_CONFIG "Keep config files over reflash"; then
-	[ $TEST -eq 1 ] || create_backup_archive "$CONF_TAR" 1 || exit
+	[ $TEST -eq 1 ] || create_backup_archive "$CONF_TAR" 1 || exit $?
 	export SAVE_CONFIG=1
 else
 	[ $TEST -eq 1 ] || rm -f "$CONF_TAR"

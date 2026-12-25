@@ -14,7 +14,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,6 +25,11 @@ use zte_sys::json::JsonWriter;
 use crate::crypto::random_hex_token;
 use crate::http::HttpResponse;
 use crate::infra::sys::{setsid_current, write_atomic_mode};
+use crate::infra::tx::{
+    apply_sync_bundle, commit_timed_tx, rollback_tx, ReloadHook, TxBundle, TxCommitResult,
+    TxFileChange,
+};
+use crate::infra::tx_schema::validate_proxy_bundle;
 
 use super::npu_tun;
 use super::shared::{
@@ -37,19 +42,25 @@ use super::shared::{
 pub(super) const MAX_PROXY_CONFIG_BYTES: usize = 512 * 1024;
 const MAX_SUB_URL_LEN: usize = 1024;
 const MAX_SUB_CONFIG_BYTES: usize = 2 * 1024 * 1024;
-const MIN_TMP_FREE_BYTES_MIHOMO: u64 = 72 * 1024 * 1024;
-const MIN_OVERLAY_FREE_BYTES_MIHOMO: u64 = 48 * 1024 * 1024;
 const MAX_MIHOMO_GZ_BYTES: usize = 25 * 1024 * 1024;
 const MAX_MIHOMO_BIN_BYTES: usize = 80 * 1024 * 1024;
+// `mihomo::install_file` streams gunzip straight to `/usr/bin/` on `/overlay`;
+// `/tmp` only stages the compressed `.gz` (<= 25 MiB) + 8 MiB safety cushion = 33 MiB.
+const MIN_TMP_FREE_BYTES_MIHOMO: u64 = (MAX_MIHOMO_GZ_BYTES as u64) + 8 * 1024 * 1024;
+const MIN_OVERLAY_FREE_BYTES_MIHOMO: u64 = 48 * 1024 * 1024;
 const MIHOMO_RELEASE_BASE: &str = "https://github.com/MetaCubeX/mihomo/releases";
 const MIHOMO_API_LATEST: &str = "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest";
 const MIHOMO_API_TAGS: &str = "https://api.github.com/repos/MetaCubeX/mihomo/releases/tags";
 const MIHOMO_INIT_SCRIPT: &str = "/etc/init.d/mihomo";
 const TPROXY_OWNER_FILE: &str = "/var/run/ferro-tproxy-owner";
 pub(super) const APP_RECONCILE_TRIGGER_PATH: &str = "/run/ferro/reconcile-apps.trigger";
+/// Adaptive cold-boot TUN discovery wait schedule totaling 8,000 ms (`250ms -> 500ms -> 1s`).
+const TUN_POLL_BACKOFF_MS: &[u64] = &[250, 250, 500, 500, 500, 1000, 1000, 1000, 1000, 1000, 1000];
+const PROCD_START_WAIT_MS: u64 = 3_000;
 
 static MIHOMO_BOOT_RECOVERY_STARTED: AtomicBool = AtomicBool::new(false);
 static RECONCILE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static LAST_SEEN_RECONCILE_GEN: AtomicU64 = AtomicU64::new(0);
 
 // ===========================================================================
 // 5. Global Transparent Proxy Engines (`sing-box` / `xray-core` / `mihomo`)
@@ -517,7 +528,14 @@ USE_PROCD=1\n\
 \n\
 start_service() {\n\
 \t[ -s /etc/mihomo/config.yaml ] || return 0\n\
-\t[ -x /usr/bin/mihomo ] || return 0\n\
+\tlocal bin=\"\"\n\
+\tif [ -x /usr/bin/mihomo ]; then\n\
+\t\tbin=/usr/bin/mihomo\n\
+\telif [ -x /usr/sbin/mihomo ]; then\n\
+\t\tbin=/usr/sbin/mihomo\n\
+\telse\n\
+\t\treturn 0\n\
+\tfi\n\
 \tlocal mem_kb mem_mb limit_mb\n\
 \tmem_kb=\"$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null)\"\n\
 \tmem_mb=$(( ${mem_kb:-393216} / 1024 ))\n\
@@ -526,7 +544,7 @@ start_service() {\n\
 \t[ \"$limit_mb\" -gt 256 ] && limit_mb=256\n\
 \tprocd_open_instance\n\
 \tprocd_set_param env QUIC_GO_DISABLE_GSO=1 \"GOMEMLIMIT=${limit_mb}MiB\"\n\
-\tprocd_set_param command /usr/bin/mihomo -d /etc/mihomo -f /etc/mihomo/config.yaml\n\
+\tprocd_set_param command \"$bin\" -d /etc/mihomo -f /etc/mihomo/config.yaml\n\
 \tprocd_set_param respawn 3600 5 5\n\
 \tprocd_set_param stdout 0\n\
 \tprocd_set_param stderr 1\n\
@@ -537,7 +555,17 @@ start_service() {\n\
 
 fn ensure_mihomo_init_script(sysroot: Option<&Path>) -> Result<(), String> {
     let path = resolve_path(sysroot, MIHOMO_INIT_SCRIPT);
-    if !path.exists() {
+    let needs_write = if !path.exists() {
+        true
+    } else if let Ok(existing) = fs::read_to_string(&path) {
+        // Refresh older FerroOS-managed init scripts that hardcoded `/usr/bin/mihomo`
+        // so upgraded installations with `/usr/sbin/mihomo` work out of the box.
+        existing.contains("# Managed by FerroOS ferro-apid")
+            && !existing.contains("/usr/sbin/mihomo")
+    } else {
+        false
+    };
+    if needs_write {
         write_atomic_mode(&path, render_mihomo_init_script().as_bytes(), 0o755)?;
     }
     if !path.is_file() || !path.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0) {
@@ -1048,8 +1076,9 @@ fn install_mihomo_live_inner(
     };
     if let Some(avail) = crate::live_hw::fs_avail_bytes(Path::new("/tmp")) {
         if avail < MIN_TMP_FREE_BYTES_MIHOMO {
+            let min_mib = MIN_TMP_FREE_BYTES_MIHOMO / (1024 * 1024);
             return Err(format!(
-                "临时目录 /tmp 可用空间不足 72 MiB（当前仅剩 {} MiB），无法下载解压 Mihomo",
+                "临时目录 /tmp 可用空间不足 {min_mib} MiB（当前仅剩 {} MiB），无法下载 Mihomo",
                 avail / (1024 * 1024)
             ));
         }
@@ -1258,7 +1287,7 @@ pub(super) fn load_proxy_meta(sysroot: Option<&Path>, app: &str) -> ProxyEngineM
     meta
 }
 
-fn save_proxy_meta(sysroot: Option<&Path>, app: &str, meta: &ProxyEngineMeta) -> Result<(), String> {
+fn render_proxy_meta_json(meta: &ProxyEngineMeta) -> String {
     let mut w = JsonWriter::with_capacity(256 + meta.sub_url.len());
     w.begin_obj();
     w.kv_bool("enabled", meta.enabled);
@@ -1279,10 +1308,85 @@ fn save_proxy_meta(sysroot: Option<&Path>, app: &str, meta: &ProxyEngineMeta) ->
         w.kv_u64("sub_updated_at", meta.sub_updated_at);
     }
     w.end_obj();
+    w.into_string()
+}
+
+fn save_proxy_meta(sysroot: Option<&Path>, app: &str, meta: &ProxyEngineMeta) -> Result<(), String> {
     write_atomic_0600(
         &resolve_path(sysroot, &format!("/etc/ferro/proxy-{app}.json")),
-        &w.into_string(),
+        &render_proxy_meta_json(meta),
     )
+}
+
+/// Stage OpenWrt `/etc/config/<app>` UCI updates in-memory for atomic bundling inside `infra::tx`.
+fn stage_proxy_uci_changes(
+    sysroot: Option<&Path>,
+    app: &str,
+    cfg_path: &str,
+    enable: bool,
+) -> Vec<TxFileChange> {
+    let en_val = if enable { "1" } else { "0" };
+    let mut out = Vec::new();
+    match app {
+        "sing-box" => {
+            let uci_path = resolve_path(sysroot, "/etc/config/sing-box");
+            if enable || uci_path.exists() {
+                let raw = fs::read_to_string(&uci_path).unwrap_or_default();
+                let mut doc = UciDoc::parse(&raw);
+                let mut updated = false;
+                for sec in &mut doc.sections {
+                    if sec.stype == "sing-box" {
+                        sec.set_option("enabled", en_val);
+                        sec.set_option("conffile", cfg_path);
+                        updated = true;
+                    }
+                }
+                if !updated {
+                    let sec = doc.ensure_by_type_mut("sing-box", "main");
+                    sec.set_option("enabled", en_val);
+                    sec.set_option("conffile", cfg_path);
+                }
+                out.push(TxFileChange::uci(
+                    "sing-box",
+                    "/etc/config/sing-box",
+                    doc.render(),
+                    0o600,
+                ));
+            }
+        }
+        "xray-core" => {
+            for pkg in ["xray", "xray-core"] {
+                let abs = format!("/etc/config/{pkg}");
+                let uci_path = resolve_path(sysroot, &abs);
+                if uci_path.exists() {
+                    let raw = fs::read_to_string(&uci_path).unwrap_or_default();
+                    let mut doc = UciDoc::parse(&raw);
+                    if let Some(sec) = doc.sections.first_mut() {
+                        sec.set_option("enabled", en_val);
+                        out.push(TxFileChange::uci(pkg, abs, doc.render(), 0o600));
+                    }
+                }
+            }
+        }
+        "mihomo" => {
+            let uci_path = resolve_path(sysroot, "/etc/config/mihomo");
+            if uci_path.exists() {
+                let raw = fs::read_to_string(&uci_path).unwrap_or_default();
+                let mut doc = UciDoc::parse(&raw);
+                if let Some(sec) = doc.sections.first_mut() {
+                    sec.set_option("enabled", en_val);
+                    out.push(TxFileChange::uci(
+                        "mihomo",
+                        "/etc/config/mihomo",
+                        doc.render(),
+                        0o600,
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 /// Render optional `table inet ferro_tproxy` nftables ruleset for transparent proxy engines
@@ -1297,16 +1401,18 @@ fn render_tproxy_nft_ex(
     let f6 = fakeip6
         .filter(|s| npu_tun::parse_cidr6(s).is_some_and(|x| x.4 >= 1))
         .unwrap_or("fc00::/18");
+    let mark_byte = fwmark & 0xff;
+    let mark_rmw = format!("meta mark set meta mark & 0xffffff00 | 0x{mark_byte:x}");
     let v6_fakeip_rule = if enable_v6 {
         format!(
-            "        ip6 daddr {f6} meta l4proto {{ tcp, udp }} tproxy ip6 to :{tproxy_port} meta mark set 0x{fwmark:x} accept\n"
+            "        ip6 daddr {f6} meta l4proto {{ tcp, udp }} tproxy ip6 to :{tproxy_port} {mark_rmw} accept\n"
         )
     } else {
         String::new()
     };
     let v6_tproxy_rule = if enable_v6 {
         format!(
-            "        meta nfproto ipv6 meta l4proto {{ tcp, udp }} tproxy ip6 to :{tproxy_port} meta mark set 0x{fwmark:x} accept\n"
+            "        meta nfproto ipv6 meta l4proto {{ tcp, udp }} tproxy ip6 to :{tproxy_port} {mark_rmw} accept\n"
         )
     } else {
         String::new()
@@ -1335,7 +1441,7 @@ table inet ferro_tproxy {{\n\
         ip daddr @reserved_v4 return\n\
 {v6_fakeip_rule}\
         ip6 daddr @reserved_v6 return\n\
-        meta nfproto ipv4 meta l4proto {{ tcp, udp }} tproxy ip to :{tproxy_port} meta mark set 0x{fwmark:x} accept\n\
+        meta nfproto ipv4 meta l4proto {{ tcp, udp }} tproxy ip to :{tproxy_port} {mark_rmw} accept\n\
 {v6_tproxy_rule}\
     }}\n\
 }}\n"
@@ -1470,27 +1576,31 @@ fn apply_tproxy_hooks_live(
             &["delete", "table", "inet", "ferro_tproxy"],
             5_000,
         );
-        let _ = run_clean_status_timeout(
-            "ip",
-            &["rule", "del", "fwmark", "0x1", "lookup", "100"],
-            5_000,
-        );
-        let _ = run_clean_status_timeout(
-            "ip",
-            &["-6", "rule", "del", "fwmark", "0x1", "lookup", "100"],
-            5_000,
-        );
+        for mark_spec in ["0x1/0xff", "0x1"] {
+            let _ = run_clean_status_timeout(
+                "ip",
+                &["rule", "del", "fwmark", mark_spec, "lookup", "100"],
+                5_000,
+            );
+            let _ = run_clean_status_timeout(
+                "ip",
+                &["-6", "rule", "del", "fwmark", mark_spec, "lookup", "100"],
+                5_000,
+            );
+        }
         let _ = fs::remove_file(TPROXY_OWNER_FILE);
         return Ok(());
     }
-    let _ = run_clean_status_timeout(
-        "ip",
-        &["rule", "del", "fwmark", "0x1", "lookup", "100"],
-        5_000,
-    );
+    for mark_spec in ["0x1/0xff", "0x1"] {
+        let _ = run_clean_status_timeout(
+            "ip",
+            &["rule", "del", "fwmark", mark_spec, "lookup", "100"],
+            5_000,
+        );
+    }
     run_clean_status_timeout(
         "ip",
-        &["rule", "add", "fwmark", "0x1", "lookup", "100"],
+        &["rule", "add", "fwmark", "0x1/0xff", "lookup", "100"],
         5_000,
     )?;
     if let Err(e) = run_clean_status_timeout(
@@ -1501,14 +1611,16 @@ fn apply_tproxy_hooks_live(
         let _ = apply_tproxy_hooks_live(false, tproxy_port, None, None);
         return Err(e);
     }
-    let _ = run_clean_status_timeout(
-        "ip",
-        &["-6", "rule", "del", "fwmark", "0x1", "lookup", "100"],
-        5_000,
-    );
+    for mark_spec in ["0x1/0xff", "0x1"] {
+        let _ = run_clean_status_timeout(
+            "ip",
+            &["-6", "rule", "del", "fwmark", mark_spec, "lookup", "100"],
+            5_000,
+        );
+    }
     let v6_ok = match run_clean_status_timeout(
         "ip",
-        &["-6", "rule", "add", "fwmark", "0x1", "lookup", "100"],
+        &["-6", "rule", "add", "fwmark", "0x1/0xff", "lookup", "100"],
         5_000,
     ) {
         Ok(()) => {
@@ -1523,7 +1635,7 @@ fn apply_tproxy_hooks_live(
             } else {
                 let _ = run_clean_status_timeout(
                     "ip",
-                    &["-6", "rule", "del", "fwmark", "0x1", "lookup", "100"],
+                    &["-6", "rule", "del", "fwmark", "0x1/0xff", "lookup", "100"],
                     5_000,
                 );
                 false
@@ -1675,9 +1787,13 @@ fn select_proxy_tun_dev<'a>(
     })
 }
 
-/// Select the bound TUN interface during reconcile/refresh without any first-eligible fallback.
-/// When `recorded_tun` is present, ONLY that exact device is accepted; when absent (legacy 1-line
-/// owner file or post-IPsec reconcile), only an unambiguous engine-preferred name is accepted.
+/// Select the bound TUN interface during reconcile/refresh or cold-boot recovery.
+/// - When `recorded_tun` is present, ONLY that exact device is accepted.
+/// - When absent (fresh boot tmpfs where `/var/run/ferro/npu_tun.owner` does not exist yet,
+///   or post-IPsec reconcile), prefer an unambiguous engine-named TUN (`Meta`/`mihomo*`/
+///   `sing-box*`/`xray*`); if none matches, accept ONLY a single unambiguous eligible generic
+///   `tun*`/`utun*` device (VPN interfaces `xfrm*`/`wg*`/`tailscale*`/`zt*` are strictly excluded
+///   by `is_allowed_proxy_tun_name`, and multiple ambiguous devices return `None`).
 fn select_existing_proxy_tun_dev<'a>(
     candidates: &'a [zwrt_netd::turbo::TunInterfaceInfo],
     app: &str,
@@ -1695,19 +1811,150 @@ fn select_existing_proxy_tun_dev<'a>(
     unique_tun_match(candidates, |t| {
         eligible(t) && is_engine_preferred_tun_name(app, &t.name)
     })
+    .or_else(|| unique_tun_match(candidates, eligible))
 }
 
-fn poll_proxy_tun_dev(pre_existing: &[String], app: &str) -> Option<String> {
-    for attempt in 0..6 {
-        let tuns = zwrt_netd::turbo::discover_tun_interfaces();
-        if let Some(dev) = select_proxy_tun_dev(&tuns, pre_existing, app) {
-            return Some(dev.to_string());
+fn poll_tun_with_backoff<F>(
+    backoff_ms: &[u64],
+    mut discover: impl FnMut() -> Vec<zwrt_netd::turbo::TunInterfaceInfo>,
+    mut select: F,
+) -> Option<String>
+where
+    F: FnMut(&[zwrt_netd::turbo::TunInterfaceInfo]) -> Option<String>,
+{
+    let tuns = discover();
+    if let Some(dev) = select(&tuns) {
+        return Some(dev);
+    }
+    for &delay_ms in backoff_ms {
+        if delay_ms > 0 {
+            thread::sleep(Duration::from_millis(delay_ms));
         }
-        if attempt < 5 {
-            thread::sleep(Duration::from_millis(250));
+        let tuns = discover();
+        if let Some(dev) = select(&tuns) {
+            return Some(dev);
         }
     }
     None
+}
+
+fn poll_proxy_tun_dev(pre_existing: &[String], app: &str) -> Option<String> {
+    poll_tun_with_backoff(
+        TUN_POLL_BACKOFF_MS,
+        zwrt_netd::turbo::discover_tun_interfaces,
+        |tuns| select_proxy_tun_dev(tuns, pre_existing, app).map(str::to_string),
+    )
+}
+
+fn poll_existing_proxy_tun_dev(app: &str, recorded_tun: Option<&str>) -> Option<String> {
+    poll_tun_with_backoff(
+        TUN_POLL_BACKOFF_MS,
+        zwrt_netd::turbo::discover_tun_interfaces,
+        |tuns| select_existing_proxy_tun_dev(tuns, app, recorded_tun).map(str::to_string),
+    )
+}
+
+/// Zero-fork IPv4 (`/proc/net/route`) OR IPv6 (`/proc/net/ipv6_route`) default route check.
+pub(super) fn has_default_route(sysroot: Option<&Path>) -> bool {
+    let v4_path = resolve_path(sysroot, "/proc/net/route");
+    let v6_path = resolve_path(sysroot, "/proc/net/ipv6_route");
+    let mut saw_proc = false;
+    if let Ok(raw) = fs::read_to_string(&v4_path) {
+        saw_proc = true;
+        for line in raw.lines().skip(1) {
+            let cols: Vec<&str> = line.split_ascii_whitespace().collect();
+            if cols.len() >= 8
+                && cols[0] != "lo"
+                && cols[1] == "00000000"
+                && cols[7] == "00000000"
+                && u32::from_str_radix(cols[3], 16).is_ok_and(|flags| (flags & 0x1) != 0)
+            {
+                return true;
+            }
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(&v6_path) {
+        saw_proc = true;
+        for line in raw.lines() {
+            let cols: Vec<&str> = line.split_ascii_whitespace().collect();
+            if cols.len() >= 10
+                && cols[9] != "lo"
+                && cols[0] == "00000000000000000000000000000000"
+                && cols[1] == "00"
+                && u32::from_str_radix(cols[8], 16)
+                    .is_ok_and(|flags| (flags & 0x1) != 0 && (flags & 0x0020_0000) == 0)
+            {
+                return true;
+            }
+        }
+    }
+    if saw_proc || sysroot.is_some() {
+        return false;
+    }
+    run_capture_clean("ip", &["route", "show", "default"]).is_some_and(|s| !s.trim().is_empty())
+        || run_capture_clean("ip", &["-6", "route", "show", "default"])
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn is_dns_reachable_for_mihomo(ota_cfg: &OtaConfig) -> bool {
+    let mut hosts = Vec::new();
+    for url in mihomo_candidates(ota_cfg, MIHOMO_API_LATEST) {
+        let host = extract_sub_url_host(&url);
+        let clean = host.trim_start_matches('[').trim_end_matches(']');
+        if !clean.is_empty() && !hosts.iter().any(|h| h == clean) {
+            hosts.push(clean.to_string());
+        }
+    }
+    if hosts.is_empty() {
+        hosts.push("api.github.com".to_string());
+    }
+    hosts.iter().any(|host| {
+        (host.as_str(), 443u16)
+            .to_socket_addrs()
+            .ok()
+            .is_some_and(|mut it| it.next().is_some())
+    })
+}
+
+fn parse_ubus_service_running(json_str: &str, service_name: &str) -> bool {
+    let Some(root) = JsonParser::parse(json_str) else {
+        return false;
+    };
+    let Some(svc) = root.get(service_name) else {
+        return false;
+    };
+    let Some(instances) = svc.get("instances").and_then(|v| v.as_obj()) else {
+        return false;
+    };
+    instances.iter().any(|(_, inst)| {
+        inst.get("running")
+            .and_then(|v| v.as_bool_flex())
+            .unwrap_or(false)
+            || inst
+                .get("pid")
+                .and_then(|v| v.as_u64_flex())
+                .is_some_and(|pid| pid > 0)
+    })
+}
+
+fn is_procd_service_active(service_name: &str) -> bool {
+    if service_name.is_empty()
+        || !service_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return false;
+    }
+    let query = format!(r#"{{"name":"{service_name}"}}"#);
+    run_capture_clean("ubus", &["call", "service", "list", &query])
+        .is_some_and(|out| parse_ubus_service_running(&out, service_name))
+}
+
+fn append_proxy_boot_log(app: &str, line: &str) {
+    let path = format!("/tmp/ferro-proxy-{app}.log");
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "[ferro-boot-reconcile] {line}");
+    }
 }
 
 fn can_disarm_npu_owner(current_owner: Option<&str>, app: &str) -> bool {
@@ -1725,6 +1972,26 @@ fn disarm_if_npu_owner(app: &str) -> Option<String> {
             None
         }
         Err(e) => Some(format!("NPU TUN 卸载撤销失败：{e}")),
+    }
+}
+
+fn mark_restore_npu_offload_rearmed(sysroot: Option<&Path>) {
+    let root = sysroot.unwrap_or_else(|| Path::new("/"));
+    if !ferro_pkg_restore::state::persistent_state_path(root).is_file() {
+        return;
+    }
+    let Ok(_guard) =
+        ferro_common::flock::FileLock::lock(&ferro_pkg_restore::state::state_lock_path(root))
+    else {
+        return;
+    };
+    let Ok(Some(mut st)) = ferro_pkg_restore::state::load_persistent_state(root) else {
+        return;
+    };
+    if !st.npu_offload_rearmed {
+        st.npu_offload_rearmed = true;
+        st.updated_at = ferro_pkg_restore::state::now_unix_secs();
+        let _ = ferro_pkg_restore::state::persist_state_unlocked(root, &st);
     }
 }
 
@@ -1749,13 +2016,21 @@ fn activate_and_record_npu_offload(
             Err(de) => Err(format!("NPU 归属记录写入失败（{we}），且回滚失败：{de}")),
         };
     }
+    mark_restore_npu_offload_rearmed(None);
     Ok(outcome)
 }
 
-/// Run a closure while holding `PROXY_CTL_LOCK` so IPsec GW and proxy transitions serialize cleanly.
+/// Run a closure while holding `PROXY_CTL_LOCK` (in-process mutex + cross-process
+/// `FERRO_PROXY_CTL_LOCK`) so IPsec GW and proxy transitions serialize cleanly.
 /// Callers holding `IPSEC_GW_LOCK` must preserve strict lock order: `IPSEC_GW_LOCK → PROXY_CTL_LOCK`.
 pub(crate) fn with_proxy_ctl_lock<T>(f: impl FnOnce() -> T) -> T {
     let _ctl_guard = lock_proxy_ctl();
+    f()
+}
+
+/// Sysroot-aware variant of [`with_proxy_ctl_lock`] for deterministic cross-process flock tests.
+pub(crate) fn with_proxy_ctl_lock_under<T>(sysroot: Option<&Path>, f: impl FnOnce() -> T) -> T {
+    let _ctl_guard = super::shared::lock_proxy_ctl_under(sysroot);
     f()
 }
 
@@ -1909,21 +2184,28 @@ fn spawn_mihomo_boot_recovery() {
     if MIHOMO_BOOT_RECOVERY_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
-    let _ = thread::Builder::new()
+    let spawned = thread::Builder::new()
         .name("ferro-mihomo-recover".to_string())
         .stack_size(256 * 1024)
         .spawn(|| {
+            struct ResetRecoveryFlag;
+            impl Drop for ResetRecoveryFlag {
+                fn drop(&mut self) {
+                    MIHOMO_BOOT_RECOVERY_STARTED.store(false, Ordering::Release);
+                }
+            }
+            let _reset_on_exit = ResetRecoveryFlag;
+
             let (_, bins, procs, _, _) = proxy_engine_defaults("mihomo");
             append_mihomo_recovery_log(
-                "检测到已保留的 Mihomo 配置但缺少 /usr/bin/mihomo，正在等待网络就绪后自动拉回内核…",
+                "检测到已保留的 Mihomo 配置但缺少 /usr/bin/mihomo，正在等待 IPv4/IPv6 路由与 DNS 就绪后自动拉回内核…",
             );
+            let ota_cfg = OtaConfig::load(None);
             for _ in 0..30 {
                 if first_existing_path(None, bins).is_some() {
                     break;
                 }
-                if run_capture_clean("ip", &["route", "show", "default"])
-                    .is_some_and(|s| !s.trim().is_empty())
-                {
+                if has_default_route(None) && is_dns_reachable_for_mihomo(&ota_cfg) {
                     break;
                 }
                 thread::sleep(Duration::from_secs(3));
@@ -1966,7 +2248,12 @@ fn spawn_mihomo_boot_recovery() {
                     && scan_proc_for_names(Path::new("/proc"), procs).is_none()
                 {
                     match control_proxy_engine_locked("mihomo", "start", &meta) {
-                        Ok(_) => {
+                        Ok(Some(note)) => {
+                            append_mihomo_recovery_log(&format!(
+                                "Mihomo 已按保留配置自动拉起运行（{note}）"
+                            ));
+                        }
+                        Ok(None) => {
                             append_mihomo_recovery_log("Mihomo 已按保留配置自动拉起运行");
                         }
                         Err(e) => {
@@ -1982,41 +2269,109 @@ fn spawn_mihomo_boot_recovery() {
                 );
             }
         });
-}
-
-/// Signal `ferro-apid` to reconcile newly restored app packages (`sing-box`, `xray-core`,
-/// `mihomo`, `frpc`, `lucky`) once `restore-user-packages` or APK install finishes.
-pub(crate) fn write_reconcile_trigger(sysroot: Option<&Path>, reason: &str) {
-    let p = resolve_path(sysroot, APP_RECONCILE_TRIGGER_PATH);
-    if let Some(parent) = p.parent() {
-        let _ = fs::create_dir_all(parent);
+    if spawned.is_err() {
+        MIHOMO_BOOT_RECOVERY_STARTED.store(false, Ordering::Release);
     }
-    let _ = fs::write(&p, format!("{reason}\n"));
 }
 
-/// Atomically consume `/run/ferro/reconcile-apps.trigger` (single `unlink`, O(1) on tmpfs).
-pub(super) fn take_reconcile_trigger(sysroot: Option<&Path>) -> bool {
-    let p = resolve_path(sysroot, APP_RECONCILE_TRIGGER_PATH);
-    fs::remove_file(&p).is_ok()
+/// Signal `ferro-apid` to reconcile newly restored APK packages (`sing-box`, `xray-core`,
+/// `mihomo`, `frpc`, `lucky`, `tailscale`, `kmod-nft-connlimit`, `mwan3`, `rp-pppoe-server`)
+/// by atomically incrementing the monotonic `/run/ferro/reconcile-apps.gen` counter.
+pub(crate) fn write_reconcile_trigger(sysroot: Option<&Path>, _reason: &str) {
+    let root = sysroot.unwrap_or_else(|| Path::new("/"));
+    let _ = ferro_pkg_restore::bump_reconcile_gen(root);
 }
 
-/// Consume the post-package-restore trigger if present and run `restore_on_boot` off-loop.
-pub(crate) fn spawn_reconcile_if_triggered(sysroot: Option<&Path>) -> bool {
-    if !take_reconcile_trigger(sysroot) {
-        return false;
-    }
-    if sysroot.is_some() {
+fn has_pending_reconcile(sysroot: Option<&Path>, last_seen: &AtomicU64) -> bool {
+    let root = sysroot.unwrap_or_else(|| Path::new("/"));
+    let cur_gen = ferro_pkg_restore::read_reconcile_gen(root);
+    if cur_gen > last_seen.load(Ordering::Acquire) {
         return true;
     }
+    resolve_path(sysroot, APP_RECONCILE_TRIGGER_PATH).exists()
+}
+
+/// Consume pending trigger in isolated sysroot tests (supports both monotonic `.gen` and legacy `.trigger`).
+#[cfg(test)]
+pub(super) fn take_reconcile_trigger(sysroot: Option<&Path>) -> bool {
+    let legacy = fs::remove_file(resolve_path(sysroot, APP_RECONCILE_TRIGGER_PATH)).is_ok();
+    let gen_path = resolve_path(sysroot, ferro_pkg_restore::RECONCILE_GEN_PATH);
+    let had_gen = fs::read_to_string(&gen_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .is_some_and(|v| v > 0);
+    if had_gen {
+        let _ = fs::remove_file(&gen_path);
+    }
+    legacy || had_gen
+}
+
+/// Double-checked generation-counter reconcile driver: guarantees ZERO lost wakeups when
+/// a new `.gen` bump or legacy `.trigger` arrives while a reconcile pass is already running.
+fn run_reconcile_driver(
+    sysroot: Option<&Path>,
+    last_seen: &AtomicU64,
+    in_flight: &AtomicBool,
+    mut run_once: impl FnMut(),
+) {
+    let root = sysroot.unwrap_or_else(|| Path::new("/"));
+    let legacy_path = resolve_path(sysroot, APP_RECONCILE_TRIGGER_PATH);
+    loop {
+        let target_gen = ferro_pkg_restore::read_reconcile_gen(root);
+        let legacy_consumed = fs::remove_file(&legacy_path).is_ok();
+        let seen = last_seen.load(Ordering::Acquire);
+        if target_gen <= seen && !legacy_consumed {
+            in_flight.store(false, Ordering::Release);
+            let after_gen = ferro_pkg_restore::read_reconcile_gen(root);
+            let after_legacy = legacy_path.exists();
+            if (after_gen > last_seen.load(Ordering::Acquire) || after_legacy)
+                && !in_flight.swap(true, Ordering::AcqRel)
+            {
+                continue;
+            }
+            break;
+        }
+        if target_gen > seen {
+            last_seen.fetch_max(target_gen, Ordering::AcqRel);
+        }
+        run_once();
+    }
+}
+
+/// Check monotonic `/run/ferro/reconcile-apps.gen` (plus legacy `.trigger` fallback) and
+/// spawn the off-loop reconcile worker without losing concurrent triggers.
+/// Reconciles `mwan_isp`, `ikuai_ctrl`, `gateway_opt`, and `app_store` (including `tailscale`,
+/// `frpc`, `lucky`, proxy engines, and ZFP4 NPU TUN offload).
+pub(crate) fn spawn_reconcile_if_triggered(sysroot: Option<&Path>) -> bool {
+    if sysroot.is_some() {
+        let legacy = fs::remove_file(resolve_path(sysroot, APP_RECONCILE_TRIGGER_PATH)).is_ok();
+        let gen_path = resolve_path(sysroot, ferro_pkg_restore::RECONCILE_GEN_PATH);
+        let had_gen = fs::read_to_string(&gen_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .is_some_and(|v| v > 0);
+        if had_gen {
+            let _ = fs::remove_file(&gen_path);
+        }
+        return legacy || had_gen;
+    }
+    if !has_pending_reconcile(None, &LAST_SEEN_RECONCILE_GEN) {
+        return false;
+    }
     if RECONCILE_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        // Worker is already running and will re-check `.gen` / `.trigger` before exiting.
         return true;
     }
     let spawned = thread::Builder::new()
         .name("ferro-app-reconcile".to_string())
         .stack_size(256 * 1024)
         .spawn(|| {
-            restore_on_boot(None);
-            RECONCILE_IN_FLIGHT.store(false, Ordering::Release);
+            run_reconcile_driver(None, &LAST_SEEN_RECONCILE_GEN, &RECONCILE_IN_FLIGHT, || {
+                crate::mwan_isp::restore_on_boot(None);
+                crate::ikuai_ctrl::restore_on_boot(None);
+                crate::gateway_opt::restore_on_boot(None);
+                restore_on_boot(None);
+            });
         });
     if spawned.is_err() {
         RECONCILE_IN_FLIGHT.store(false, Ordering::Release);
@@ -2061,51 +2416,101 @@ pub fn restore_on_boot(sysroot: Option<&Path>) {
             let _ctl_guard = lock_proxy_ctl();
             let ipsec_active = npu_tun::is_ipsec_gw_enabled(None);
             if meta.mode == "tproxy" {
-                if !ipsec_active
-                    && apply_tproxy_hooks_live(
+                if !ipsec_active {
+                    match apply_tproxy_hooks_live(
                         true,
                         meta.tproxy_port,
                         meta.fakeip6.as_deref(),
                         Some(core),
-                    )
-                    .is_ok()
-                {
-                    npu_tun::apply_proxy_sys_tuning(None);
-                    tproxy_restored = true;
+                    ) {
+                        Ok(()) => {
+                            npu_tun::apply_proxy_sys_tuning(None);
+                            tproxy_restored = true;
+                        }
+                        Err(e) => {
+                            append_proxy_boot_log(
+                                core,
+                                &format!("boot TPROXY hook reapply failed: {e}"),
+                            );
+                        }
+                    }
                 }
-            } else if meta.npu_offload && !ipsec_active && matches!(meta.mode.as_str(), "tun" | "mixed") {
-                if other_live_npu_owner(core).is_some() {
+            } else if meta.npu_offload
+                && !ipsec_active
+                && matches!(meta.mode.as_str(), "tun" | "mixed")
+            {
+                if let Some(other) = other_live_npu_owner(core) {
+                    append_proxy_boot_log(
+                        core,
+                        &format!("NPU TUN offload currently owned by live {other}; keeping SW path"),
+                    );
                     npu_tun::apply_proxy_sys_tuning(None);
                 } else {
-                    let recorded_tun = npu_tun::read_npu_tun_binding(None)
+                    let binding = npu_tun::read_npu_tun_binding(None);
+                    let owns_binding = binding.as_ref().is_some_and(|(o, _)| o == core);
+                    let recorded_tun = binding
                         .filter(|(owner, _)| owner == core)
                         .and_then(|(_, dev)| dev);
-                    let tuns = zwrt_netd::turbo::discover_tun_interfaces();
-                    if let Some(dev) =
-                        select_existing_proxy_tun_dev(&tuns, core, recorded_tun.as_deref())
+                    let already_armed = owns_binding
+                        && npu_tun::query_npu_tun_status().is_some_and(|st| st.active);
+                    if already_armed {
+                        npu_tun::apply_proxy_sys_tuning(recorded_tun.as_deref());
+                    } else if let Some(dev) =
+                        poll_existing_proxy_tun_dev(core, recorded_tun.as_deref())
                     {
-                        if activate_and_record_npu_offload(
+                        match activate_and_record_npu_offload(
                             core,
                             &meta.mode,
-                            dev,
+                            &dev,
                             meta.fakeip4.as_deref(),
                             meta.fakeip6.as_deref(),
                             &[],
-                        )
-                        .is_ok()
-                        {
-                            npu_tun::apply_proxy_sys_tuning(Some(dev));
+                        ) {
+                            Ok(outcome) => {
+                                npu_tun::apply_proxy_sys_tuning(Some(&dev));
+                                append_proxy_boot_log(
+                                    core,
+                                    &format!(
+                                        "ZFP4 NPU TUN offload armed on '{dev}' (api=v{}, active={})",
+                                        outcome.api_version, outcome.active
+                                    ),
+                                );
+                            }
+                            Err(e) => {
+                                append_proxy_boot_log(
+                                    core,
+                                    &format!("ZFP4 NPU TUN offload arm failed on '{dev}': {e}"),
+                                );
+                                npu_tun::apply_proxy_sys_tuning(Some(&dev));
+                            }
                         }
                     } else {
+                        append_proxy_boot_log(
+                            core,
+                            "no unambiguous proxy TUN device detected within 8s on cold boot; keeping SW path",
+                        );
                         npu_tun::apply_proxy_sys_tuning(None);
                     }
                 }
             }
-        } else if control_proxy_engine_live(core, "start", &meta).is_ok() && meta.mode == "tproxy" {
-            npu_tun::apply_proxy_sys_tuning(None);
-            tproxy_restored = true;
+        } else {
+            match control_proxy_engine_live(core, "start", &meta) {
+                Ok(note) => {
+                    if let Some(n) = note {
+                        append_proxy_boot_log(core, &format!("boot start note: {n}"));
+                    }
+                    if meta.mode == "tproxy" {
+                        npu_tun::apply_proxy_sys_tuning(None);
+                        tproxy_restored = true;
+                    }
+                }
+                Err(e) => {
+                    append_proxy_boot_log(core, &format!("boot start failed: {e}"));
+                }
+            }
         }
     }
+    super::tunnels::restore_tailscale_on_boot(None);
     super::tunnels::restore_frpc_on_boot(None);
     super::downloads::restore_lucky_on_boot(None);
     if needs_mihomo_boot_recovery(None) {
@@ -2205,22 +2610,35 @@ fn control_proxy_engine_locked(
             let _ = ensure_proxy_uci_enabled(None, app, cfg_path, true);
 
             let mut launched_alive = false;
+            let mut procd_managed = false;
             if let Some(init) = init_opt {
+                let svc_name = Path::new(init).file_name().and_then(|s| s.to_str());
                 let _ = run_clean_status_timeout(init, &["enable"], 5_000);
                 if run_clean_status_timeout(init, &["start"], 10_000).is_ok() {
-                    let init_deadline = Instant::now() + Duration::from_millis(800);
+                    let init_deadline = Instant::now() + Duration::from_millis(PROCD_START_WAIT_MS);
                     while Instant::now() < init_deadline {
                         if scan_proc_for_names(Path::new("/proc"), proc_names).is_some() {
                             launched_alive = true;
                             break;
                         }
-                        thread::sleep(Duration::from_millis(100));
+                        if let Some(svc) = svc_name {
+                            if is_procd_service_active(svc) {
+                                procd_managed = true;
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(150));
+                    }
+                    if !launched_alive && !procd_managed {
+                        if let Some(svc) = svc_name {
+                            procd_managed = is_procd_service_active(svc);
+                        }
                     }
                 }
             }
 
-            // Fallback to direct detached launch if no init script OR init script exited 0 without spawning!
-            if !launched_alive {
+            // Fallback to direct detached launch ONLY if no init script OR procd did NOT claim
+            // an active instance within 3s (prevents dual-instance Mihomo/Sing-box collisions).
+            if !launched_alive && !procd_managed {
                 let args: Vec<&str> = match app {
                     "sing-box" => vec!["run", "-c", cfg_path],
                     "xray-core" => vec!["run", "-c", cfg_path],
@@ -2339,7 +2757,7 @@ pub(super) fn handle_proxy_engine_post(
     action: &str,
     sysroot: Option<&Path>,
     req_id: &str,
-) -> Result<AppDetailReply, HttpResponse> {
+) -> Result<(AppDetailReply, Option<TxCommitResult>), HttpResponse> {
     if action == "logout" {
         return Err(HttpResponse::error_json(
             400,
@@ -2377,14 +2795,17 @@ pub(super) fn handle_proxy_engine_post(
         };
         if sysroot.is_some() {
             let ver = requested_tag.as_deref().unwrap_or("dry-run");
-            return Ok(AppDetailReply {
-                action: "install_mihomo".to_string(),
-                applied_live: false,
-                message: "测试模式已校验 Mihomo 安装参数（未发起网络下载）".to_string(),
-                use_live_sysroot: false,
-                tailscale_login_url_fallback: None,
-                version: Some(ver.to_string()),
-            });
+            return Ok((
+                AppDetailReply {
+                    action: "install_mihomo".to_string(),
+                    applied_live: false,
+                    message: "测试模式已校验 Mihomo 安装参数（未发起网络下载）".to_string(),
+                    use_live_sysroot: false,
+                    tailscale_login_url_fallback: None,
+                    version: Some(ver.to_string()),
+                },
+                None,
+            ));
         }
         return match install_mihomo_live(requested_tag.as_deref()) {
             Ok(ver) => {
@@ -2412,20 +2833,27 @@ pub(super) fn handle_proxy_engine_post(
                 } else {
                     format!("Mihomo ({ver}) 已安装至 /usr/bin/mihomo")
                 };
-                Ok(AppDetailReply {
-                    action: "install_mihomo".to_string(),
-                    applied_live: true,
-                    message: msg,
-                    use_live_sysroot: true,
-                    tailscale_login_url_fallback: None,
-                    version: Some(ver),
-                })
+                Ok((
+                    AppDetailReply {
+                        action: "install_mihomo".to_string(),
+                        applied_live: true,
+                        message: msg,
+                        use_live_sysroot: true,
+                        tailscale_login_url_fallback: None,
+                        version: Some(ver),
+                    },
+                    None,
+                ))
             }
             Err(e) => Err(HttpResponse::error_json(500, "INSTALL_ERROR", &e, req_id)),
         };
     }
 
     let (cfg_path, _, procs, _, _) = proxy_engine_defaults(app);
+    let proxy_hook = ReloadHook::proxy(app)
+        .map_err(|e| HttpResponse::error_json(400, "VALIDATION_ERROR", &e, req_id))?;
+    let meta_abs_path = format!("/etc/ferro/proxy-{app}.json");
+    let was_running = scan_proc_for_names(&resolve_path(sysroot, "/proc"), procs).is_some();
 
     if action == "fetch_sub" {
         let existing_meta = load_proxy_meta(sysroot, app);
@@ -2480,85 +2908,130 @@ pub(super) fn handle_proxy_engine_post(
         let now_ts = unix_now_sec();
 
         if sysroot.is_some() {
-            {
+            let mut meta = {
                 let _guard = lock_store();
-                let mut meta = load_proxy_meta(sysroot, app);
-                meta.sub_url = sub_url;
-                meta.sub_updated_at = now_ts;
-                if let Err(e) = save_proxy_meta(sysroot, app, &meta) {
-                    return Err(HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id));
+                load_proxy_meta(sysroot, app)
+            };
+            meta.sub_url = sub_url;
+            meta.sub_updated_at = now_ts;
+            let mut bundle = TxBundle::new("proxy")
+                .with_file(TxFileChange::file(
+                    &meta_abs_path,
+                    render_proxy_meta_json(&meta).into_bytes(),
+                    0o600,
+                ))
+                .with_hook(proxy_hook.clone());
+            let is_class_a =
+                (was_running || meta.enabled) && matches!(meta.mode.as_str(), "tproxy" | "tun");
+            let mut tx_commit: Option<TxCommitResult> = None;
+            if is_class_a {
+                for ch in stage_proxy_uci_changes(sysroot, app, cfg_path, meta.enabled) {
+                    bundle = bundle.with_file(ch);
                 }
+                match commit_timed_tx(
+                    sysroot,
+                    &bundle,
+                    |f| validate_proxy_bundle(f, sysroot),
+                    || Ok(()),
+                ) {
+                    Ok(tx) => tx_commit = Some(tx),
+                    Err(e) => return Err(e.to_http_response(req_id)),
+                }
+            } else if let Err(e) = apply_sync_bundle(
+                sysroot,
+                &bundle,
+                |f| validate_proxy_bundle(f, sysroot),
+                || Ok(()),
+            ) {
+                return Err(e.to_http_response(req_id));
             }
             let msg = format!("测试模式已校验并保存订阅地址（{preview}，未发起网络请求）");
-            return Ok(AppDetailReply {
-                action: "fetch_sub".to_string(),
-                applied_live: false,
-                message: msg,
-                use_live_sysroot: false,
-                tailscale_login_url_fallback: None,
-                version: None,
-            });
+            return Ok((
+                AppDetailReply {
+                    action: "fetch_sub".to_string(),
+                    applied_live: false,
+                    message: msg,
+                    use_live_sysroot: false,
+                    tailscale_login_url_fallback: None,
+                    version: None,
+                },
+                tx_commit,
+            ));
         }
 
         let payload = match fetch_sub_live(app, &sub_url) {
             Ok(p) => p,
             Err(e) => return Err(HttpResponse::error_json(502, "SUB_FETCH_ERROR", &e, req_id)),
         };
-        let (prev_cfg, prev_meta, updated_meta, kb, sync_note) = {
+        let (payload, sync_note, updated_meta, kb) = {
             let _guard = lock_store();
-            let full_cfg_path = resolve_path(None, cfg_path);
-            let prev_cfg = fs::read_to_string(&full_cfg_path).ok();
             let prev_meta = load_proxy_meta(None, app);
-            // Use the settings current at write time, not the snapshot before the network fetch.
             let (payload, sync_note) = subscription::sync_tproxy(app, payload, &prev_meta)
                 .map_err(|e| HttpResponse::error_json(422, "SUB_CONFIG_ERROR", e, req_id))?;
             let kb = payload.len().div_ceil(1024);
-            if let Err(e) = write_atomic_0600(&full_cfg_path, &payload) {
-                return Err(HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id));
-            }
-            let mut meta = prev_meta.clone();
+            let mut meta = prev_meta;
             meta.sub_url = sub_url;
             meta.sub_updated_at = now_ts;
-            if let Err(e) = save_proxy_meta(None, app, &meta) {
-                if let Some(ref old) = prev_cfg {
-                    let _ = write_atomic_0600(&full_cfg_path, old);
-                } else {
-                    let _ = fs::remove_file(&full_cfg_path);
-                }
-                return Err(HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id));
-            }
-            (prev_cfg, prev_meta, meta, kb, sync_note)
+            (payload, sync_note, meta, kb)
         };
 
-        let was_running = scan_proc_for_names(Path::new("/proc"), procs).is_some();
-        let npu_note = if was_running {
-            match control_proxy_engine_live(app, "restart", &updated_meta) {
-                Ok(note) => note,
-                Err(e) => {
-                    {
-                        let _guard = lock_store();
-                        let full_cfg_path = resolve_path(None, cfg_path);
-                        if let Some(ref old) = prev_cfg {
-                            let _ = write_atomic_0600(&full_cfg_path, old);
-                        } else {
-                            let _ = fs::remove_file(&full_cfg_path);
-                        }
-                        let _ = save_proxy_meta(None, app, &prev_meta);
+        let mut bundle = TxBundle::new("proxy")
+            .with_file(TxFileChange::file(cfg_path, payload.into_bytes(), 0o600))
+            .with_file(TxFileChange::file(
+                &meta_abs_path,
+                render_proxy_meta_json(&updated_meta).into_bytes(),
+                0o600,
+            ))
+            .with_hook(proxy_hook.clone());
+        for ch in stage_proxy_uci_changes(None, app, cfg_path, updated_meta.enabled) {
+            bundle = bundle.with_file(ch);
+        }
+
+        let is_class_a = (was_running || updated_meta.enabled)
+            && matches!(updated_meta.mode.as_str(), "tproxy" | "tun");
+        let mut npu_note: Option<String> = None;
+        let mut tx_commit: Option<TxCommitResult> = None;
+
+        if is_class_a {
+            let tx = commit_timed_tx(
+                None,
+                &bundle,
+                |f| validate_proxy_bundle(f, None),
+                || {
+                    if was_running {
+                        let note = control_proxy_engine_live(app, "restart", &updated_meta)?;
+                        npu_note = note;
                     }
-                    if prev_cfg.is_some() {
-                        let _ = control_proxy_engine_live(app, "restart", &prev_meta);
-                    }
-                    return Err(HttpResponse::error_json(
-                        500,
-                        "SERVICE_CONTROL_ERROR",
-                        &format!("{e}（已回滚至上一份订阅配置）"),
-                        req_id,
-                    ));
-                }
+                    Ok(())
+                },
+            )
+            .map_err(|e| e.to_http_response(req_id))?;
+            if let Some(ref reload_err) = tx.reload_error {
+                let _ = rollback_tx(None, Some(&tx.tx_id), None);
+                return Err(HttpResponse::error_json(
+                    500,
+                    "SERVICE_CONTROL_ERROR",
+                    &format!("{reload_err}（已回滚至上一份订阅配置）"),
+                    req_id,
+                ));
             }
+            tx_commit = Some(tx);
         } else {
-            None
-        };
+            apply_sync_bundle(
+                None,
+                &bundle,
+                |f| validate_proxy_bundle(f, None),
+                || {
+                    if was_running {
+                        let note = control_proxy_engine_live(app, "restart", &updated_meta)?;
+                        npu_note = note;
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(|e| e.to_http_response(req_id))?;
+        }
+
         let mut msg = if was_running {
             format!("订阅已拉取（{kb} KB · {preview}），并已自动重载运行中的 {app}")
         } else {
@@ -2568,14 +3041,17 @@ pub(super) fn handle_proxy_engine_post(
         if let Some(note) = npu_note {
             msg.push_str(&format!("（{note}）"));
         }
-        return Ok(AppDetailReply {
-            action: "fetch_sub".to_string(),
-            applied_live: true,
-            message: msg,
-            use_live_sysroot: true,
-            tailscale_login_url_fallback: None,
-            version: None,
-        });
+        return Ok((
+            AppDetailReply {
+                action: "fetch_sub".to_string(),
+                applied_live: true,
+                message: msg,
+                use_live_sysroot: true,
+                tailscale_login_url_fallback: None,
+                version: None,
+            },
+            tx_commit,
+        ));
     }
 
     let explicit_restart = if root.has_key("restart") {
@@ -2584,10 +3060,10 @@ pub(super) fn handle_proxy_engine_post(
         None
     };
 
-    let (meta, prev_enabled) = {
+    let (meta, staged_cfg_text): (ProxyEngineMeta, Option<String>) = {
         let _guard = lock_store();
         let mut meta = load_proxy_meta(sysroot, app);
-        let prev_enabled = meta.enabled;
+        let mut staged_cfg_text: Option<String> = None;
 
         if action == "save" {
             if root.has_key("enabled") {
@@ -2729,7 +3205,7 @@ pub(super) fn handle_proxy_engine_post(
                     }
                 }
             }
-            // Reject starting TPROXY while IPsec-GW is active BEFORE writing config or meta.
+            // Reject starting TPROXY while IPsec-GW is active BEFORE staging any disk write.
             let will_start_tproxy = meta.mode == "tproxy"
                 && (explicit_restart == Some(true)
                     || (explicit_restart.is_none() && meta.enabled));
@@ -2795,13 +3271,8 @@ pub(super) fn handle_proxy_engine_post(
                             req_id,
                         ));
                     }
-                    if let Err(e) = write_atomic_0600(&full_cfg_path, cfg_text) {
-                        return Err(HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id));
-                    }
+                    staged_cfg_text = Some(cfg_text.to_string());
                 }
-            }
-            if let Err(e) = save_proxy_meta(sysroot, app, &meta) {
-                return Err(HttpResponse::error_json(500, "CONFIG_WRITE_ERROR", &e, req_id));
             }
         } else if action == "start" {
             if meta.mode == "tproxy" && npu_tun::is_ipsec_gw_enabled(sysroot) {
@@ -2813,7 +3284,6 @@ pub(super) fn handle_proxy_engine_post(
                 ));
             }
             meta.enabled = true;
-            let _ = save_proxy_meta(sysroot, app, &meta);
         } else if action == "restart" {
             if meta.mode == "tproxy" && npu_tun::is_ipsec_gw_enabled(sysroot) {
                 return Err(HttpResponse::error_json(
@@ -2825,56 +3295,136 @@ pub(super) fn handle_proxy_engine_post(
             }
         } else if action == "stop" {
             meta.enabled = false;
-            let _ = save_proxy_meta(sysroot, app, &meta);
         }
-        (meta, prev_enabled)
+        (meta, staged_cfg_text)
     };
 
-    let (applied_live, npu_note) = if sysroot.is_none() {
-        let ctl_act_opt: Option<&str> = match action {
-            "stop" => Some("stop"),
-            "start" => Some("start"),
-            "restart" => Some("restart"),
-            _ => match explicit_restart {
-                Some(true) => Some("restart"),
-                // Explicit `restart: false` persists config/meta only without bouncing the engine.
-                Some(false) => None,
-                None => {
-                    if meta.enabled {
-                        Some("restart")
-                    } else {
-                        Some("stop")
-                    }
-                }
-            },
-        };
-        if let Some(ctl_act) = ctl_act_opt {
-            match control_proxy_engine_live(app, ctl_act, &meta) {
-                Ok(note) => (true, note),
-                Err(e) => {
-                    if matches!(action, "start" | "save") && matches!(ctl_act, "start" | "restart") {
-                        {
-                            let _g = lock_store();
-                            let mut reverted = meta.clone();
-                            reverted.enabled = prev_enabled;
-                            let _ = save_proxy_meta(None, app, &reverted);
-                        }
-                        if !prev_enabled {
-                            let _ = ensure_proxy_uci_enabled(None, app, cfg_path, false);
-                            if let Some(init) = proxy_init_script(app) {
-                                let _ = run_clean_status_timeout(init, &["disable"], 5_000);
-                            }
-                        }
-                    }
-                    return Err(HttpResponse::error_json(500, "SERVICE_CONTROL_ERROR", &e, req_id));
+    let ctl_act_opt: Option<&str> = match action {
+        "stop" => Some("stop"),
+        "start" => Some("start"),
+        "restart" => Some("restart"),
+        _ => match explicit_restart {
+            Some(true) => Some("restart"),
+            // Explicit `restart: false` persists config/meta only without bouncing the engine.
+            Some(false) => None,
+            None => {
+                if meta.enabled {
+                    Some("restart")
+                } else {
+                    Some("stop")
                 }
             }
-        } else {
-            (false, None)
-        }
-    } else {
-        (false, None)
+        },
     };
+
+    let will_activate = match action {
+        "stop" => false,
+        "start" | "restart" => true,
+        _ => match explicit_restart {
+            Some(true) => true,
+            Some(false) => was_running,
+            None => meta.enabled || was_running,
+        },
+    };
+    let is_transparent = matches!(meta.mode.as_str(), "tproxy" | "tun");
+    let is_class_a = action != "stop" && is_transparent && will_activate;
+
+    let mut bundle = TxBundle::new("proxy")
+        .with_file(TxFileChange::file(
+            &meta_abs_path,
+            render_proxy_meta_json(&meta).into_bytes(),
+            0o600,
+        ))
+        .with_hook(proxy_hook);
+
+    if let Some(ref cfg_text) = staged_cfg_text {
+        bundle = bundle.with_file(TxFileChange::file(
+            cfg_path,
+            cfg_text.as_bytes().to_vec(),
+            0o600,
+        ));
+    }
+    let uci_enable = action == "start" || (action != "stop" && meta.enabled);
+    for ch in stage_proxy_uci_changes(sysroot, app, cfg_path, uci_enable) {
+        bundle = bundle.with_file(ch);
+    }
+    if will_activate && meta.mode == "tproxy" {
+        bundle = bundle.with_file(TxFileChange::file(
+            TPROXY_OWNER_FILE,
+            format!("{app}\n").into_bytes(),
+            0o600,
+        ));
+    } else if action == "stop"
+        && should_teardown_tproxy(sysroot, app)
+        && resolve_path(sysroot, TPROXY_OWNER_FILE).exists()
+    {
+        bundle = bundle.with_file(TxFileChange::delete(TPROXY_OWNER_FILE, None));
+    }
+
+    let mut applied_live = false;
+    let mut npu_note: Option<String> = None;
+    let mut tx_commit: Option<TxCommitResult> = None;
+
+    let must_validate_disk_cfg = staged_cfg_text.is_none()
+        && will_activate
+        && (matches!(action, "start" | "restart")
+            || sysroot.is_none()
+            || resolve_path(sysroot, cfg_path).exists());
+    let validate_staged = |f: &[TxFileChange]| -> Result<(), crate::infra::tx::TxError> {
+        validate_proxy_bundle(f, sysroot)?;
+        if must_validate_disk_cfg {
+            ensure_proxy_config_nonempty(sysroot, app)
+                .map_err(crate::infra::tx::TxError::validation)?;
+        }
+        Ok(())
+    };
+
+    if is_class_a {
+        let tx = commit_timed_tx(
+            sysroot,
+            &bundle,
+            validate_staged,
+            || {
+                if sysroot.is_none() {
+                    if let Some(ctl_act) = ctl_act_opt {
+                        let note = control_proxy_engine_live(app, ctl_act, &meta)?;
+                        applied_live = true;
+                        npu_note = note;
+                    }
+                }
+                Ok(())
+            },
+        )
+        .map_err(|e| e.to_http_response(req_id))?;
+
+        if let Some(ref reload_err) = tx.reload_error {
+            let _ = rollback_tx(sysroot, Some(&tx.tx_id), None);
+            return Err(HttpResponse::error_json(
+                500,
+                "SERVICE_CONTROL_ERROR",
+                reload_err,
+                req_id,
+            ));
+        }
+        tx_commit = Some(tx);
+    } else {
+        apply_sync_bundle(
+            sysroot,
+            &bundle,
+            validate_staged,
+            || {
+                if sysroot.is_none() {
+                    if let Some(ctl_act) = ctl_act_opt {
+                        let note = control_proxy_engine_live(app, ctl_act, &meta)?;
+                        applied_live = true;
+                        npu_note = note;
+                    }
+                }
+                Ok(())
+            },
+        )
+        .map_err(|e| e.to_http_response(req_id))?;
+    }
 
     let mut msg = match action {
         "stop" => format!("{app} 代理核心已停止"),
@@ -2885,14 +3435,17 @@ pub(super) fn handle_proxy_engine_post(
     if let Some(note) = npu_note {
         msg.push_str(&format!("（{note}）"));
     }
-    Ok(AppDetailReply {
-        action: action.to_string(),
-        applied_live,
-        message: msg,
-        use_live_sysroot: false,
-        tailscale_login_url_fallback: None,
-        version: None,
-    })
+    Ok((
+        AppDetailReply {
+            action: action.to_string(),
+            applied_live,
+            message: msg,
+            use_live_sysroot: false,
+            tailscale_login_url_fallback: None,
+            version: None,
+        },
+        tx_commit,
+    ))
 }
 
 #[cfg(test)]
@@ -3298,6 +3851,323 @@ mod tests {
         write_reconcile_trigger(Some(&dir), "sing-box tailscale");
         assert!(spawn_reconcile_if_triggered(Some(&dir)));
         assert!(!take_reconcile_trigger(Some(&dir)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_gen_counter_has_zero_lost_wakeups_under_concurrent_bumps() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = super::super::shared::make_sysroot("reconcile_gen_race");
+        let last_seen = Arc::new(AtomicU64::new(0));
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let runs = Arc::new(AtomicU64::new(0));
+
+        // 1. Initial bump -> generation 1
+        write_reconcile_trigger(Some(&dir), "first");
+        assert_eq!(ferro_pkg_restore::read_reconcile_gen(&dir), 1);
+        assert!(has_pending_reconcile(Some(&dir), &last_seen));
+
+        // 2. While pass 1 is mid-flight, another thread bumps `.gen` to 2 AND 3 concurrently!
+        //    The driver MUST NOT lose the mid-flight wakeup and must execute a 2nd pass covering gen=3.
+        let entered_pass1 = Arc::new(Barrier::new(2));
+        let bumped_midflight = Arc::new(Barrier::new(2));
+        let d_bg = dir.clone();
+        let ls_bg = Arc::clone(&last_seen);
+        let if_bg = Arc::clone(&in_flight);
+        let runs_bg = Arc::clone(&runs);
+        let b1 = Arc::clone(&entered_pass1);
+        let b2 = Arc::clone(&bumped_midflight);
+
+        assert!(!in_flight.swap(true, Ordering::AcqRel));
+        let worker = thread::spawn(move || {
+            run_reconcile_driver(Some(&d_bg), &ls_bg, &if_bg, || {
+                let n = runs_bg.fetch_add(1, Ordering::AcqRel) + 1;
+                if n == 1 {
+                    b1.wait();
+                    b2.wait();
+                }
+            });
+        });
+
+        entered_pass1.wait();
+        // Concurrent bumps while worker is mid-flight (`in_flight == true`)
+        assert!(in_flight.load(Ordering::Acquire));
+        write_reconcile_trigger(Some(&dir), "second");
+        write_reconcile_trigger(Some(&dir), "third");
+        assert_eq!(ferro_pkg_restore::read_reconcile_gen(&dir), 3);
+        bumped_midflight.wait();
+
+        worker.join().unwrap();
+        assert_eq!(runs.load(Ordering::Acquire), 2, "must coalesce and re-run for mid-flight bumps");
+        assert_eq!(last_seen.load(Ordering::Acquire), 3);
+        assert!(!in_flight.load(Ordering::Acquire));
+        assert!(!has_pending_reconcile(Some(&dir), &last_seen));
+
+        // 3. Backward compatibility: legacy `.trigger` file still wakes the driver even without `.gen` bump
+        let legacy_path = dir.join("run/ferro/reconcile-apps.trigger");
+        fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        fs::write(&legacy_path, "legacy-script\n").unwrap();
+        assert!(has_pending_reconcile(Some(&dir), &last_seen));
+        assert!(!in_flight.swap(true, Ordering::AcqRel));
+        run_reconcile_driver(Some(&dir), &last_seen, &in_flight, || {
+            runs.fetch_add(1, Ordering::AcqRel);
+        });
+        assert_eq!(runs.load(Ordering::Acquire), 3);
+        assert!(!legacy_path.exists());
+        assert!(!in_flight.load(Ordering::Acquire));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mihomo_init_script_supports_usr_sbin_and_upgrades_old_managed_script() {
+        let script = render_mihomo_init_script();
+        assert!(script.contains("/usr/bin/mihomo"), "{script}");
+        assert!(script.contains("/usr/sbin/mihomo"), "{script}");
+        assert!(script.contains("procd_set_param command \"$bin\""), "{script}");
+        assert!(script.contains("QUIC_GO_DISABLE_GSO=1"), "{script}");
+
+        // Realistic tmpfs threshold (`gz_max + 8 MiB` = 33 MiB, NOT 72 MiB!)
+        assert_eq!(MIN_TMP_FREE_BYTES_MIHOMO, 33 * 1024 * 1024);
+
+        // Old FerroOS-managed init script hardcoding `/usr/bin/mihomo` is upgraded in place
+        let dir = super::super::shared::make_sysroot("mihomo_init_upgrade");
+        let init_path = dir.join("etc/init.d/mihomo");
+        fs::create_dir_all(init_path.parent().unwrap()).unwrap();
+        fs::write(
+            &init_path,
+            "#!/bin/sh /etc/rc.common\n# Managed by FerroOS ferro-apid\n[ -x /usr/bin/mihomo ] || return 0\n",
+        )
+        .unwrap();
+        ensure_mihomo_init_script(Some(&dir)).unwrap();
+        let upgraded = fs::read_to_string(&init_path).unwrap();
+        assert!(upgraded.contains("/usr/sbin/mihomo"), "{upgraded}");
+
+        // Custom non-managed init script is preserved untouched
+        fs::write(&init_path, "#!/bin/sh\n# custom user script\n").unwrap();
+        fs::set_permissions(&init_path, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_mihomo_init_script(Some(&dir)).unwrap();
+        assert!(fs::read_to_string(&init_path).unwrap().contains("# custom user script"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cold_boot_tun_discovery_already_running_procd_ownership_and_dual_stack_route() {
+        use zwrt_netd::turbo::TunInterfaceInfo;
+        let mk_tun = |name: &str, eligible: bool| TunInterfaceInfo {
+            name: name.to_string(),
+            tun_flags: 0x1001,
+            is_tun: true,
+            no_pi: eligible,
+            vnet_hdr: false,
+            xdp_fastpath_eligible: eligible,
+            operstate: "up".to_string(),
+            tx_queue_len: 500,
+        };
+
+        // 1. Cold-boot adaptive backoff sums to exactly 8,000 ms
+        let total_ms: u64 = TUN_POLL_BACKOFF_MS.iter().sum();
+        assert_eq!(total_ms, 8_000);
+
+        // 2. When `already_running == true` and `/var/run/ferro/npu_tun.owner` is absent (`None`):
+        //    unambiguous single `utun0`/`tun0` alongside VPN devices (`tailscale0`/`wg0`/`xfrm0`/`zt0`) IS discovered!
+        let only_singbox_tun = vec![
+            mk_tun("tailscale0", true),
+            mk_tun("wg0", true),
+            mk_tun("xfrm0", true),
+            mk_tun("zt0", true),
+            mk_tun("utun0", true),
+        ];
+        assert_eq!(
+            select_existing_proxy_tun_dev(&only_singbox_tun, "sing-box", None),
+            Some("utun0")
+        );
+        // Delayed cold-boot TUN creation (appears on 4th poll attempt) is discovered by `poll_tun_with_backoff`
+        let mut attempts = 0usize;
+        let found = poll_tun_with_backoff(
+            &[0, 0, 0, 0, 0],
+            || {
+                attempts += 1;
+                if attempts >= 4 {
+                    only_singbox_tun.clone()
+                } else {
+                    vec![mk_tun("tailscale0", true), mk_tun("wg0", true)]
+                }
+            },
+            |tuns| select_existing_proxy_tun_dev(tuns, "sing-box", None).map(str::to_string),
+        );
+        assert_eq!(found.as_deref(), Some("utun0"));
+        assert_eq!(attempts, 4);
+
+        // 3. `ubus call service list` procd ownership parser
+        let active_ubus = r#"{"mihomo":{"instances":{"instance1":{"running":true,"pid":4242}}}}"#;
+        let stopped_ubus = r#"{"mihomo":{"instances":{"instance1":{"running":false}}}}"#;
+        let empty_ubus = r#"{}"#;
+        assert!(parse_ubus_service_running(active_ubus, "mihomo"));
+        assert!(!parse_ubus_service_running(stopped_ubus, "mihomo"));
+        assert!(!parse_ubus_service_running(empty_ubus, "mihomo"));
+        assert!(!parse_ubus_service_running(active_ubus, "sing-box"));
+
+        // 4. IPv4-only and IPv6-only default route detection
+        let dir = super::super::shared::make_sysroot("dual_stack_route");
+        fs::create_dir_all(dir.join("proc/net")).unwrap();
+        fs::write(dir.join("proc/net/route"), "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n").unwrap();
+        fs::write(dir.join("proc/net/ipv6_route"), "").unwrap();
+        assert!(!has_default_route(Some(&dir)));
+
+        // IPv6 RTF_REJECT (0x00200000) default route must NOT false-positive as reachable!
+        fs::write(
+            dir.join("proc/net/ipv6_route"),
+            "00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200001 pppoe-wan\n",
+        )
+        .unwrap();
+        assert!(!has_default_route(Some(&dir)));
+
+        // IPv6-only usable default route detected!
+        fs::write(
+            dir.join("proc/net/ipv6_route"),
+            "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000100 00000001 00000000 00000003 pppoe-wan\n",
+        )
+        .unwrap();
+        assert!(has_default_route(Some(&dir)));
+
+        // IPv4-only default route detected!
+        fs::write(dir.join("proc/net/ipv6_route"), "").unwrap();
+        fs::write(
+            dir.join("proc/net/route"),
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+             pppoe-wan\t00000000\t0100000A\t0003\t0\t0\t0\t00000000\t0\t0\t0\n",
+        )
+        .unwrap();
+        assert!(has_default_route(Some(&dir)));
+
+        // 5. `mark_restore_npu_offload_rearmed` updates pkg-restore-state.json + runtime mirror
+        let seeded = ferro_common::manifest::PkgRestoreState {
+            schema: 1,
+            state: ferro_common::manifest::RestoreOverallState::Completed,
+            reason: Some("boot".to_string()),
+            updated_at: 1_766_620_000,
+            dismissed: false,
+            npu_offload_rearmed: false,
+            items: Vec::new(),
+            raw_binaries: Vec::new(),
+            geo_assets: Vec::new(),
+        };
+        ferro_pkg_restore::state::persist_state_locked(&dir, &seeded).unwrap();
+        mark_restore_npu_offload_rearmed(Some(&dir));
+        let updated = ferro_pkg_restore::read_restore_status(&dir).expect("restore state");
+        assert!(updated.npu_offload_rearmed);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave3_proxy_class_a_tproxy_tun_vs_class_b_mixed_stop_and_mutex() {
+        use std::collections::BTreeMap;
+        let dir = super::super::shared::make_sysroot("w3_proxy_tx");
+        fs::create_dir_all(dir.join("usr/sbin")).unwrap();
+        fs::create_dir_all(dir.join("etc/mihomo")).unwrap();
+        fs::create_dir_all(dir.join("etc/ipsec-gw")).unwrap();
+        fs::write(dir.join("usr/sbin/mihomo"), b"stub").unwrap();
+        let valid_yaml = "mixed-port: 7890\nallow-lan: true\nmode: rule\n";
+        fs::write(dir.join("etc/mihomo/config.yaml"), valid_yaml).unwrap();
+
+        let board = crate::snapshot::BoardCapabilities::g100s_17n3();
+        let tx_manifest = dir.join("tmp/ferro-net-tx/manifest.json");
+        let make_post = |body: &str| crate::http::HttpRequest {
+            method: "POST".to_string(),
+            target: "/api/system/app-config".to_string(),
+            path: "/api/system/app-config".to_string(),
+            query: String::new(),
+            headers: BTreeMap::new(),
+            body: body.as_bytes().to_vec(),
+        };
+
+        // 1. mode=mixed save -> Class B (zero /tmp/ferro-net-tx)
+        let r_mixed = crate::app_store::handle_app_config_post(
+            &make_post(r#"{"app":"mihomo","action":"save","mode":"mixed","content":"mixed-port: 7890\nmode: rule\n"}"#),
+            Some(&dir),
+            &board,
+            "w3-px-mixed",
+        );
+        assert_eq!(r_mixed.status, 200, "{}", String::from_utf8_lossy(&r_mixed.body));
+        assert!(!String::from_utf8_lossy(&r_mixed.body).contains(r#""tx_id""#));
+        assert!(!tx_manifest.exists());
+
+        // 2. save mode=tproxy with restart=false while disabled -> Class B (zero /tmp/ferro-net-tx)
+        let r_save_off = crate::app_store::handle_app_config_post(
+            &make_post(r#"{"app":"mihomo","action":"save","mode":"tproxy","restart":false}"#),
+            Some(&dir),
+            &board,
+            "w3-px-save-off",
+        );
+        assert_eq!(r_save_off.status, 200, "{}", String::from_utf8_lossy(&r_save_off.body));
+        assert!(!String::from_utf8_lossy(&r_save_off.body).contains(r#""tx_id""#));
+        assert!(!tx_manifest.exists());
+
+        // 3. TPROXY <-> IPsec-GW mutex -> 409 CONFLICT pre-commit with 0 disk writes & no tx dir
+        fs::write(dir.join("etc/ipsec-gw/enabled"), "1\n").unwrap();
+        let r_mutex = crate::app_store::handle_app_config_post(
+            &make_post(r#"{"app":"mihomo","action":"start","mode":"tproxy"}"#),
+            Some(&dir),
+            &board,
+            "w3-px-mutex",
+        );
+        assert_eq!(r_mutex.status, 409, "{}", String::from_utf8_lossy(&r_mutex.body));
+        assert!(!tx_manifest.exists());
+        let _ = fs::remove_file(dir.join("etc/ipsec-gw/enabled"));
+
+        // 4. start in mode=tproxy -> Class A (tx_id + nested tx + manifest)
+        let r_tproxy = crate::app_store::handle_app_config_post(
+            &make_post(r#"{"app":"mihomo","action":"start","mode":"tproxy"}"#),
+            Some(&dir),
+            &board,
+            "w3-px-tproxy",
+        );
+        assert_eq!(r_tproxy.status, 200, "{}", String::from_utf8_lossy(&r_tproxy.body));
+        let tp_body = String::from_utf8_lossy(&r_tproxy.body);
+        assert!(tp_body.contains(r#""tx_id":"tx-"#), "{tp_body}");
+        assert!(tp_body.contains(r#""tx":{"#), "{tp_body}");
+        assert!(tp_body.contains(r#""proxy""#), "{tp_body}");
+        assert!(tx_manifest.exists());
+        crate::infra::tx::rollback_tx(Some(&dir), None, None).unwrap();
+
+        // 5. save with restart=true in mode=tun -> Class A
+        let r_tun = crate::app_store::handle_app_config_post(
+            &make_post(r#"{"app":"mihomo","action":"save","mode":"tun","restart":true}"#),
+            Some(&dir),
+            &board,
+            "w3-px-tun",
+        );
+        assert_eq!(r_tun.status, 200, "{}", String::from_utf8_lossy(&r_tun.body));
+        assert!(String::from_utf8_lossy(&r_tun.body).contains(r#""tx_id":"tx-"#));
+        assert!(tx_manifest.exists());
+        crate::infra::tx::rollback_tx(Some(&dir), None, None).unwrap();
+
+        // 6. stop -> Class B (zero /tmp/ferro-net-tx)
+        let r_stop = crate::app_store::handle_app_config_post(
+            &make_post(r#"{"app":"mihomo","action":"stop"}"#),
+            Some(&dir),
+            &board,
+            "w3-px-stop",
+        );
+        assert_eq!(r_stop.status, 200, "{}", String::from_utf8_lossy(&r_stop.body));
+        assert!(!String::from_utf8_lossy(&r_stop.body).contains(r#""tx_id""#));
+        assert!(!tx_manifest.exists());
+
+        // 7. Empty config rejected pre-commit on start (0 disk writes & no tx dir)
+        fs::write(dir.join("etc/mihomo/config.yaml"), "   \n").unwrap();
+        let r_empty = crate::app_store::handle_app_config_post(
+            &make_post(r#"{"app":"mihomo","action":"start","mode":"tproxy"}"#),
+            Some(&dir),
+            &board,
+            "w3-px-empty",
+        );
+        assert_eq!(r_empty.status, 400, "{}", String::from_utf8_lossy(&r_empty.body));
+        assert!(!tx_manifest.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

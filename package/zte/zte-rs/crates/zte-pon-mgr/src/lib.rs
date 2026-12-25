@@ -15,9 +15,9 @@ mod tests;
 
 use crate::bind::{cmd_bind_bridge, cmd_bind_iptv, cmd_bind_wan, cmd_unbind_bridge};
 use crate::hardware::{
-    apply_pon, cmd_calibrate, cmd_collect_debug, cmd_events, cmd_hw_regs, cmd_register,
-    cmd_status_json, cmd_sync_factory, dump_mtd_partition, emit_capabilities_json, find_pon_netdev,
-    stop_pon,
+    apply_pon, cmd_calibrate, cmd_collect_debug, cmd_events, cmd_hw_regs, cmd_prepare_start,
+    cmd_register, cmd_status_json, cmd_sync_factory, dump_mtd_partition, emit_capabilities_json,
+    find_pon_netdev, stop_pon, PrepareStartOutcome,
 };
 use crate::sys::{MgrLock, SysCtx, APPLY_STATE_FILE, PONDCTL_BIN, POND_SOCK};
 use crate::topology::cmd_bind_context;
@@ -25,7 +25,7 @@ use crate::uci_store::UciStore;
 use std::io::{self, Write};
 use std::path::Path;
 
-const USAGE: &str = "Usage: zte-pon-mgr {boot|apply|reinit|stop|register|calibrate|sync-factory|backup-param|backup-calib|collect-debug|capture-omci|capture-omci-json|hw-regs|events|status-json|capabilities|l2br|l2br-json|peers-json|clear-peers|bind-context|bind-wan|bind-iptv|bind-bridge|unbind-bridge|factory|ddm|datapath|mib|status}\n";
+const USAGE: &str = "Usage: zte-pon-mgr {boot|prepare-start|apply|reinit|stop|register|calibrate|sync-factory|backup-param|backup-calib|collect-debug|capture-omci|capture-omci-json|hw-regs|events|status-json|capabilities|l2br|l2br-json|peers-json|clear-peers|bind-context|bind-wan|bind-iptv|bind-bridge|unbind-bridge|factory|ddm|datapath|mib|status}\n";
 
 /// Strip C-style `argv[0]` when present (e.g. `"zte-pon-mgr"`, `"/usr/sbin/zte-pon-mgr"`, `"zte-core"`),
 /// while also remaining compatible if a caller passes subcommand args directly.
@@ -97,6 +97,11 @@ pub(crate) fn dispatch(ctx: &SysCtx, args: &[String], capture: bool) -> (i32, St
     match cmd {
         "boot" => match apply_pon(ctx, &mut uci, "boot", false, capture) {
             Ok(()) => (0, String::new(), String::new()),
+            Err(e) => format_fail(&e),
+        },
+        "prepare-start" => match cmd_prepare_start(ctx, &mut uci, capture) {
+            Ok(PrepareStartOutcome::Ready) => (0, String::new(), String::new()),
+            Ok(PrepareStartOutcome::Skip) => (2, String::new(), String::new()),
             Err(e) => format_fail(&e),
         },
         "apply" => {

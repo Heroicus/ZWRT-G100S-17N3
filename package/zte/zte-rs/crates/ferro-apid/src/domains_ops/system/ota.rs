@@ -7,10 +7,14 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::thread;
+use std::time::Duration;
 
+use ferro_common::atomic_io::ensure_dir;
+use ferro_common::flock::FileLock;
 use zte_ota::sha256::{is_valid_sha256_hex, sha256_file, sha256_hex_eq};
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::monotonic_ms;
@@ -24,15 +28,70 @@ use crate::receipt::{
 use crate::snapshot::BoardCapabilities;
 
 pub(super) const OTA_UPLOAD_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
-const OTA_UPLOAD_HEADROOM_BYTES: u64 = 32 * 1024 * 1024;
-const OTA_MEM_AVAIL_HEADROOM_BYTES: u64 = 48 * 1024 * 1024;
+const OTA_HEADROOM_BYTES: u64 = 48 * 1024 * 1024;
 const OTA_FLASH_ERR_LOG_PATH: &str = "/tmp/ferro-flash-err.log";
 pub(super) const OTA_UPLOAD_PART_NAME: &str = "ferro-upload.bin.part";
 pub(super) const OTA_UPLOAD_FINAL_NAME: &str = "ferro-firmware.bin";
 pub(super) const OTA_UPLOAD_META_NAME: &str = "ferro-firmware.meta";
-pub(super) const OTA_FLASH_LOCK_NAME: &str = "ferro-ota-flashing.lock";
+pub(super) const OTA_ZTE_SUBDIR: &str = "zte-ota";
+pub(super) const OTA_TX_LOCK_REL: &str = "zte-ota/transaction.lock";
+const OTA_HANDOFF_REL: &str = "zte-ota/handoff.json";
 
 static OTA_UPLOAD_LOCK: Mutex<()> = Mutex::new(());
+
+/// Unified RAM / tmpfs headroom matching `zte-ota/src/board.rs::evaluate_ram_guard`:
+/// `2 * image_size + 48 MiB` (staged archive + extracted parts + stage2 ramroot).
+pub(super) fn required_ota_headroom_bytes(image_size: u64) -> u64 {
+    image_size
+        .saturating_mul(2)
+        .saturating_add(OTA_HEADROOM_BYTES)
+}
+
+pub(super) fn ota_tx_lock_path(work_dir: &Path) -> PathBuf {
+    work_dir.join(OTA_TX_LOCK_REL)
+}
+
+/// Acquire the shared `zte-ota` exclusive `flock` (`/tmp/zte-ota/transaction.lock`) without
+/// blocking. Creates `<work_dir>/zte-ota` with `0o700` to preserve `zte-ota`'s permission
+/// invariant, and NEVER unlinks the lock inode.
+pub(super) fn try_acquire_ota_tx_lock(work_dir: &Path) -> Result<Option<FileLock>, String> {
+    let ota_dir = work_dir.join(OTA_ZTE_SUBDIR);
+    ensure_dir(&ota_dir, 0o700).map_err(|e| format!("初始化 OTA 锁目录失败: {e}"))?;
+    let lock_path = ota_tx_lock_path(work_dir);
+    FileLock::try_lock(&lock_path).map_err(|e| format!("获取统一 OTA 事务锁失败: {e}"))
+}
+
+pub(super) fn is_ota_handoff_active(work_dir: &Path) -> bool {
+    work_dir.join(OTA_HANDOFF_REL).exists()
+}
+
+/// Clean stale local and online OTA firmware staging files (`ferro-firmware.bin*`,
+/// `ferro-upload.bin.part`, `ferro-firmware.meta`, and `zte-ota/firmware.bin*`) while
+/// NEVER touching `transaction.lock`, `handoff.json`, or `state.json`.
+pub(super) fn clean_stale_ota_staging_files(work_dir: &Path) {
+    let _ = fs::remove_file(work_dir.join(OTA_UPLOAD_PART_NAME));
+    let _ = fs::remove_file(work_dir.join(OTA_UPLOAD_FINAL_NAME));
+    let _ = fs::remove_file(work_dir.join(OTA_UPLOAD_META_NAME));
+    if let Ok(rd) = fs::read_dir(work_dir) {
+        for ent in rd.flatten() {
+            if let Some(name) = ent.file_name().to_str() {
+                if name.starts_with(OTA_UPLOAD_FINAL_NAME) {
+                    let _ = fs::remove_file(ent.path());
+                }
+            }
+        }
+    }
+    let zte_ota_dir = work_dir.join(OTA_ZTE_SUBDIR);
+    if let Ok(rd) = fs::read_dir(&zte_ota_dir) {
+        for ent in rd.flatten() {
+            if let Some(name) = ent.file_name().to_str() {
+                if name.starts_with("firmware.bin") {
+                    let _ = fs::remove_file(ent.path());
+                }
+            }
+        }
+    }
+}
 
 fn read_mem_available_bytes() -> Option<u64> {
     let raw = fs::read_to_string("/proc/meminfo").ok()?;
@@ -121,10 +180,30 @@ fn run_live_sysupgrade_test(firmware_path: &Path) -> (bool, String) {
     run_live_sysupgrade_test_with_mode(firmware_path, true)
 }
 
+const OTA_HANDOFF_GRACE_SECS: u64 = 60;
+
+/// Reap the spawned sysupgrade child and hold `tx_lock` for `success_grace` if it exited `0`
+/// (`/sbin/sysupgrade` hands off asynchronously via `ubus call system sysupgrade` before
+/// `procd`/`stage2` reads `/tmp/ferro-firmware.bin` and kills `ferro-apid`). Drops `tx_lock`
+/// immediately on non-zero exit so early failures unblock retries right away.
+pub(super) fn reap_sysupgrade_and_hold_lock(
+    mut child: std::process::Child,
+    tx_lock: FileLock,
+    success_grace: Duration,
+) {
+    let _held = tx_lock;
+    if child.wait().is_ok_and(|s| s.success()) && !success_grace.is_zero() {
+        thread::sleep(success_grace);
+    }
+}
+
 /// Spawn detached session-isolated delayed `/sbin/sysupgrade [-n] <firmware>` without `-F`.
+/// Holds the unified `zte-ota` `FileLock` in a lightweight reaper thread for the lifetime of the
+/// child process PLUS a 60s post-handoff grace window on exit `0` so concurrent Web uploads and
+/// online `zte-ota` operations cannot delete `/tmp/ferro-firmware.bin` before `stage2` reads it.
 fn spawn_detached_sysupgrade(
     firmware_path: &Path,
-    lock_path: &Path,
+    tx_lock: FileLock,
     keep_config: bool,
 ) -> Result<(), String> {
     extern "C" {
@@ -133,22 +212,14 @@ fn spawn_detached_sysupgrade(
     let Some(path_str) = firmware_path.to_str() else {
         return Err("固件路径非有效 UTF-8".to_string());
     };
-    let Some(lock_str) = lock_path.to_str() else {
-        return Err("刷写锁路径非有效 UTF-8".to_string());
-    };
     // STRICT ANTI-BRICK INVARIANT: NEVER pass `-F` / `--force` to sysupgrade!
-    // Clear the flash lock file only if sysupgrade exits without rebooting.
     let shell_cmd = if keep_config {
-        format!(
-            "sleep 2 && /sbin/sysupgrade \"$1\" 2>{OTA_FLASH_ERR_LOG_PATH}; rc=$?; rm -f \"$2\"; exit $rc"
-        )
+        format!("sleep 2 && /sbin/sysupgrade \"$1\" 2>{OTA_FLASH_ERR_LOG_PATH}")
     } else {
-        format!(
-            "sleep 2 && /sbin/sysupgrade -n \"$1\" 2>{OTA_FLASH_ERR_LOG_PATH}; rc=$?; rm -f \"$2\"; exit $rc"
-        )
+        format!("sleep 2 && /sbin/sysupgrade -n \"$1\" 2>{OTA_FLASH_ERR_LOG_PATH}")
     };
     let mut cmd = Command::new("sh");
-    cmd.args(["-c", &shell_cmd, "_", path_str, lock_str])
+    cmd.args(["-c", &shell_cmd, "_", path_str])
         .env_remove("LD_PRELOAD")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -160,9 +231,20 @@ fn spawn_detached_sysupgrade(
             Ok(())
         });
     }
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("启动 sysupgrade 失败: {e}"))
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 sysupgrade 失败: {e}"))?;
+    let _ = thread::Builder::new()
+        .name("ferro-ota-reap".to_string())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            reap_sysupgrade_and_hold_lock(
+                child,
+                tx_lock,
+                Duration::from_secs(OTA_HANDOFF_GRACE_SECS),
+            );
+        });
+    Ok(())
 }
 
 pub(super) fn ota_upload_impl(
@@ -274,7 +356,19 @@ pub(super) fn ota_upload_impl(
     }
 
     let _guard = OTA_UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if work_dir.join(OTA_FLASH_LOCK_NAME).exists() {
+    let _tx_lock = match try_acquire_ota_tx_lock(work_dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            return HttpResponse::error_json(
+                409,
+                "FLASH_IN_PROGRESS",
+                "已有在线 OTA 或本地固件刷写任务正在执行，禁止同时上传覆盖暂存镜像",
+                request_id,
+            );
+        }
+        Err(e) => return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id),
+    };
+    if is_ota_handoff_active(work_dir) {
         return HttpResponse::error_json(
             409,
             "FLASH_IN_PROGRESS",
@@ -287,7 +381,11 @@ pub(super) fn ota_upload_impl(
     let meta_path = work_dir.join(OTA_UPLOAD_META_NAME);
 
     if offset == 0 {
-        let needed = total.saturating_add(OTA_UPLOAD_HEADROOM_BYTES);
+        // Reclaim stale staging files from both local upload and online `zte-ota` before
+        // measuring tmpfs/RAM headroom so abandoned downloads never cause false 503s.
+        clean_stale_ota_staging_files(work_dir);
+
+        let needed = required_ota_headroom_bytes(total);
         let avail_opt = avail_bytes_override.or_else(|| crate::live_hw::fs_avail_bytes(work_dir));
         if let Some(avail) = avail_opt {
             if avail < needed {
@@ -297,32 +395,28 @@ pub(super) fn ota_upload_impl(
                     503,
                     "INSUFFICIENT_SPACE",
                     &format!(
-                        "/tmp 可用空间不足（当前 {avail_mib} MiB，需至少 {need_mib} MiB 含 32 MiB 安全余量）"
+                        "/tmp 可用空间不足（当前 {avail_mib} MiB，需至少 {need_mib} MiB 含 2×固件大小 + 48 MiB 安全余量）"
                     ),
                     request_id,
                 );
             }
         }
         if avail_bytes_override.is_none() {
-            let mem_needed = total.saturating_add(OTA_MEM_AVAIL_HEADROOM_BYTES);
             if let Some(mem_avail) = read_mem_available_bytes() {
-                if mem_avail < mem_needed {
-                    let need_mib = (mem_needed + (1024 * 1024 - 1)) / (1024 * 1024);
+                if mem_avail < needed {
+                    let need_mib = (needed + (1024 * 1024 - 1)) / (1024 * 1024);
                     let avail_mib = mem_avail / (1024 * 1024);
                     return HttpResponse::error_json(
                         503,
                         "INSUFFICIENT_MEMORY",
                         &format!(
-                            "可用内存不足（当前 {avail_mib} MiB，需至少 {need_mib} MiB 含 48 MiB 安全余量）"
+                            "可用内存不足（当前 {avail_mib} MiB，需至少 {need_mib} MiB 含 2×固件大小 + 48 MiB 安全余量）"
                         ),
                         request_id,
                     );
                 }
             }
         }
-        let _ = fs::remove_file(&part_path);
-        let _ = fs::remove_file(&final_path);
-        let _ = fs::remove_file(&meta_path);
 
         let mut f = match OpenOptions::new()
             .create(true)
@@ -499,7 +593,19 @@ pub(super) fn ota_upload_impl(
 
 pub(super) fn ota_upload_clear_impl(request_id: &str, work_dir: &Path) -> HttpResponse {
     let _guard = OTA_UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if work_dir.join(OTA_FLASH_LOCK_NAME).exists() {
+    let _tx_lock = match try_acquire_ota_tx_lock(work_dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            return HttpResponse::error_json(
+                409,
+                "FLASH_IN_PROGRESS",
+                "固件刷写正在启动或执行中，禁止取消或删除暂存镜像",
+                request_id,
+            );
+        }
+        Err(e) => return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id),
+    };
+    if is_ota_handoff_active(work_dir) {
         return HttpResponse::error_json(
             409,
             "FLASH_IN_PROGRESS",
@@ -507,9 +613,7 @@ pub(super) fn ota_upload_clear_impl(request_id: &str, work_dir: &Path) -> HttpRe
             request_id,
         );
     }
-    let _ = fs::remove_file(work_dir.join(OTA_UPLOAD_PART_NAME));
-    let _ = fs::remove_file(work_dir.join(OTA_UPLOAD_FINAL_NAME));
-    let _ = fs::remove_file(work_dir.join(OTA_UPLOAD_META_NAME));
+    clean_stale_ota_staging_files(work_dir);
     let mut w = JsonWriter::with_capacity(160);
     w.begin_obj();
     w.kv_bool("ok", true);
@@ -552,8 +656,19 @@ fn ota_flash_impl_with_mode_dyn(
     let keep_config = extract_json_bool_flex(body, "keep_config").unwrap_or(true);
 
     let _guard = OTA_UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let lock_path = work_dir.join(OTA_FLASH_LOCK_NAME);
-    if lock_path.exists() {
+    let tx_lock = match try_acquire_ota_tx_lock(work_dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            return HttpResponse::error_json(
+                409,
+                "FLASH_IN_PROGRESS",
+                "已有在线 OTA 或本地固件刷写任务正在启动或执行中",
+                request_id,
+            );
+        }
+        Err(e) => return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id),
+    };
+    if is_ota_handoff_active(work_dir) {
         return HttpResponse::error_json(
             409,
             "FLASH_IN_PROGRESS",
@@ -604,7 +719,7 @@ fn ota_flash_impl_with_mode_dyn(
     }
 
     if allow_live_flash {
-        let mem_needed = size_bytes.saturating_add(OTA_MEM_AVAIL_HEADROOM_BYTES);
+        let mem_needed = required_ota_headroom_bytes(size_bytes);
         if let Some(mem_avail) = read_mem_available_bytes() {
             if mem_avail < mem_needed {
                 let need_mib = (mem_needed + (1024 * 1024 - 1)) / (1024 * 1024);
@@ -613,40 +728,13 @@ fn ota_flash_impl_with_mode_dyn(
                     503,
                     "INSUFFICIENT_MEMORY",
                     &format!(
-                        "刷写前可用内存不足（当前 {avail_mib} MiB，需至少 {need_mib} MiB 含 48 MiB 安全余量）"
+                        "刷写前可用内存不足（当前 {avail_mib} MiB，需至少 {need_mib} MiB 含 2×固件大小 + 48 MiB 安全余量）"
                     ),
                     request_id,
                 );
             }
         }
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(mut f) => {
-                let _ = writeln!(f, "{}", monotonic_ms());
-                let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return HttpResponse::error_json(
-                    409,
-                    "FLASH_IN_PROGRESS",
-                    "已有固件刷写任务正在启动或执行中",
-                    request_id,
-                );
-            }
-            Err(e) => {
-                return HttpResponse::error_json(
-                    500,
-                    "INTERNAL_ERROR",
-                    &format!("创建刷写锁文件失败: {e}"),
-                    request_id,
-                );
-            }
-        }
-        if let Err(e) = spawn_detached_sysupgrade(&final_path, &lock_path, keep_config) {
-            let _ = fs::remove_file(&lock_path);
+        if let Err(e) = spawn_detached_sysupgrade(&final_path, tx_lock, keep_config) {
             return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
         }
     }

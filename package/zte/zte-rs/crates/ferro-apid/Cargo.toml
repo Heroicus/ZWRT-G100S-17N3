@@ -6,6 +6,10 @@ license.workspace = true
 description = "FerroOS 4.0 deterministic control-plane API daemon (HTTP-over-UDS, SSE, Auth/CSRF, Truth Snapshot, 5D Receipts — zero AI/MCP)"
 
 [dependencies]
+ferro-common = { path = "../ferro-common" }
+ferro-upgrade = { path = "../ferro-upgrade" }
+ferro-pkg-restore = { path = "../ferro-pkg-restore" }
+ferro-ipsec = { path = "../ferro-ipsec" }
 zte-sys = { path = "../zte-sys" }
 zte-hal = { path = "../zte-hal" }
 zwrt-flight = { path = "../zwrt-flight" }
@@ -14,6 +18,7 @@ zte-sqm-helpers = { path = "../zte-sqm-helpers" }
 zte-pon-core = { path = "../zte-pon-core" }
 zwrt-olt = { path = "../zwrt-olt" }
 zte-npu-ctl = { path = "../zte-npu-ctl" }
+zte-iptv = { path = "../zte-iptv" }
 zwrt-fw = { path = "../zwrt-fw" }
 zwrt-netd = { path = "../zwrt-netd" }
 zte-ota = { path = "../zte-ota" }

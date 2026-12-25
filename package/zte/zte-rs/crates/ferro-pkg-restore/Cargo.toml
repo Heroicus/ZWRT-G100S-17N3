@@ -1,0 +1,10 @@
+[package]
+name = "ferro-pkg-restore"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FerroOS 6.0 event-driven first-boot user package & raw-binary restore engine"
+
+[dependencies]
+ferro-common = { path = "../ferro-common" }
+zte-sys = { path = "../zte-sys" }

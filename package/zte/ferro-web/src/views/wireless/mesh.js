@@ -62,6 +62,67 @@ const cliOf = (n) => (n?.client_count != null && !Number.isNaN(+n.client_count) 
 const pLbl = (n) => { const id = String(n?.proto_id || n?.protocol || ''); return n?.protocol_label || P_MAP[id] || id || '--'; };
 const fmtSpd = (v) => { const n = +v || 0; return n >= 9500 ? '10G' : n >= 4500 ? '5G' : n >= 2300 ? '2.5G' : n >= 950 && n <= 1050 ? '1G' : n > 0 ? `${Math.round(n)}M` : ''; };
 const cliNm = (c) => c?.nickname || c?.note || c?.alias || (c?.hostname && c.hostname !== '*' ? c.hostname : '') || c?.ip || c?.mac || '在线终端';
+const finNum = (v) => (v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
+
+export function summarizeRadio(r) {
+  if (!r || typeof r !== 'object') return null;
+  const rawB = String(r.subband || r.band || '').trim().toLowerCase();
+  const band = rawB === '5gh' ? '5GH'
+    : /6g|6\s*ghz|radio2|phy2/.test(rawB) ? '6G'
+    : /5g|5\s*ghz|radio1|phy1/.test(rawB) ? '5G'
+    : '2.4G';
+  const ch = finNum(r.channel);
+  const bwRaw = finNum(r.bw_mhz);
+  const htBw = bwRaw != null && bwRaw > 0 ? Math.round(bwRaw)
+    : (typeof r.htmode === 'string' && r.htmode ? finNum(r.htmode.match(/(\d{2,3})$/)?.[1]) : null);
+  const isOff = Boolean(r.disabled || r.mesh_off);
+  const cfgState = String(r.cfg_state || '').trim().toLowerCase();
+  const cfgTag = cfgState === 'pending' ? '待生效' : cfgState === 'rejected' ? '被拒绝' : '';
+  const cfgErr = String(r.cfg_error || '').trim();
+
+  let detail = '';
+  if (isOff) {
+    detail = '已关';
+  } else {
+    const parts = [];
+    if (ch != null && ch > 0) parts.push(`ch${Math.round(ch)}`);
+    if (htBw != null && htBw > 0) parts.push(`${Math.round(htBw)}M`);
+    detail = parts.join(' · ');
+  }
+  const text = detail
+    ? (cfgTag ? `${band} ${detail} · ${cfgTag}` : `${band} ${detail}`)
+    : (cfgTag ? `${band} ${cfgTag}` : `${band} --`);
+  const tone = cfgState === 'rejected' ? 'danger'
+    : cfgState === 'pending' ? 'warn'
+    : isOff ? 'muted'
+    : (r.live === false || (ch == null && htBw == null)) ? 'muted'
+    : r.up === false ? 'warn'
+    : 'ok';
+  const title = [
+    band,
+    r.mesh_off ? '全网频段已关' : r.disabled ? '射频已关' : (r.live === false ? '离线/未上报' : '运行中'),
+    ch != null && ch > 0 ? `CH ${Math.round(ch)}` : '',
+    typeof r.htmode === 'string' && r.htmode ? r.htmode : (htBw != null ? `${Math.round(htBw)} MHz` : ''),
+    finNum(r.txpower) != null && finNum(r.txpower) > 0 ? `${Math.round(finNum(r.txpower))} dBm` : '',
+    cfgTag ? `${cfgTag}${cfgErr ? ` (${cfgErr})` : ''}` : '',
+  ].filter(Boolean).join(' · ');
+  return { band, text, tone, title };
+}
+
+function renderRadioPills(node) {
+  const list = (Array.isArray(node?.radios) ? node.radios : []).map(summarizeRadio).filter(Boolean);
+  if (!list.length) return h('span', { class: 'hint' }, '--');
+  return h('div', { class: 'mesh-radio-pills' }, ...list.map((it) => {
+    const el = bdg(it.tone, it.text);
+    if (it.title) el.title = it.title;
+    return el;
+  }));
+}
+
+function formatNodeRadioLine(node) {
+  const list = (Array.isArray(node?.radios) ? node.radios : []).map(summarizeRadio).filter(Boolean);
+  return list.length ? list.map((it) => it.text).join(' / ') : '';
+}
 
 function fitTxt(s, max, f) {
   let w = 0, out = '';
@@ -146,6 +207,9 @@ async function mPost(ctx, body, okMsg, reload, b, busy, ro, closeModal = false) 
     if (res?.rpc_result?.ok === false) throw new Error(res.rpc_result.error || res.rpc_result.message || 'Mesh 守护进程返回执行失败');
     if (closeModal) ctx.store.closeModal();
     if (okMsg) ctx.store.toast(typeof okMsg === 'function' ? okMsg(res) : okMsg, 'ok');
+    if (Array.isArray(res?.warnings) && res.warnings.length) {
+      ctx.store.toast(res.warnings.join('；'), 'warn', 6000);
+    }
     if (reload) await reload();
     return res;
   } catch (e) {
@@ -295,6 +359,7 @@ function nodeDrw(ctx, node, disc, clis, arch, aCfg, ro, reload, isRoot = false, 
     ['厂商 / 型号', [node.vendor, node.model].filter(Boolean).join(' · ') || '--'],
     ['管理 IP', node.ip || '--', 1], ['AL MAC', mac || '--', 1],
     ['网口状态', portVal, portPills ? 0 : 1],
+    ...(Array.isArray(node.radios) && node.radios.length ? [['射频状态', renderRadioPills(node), 0]] : []),
     ['关联终端数', cTotal > 0 || cliOf(node) != null ? `${cTotal} 台` : '--', 1],
     ...(node.fw_ver ? [['固件版本', node.fw_ver, 1]] : []),
   ];
@@ -429,7 +494,8 @@ function buildTopo(ctx, ctrlNode, managed, disc, d, clients) {
 function svgTopo(ctx, topo, expSet, onToggle, d, arch, aCfg, ro, reload, cliErr, onPair) {
   const { root, kids } = topo, BG = 'var(--card,var(--paper))', BD = 'var(--border-strong,var(--line))';
   const mkT = (e) => {
-    const it = { k: 'r', e, w: 262, h: 100, ch: e.ch.map(mkT) }, cs = e.clis;
+    const rSum = formatNodeRadioLine(e.node);
+    const it = { k: 'r', e, rSum, w: 262, h: rSum ? 116 : 100, ch: e.ch.map(mkT) }, cs = e.clis;
     if (cs.length && (isOn(e.node) || e === root)) {
       const exp = expSet.has(e.key);
       for (const c of !exp && cs.length > CLI_MAX ? cs.slice(0, CLI_MAX) : cs) it.ch.push({ k: 'c', c, pe: e, w: 212, h: 46, ch: [] });
@@ -513,7 +579,8 @@ function svgTopo(ctx, topo, expSet, onToggle, d, arch, aCfg, ro, reload, cliErr,
         st(tx + pw / 2, it.y + 44, pTxt, tFg, 10, { class: 'mc' }),
         mdl ? st(tx + pw + 6, it.y + 44, mdl, 'var(--muted)', 10.5) : null,
         st(tx, it.y + 65, fitTxt(n.ip || macOf(n) || '--', 186, 10.8)[0], 'var(--muted)', 10.8, { class: 'mm' }),
-        st(tx, it.y + 85, fitTxt(foot, 190, 11)[0], tFg, 11, { class: 'b6' })
+        st(tx, it.y + 85, fitTxt(foot, 190, 11)[0], tFg, 11, { class: 'b6' }),
+        it.rSum ? st(tx, it.y + 103, fitTxt(it.rSum, 192, 10)[0], 'var(--muted)', 10, { class: 'mm' }) : null
       );
     } else if (it.k === 'c') {
       const c = it.c, lm = c._l, nm = cliNm(c), sub = c.blocked ? `已禁网 · ${c.ip || c.mac || ''}` : c.ip || c.mac || '--';
@@ -553,6 +620,7 @@ function nodeTbl(ctx, topo, arch, aCfg, ro, reload, localIsAgent = false, ctrlIp
     } },
     { label: '状态', render: (e) => bdg(e.disc ? 'warn' : e === topo.root || isOn(e.node) ? 'ok' : 'muted', e.disc ? '待纳管' : e === topo.root || isOn(e.node) ? '在线' : '离线') },
     { label: '回程 / 协议', render: (e) => row(6, bdg(e.bh.tone, e.bh.label), bdg('muted', pLbl(e.node))) },
+    { label: '射频状态', render: (e) => renderRadioPills(e.node) },
     { label: 'IP / MAC', mono: true, render: (e) => h('div', null, h('div', null, e.node.ip || '--'), h('div', { class: 'hint' }, macOf(e.node) || '--')) },
     { label: '终端', mono: true, align: 'right', render: (e) => `${Math.max(e.clis.length, cliOf(e.node) ?? 0)} 台` },
     { label: '操作', align: 'right', render: (e) => {
@@ -652,9 +720,57 @@ export async function renderMeshTab(ctx) {
     const syncDis = ro || localIsAgent;
     const syncB = !isPrpl ? btn('同步主路由 Wi-Fi 到节点', 'btn-sm', syncDis, () => mPost(ctx, { action: 'sync_all' }, (r) => `已下发全网同步${r?.dispatched != null ? `（${r.dispatched} 台节点）` : ''}`, load, syncB, '同步中…', syncDis)) : null;
     if (syncB && localIsAgent) syncB.title = '当前本机处于子节点 (Agent) 模式，不可发起主路由 Wi-Fi 同步';
+
+    const bhPolicy = String(d.backhaul_policy || d.backhaul_mode || d.backhaul || 'wired').toLowerCase();
+    const hasWirelessBhPolicy = bhPolicy === 'auto' || bhPolicy === 'wireless';
+    const wirelessSatCount = managed.filter((n) => bhOf(n, false).k === 'wireless').length;
+    const mkBandSwitch = (band, label, isDisabled) => {
+      const cb = chk(!isDisabled, ro);
+      cb.className = 'apple-switch';
+      cb.dataset.meshBand = band;
+      cb.setAttribute('aria-label', label);
+      cb.addEventListener('change', async (ev) => {
+        ev?.stopPropagation?.();
+        const nextDisabled = !cb.checked;
+        if (!nextDisabled) {
+          cb.disabled = true;
+          const res = await mPost(ctx, { action: 'switch_bands', band, disabled: false }, `已开启${label}频段`, load, null, '', ro);
+          if (!res) { cb.checked = false; cb.disabled = ro; }
+          return;
+        }
+        // Revert until confirmed so ESC/backdrop dismiss never leaves toggle out of sync.
+        cb.checked = true;
+        const riskLines = [`关闭${label}将同时停用主路由及支持远程射频控制的有线子节点的对应频段（90 秒内未确认将自动回滚）。`];
+        if (hasWirelessBhPolicy || wirelessSatCount > 0) {
+          const policyTxt = bhPolicy === 'wireless' ? '无线回程' : '自动/无线回程';
+          riskLines.push(
+            band === '5g' && hasWirelessBhPolicy
+              ? `回程风险警告：当前回程策略为「${policyTxt}」${wirelessSatCount > 0 ? `且存在 ${wirelessSatCount} 台无线回程子节点` : ''}，关闭 5G 可能导致无线子节点失联或被主控拒绝。`
+              : `回程风险提示：${wirelessSatCount > 0 ? `检测到 ${wirelessSatCount} 台无线回程子节点（关闭时将自动跳过非有线节点以免失联）` : `当前回程策略为「${policyTxt}」`}，请确认回程链路不受影响。`
+          );
+        }
+        const cancelB = btn('取消', '', false, () => { cb.checked = true; ctx.store.closeModal(); });
+        const confirmB = btn(`确认关闭${label}`, 'btn-danger', ro, () =>
+          mPost(ctx, { action: 'switch_bands', band, disabled: true }, `已关闭${label}频段`, load, confirmB, '应用中…', ro, true)
+        );
+        ctx.store.openModal(
+          `关闭${label}频段`,
+          cls('stack', alrt(hasWirelessBhPolicy || wirelessSatCount > 0 ? 'warn' : 'info', `确定关闭${label}？`, riskLines.join(' '))),
+          cls('row', cancelB, confirmB)
+        );
+      });
+      return h('label', { class: 'mesh-band-toggle' }, cb, h('span', null, label));
+    };
+    const bandBar = !isPrpl && !localIsAgent
+      ? h('div', { class: 'mesh-band-bar' },
+          mkBandSwitch('2g', '全网 2.4G', !!d.band_2g_disabled),
+          mkBandSwitch('5g', '全网 5G', !!d.band_5g_disabled)
+        )
+      : null;
+
     host.appendChild(crd(topoHead, cls('stack', topoSlot,
-      h('div', { class: 'spread', style: { gap: '8px', paddingTop: '8px', borderTop: '1px solid var(--line)' } },
-        h('span', { class: 'hint' }, localIsAgent ? '当前本机为子节点 (Agent)，上游主控为只读视图。' : '点击节点可设置房间标签、查看回程速率/终端或执行定位与解绑。'),
+      h('div', { class: 'spread', style: { gap: '8px', flexWrap: 'wrap', paddingTop: '8px', borderTop: '1px solid var(--line)' } },
+        bandBar || h('span', { class: 'hint' }, localIsAgent ? '当前本机为子节点 (Agent)，上游主控为只读视图。' : '点击节点可设置房间标签、查看回程速率/终端或执行定位与解绑。'),
         row(8, syncB, !isPrpl && !localIsAgent ? btn('+ 手动纳管', 'btn-sm', ro, () => adoptDlg(ctx, null, aCfg, ro, load)) : null, btn('刷新拓扑', 'btn-sm', false, load))
       )
     )));
@@ -666,7 +782,7 @@ export async function renderMeshTab(ctx) {
     scC.className = 'apple-switch';
     const archS = sel(ARCH.map(([v, l]) => [v, v === 'prplmesh' && noPrpl ? `${l}（未安装）` : l, v === 'prplmesh' && noPrpl]), arch, ro);
     const roleS = sel(ROLE, d.role === 'agent' ? 'agent' : 'controller', ro);
-    const bhS = sel(BH, d.backhaul_mode || (d.backhaul === 'ethernet' ? 'wired' : d.backhaul) || 'auto', ro);
+    const bhS = sel(BH, d.backhaul_policy || d.backhaul_mode || (d.backhaul === 'ethernet' ? 'wired' : d.backhaul) || 'wired', ro);
     const encS = sel(ENC, d.encryption || 'sae-mixed', ro);
     const rawSsid = String(d.ssid || '');
     const ssidI = inp({ disabled: ro, maxlength: 32, placeholder: '留空沿用主路由 SSID', value: rawSsid === 'ZMesh' && !d.enabled ? '' : rawSsid });
@@ -745,7 +861,7 @@ export async function renderMeshTab(ctx) {
         const s2 = ssidI.value.trim(), s5 = ssid5I.value.trim(), badPw = (p) => p && (utf8Len(p) < 8 || utf8Len(p) > 63);
         if ((s2 && utf8Len(s2) > 32) || (!scC.checked && s5 && utf8Len(s5) > 32)) return ctx.store.toast('Wi-Fi 名称不能超过 32 字节', 'warn');
         if (badPw(passI.value) || (!scC.checked && badPw(pass5I.value))) return ctx.store.toast('Wi-Fi 密码需为 8–63 字节（留空保持不变）', 'warn');
-        const body = { action: 'save', enabled: enC.checked, arch_mode: archS.value, role: roleS.value, backhaul_mode: bhS.value, smart_connect: scC.checked, ssid: s2, encryption: encS.value };
+        const body = { action: 'save', enabled: enC.checked, arch_mode: archS.value, role: roleS.value, backhaul_policy: bhS.value, backhaul_mode: bhS.value, smart_connect: scC.checked, ssid: s2, encryption: encS.value };
         if (passI.value) body.passphrase = passI.value;
         if (!scC.checked) {
           let effS5 = s5;

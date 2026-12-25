@@ -614,12 +614,7 @@ static void test_settings(void)
 
 	assert(fd >= 0);
 	(void)close(fd);
-	strcpy(c.mesh_id, "a \"quoted\" id=1");
-	assert(!zmesh_bh_cfg_valid(&c));
-	strcpy(c.mesh_id, "a\\backslash");
-	assert(!zmesh_bh_cfg_valid(&c));
-	c = conf(ZMESH_BH_MODE_AUTO);
-	strcpy(c.mesh_id, "a plain id=1");
+	strcpy(c.mesh_id, "a b id=1");
 	assert(zmesh_bh_cfg_save(path, &c) && zmesh_bh_cfg_load(path, &d));
 	assert(memcmp(&c, &d, sizeof(c)) == 0);
 	{
@@ -630,8 +625,18 @@ static void test_settings(void)
 	c.channel = 52;		/* radar */
 	assert(!zmesh_bh_cfg_valid(&c));
 	c.channel = 36;
-	strcpy(c.mesh_id, "two\nlines");
-	assert(!zmesh_bh_cfg_valid(&c));
+	for (int i = 0; i < 3; i++) {	/* would end or escape the quoted text */
+		static const char *const bad[] = { "two\nlines", "a \"b", "a \\b" };
+
+		strcpy(c.mesh_id, bad[i]);
+		assert(!zmesh_bh_cfg_valid(&c));
+		c = conf(ZMESH_BH_MODE_AUTO);
+		c.channel = 36;
+		snprintf(c.key, sizeof(c.key), "%s 012345", bad[i]);
+		assert(!zmesh_bh_cfg_valid(&c));
+		c = conf(ZMESH_BH_MODE_AUTO);
+		c.channel = 36;
+	}
 	c = conf(ZMESH_BH_MODE_AUTO);
 	strcpy(c.key, "short");
 	assert(!zmesh_bh_cfg_valid(&c));

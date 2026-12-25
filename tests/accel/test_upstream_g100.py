@@ -12,6 +12,10 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 KPATCH = ROOT / "target/linux/zte/patches-7.3"
 MSD = ROOT / "package/zte/zte-iptv-msd"
+OMC = ROOT / "package/zte/zte-iptv-omcproxy"
+
+sys.path.insert(0, str(ROOT / "tests"))
+from ferro_test_bin import run_applet
 
 
 def compile_run(source):
@@ -67,9 +71,12 @@ int main(void)
         struct pon { struct eth *eth; } p = { &e }, *pon = &p;
         struct dev { unsigned int hw_features, features, vlan_features; } d, *ndev = &d;
 """ + block + r"""
-        assert(d.hw_features == (old ? 7U : 15U));
+        /* 737 enables NETIF_F_SG (16) for GSO/bridge propagation while keeping HW TX csum off. */
+        assert(d.hw_features == (old ? 23U : 31U));
         assert(d.features == d.hw_features);
-        assert(d.vlan_features == (old ? 0U : 8U));
+        assert(d.vlan_features == (old ? 16U : 24U));
+        assert(!(d.hw_features & (NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM)));
+        assert(!(d.vlan_features & (NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM)));
     }
 }
 """)
@@ -234,68 +241,89 @@ int main(void)
 """)
 
     def test_iptv_disabled_and_interface_guards(self):
-        subprocess.run(["sh", "-n", MSD / "files/zte-iptv-msd.init"], check=True)
+        for init_path in (MSD / "files/zte-iptv-msd.init", OMC / "files/zte-iptv-omcproxy.init"):
+            subprocess.run(["sh", "-n", str(init_path)], check=True)
         cfg = (MSD / "files/zte-iptv-msd.config").read_text()
         self.assertIn("option enabled '0'", cfg)
         self.assertIn("option igmp_iface 'auto'", cfg)
-        src = (MSD / "files/zte-iptv-msd.init").read_text()
-        self.assertIn('is_public_wan_dev "$idev"', src)
-        self.assertIn('is_public_wan_dev "$igmp_dev"', src)
+        msd_init = (MSD / "files/zte-iptv-msd.init").read_text()
+        self.assertIn("/usr/sbin/zte-iptv-ctl msd-init triggers", msd_init)
+        self.assertIn("/usr/sbin/zte-iptv-ctl msd-init prepare", msd_init)
+        self.assertIn("/usr/sbin/zte-iptv-msd --from-state /var/run/zte-iptv-msd/runtime.cfg", msd_init)
+        omc_init = (OMC / "files/zte-iptv-omcproxy.init").read_text()
+        self.assertIn("/usr/sbin/zte-iptv-ctl omc-init triggers", omc_init)
+        self.assertIn("/usr/sbin/zte-iptv-ctl omc-init prepare", omc_init)
+        self.assertIn("/usr/sbin/zte-iptv-omcproxy --from-state /var/run/zte-iptv-omcproxy/runtime.cfg", omc_init)
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "the daemon uses Linux epoll")
-    def test_iptv_socketpair_ring_and_batch(self):
-        # Link the complete daemon; no service, host interface or IP socket.
-        compile_run(r"""
-#include <assert.h>
-#define main msd_entrypoint
-#include "zte_iptv_msd.c"
-#undef main
-int main(void)
-{
-    static struct msd_ctx ctx;
-    struct channel_hub *hub = &ctx.hubs[0];
-    struct http_client *first = &ctx.clients[0], *second = &ctx.clients[1];
-    uint8_t ring[1024] = {0}, packet[188] = {0x47}, got[192];
-    int fd[2], src[2];
-    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
-    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, src) == 0);
-    ctx.ep_fd = -1;
-    *hub = (struct channel_hub){.used = true, .ctx = &ctx, .ring = ring,
-        .ring_size = sizeof(ring), .ring_mask = 1023, .write_pos = 1000,
-        .mcast_fd = src[1], .mcast_gen = 1};
-    first->read_pos = 1000;
-    first->used = true;
-    first->fd = fd[0];
-    first->mode = CLI_HUB_STREAM;
-    first->ctx = &ctx;
-    memcpy(first->hdr_buf, "TEST", 4);
-    first->hdr_len = 4;
-    hub_attach_client(hub, first);
-    hub_attach_client(hub, second);
-    assert(hub->clients_head == second && first->hub_prev == second);
-    hub_detach_client(hub, second);
-    assert(hub->client_count == 1 && !first->hub_prev && !second->hub);
-    init_rx_batch();
-    assert(send(src[0], packet, sizeof(packet), 0) == sizeof(packet));
-    hub_on_udp_readable(hub, src[1], false);
-    assert(hub->pending_tx_bytes == sizeof(packet) && ctx.pending_flush_hubs == 1);
-    assert(first->read_pos == 1000);
-    hub->pending_since_ms = 0; /* force deterministic time expiry */
-    assert(flush_pending_hubs(&ctx, true) == 1000);
-    assert(!ctx.pending_flush_hubs && !hub->pending_tx_bytes);
-    assert(recv(fd[1], got, sizeof(got), MSG_DONTWAIT) == sizeof(got));
-    assert(!memcmp(got, "TEST", 4) && !memcmp(got + 4, packet, sizeof(packet)));
-    assert(first->bytes_sent == sizeof(packet) && first->read_pos == hub->write_pos);
-    /* Crossing one quarter of this small ring flushes the entire batch. */
-    assert(send(src[0], packet, sizeof(packet), 0) == sizeof(packet));
-    assert(send(src[0], packet, sizeof(packet), 0) == sizeof(packet));
-    hub_on_udp_readable(hub, src[1], false);
-    assert(!hub->pending_tx_bytes && first->bytes_sent == 3 * sizeof(packet));
-    assert(ep_token_gen(ep_make_token(EP_CLIENT_HTTP, 1, 9)) == 9);
-    assert(ep_token_gen(ep_make_token(EP_CLIENT_HTTP, 1, 10)) != 9);
-    close(fd[0]); close(fd[1]); close(src[0]); close(src[1]);
-}
-""")
+        # Exercise REAL compiled Rust `zte-iptv-ctl {msd,omc}-init` under isolated ZTE_SYSROOT:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for sub in ("etc/config", "var/lock", "sys/class/net/wan", "sys/class/net/pppoe-wan",
+                        "sys/class/net/br-lan", "sys/class/net/eth_pub"):
+                (root / sub).mkdir(parents=True, exist_ok=True)
+            (root / "etc/config/network").write_text(
+                "config interface 'lan'\n\toption device 'br-lan'\n\toption ipaddr '192.168.100.1'\n\n"
+                "config interface 'wan'\n\toption device 'pppoe-wan'\n\n"
+                "config interface 'isp_pub'\n\toption device 'eth_pub'\n"
+            )
+            (root / "etc/config/firewall").write_text(
+                "config zone\n\toption name 'wan'\n\tlist network 'wan'\n\tlist network 'isp_pub'\n"
+            )
+            env = dict(os.environ, ZTE_SYSROOT=str(root))
+
+            # 1. Disabled config -> empty triggers (zero network reload trigger!) and exit 10 standby
+            (root / "etc/config/zte_msd").write_text(cfg)
+            (root / "etc/config/zte_omcproxy").write_text("config omcproxy 'main'\n\toption enabled '0'\n")
+            self.assertEqual(run_applet("zte-iptv-ctl", "msd-init", "triggers", env=env).stdout, "")
+            self.assertEqual(run_applet("zte-iptv-ctl", "omc-init", "triggers", env=env).stdout, "")
+            self.assertEqual(run_applet("zte-iptv-ctl", "msd-init", "prepare", check=False, env=env).returncode, 10)
+            self.assertEqual(run_applet("zte-iptv-ctl", "omc-init", "prepare", check=False, env=env).returncode, 10)
+
+            # 2. Public WAN guard: mcast_iface/igmp_iface/ucast_iface pointing at wan, pppoe-wan,
+            #    or firewall `wan` zone member `isp_pub`/`eth_pub` MUST be refused (exit 10, no runtime.cfg)!
+            for bad_iface in ("wan", "pppoe-wan", "isp_pub", "eth_pub"):
+                with self.subTest(public_wan=bad_iface):
+                    (root / "etc/config/zte_msd").write_text(
+                        "config msd 'main'\n\toption enabled '1'\n\toption bind_scope 'lan'\n"
+                        f"\toption mcast_iface '{bad_iface}'\n\toption igmp_iface '{bad_iface}'\n"
+                        f"\toption ucast_iface '{bad_iface}'\n"
+                    )
+                    res_m = run_applet("zte-iptv-ctl", "msd-init", "prepare", check=False, env=env)
+                    self.assertEqual(res_m.returncode, 10)
+                    self.assertFalse((root / "var/run/zte-iptv-msd/runtime.cfg").exists())
+
+                    (root / "etc/config/zte_omcproxy").write_text(
+                        "config omcproxy 'main'\n\toption enabled '1'\n"
+                        f"\toption uplink '{bad_iface}'\n\tlist downlink 'lan'\n"
+                    )
+                    res_o = run_applet("zte-iptv-ctl", "omc-init", "prepare", check=False, env=env)
+                    self.assertEqual(res_o.returncode, 10)
+                    self.assertFalse((root / "var/run/zte-iptv-omcproxy/runtime.cfg").exists())
+
+    def test_iptv_rust_daemons_replace_legacy_c_and_fail_closed(self):
+        # Legacy C sources & shell zte-iptv-ctl were retired in Wave 2 pure-Rust consolidation
+        self.assertFalse((MSD / "src/zte_iptv_msd.c").exists())
+        self.assertFalse((OMC / "src/zte_iptv_omcproxy.c").exists())
+        self.assertFalse((ROOT / "package/zte/luci-app-zte-iptv/root/usr/sbin/zte-iptv-ctl").exists())
+
+        # Compiled Rust daemons fail closed on missing or invalid `--from-state` files
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing = root / "does-not-exist.cfg"
+            bad_msd = root / "bad-msd.cfg"
+            bad_msd.write_text("bind_ip=not-an-ip\nbind_port=4022\n", encoding="utf-8")
+            bad_omc = root / "bad-omc.cfg"
+            bad_omc.write_text("up_name=\ndown_names=\n", encoding="utf-8")
+
+            for applet, state_path in (
+                ("zte-iptv-msd", missing),
+                ("zte-iptv-msd", bad_msd),
+                ("zte-iptv-omcproxy", missing),
+                ("zte-iptv-omcproxy", bad_omc),
+            ):
+                with self.subTest(applet=applet, state=state_path.name):
+                    res = run_applet(applet, "--from-state", str(state_path), check=False)
+                    self.assertNotEqual(res.returncode, 0)
 
 
 if __name__ == "__main__":

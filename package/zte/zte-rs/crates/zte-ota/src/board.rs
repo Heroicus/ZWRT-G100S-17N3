@@ -252,6 +252,30 @@ pub fn parse_proc_mtd(text: &str) -> Vec<MtdPartition> {
     out
 }
 
+fn read_mtd_offset(sysroot: Option<&Path>, dev: &str) -> Option<u64> {
+    let path = resolve_sysroot(sysroot, &format!("/sys/class/mtd/{dev}/offset"));
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        trimmed.parse::<u64>().ok()
+    }
+}
+
+/// Infer exact MTD flash layout `compat_version` and description for a normalized board,
+/// optionally reading authoritative `/sys/class/mtd/mtdX/offset` values from `sysroot`.
+pub fn infer_compat_version_with_sysroot(
+    sysroot: Option<&Path>,
+    board: &str,
+    parts: &[MtdPartition],
+) -> (Option<String>, String) {
+    infer_compat_version_inner(Some(sysroot), board, parts)
+}
+
 /// Infer exact MTD flash layout `compat_version` and description for a normalized board.
 ///
 /// Strict dynamic hardware mapping:
@@ -264,6 +288,14 @@ pub fn parse_proc_mtd(text: &str) -> Vec<MtdPartition> {
 /// - `zte,f7715tv3`:
 ///   - `kernel=0x01000000` + `ubi=0x0d500000` (no `rescue`) => `"1.0"` (256 MiB Flash / 213 MiB UBI)
 pub fn infer_compat_version(board: &str, parts: &[MtdPartition]) -> (Option<String>, String) {
+    infer_compat_version_inner(None, board, parts)
+}
+
+fn infer_compat_version_inner(
+    sysfs_root: Option<Option<&Path>>,
+    board: &str,
+    parts: &[MtdPartition],
+) -> (Option<String>, String) {
     let kernel = parts.iter().find(|p| p.name == "kernel");
     let ubi = parts.iter().find(|p| p.name == "ubi");
     let rescue = parts.iter().find(|p| p.name == "rescue");
@@ -292,10 +324,18 @@ pub fn infer_compat_version(board: &str, parts: &[MtdPartition]) -> (Option<Stri
         0x1d00_0000
     };
 
+    let koff = sysfs_root.and_then(|sr| read_mtd_offset(sr, &k.dev));
+    let uoff = sysfs_root.and_then(|sr| read_mtd_offset(sr, &u.dev));
+
     match board {
         "zte,g100p-17n6" => {
+            let offsets_ok = match (koff, uoff) {
+                (Some(ko), Some(uo)) => ko == 0x01c0_0000 && uo == 0x02c0_0000,
+                _ => true,
+            };
             if rescue.is_none()
                 && valid_g100_peb
+                && offsets_ok
                 && u.size >= min_512m_ubi
                 && u.size % u.erasesize == 0
             {
@@ -311,15 +351,25 @@ pub fn infer_compat_version(board: &str, parts: &[MtdPartition]) -> (Option<Stri
             }
         }
         "zte,g100s-17n3" => {
-            let kernel_prefix: u64 = parts
-                .iter()
-                .take_while(|p| p.name != "kernel")
-                .map(|p| p.size)
-                .sum();
-            let valid_ubi_span = if kernel_prefix == 0x01c0_0000 {
-                u.size >= min_512m_ubi
-            } else {
-                u.size == min_256m_ubi || u.size >= min_512m_ubi
+            let valid_ubi_span = match (koff, uoff) {
+                (Some(ko), Some(uo)) => {
+                    (ko == 0x0170_0000 && uo == 0x0270_0000 && u.size >= min_256m_ubi)
+                        || (ko == 0x01c0_0000 && uo == 0x02c0_0000 && u.size >= min_512m_ubi)
+                }
+                _ => {
+                    let kernel_prefix: u64 = koff.unwrap_or_else(|| {
+                        parts
+                            .iter()
+                            .take_while(|p| p.name != "kernel")
+                            .map(|p| p.size)
+                            .sum()
+                    });
+                    if kernel_prefix == 0x01c0_0000 {
+                        u.size >= min_512m_ubi
+                    } else {
+                        u.size >= min_256m_ubi
+                    }
+                }
             };
             if rescue.is_none()
                 && valid_g100_peb
@@ -356,8 +406,13 @@ pub fn infer_compat_version(board: &str, parts: &[MtdPartition]) -> (Option<Stri
             }
         }
         "zte,g100p-17n3-256m" => {
+            let offsets_ok = match (koff, uoff) {
+                (Some(ko), Some(uo)) => ko == 0x0170_0000 && uo == 0x0270_0000,
+                _ => true,
+            };
             if rescue.is_none()
                 && valid_g100_peb
+                && offsets_ok
                 && u.size >= min_256m_ubi
                 && u.size % u.erasesize == 0
             {
@@ -476,8 +531,12 @@ pub fn detect_device(sysroot: Option<&Path>) -> DeviceInfo {
     let (compat_version, flash_topology, layout_description) = match fs::read_to_string(&mtd_path) {
         Ok(text) => {
             let parts = parse_proc_mtd(&text);
-            let (compat, desc) = infer_compat_version(&board, &parts);
-            let topo = infer_flash_topology(&board, &parts);
+            let (compat, desc) = infer_compat_version_with_sysroot(sysroot, &board, &parts);
+            let topo = match compat.as_deref() {
+                Some("1.0") | Some("2.0") => FlashTopology::SingleUbiNoRescue,
+                Some("3.0") => FlashTopology::SingleUbiWithRescue,
+                _ => FlashTopology::Unsupported,
+            };
             (compat, topo, desc)
         }
         Err(_) => (
@@ -721,5 +780,74 @@ mod tests {
             assert!(guard.enough_ram, "{total_gib}G RAM should pass guard");
             assert_eq!(guard.mem_total_bytes, total);
         }
+    }
+
+    #[test]
+    fn harmonized_256m_plus_ubi_and_sysfs_mtd_offsets() {
+        // Unified 17N3 with 256M+ UBI (e.g. 0x0e000000 = 224 MiB, strictly > min_256m)
+        // must be accepted (harmonized `>=` with zte-g100-image.sh).
+        let root_256 = temp_root("17n3-256m-sysfs");
+        fs::write(
+            root_256.join("proc/device-tree/compatible"),
+            b"zte,g100s-17n3\0zte,zx279133\0",
+        )
+        .unwrap();
+        fs::write(
+            root_256.join("proc/mtd"),
+            "dev:    size   erasesize  name\n\
+             mtd4: 01000000 00020000 \"kernel\"\n\
+             mtd5: 0e000000 00020000 \"ubi\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root_256.join("sys/class/mtd/mtd4")).unwrap();
+        fs::create_dir_all(root_256.join("sys/class/mtd/mtd5")).unwrap();
+        fs::write(
+            root_256.join("sys/class/mtd/mtd4/offset"),
+            format!("{}\n", 0x0170_0000u64),
+        )
+        .unwrap();
+        fs::write(
+            root_256.join("sys/class/mtd/mtd5/offset"),
+            format!("{}\n", 0x0270_0000u64),
+        )
+        .unwrap();
+
+        let dev_256 = detect_device(Some(&root_256));
+        assert_eq!(dev_256.compat_version.as_deref(), Some("2.0"));
+        assert!(dev_256.layout_description.contains("224 MiB"));
+        let _ = fs::remove_dir_all(&root_256);
+
+        // Authoritative /sys/class/mtd/mtdX/offset = 0x01c00000 (512M+ layout) must
+        // reject a 256M UBI even if preceding /proc/mtd entries don't sum to 0x01c00000.
+        let root_512_bad = temp_root("17n3-512m-offset-mismatch");
+        fs::write(
+            root_512_bad.join("proc/device-tree/compatible"),
+            b"zte,g100s-17n3\0zte,zx279133\0",
+        )
+        .unwrap();
+        fs::write(
+            root_512_bad.join("proc/mtd"),
+            "dev:    size   erasesize  name\n\
+             mtd4: 01000000 00040000 \"kernel\"\n\
+             mtd5: 0d500000 00040000 \"ubi\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root_512_bad.join("sys/class/mtd/mtd4")).unwrap();
+        fs::create_dir_all(root_512_bad.join("sys/class/mtd/mtd5")).unwrap();
+        fs::write(
+            root_512_bad.join("sys/class/mtd/mtd4/offset"),
+            format!("{}\n", 0x01c0_0000u64),
+        )
+        .unwrap();
+        fs::write(
+            root_512_bad.join("sys/class/mtd/mtd5/offset"),
+            format!("{}\n", 0x02c0_0000u64),
+        )
+        .unwrap();
+
+        let dev_bad = detect_device(Some(&root_512_bad));
+        assert_eq!(dev_bad.compat_version, None);
+        assert_eq!(dev_bad.flash_topology, FlashTopology::Unsupported);
+        let _ = fs::remove_dir_all(&root_512_bad);
     }
 }

@@ -184,11 +184,129 @@ pub(super) fn normalize_unicast_mac(raw: &str) -> Option<String> {
 
 pub(super) fn normalize_band_arg(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "2g" | "2.4g" | "24g" | "2.4ghz" | "2ghz" => Some("2g"),
-        "5g" | "5ghz" | "5gl" | "5gh" => Some("5g"),
-        "6g" | "6ghz" => Some("6g"),
+        "2g" | "2.4g" | "24g" | "2.4ghz" | "2ghz" | "0" => Some("2g"),
+        "5g" | "5ghz" | "5gl" | "5gh" | "1" => Some("5g"),
+        "6g" | "6ghz" | "2" => Some("6g"),
         _ => None,
     }
+}
+
+/// Normalize a radio band/subband selector (`2g`, `5g`, `5gh`, `6g`) preserving `5gh` for dual-5G radios.
+pub(super) fn normalize_subband_arg(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "2g" | "2.4g" | "24g" | "2.4ghz" | "2ghz" | "0" => Some("2g"),
+        "5g" | "5ghz" | "5gl" | "1" => Some("5g"),
+        "5gh" => Some("5gh"),
+        "6g" | "6ghz" | "2" => Some("6g"),
+        _ => None,
+    }
+}
+
+/// Parse an HT/VHT/HE/EHT mode string into `(canonical_uppercase_htmode, width_mhz)`.
+/// `"auto"` returns `Some(("auto", 0))`.
+pub(super) fn parse_and_validate_htmode_for_band(
+    band: &str,
+    raw: &str,
+) -> Option<(String, u16)> {
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("auto") {
+        return Some(("auto".to_string(), 0));
+    }
+    let up = t.to_ascii_uppercase();
+    let (gen, rest) = if let Some(r) = up.strip_prefix("EHT") {
+        ("EHT", r)
+    } else if let Some(r) = up.strip_prefix("VHT") {
+        ("VHT", r)
+    } else if let Some(r) = up.strip_prefix("HE") {
+        ("HE", r)
+    } else if let Some(r) = up.strip_prefix("HT") {
+        ("HT", r)
+    } else {
+        return None;
+    };
+    let width: u16 = rest.parse().ok()?;
+    let ok = match band {
+        "2g" => matches!(width, 20 | 40) && gen != "VHT",
+        "5g" | "5gh" => matches!(width, 20 | 40 | 80 | 160),
+        "6g" => matches!(width, 20 | 40 | 80 | 160 | 320),
+        _ => false,
+    };
+    if !ok {
+        return None;
+    }
+    Some((format!("{gen}{width}"), width))
+}
+
+/// Validate an IEEE 802.11 channel for `band` (`0` means auto).
+/// Matches `zmesh_chan_bit()` in `zmesh_ir.h`.
+pub(super) fn is_valid_channel_for_band(band: &str, ch: u16) -> bool {
+    if ch == 0 {
+        return true;
+    }
+    match band {
+        "2g" => (1..=14).contains(&ch),
+        "5g" | "5gh" => matches!(
+            ch,
+            36 | 40
+                | 44
+                | 48
+                | 52
+                | 56
+                | 60
+                | 64
+                | 100
+                | 104
+                | 108
+                | 112
+                | 116
+                | 120
+                | 124
+                | 128
+                | 132
+                | 136
+                | 140
+                | 144
+                | 149
+                | 153
+                | 157
+                | 161
+                | 165
+                | 169
+                | 173
+                | 177
+        ),
+        "6g" => (1..=233).contains(&ch) && (ch - 1) % 4 == 0,
+        _ => false,
+    }
+}
+
+/// Reject impossible channel + width pairings (e.g. 2.4G channel 14 cannot use 40 MHz).
+pub(super) fn is_valid_chan_width_combo(band: &str, ch: u16, width: u16) -> bool {
+    if ch == 0 || width == 0 {
+        return true;
+    }
+    if band == "2g" && ch == 14 && width > 20 {
+        return false;
+    }
+    true
+}
+
+pub(super) fn normalize_power_level(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "high" => Some("high"),
+        "middle" => Some("middle"),
+        "low" => Some("low"),
+        _ => None,
+    }
+}
+
+/// True only when a satellite backhaul is verified wired or optical fiber (safe to disable Wi-Fi radios).
+/// Non-wired / wireless / unknown backhauls return `false` to prevent permanent satellite disconnect.
+pub(super) fn is_wired_or_fiber_backhaul(bh: &str) -> bool {
+    matches!(
+        bh.trim().to_ascii_lowercase().as_str(),
+        "ethernet" | "wired" | "fttr" | "gpon" | "pon"
+    )
 }
 
 pub(super) fn extract_opt_i64_in_range(

@@ -12,16 +12,16 @@ conntrack_mark_contract:
   free_bits_for_multiwan: 0
   nf_conntrack_labels_enabled_in_kernel: false
   multiwan_write_forbidden: true
-  l7_app_drop_sentinel: "0x5351fffe"
-  legacy_static_pin_prefix: "0x53514d00"
+  l7_app_drop_sentinel: "0x5300fffe"
+  legacy_static_pin_prefix: "0x53004d00"
   bit_layout:
     - name: "sqm_prefix"
       bits: "31:16"
       mask: "0xffff0000"
       const_name: "SQM_CT_PREFIX_MASK"
-      fixed_value: "0x53510000"
+      fixed_value: "0x53000000"
       owner: "sqm_classifier"
-      description: "Active SQM prefix 0x53510000 (legacy static pin 0x53514d00..0x53514d07; L7 app drop sentinel 0x5351fffe)"
+      description: "Active SQM prefix 0x53000000 (bits [23:16]=0x00 avoiding Tailscale 0x00ff0000; legacy static pin 0x53004d00..0x53004d07; L7 app drop sentinel 0x5300fffe)"
     - name: "sqm_obs_or_final_meta"
       bits: "15:8"
       mask: "0x0000ff00"

@@ -830,6 +830,7 @@ struct MockBosaChip {
     lower: [u8; 128],
     pages: HashMap<u8, [u8; 128]>,
     write_log: Vec<(u8, u8, u8, u8)>, // (addr, page, reg, val)
+    raw_writes: Vec<(u8, Vec<u8>)>,   // (addr, atomic raw bytes)
 }
 
 impl MockBosaChip {
@@ -841,7 +842,14 @@ impl MockBosaChip {
             lower: [0; 128],
             pages: HashMap::new(),
             write_log: Vec::new(),
+            raw_writes: Vec::new(),
         }
+    }
+
+    fn set_sane_ddm(&mut self) {
+        // 43.85 C (0x2bda), 3.320 V (0x81b0), 10.1 mA, +2 dBm, -9.2 dBm
+        self.lower[0x60..0x6a]
+            .copy_from_slice(&[0x2b, 0xda, 0x81, 0xb0, 0x13, 0x6f, 0x3c, 0x90, 0x04, 0xb9]);
     }
 }
 
@@ -889,6 +897,29 @@ impl BosaI2c for MockBosaChip {
         Ok(())
     }
 
+    fn write_raw(&mut self, addr: u8, data: &[u8]) -> io::Result<()> {
+        self.raw_writes.push((addr, data.to_vec()));
+        if addr == BOSA_I2C_ADDR_A2
+            && data == crate::pon_calibrate::i2c::GN28L95_SOFT_RESET_CMD
+        {
+            // Simulate GN28L95 hardware POR state after 5-byte atomic soft-reset.
+            self.page = 0x00;
+            self.lower[0x6e] = 0x40;
+            let p02 = self.pages.entry(0x02).or_insert([0; 128]);
+            p02[0x88 - 0x80] = 0x00;
+            p02[0xb3 - 0x80] = 0x00;
+            p02[0xb6 - 0x80] = 0x00;
+            p02[0xc2 - 0x80] = 0x00;
+            p02[0xc4 - 0x80] = 0x00;
+            self.set_sane_ddm();
+            return Ok(());
+        }
+        if data.len() == 2 {
+            return self.write_byte(addr, data[0], data[1]);
+        }
+        Ok(())
+    }
+
     fn delay_us(&mut self, _us: u64) {}
 }
 
@@ -916,21 +947,129 @@ fn test_pon_calibrate_mock_i2c_gn28l95_gn28l96_and_ux3326s() {
     let res96_2 = program_gn28l96_bin(&mut chip96, &blob96, v96.crc32, false).unwrap();
     assert!(res96_2.already_calibrated);
 
-    // 2. GN28L95 1028B binary programming + idempotency guard
+    // 2. GN28L95 1028B binary programming + idempotency guard + rev 0xa1 soft-reset
     let mut blob95 = blob96.clone();
     blob95[0x28..0x2f].copy_from_slice(b"GN28L95");
+    // Ensure RAM mode (0xc7 BIT(0)=0) and realistic factory G100S-17N3 bytes:
+    // 0xb6=0x00 (active CML), 0xc2=0x00 (I2c_mod=0 in raw blob), 0x8f=0x2c, 0xb3=0x8a.
+    blob95[0x247] = 0xa2;
+    blob95[0x236] = 0x00;
+    blob95[0x242] = 0x00;
+    blob95[0x20f] = 0x2c;
+    blob95[0x233] = 0x8a; // unclamped APD DAC
     let crc95 = crc32_ieee(&blob95[..1024]);
     blob95[1024..1028].copy_from_slice(&crc95.to_le_bytes());
-    let v95 = validate_bosa_1k_blob("bob.bin", &blob95).unwrap();
+    let v95 = validate_bosa_1k_blob("bob_GN28L95_gpon.bin", &blob95).unwrap();
     assert!(v95.is_gn28l95);
 
     let mut chip95 = MockBosaChip::new(false);
+    chip95.pages.entry(0x02).or_insert([0; 128])[0xc7 - 0x80] = 0x42; // RAM mode (non-EEPROM)
     let res95 = program_gn28l95_bin(&mut chip95, &blob95, v95.crc32, false).unwrap();
     assert!(!res95.already_calibrated);
     assert_eq!(res95.wrote, 756);
     assert_eq!(chip95.pages[&0x02][0x88 - 0x80], 0x6a);
+    // Verify 0x02:0xc2 |= 0x01 (I2c_mod) written BEFORE 0x02:0x88 = 0x6a, and 0x8f BIT(5) cleared
+    assert_eq!(chip95.pages[&0x02][0xc2 - 0x80] & 0x01, 0x01);
+    assert_eq!(chip95.pages[&0x02][0x8f - 0x80] & 0x20, 0x00);
+    assert_eq!(chip95.page, 0x00, "GN28L95 must park Page 0x00 after commit");
+    assert_eq!(chip95.lower[0x6e] & 0x40, 0x00, "Soft TX Disable must be cleared");
+    let c2_pos = chip95
+        .write_log
+        .iter()
+        .position(|&(a, p, r, v)| a == BOSA_I2C_ADDR_A2 && p == 0x02 && r == 0xc2 && (v & 1) == 1)
+        .expect("0x02:0xc2 |= 0x01 must be written");
+    let m88_pos = chip95
+        .write_log
+        .iter()
+        .position(|&(a, p, r, v)| a == BOSA_I2C_ADDR_A2 && p == 0x02 && r == 0x88 && v == 0x6a)
+        .expect("0x02:0x88 = 0x6a must be written");
+    assert!(c2_pos < m88_pos, "I2c_mod (0xc2=1) must precede 0x88=0x6a");
+
+    // Second run with healthy DDM & matching mode signature hits idempotency guard
+    chip95.set_sane_ddm();
     let res95_2 = program_gn28l95_bin(&mut chip95, &blob95, v95.crc32, false).unwrap();
     assert!(res95_2.already_calibrated);
+    assert!(chip95.raw_writes.is_empty(), "idempotent path must not soft-reset");
+
+    // Cold-boot GPON -> 10G-EPON switch (force=false, mode signature mismatch on 0xa8/0xdf)
+    // MUST reject already_calibrated, issue atomic 6-byte GN28L95 soft-reset, and flash EPON blob!
+    let mut blob95_epon = blob95.clone();
+    blob95_epon[0x228] ^= 0x40; // 0xa8 GPON 0xd0 vs EPON 0x90
+    blob95_epon[0x25f] ^= 0x34; // 0xdf GPON 0xfa vs EPON 0xc6
+    let crc95_epon = crc32_ieee(&blob95_epon[..1024]);
+    blob95_epon[1024..1028].copy_from_slice(&crc95_epon.to_le_bytes());
+    let res95_epon = program_gn28l95_bin(&mut chip95, &blob95_epon, crc95_epon, false).unwrap();
+    assert!(!res95_epon.already_calibrated);
+    assert_eq!(
+        chip95.raw_writes.len(),
+        1,
+        "mode switch on warm GN28L95 must issue atomic 6-byte soft-reset"
+    );
+    assert_eq!(
+        chip95.raw_writes[0],
+        (
+            BOSA_I2C_ADDR_A2,
+            crate::pon_calibrate::i2c::GN28L95_SOFT_RESET_CMD.to_vec()
+        )
+    );
+    assert_eq!(chip95.pages[&0x02][0xa8 - 0x80], blob95_epon[0x228]);
+    assert_eq!(chip95.pages[&0x02][0xc2 - 0x80] & 0x01, 0x01);
+
+    // Corrupted DDM (113 C / 6.2 V) with intact 0x88=0x6a MUST auto-heal via soft-reset!
+    chip95.lower[0x60..0x64].copy_from_slice(&[0x71, 0x00, 0xf2, 0x30]);
+    let res95_heal = program_gn28l95_bin(&mut chip95, &blob95_epon, crc95_epon, false).unwrap();
+    assert!(!res95_heal.already_calibrated);
+    assert_eq!(chip95.raw_writes.len(), 2, "corrupted DDM must trigger soft-reset heal");
+    assert!(crate::pon_calibrate::i2c::gn28l95_ddm_sane(&res95_heal.a2_60));
+
+    // Clamped APD DAC (0x02:0xb3 == 0xc0) MUST also auto-heal via soft-reset!
+    chip95.pages.get_mut(&0x02).unwrap()[0xb3 - 0x80] = 0xc0;
+    let res95_apd = program_gn28l95_bin(&mut chip95, &blob95_epon, crc95_epon, false).unwrap();
+    assert!(!res95_apd.already_calibrated);
+    assert_eq!(chip95.raw_writes.len(), 3, "clamped APD 0xb3=0xc0 must trigger soft-reset heal");
+
+    // Warm --force reprogram MUST also issue soft-reset before touching tables!
+    let res95_force = program_gn28l95_bin(&mut chip95, &blob95_epon, crc95_epon, true).unwrap();
+    assert!(!res95_force.already_calibrated);
+    assert_eq!(chip95.raw_writes.len(), 4, "--force on warm GN28L95 must issue soft-reset");
+
+    // CML deep-sleep (0x02:0xb6 == 0x0c) MUST trigger soft-reset heal even without --force!
+    chip95.pages.get_mut(&0x02).unwrap()[0xb6 - 0x80] = 0x0c;
+    let res95_cml = program_gn28l95_bin(&mut chip95, &blob95_epon, crc95_epon, false).unwrap();
+    assert!(!res95_cml.already_calibrated);
+    assert_eq!(chip95.raw_writes.len(), 5, "CML deep-sleep must trigger soft-reset heal");
+    assert_eq!(chip95.pages[&0x02][0xb6 - 0x80] & 0x0f, 0x00);
+
+    // EEPROM-backed GN28L95 (0x02:0xc7 BIT(0)==1): never runs RAM table writes or live 0xc2=0.
+    let mut chip95_ee = MockBosaChip::new(false);
+    chip95_ee.set_sane_ddm();
+    {
+        let p02 = chip95_ee.pages.entry(0x02).or_insert([0; 128]);
+        p02[0xc7 - 0x80] = 0x43; // BIT(0)=1 -> is_with_eeprom
+        p02[0x88 - 0x80] = 0x6a;
+        p02[0x8f - 0x80] = 0x2c;
+        p02[0xc2 - 0x80] = 0x80; // upper bit preserved when asserting BIT(0)
+    }
+    let res_ee_idle = program_gn28l95_bin(&mut chip95_ee, &blob95_epon, crc95_epon, false).unwrap();
+    assert!(res_ee_idle.already_calibrated);
+    assert_eq!(res_ee_idle.wrote, 0);
+    assert_eq!(chip95_ee.pages[&0x02][0xc2 - 0x80], 0x81);
+    assert!(chip95_ee.raw_writes.is_empty());
+
+    chip95_ee.write_log.clear();
+    let res_ee_force = program_gn28l95_bin(&mut chip95_ee, &blob95_epon, crc95_epon, true).unwrap();
+    assert!(!res_ee_force.already_calibrated);
+    assert_eq!(res_ee_force.wrote, 0, "EEPROM GN28L95 --force must self-reload via soft-reset, not RAM writes");
+    assert_eq!(chip95_ee.raw_writes.len(), 1);
+    assert_eq!(chip95_ee.page, 0x00);
+    assert_eq!(chip95_ee.lower[0x6e] & 0x40, 0x00);
+    assert!(
+        !chip95_ee
+            .write_log
+            .iter()
+            .any(|&(a, p, r, v)| a == BOSA_I2C_ADDR_A2 && p == 0x02 && r == 0xc2 && (v & 1) == 0),
+        "must never clear 0x02:0xc2=0 live after soft-reset"
+    );
 
     // 3. UX3326S 5744B binary programming + 7-page readback verification + idempotency guard
     let mut blob_ux = vec![0u8; UX3326S_FILE_SIZE];

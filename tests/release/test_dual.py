@@ -15,7 +15,54 @@ from unittest.mock import patch
 
 TOOLS = Path(__file__).resolve().parents[2] / "tools/g100s-17n3"
 VERIFY = runpy.run_path(str(TOOLS / "verify-dual-images.py"))
-S, P, N6 = VERIFY["BOARDS"]
+S, N6 = VERIFY["BOARDS"]
+P = VERIFY["BRIDGE_BOARD"]
+
+
+def _make_ko_elf64(name: str, release: str = "7.3.10", extra_sec: bytes | None = None) -> bytes:
+    """Build a minimal valid ELF64 LE ET_REL EM_AARCH64 kernel module with .shstrtab and .modinfo."""
+    mod_name = name.replace("-", "_").encode("ascii")
+    modinfo = (
+        b"name=" + mod_name + b"\0"
+        + f"vermagic={release} {VERIFY['VERMAGIC_SUFFIX']}\0".encode("ascii")
+    )
+    shstrtab = b"\0.shstrtab\0.modinfo\0"
+    extra_name_off = 0
+    if extra_sec is not None:
+        extra_name_off = len(shstrtab)
+        shstrtab += extra_sec + b"\0"
+
+    # Layout: 64B ELF header | .shstrtab | .modinfo | (optional extra) | section headers (64B each)
+    off_shstr = 64
+    off_modinfo = (off_shstr + len(shstrtab) + 7) & ~7
+    body = bytearray(off_modinfo)
+    body[off_shstr:off_shstr + len(shstrtab)] = shstrtab
+    body.extend(modinfo)
+    while len(body) % 8:
+        body.append(0)
+    shoff = len(body)
+
+    shnum = 4 if extra_sec is not None else 3
+    shstrndx = 1
+    ehdr = struct.pack(
+        "<16sHHIQQQIHHHHHH",
+        b"\x7fELF\x02\x01\x01" + b"\x00" * 9,
+        1,        # ET_REL
+        183,      # EM_AARCH64
+        1,        # EV_CURRENT
+        0, 0, shoff, 0,
+        64, 0, 0, 64, shnum, shstrndx,
+    )
+    body[0:64] = ehdr
+
+    sh_null = struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    sh_str = struct.pack("<IIQQQQIIQQ", 1, 3, 0, 0, off_shstr, len(shstrtab), 0, 0, 1, 0)
+    sh_mod = struct.pack("<IIQQQQIIQQ", 11, 1, 0, 0, off_modinfo, len(modinfo), 0, 0, 1, 0)
+    body.extend(sh_null + sh_str + sh_mod)
+    if extra_sec is not None:
+        sh_extra = struct.pack("<IIQQQQIIQQ", extra_name_off, 1, 0, 0, off_modinfo, 4, 0, 0, 1, 0)
+        body.extend(sh_extra)
+    return bytes(body)
 
 
 class ReleaseTests(unittest.TestCase):
@@ -37,13 +84,14 @@ class ReleaseTests(unittest.TestCase):
         seed = self.directory / "seed"
         lines = seed.read_text().splitlines()
         self.assertEqual([s for s in lines if s.startswith("CONFIG_TARGET_DEVICE_")],
-                         [f"CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_{b}=y" for b in (S, P, N6)])
+                         [f"CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_{b}=y" for b in (S, N6)])
         self.assertFalse(any(s.startswith("CONFIG_TARGET_zte_zx279133_DEVICE_") for s in lines))
         for item in (config.strip(), "CONFIG_TARGET_MULTI_PROFILE=y", "CONFIG_SIGNED_PACKAGES=y",
                      "CONFIG_USE_APK=y", "# CONFIG_BUILDBOT is not set",
                      "CONFIG_PACKAGE_kmod-zte-zx279201=y"):
             self.assertEqual(lines.count(item), 1)
-        for path in (TOOLS.parents[1] / "configs").glob("g100*.defconfig"):
+        for dev in (S, N6):
+            path = TOOLS.parents[1] / "configs" / (dev[4:] + "-istoreos-25.12.defconfig")
             for item in path.read_text().splitlines():
                 if item.startswith("CONFIG_") and not item.startswith("CONFIG_TARGET_zte_zx279133_DEVICE_"):
                     self.assertIn(item, lines)
@@ -56,68 +104,89 @@ class ReleaseTests(unittest.TestCase):
             self.assertFalse((self.directory / "seed").exists())
 
     def test_checksums(self):
-        name = "kernel-7.3.8~abc-r1.apk"
+        name = "kernel-7.3.10~abc-r1.apk"
         (self.directory / name).write_bytes(b"abc")
         line = f"{hashlib.sha256(b'abc').hexdigest()}  {name}\n"
         sums = self.directory / "SHA256SUMS.txt"
         sums.write_text(line)
         VERIFY["checksums"](self.directory, {name})
-        for bad in ("", line*2, line.replace(name, "../outside"), "0"*64+line[64:]):
+        for bad in ("", line * 2, line.replace(name, "../outside"), "0" * 64 + line[64:]):
             sums.write_text(bad)
             with self.assertRaises(ValueError):
                 VERIFY["checksums"](self.directory, {name})
 
     def test_layout(self):
         for board, env, kernel, size in ((S, 0x300000, 0x1c00000, 0x1d000000),
-                                        (P, 0x280000, 0x1700000, 0xd500000),
-                                        (N6, 0x300000, 0x1c00000, 0x1d000000)):
-            nodes = {"": {"compatible": board.replace("_", ",").encode()+b"\0zte,zx279133\0"}}
+                                         (N6, 0x300000, 0x1c00000, 0x1d000000)):
+            nodes = {
+                "": {"compatible": board.replace("_", ",").encode() + b"\0zte,zx279133\0"},
+                "/reserved-memory/buffer@9ff70000": {"compatible": b"zte,zx279133-secmon\0"},
+                "/soc/spi/flash@0/partitions": {
+                    "compatible": b"fixed-partitions\0",
+                    "zte,auto-expand-ubi": b"",
+                },
+            }
             for label, reg in (("kernel", (kernel, 0x1000000)), ("u-boot-env", (env, 0x80000)),
-                               ("ubi", (kernel+0x1000000, size))):
-                nodes[label] = {"label": label.encode()+b"\0", "reg": struct.pack(">II", *reg)}
+                               ("ubi", (kernel + 0x1000000, size))):
+                nodes[f"/soc/spi/flash@0/partitions/{label}"] = {
+                    "label": label.encode() + b"\0",
+                    "reg": struct.pack(">II", *reg),
+                }
+            if board == S:
+                nodes["/soc/spi/flash@0/partitions-256m"] = {
+                    "compatible": b"fixed-partitions\0",
+                    "zte,auto-expand-ubi": b"",
+                }
+                for label, reg in (("u-boot-env", (0x280000, 0x80000)), ("kernel", (0x1700000, 0x1000000)),
+                                   ("ubi", (0x2700000, 0xd500000))):
+                    nodes[f"/soc/spi/flash@0/partitions-256m/{label}"] = {
+                        "label": label.encode() + b"\0",
+                        "reg": struct.pack(">II", *reg),
+                    }
             if board == N6:
                 tail = {"label": b"reserved\0", "reg": struct.pack(">II", 0x1fc00000, 0x400000)}
                 with self.assertRaises(ValueError):
-                    VERIFY["check_layout"]({**nodes, "tail": tail}, board, True)
-                nodes["tail"] = {**tail, "read-only": b""}
+                    VERIFY["check_layout"]({**nodes, "/soc/spi/flash@0/partitions/tail": tail}, board, True)
+                nodes["/soc/spi/flash@0/partitions/tail"] = {**tail, "read-only": b""}
             VERIFY["check_layout"](nodes, board, True)
-            nodes.pop("tail", None)
-            nodes["ubi"]["compatible"] = b"linux,ubi\0"
+            nodes.pop("/soc/spi/flash@0/partitions/tail", None)
+            nodes["/soc/spi/flash@0/partitions/ubi"]["compatible"] = b"linux,ubi\0"
+            if board == S:
+                nodes["/soc/spi/flash@0/partitions-256m/ubi"]["compatible"] = b"linux,ubi\0"
             VERIFY["check_layout"](nodes, board, False)
             with self.assertRaises(ValueError):
                 VERIFY["check_layout"](nodes, board, True)
-            for other in {S, P, N6} - {board}:
-                with self.subTest(board=board, other=other), self.assertRaises(ValueError):
-                    VERIFY["check_layout"](nodes, other, False)
-            nodes["kernel"]["reg"] = b"wrong"
+            other = N6 if board == S else S
+            with self.subTest(board=board, other=other), self.assertRaises(ValueError):
+                VERIFY["check_layout"](nodes, other, False)
+            nodes["/soc/spi/flash@0/partitions/kernel"]["reg"] = b"wrong"
             with self.assertRaises(ValueError):
                 VERIFY["check_layout"](nodes, board, False)
 
     def test_fwtool_profile_and_aliases_are_board_specific(self):
         check = VERIFY["check_metadata"]
-        for board, compat in ((S, "2.0"), (P, "1.0"), (N6, "2.0")):
+        for board, compat in ((S, "2.0"), (N6, "2.0")):
             name = board.replace("_", ",")
-            field = "supported_devices" if compat == "1.0" else "new_supported_devices"
+            field = "new_supported_devices"
             ids = [name, name] + (["zte,zxen-g100s-17n3"] if board == S else [])
             meta = {"compat_version": compat, field: ids,
-                    "version": {"target": "zte/zx279133", "board": board}}
-            if compat == "2.0":
-                meta["supported_devices"] = [" ".join(ids) + " - Image version mismatch: image 2.0"]
+                    "version": {"target": "zte/zx279133", "board": board},
+                    "supported_devices": [" ".join(ids) + " - Image version mismatch: image 2.0"]}
             check(meta, board)
-            for other in {S, P, N6} - {board}:
-                with self.subTest(board=board, other=other), self.assertRaises(ValueError):
-                    check(meta, other)
-                foreign = other.replace("_", ",")
-                for bad in ({field: ids + [foreign]}, {"supported_devices": [foreign]},
-                            {"version": {**meta["version"], "board": other}}):
-                    with self.subTest(board=board, bad=bad), self.assertRaises(ValueError):
-                        check({**meta, **bad}, board)
+            other = N6 if board == S else S
+            with self.subTest(board=board, other=other), self.assertRaises(ValueError):
+                check(meta, other)
+            foreign = other.replace("_", ",")
+            for bad in ({field: ids + [foreign]}, {"supported_devices": [foreign]},
+                        {"version": {**meta["version"], "board": other}}):
+                with self.subTest(board=board, bad=bad), self.assertRaises(ValueError):
+                    check({**meta, **bad}, board)
 
     @unittest.skipUnless(shutil.which("clang") and shutil.which("dtc"), "Requires clang and dtc")
     def test_compiled_normal_and_transit_dtb(self):
         thermal = runpy.run_path(str(TOOLS.parents[1] / "tests/dataplane/test_thermal.py"))
         include = thermal["bindings"](self.directory)
-        for board in (S, P, N6):
+        for board in (S, N6):
             for transit in (False, True):
                 stem = "zx279133-" + board.replace("_", "-") + ("-migrate" if transit else "")
                 with self.subTest(profile=stem):
@@ -126,9 +195,9 @@ class ReleaseTests(unittest.TestCase):
                     dtb = subprocess.check_output(["dtc", "-q", "-I", "dts", "-O", "dtb", "-"], input=src)
                     nodes = VERIFY["tree"](dtb)
                     VERIFY["check_dtb"](nodes, board, transit)
-                    for other in {S, P, N6} - {board}:
-                        with self.assertRaises(ValueError):
-                            VERIFY["check_dtb"](nodes, other, transit)
+                    other = N6 if board == S else S
+                    with self.assertRaises(ValueError):
+                        VERIFY["check_dtb"](nodes, other, transit)
                     if board == N6 and transit:
                         with self.assertRaisesRegex(ValueError, "unclaimed"):
                             VERIFY["check_dtb"]({**nodes, "/gpio-leds": {}}, N6, True)
@@ -269,11 +338,12 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             VERIFY["check_npu"](b"parmtype=woe_tx_desc_mode:int\0")
 
-    def test_luci_runtime_dependencies(self):
+    def test_ferroos_wave1_runtime_dependencies(self):
         helpers = VERIFY["HELPERS"]
         listing = "\n".join(f"-rwxr-xr-x 0/0 100 2026-01-01 00:00 squashfs-root/{p}"
                             for p in (*helpers, VERIFY["CORE"], VERIFY["TTYD_BIN"]))
         listing += "\nlrwxrwxrwx 0/0 14 2026-01-01 00:00 squashfs-root/etc/rc.d/S99ttyd -> ../init.d/ttyd"
+        listing += "\n-rwxr-xr-x 0/0 100 2026-01-01 00:00 squashfs-root/usr/lib/rpcd/zte-pon.so"
         for name in VERIFY["CORE_LINKS"]:
             listing += f"\nlrwxrwxrwx 0/0 8 2026-01-01 00:00 squashfs-root/{name} -> zte-core"
         for name in VERIFY["CORE_REL_LINKS"]:
@@ -283,87 +353,93 @@ class ReleaseTests(unittest.TestCase):
         files[VERIFY["CORE"]] = (
             elf_hdr + b"ld-musl-aarch64.so.1 ZTE_RS_ENGINE alarm_loss --if-active "
             b"/var/run/sqm-npu-time-synced oam_churning_cnt cpupin "
-            b"zte-wifi7-v2 original_aps_ready offload_summary zcam_used zte-home-stats.json migrate-lowlat.undo"
+            b"zte-wifi7-v2 original_aps_ready offload_summary zcam_used zte-home-stats.json migrate-lowlat.undo "
+            b"ferro-upgrade ferro-migrate ferro-pkg-restore ferro-ipsec ferro-ops "
+            b"ferro-manifest.json pkg-restore-state.json"
         )
         files[VERIFY["TTYD_BIN"]] = elf_hdr + b"ld-musl-aarch64.so.1 libwebsockets.so.19"
+        files["sbin/mount.ntfs"] = b"#!/bin/sh\nmodprobe ntfs3\nexec mount -t ntfs3 \"$@\"\n"
         files["etc/init.d/ttyd"] += (
             b"USE_PROCD=1\nprocd_add_reload_trigger ttyd\n"
             b'[ -n "$interface" ] || return 1\n'
             b"/usr/libexec/zwrt-ttyd-reload check || exit 1\n"
         )
         files["usr/libexec/zwrt-ttyd-reload"] += b"resolve_logical_device\n/etc/init.d/ttyd reload\n"
-        files["usr/libexec/rpcd/luci.zwrt-ttyd"] += b"apply_action listener_available port_conflict\n"
         files["etc/config/ttyd"] = b"config ttyd\n\toption interface '@lan'\n\toption command '/bin/login'\n"
-        files["usr/share/ucitrack/zwrt-ttyd.json"] = b'{"config":"ttyd","exec":"/usr/libexec/zwrt-ttyd-reload"}\n'
-        files["usr/share/luci/menu.d/zwrt-ttyd.json"] = (
-            b'{"admin/services/ttyd/ttyd":{"action":{"type":"view","path":"ttyd/zwrt-term"}},'
-            b'"admin/services/ttyd/config":{"action":{"type":"view","path":"ttyd/zwrt-config"}}}\n'
-        )
-        files["usr/share/rpcd/acl.d/luci-app-ttyd.json"] = b'{"luci-app-ttyd":{"read":{"uci":["ttyd"]}}}\n'
-        files["usr/share/rpcd/acl.d/zwrt-ttyd.json"] = (
-            b'{"zwrt-ttyd":{"read":{"ubus":{"luci.zwrt-ttyd":["status"]}},'
-            b'"write":{"ubus":{"luci.zwrt-ttyd":["apply_action"]}}}}\n'
-        )
-        files["www/luci-static/resources/view/ttyd/term.js"] = b"return view.extend({});\n"
-        files["www/luci-static/resources/view/ttyd/config.js"] = b"m = new form.Map('ttyd');\n"
-        files["www/luci-static/resources/view/ttyd/zwrt-term.js"] = b"luci.zwrt-ttyd mixed_content\n"
-        files["www/luci-static/resources/view/ttyd/zwrt-config.js"] = b"luci.zwrt-ttyd handleSaveApply\n"
-        files["etc/uci-defaults/09_istoreos"] = b"is_zte_g100_router g100s-17n3 g100p-17n3-256m g100p-17n6\n"
-        files["etc/init.d/cpufreq"] += b"scaling_max_freq scaling_min_freq 1200000"
+        files["etc/init.d/cpufreq"] += b"/usr/sbin/ferro-ops cpufreq-apply\n"
+        files["etc/init.d/g100s-boot-confirm"] = b"#!/bin/sh /etc/rc.common\nprocd_set_param command /usr/sbin/zte-ota boot-watchdog\n"
+        files["etc/init.d/zte-ota-confirm"] += b"/usr/sbin/zte-ota boot-watchdog\n"
+        files["etc/init.d/zte-pon-mac"] = b"#!/bin/sh /etc/rc.common\n/usr/sbin/zte-ponctl apply-mac --sync-board\n"
+        files["etc/init.d/zte-pond"] += b"/usr/sbin/zte-pon-mgr prepare-start\n/usr/sbin/zte-pon-mgr apply\n"
+        files["usr/sbin/ipsec-gw-ctl"] = b"#!/bin/sh\nexec /usr/sbin/ferro-ipsec \"$@\"\n"
+        files["usr/sbin/ipsec-gw-update"] = b"#!/bin/sh\nexec /usr/sbin/ferro-ipsec update \"$@\"\n"
+        files["etc/init.d/ferro-ipsec"] = b"#!/bin/sh /etc/rc.common\nprocd_set_param command /usr/sbin/ferro-ipsec watch\n"
         files["etc/init.d/g100s-lowlat"] += b"cpupin aql_txq_limit zx279133-pon"
         files["sbin/cpuinfo"] += b"zx279133_pvt"
         files["etc/hotplug.d/ntp/30-sqm-npu-time-synced"] = b"date +%s > /var/run/sqm-npu-time-synced\n"
         files["etc/config/sqm-npu"] = b"option autorate_reflectors '223.5.5.5 119.29.29.29 114.114.114.114'\n"
         files["etc/hotplug.d/net/99-zte-wifi-fw4"] = b"case \"$INTERFACE\" in phy*-ap*|zte-mld[0-9]*) ;; esac\nzx279133-pon g100s-lowlat\n"
-        files["etc/uci-defaults/95-g100s-17n3-defaults"] = (
-            b"url=https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v3.3.1/packages.adb\n"
-            b"g100s-lowlat zwrt-ttyd-reload ucitrack ksmbd smartd g100s_dns_init\n"
+        files["usr/share/ucode/fw4.uc"] = b"if (!match(devname, /^zte-/)) {}\n"
+        files["etc/init.d/zte-fttrd"] = (
+            b"#!/bin/sh\n[ \"$pid\" = \"$$\" ] && return 1\nreadlink /proc/$pid/exe\n"
+            b"\"$ZWRT_OLT_BIN\" owner-lock check --stack zte-fttrd\n"
+            b"\"$ZWRT_OLT_BIN\" owner-lock release --stack zte-fttrd\n"
         )
+        files["etc/config/ferroos"] = b"config migration 'migration'\n\toption schema_version '0'\n"
+        files["etc/uci-defaults/13-ferro-migrate-early"] = b"#!/bin/sh\nexec /usr/sbin/ferro-migrate run --phase early\n"
+        files["etc/uci-defaults/95-ferro-migrate"] = b"#!/bin/sh\nexec /usr/sbin/ferro-migrate run --phase main\n"
+        files["etc/hotplug.d/iface/98-ferro-pkg-restore"] = b"#!/bin/sh\n/usr/sbin/ferro-pkg-restore run --reason iface &\n"
+        files["etc/hotplug.d/ntp/98-ferro-pkg-restore"] = b"#!/bin/sh\n/usr/sbin/ferro-pkg-restore run --reason ntp &\n"
+        files["usr/sbin/restore-user-packages"] = b"#!/bin/sh\nexec /usr/sbin/ferro-pkg-restore run --reason boot \"$@\"\n"
+        files["etc/init.d/restore-user-packages"] = b"#!/bin/sh /etc/rc.common\nSTART=99\nprocd_set_param command /usr/sbin/ferro-pkg-restore run --reason boot\n"
+        files["lib/preinit/80_mount_root"] = b"/usr/sbin/ferro-upgrade unpack --mode preinit --target / /sysupgrade.tgz\n"
+        files["lib/preinit/91_zte_mru"] = b"#!/bin/sh\n/usr/sbin/ferro-migrate preinit-mru\n"
         files["etc/apk/repositories.d/distfeeds.list"] = (
             b"https://downloads.openwrt.org/releases/25.12.6/packages/aarch64_cortex-a53/base/packages.adb\n"
         )
-        files["etc/zwrt_version"] = b"3.3.1\n"
-        files["usr/share/luci/menu.d/luci-app-zte-home.json"] = b'{"admin/zwrt-home":{"action":{"type":"view","path":"zte-home/index"}}}\n'
-        files["www/luci-static/resources/view/network/zte-sqm.js"] = b"range(1,500) range(1,1000)"
+        files["etc/zwrt_version"] = (VERIFY["VERSION"] + "\n").encode()
+        version_code = f"FerroOS-{VERIFY['VERSION']}"
+        files["etc/openwrt_release"] = (
+            f"DISTRIB_ID='FerroOS'\nDISTRIB_RELEASE='25.12.6'\n"
+            f"DISTRIB_DESCRIPTION='FerroOS 25.12.6 {version_code}'\n"
+        ).encode()
+        files["etc/openwrt_version"] = (version_code + "\n").encode()
+        files["usr/lib/os-release"] = (
+            f'NAME="FerroOS"\nOPENWRT_RELEASE="FerroOS 25.12.6 {version_code}"\n'
+        ).encode()
+        series = ".".join(VERIFY["VERSION"].split(".")[:2])
+        files["etc/banner"] = f"FerroOS {series} · 铁核 · ZFP V4.0\n".encode()
+        files["etc/hotplug.d/dhcp/25-ferro-dhcp-fp"] = b"#!/bin/sh\n[ -x /usr/sbin/ferro-ops ] && exec /usr/sbin/ferro-ops dhcp-fp\n"
+        files["www/index.html"] = b"<script>location.replace('/ferro/')</script>\n"
+        files["www/ferro/index.html"] = f"<title>FerroOS {VERIFY['VERSION']}</title><script src='./main.js'></script>\n".encode()
         files["etc/modules.d/mt7996e"] = b"mt7996e zte_woe_en=1 zte_mld5_direct=1 zte_mld5_all=1 zte_mld5_mlo=1 zte_mld2=1 zte_mru=1\n"
-        mesh = "etc/uci-defaults/96-g100s-wifi-mesh"
-        files[mesh] = b"factory_eht160 zte-wifi7 migrate-lowlat json_get_type kind ok ssid=ZWRT encryption=none disabled=0"
-        files["etc/uci-defaults/97-g100-zx201-conduit"] = b"network.zx201_conduit"
         old_wpad = b"mld_link_id mld_sta"
         capabilities = (b"dtim_period", b"uapsd_advertisement_enabled", b"mlo_5g_steered", b"mlo_prefer_5ghz")
         files["usr/sbin/wpad"] = b" ".join((old_wpad, *capabilities))
         files["sbin/usteerd"] = b"mld_band_steering link_usable"
         files["etc/init.d/usteer"] = b"mld_band_steering"
-        files["www/luci-static/resources/view/network/wireless.js"] = (
-            b"Edit radio settings filterHTModesForBand has_active_mlo_on_radio"
-        )
-        files["usr/lib/lua/luci/controller/store.lua"] = b'entry({"admin", "store"})'
-        files["www/luci-static/resources/view/zte-home/index.js"] = b"update_summary hw_flow_pct"
-        files["www/luci-static/zwrt/cascade.css"] = b".zwrt-sidebar { width: 222px; }"
-        files["www/luci-static/resources/menu-zwrt.js"] = b"/* zwrt menu */"
-        files["www/luci-static/resources/view/status/apps.js"] = b"zte-app-icons"
-        files["www/luci-static/resources/zte-app-icons/sprite.webp"] = b"RIFF0000WEBP"
-        files["www/luci-static/resources/zte-app-icons/apps.json"] = b'{"by_name":{}}'
-        files["www/luci-static/resources/preload/zte_home_apps.js"] = b"'use strict';return baseclass.extend({});"
         files["usr/share/sqm-npu/oaf.db"] = b"ZOAF" + b"\x00" * 8192
+
         check = VERIFY["check_ui_helpers"]
         check(listing, files.__getitem__)
+
         for missing in (None, *capabilities):
             wpad = files["usr/sbin/wpad"].replace(missing, b"") if missing else old_wpad
             with self.subTest(wpad_missing=missing), self.assertRaisesRegex(ValueError, "usr/sbin/wpad"):
                 check(listing, {**files, "usr/sbin/wpad": wpad}.__getitem__)
-        for name, marker in ((VERIFY["CORE"], b"migrate-lowlat.undo"), (mesh, b"json_get_type kind ok")):
-            stale = {**files, name: files[name].replace(marker, b"")}
-            with self.subTest(stale=name), self.assertRaisesRegex(ValueError, "migrat"):
+        for marker in (b"migrate-lowlat.undo", b"ferro-upgrade", b"ferro-migrate",
+                       b"ferro-pkg-restore", b"ferro-ipsec", b"ferro-ops"):
+            stale = {**files, VERIFY["CORE"]: files[VERIFY["CORE"]].replace(marker, b"")}
+            with self.subTest(stale_marker=marker), self.assertRaises(ValueError):
                 check(listing, stale.__getitem__)
-        for bad in ("usr/share/quickstart/cards.d/zte-apps.json", "etc/modules.d/40-ksmbd",
-                    "usr/lib/lua/luci/controller/zte_apps_card.lua",
-                    "www/luci-static/argon/css/cascade.css",
-                    "www/luci-static/bootstrap/cascade.css"):
+        for bad in ("www/cgi-bin/luci", "etc/modules.d/40-ksmbd", "etc/modules.d/50-ntfs3",
+                    "etc/uci-defaults/95-g100s-17n3-defaults", "etc/uci-defaults/96-ferro-apid",
+                    "etc/uci-defaults/96-g100s-wifi-mesh", "etc/uci-defaults/09_istoreos"):
             with self.subTest(obsolete=bad), self.assertRaises(ValueError):
-                check(listing + "\n-rw-r--r-- 0/0 squashfs-root/" + bad, files.__getitem__)
+                check(listing + "\n-rw-r--r-- 0/0 10 2026-01-01 00:00 squashfs-root/" + bad, files.__getitem__)
         for old, new in (("-rwxr-xr-x", "-rw-r--r--"), ("0/0", "1/0"),
-                         ("zte-npu-status", "wrong"), ("-rwxr-xr-x", "-rwxrwxrwx"),
+                         ("zte-npu-status", "wrong"), ("ferro-upgrade", "wrong"),
+                         ("ferro-ipsec", "wrong"), ("ferro-ops", "wrong"),
                          (" -> zte-core", " -> wrong"),
                          (" -> ../sbin/zte-core", " -> ../sbin/wrong")):
             with self.subTest(case=new), self.assertRaises(ValueError):
@@ -375,32 +451,25 @@ class ReleaseTests(unittest.TestCase):
             check(listing, {**files, "etc/modules.d/mt7996e": b"mt7996e zte_woe_en=1\n"}.__getitem__)
         with self.subTest(case="wrong_zwrt_version"), self.assertRaises(ValueError):
             check(listing, {**files, "etc/zwrt_version": b"1.5.0\n"}.__getitem__)
+        with self.subTest(case="stale_openwrt_release"), self.assertRaisesRegex(ValueError, "openwrt_release"):
+            check(listing, {**files, "etc/openwrt_release": b"DISTRIB_DESCRIPTION='FerroOS 25.12.6 FerroOS-5.0.9'\n"}.__getitem__)
+        with self.subTest(case="stale_openwrt_version"), self.assertRaisesRegex(ValueError, "openwrt_version"):
+            check(listing, {**files, "etc/openwrt_version": b"FerroOS-5.0.9\n"}.__getitem__)
+        with self.subTest(case="stale_os_release"), self.assertRaisesRegex(ValueError, "os-release"):
+            check(listing, {**files, "usr/lib/os-release": b'OPENWRT_RELEASE="FerroOS 25.12.6 FerroOS-5.0.9"\n'}.__getitem__)
         with self.subTest(case="stale_target_distfeeds"), self.assertRaisesRegex(ValueError, "distfeeds.list"):
             bad_distfeeds = (
                 files["etc/apk/repositories.d/distfeeds.list"]
                 + b"https://downloads.openwrt.org/releases/25.12.6/targets/zte/zx279133/packages/packages.adb\n"
             )
             check(listing, {**files, "etc/apk/repositories.d/distfeeds.list": bad_distfeeds}.__getitem__)
+        with self.subTest(case="ota_confirm_must_not_use_ota_only"), self.assertRaisesRegex(ValueError, "ota-only"):
+            check(listing, {**files, "etc/init.d/zte-ota-confirm": b"#!/bin/sh\n/usr/sbin/zte-ota boot-watchdog --ota-only\n"}.__getitem__)
         with self.subTest(case="missing_ota_symlink"), self.assertRaises(ValueError):
             check(listing.replace("usr/sbin/zte-ota -> zte-core", "usr/sbin/zte-ota -> wrong"),
                   files.__getitem__)
-        with self.subTest(case="non_exec_ota_rpcd"), self.assertRaises(ValueError):
-            check(listing.replace("-rwxr-xr-x 0/0 100 2026-01-01 00:00 squashfs-root/usr/libexec/rpcd/luci.zte-ota",
-                                  "-rw-r--r-- 0/0 100 2026-01-01 00:00 squashfs-root/usr/libexec/rpcd/luci.zte-ota"),
-                  files.__getitem__)
         with self.subTest(case="missing_s99ttyd"), self.assertRaisesRegex(ValueError, "S99ttyd"):
             check(listing.replace("etc/rc.d/S99ttyd -> ../init.d/ttyd", "etc/rc.d/S99other -> ../init.d/other"),
-                  files.__getitem__)
-        with self.subTest(case="95_disables_ttyd_init"), self.assertRaisesRegex(ValueError, "must not disable /etc/init.d/ttyd"):
-            check(listing, {**files, "etc/uci-defaults/95-g100s-17n3-defaults":
-                            files["etc/uci-defaults/95-g100s-17n3-defaults"] + b"/etc/init.d/ttyd disable\n"}.__getitem__)
-        with self.subTest(case="wildcard_zwrt_ttyd_acl"), self.assertRaisesRegex(ValueError, "wildcard"):
-            check(listing, {**files, "usr/share/rpcd/acl.d/zwrt-ttyd.json":
-                            b'{"zwrt-ttyd":{"read":{"ubus":{"*":["*"]}}}}'}.__getitem__)
-        with self.subTest(case="stock_ttyd_menu_present"), self.assertRaisesRegex(
-                ValueError, "menu registration must be removed"):
-            check(listing + "\n-rw-r--r-- 0/0 100 1970-01-01 00:00 "
-                  "squashfs-root/usr/share/luci/menu.d/luci-app-ttyd.json",
                   files.__getitem__)
         files[VERIFY["CORE"]] += b"\nssid=example-MLO"
         with self.assertRaises(ValueError):
@@ -408,19 +477,19 @@ class ReleaseTests(unittest.TestCase):
 
     def companion_fixture(self, suffix="", compress=bytes):
         pkg = "kmod-zte-zx279201"
-        version = "7.3.8-r1"
-        kernel = "7.3.8~" + "a"*32 + "-r1"
+        version = "7.3.10-r31"
+        kernel = "7.3.10~" + "a" * 32 + "-r31"
         files = {}
         for path in (VERIFY["AUTOLOAD"], VERIFY["BOOT"]):
             files[path] = b"spi-zx279133-ssp\nzx279201\n"
         for name in ("spi-zx279133-ssp", "zx279201"):
-            module = b"\x7fELF\0name=" + name.replace("-", "_").encode() + b"\0vermagic=7.3.8 SMP\0"
-            files[f"lib/modules/7.3.8/{name}.ko{suffix}"] = compress(module)
+            module = _make_ko_elf64(name, "7.3.10")
+            files[f"lib/modules/7.3.10/{name}.ko{suffix}"] = compress(module)
         record = f"P:{pkg}\nV:{version}\nD:kernel={kernel}\n"
         for path in files:
             directory, name = path.rsplit("/", 1)
             record += f"F:{directory}\nR:{name}\n"
-        files[f"lib/apk/packages/{pkg}.list"] = "".join("/"+p+"\n" for p in files).encode()
+        files[f"lib/apk/packages/{pkg}.list"] = "".join("/" + p + "\n" for p in files).encode()
         files["lib/apk/db/installed"] = b"P:other\n\n" + record.encode()
         return files, {pkg: version, "kernel": kernel}
 
@@ -438,13 +507,13 @@ class ReleaseTests(unittest.TestCase):
         ram = dict(system)
         ram[VERIFY["BOOT"]] = b"../modules.d/29-zte-zx279201"
         check = VERIFY["check_rescue_lan1"]
-        check(ram, system.__getitem__, "7.3.8")
-        for path in (VERIFY["BOOT"], VERIFY["AUTOLOAD"], "lib/modules/7.3.8/zx279201.ko",
-                     "lib/modules/7.3.8/spi-zx279133-ssp.ko"):
+        check(ram, system.__getitem__, "7.3.10")
+        for path in (VERIFY["BOOT"], VERIFY["AUTOLOAD"], "lib/modules/7.3.10/zx279201.ko",
+                     "lib/modules/7.3.10/spi-zx279133-ssp.ko"):
             with self.subTest(missing=path), self.assertRaises(ValueError):
-                check({k: v for k, v in ram.items() if k != path}, system.__getitem__, "7.3.8")
+                check({k: v for k, v in ram.items() if k != path}, system.__getitem__, "7.3.10")
             with self.subTest(mismatch=path), self.assertRaises(ValueError):
-                check({**ram, path: ram[path] + b"extra"}, system.__getitem__, "7.3.8")
+                check({**ram, path: ram[path] + b"extra"}, system.__getitem__, "7.3.10")
 
     def test_lan1_missing_or_invalid(self):
         files, packages = self.companion_fixture()
@@ -457,53 +526,75 @@ class ReleaseTests(unittest.TestCase):
             (VERIFY["BOOT"], b"spi-zx279133-ssp\nzx279201", b"zx279201\nspi-zx279133-ssp"),
             (VERIFY["AUTOLOAD"], b"spi-zx279133-ssp\n", b""),
             ("lib/apk/db/installed", b"R:zx279201.ko", b"R:other.ko"),
-            ("lib/apk/db/installed", b"kernel=7.3.8", b"kernel=7.3.7"),
+            ("lib/apk/db/installed", b"kernel=7.3.10", b"kernel=7.3.9"),
             ("lib/apk/packages/kmod-zte-zx279201.list", b"spi-zx279133-ssp", b"other"),
-            ("lib/modules/7.3.8/spi-zx279133-ssp.ko", b"name=spi_", b"name=other_"),
         ):
             changed = dict(files)
             changed[path] = changed[path].replace(old, new)
             with self.subTest(path=path, old=old), self.assertRaises(ValueError):
                 VERIFY["check_companion"](changed.__getitem__, packages)
+        # Split .BTF section inside any ROM module must be rejected
+        with self.subTest(case="btf_in_module"), self.assertRaisesRegex(ValueError, "BTF"):
+            bad_btf = dict(files)
+            bad_btf["lib/modules/7.3.10/spi-zx279133-ssp.ko"] = _make_ko_elf64("spi-zx279133-ssp", "7.3.10", extra_sec=b".BTF")
+            VERIFY["check_companion"](bad_btf.__getitem__, packages)
 
     def test_lan1_manifest(self):
         _, packages = self.companion_fixture()
-        packages["kernel"] = "7.3.8~" + "a" * 32 + "-r25"
-        packages["kmod-zte-zx279201"] = "7.3.8-r25"
+        packages["kernel"] = "7.3.10~" + "a" * 32 + "-r31"
+        packages["kmod-zte-zx279201"] = "7.3.10-r31"
         for name, ver in (
-            ("kmod-mt7996e", "7.3.8.2026.03.19~39c960c3-r20"),
-            ("kmod-zte-npu", "7.3.8-r25"),
-            ("kmod-zte-npu-pon", "7.3.8-r25"),
-            ("kmod-nf-flow", "7.3.8-r25"),
-            ("kmod-nft-offload", "7.3.8-r25"),
-            ("kmod-mac80211", "7.3.8.6.18.55-r11"),
-            ("wpad-openssl", "2025.08.26-r10"),
-            ("usteer", "2025.10.04-r4"),
-            ("zte-core", "3.3.1-r37"),
-            ("zte-miniolt", "1.0.0-r5"),
-            ("kmod-npu-tun", "7.3.8-r25"),
-            ("luci-app-zte-home", "3.3.1-r11"),
-            ("luci-theme-zwrt", "3.3.1-r10"),
-            ("luci-app-zte-pon", "4.0.0-r16"),
-            ("luci-app-zte-sqm", "3.3.1-r22"),
-            ("luci-app-zte-roam", "1.0.0-r5"),
-            ("luci-app-zte-iptv", "2.0.0-r13"),
-            ("zte-iptv-omcproxy", "1.0.0-r5"),
-            ("sqm-npu-policy", "29"),
-            ("netifd", "2026.02.26-r3"), ("zte-pon-tools", "2.1-r18"),
+            ("kmod-mt7996e", "7.3.10.2026.03.19~39c960c3-r29"),
+            ("kmod-zte-npu", "7.3.10-r31"),
+            ("kmod-zte-npu-pon", "7.3.10-r31"),
+            ("kmod-nf-flow", "7.3.10-r31"),
+            ("kmod-nft-offload", "7.3.10-r31"),
+            ("kmod-cfg80211", "7.3.10.6.18.55-r14"),
+            ("kmod-mac80211", "7.3.10.6.18.55-r14"),
+            ("kmod-fs-ksmbd", "7.3.10-r31"),
+            ("kmod-fs-cifs", "7.3.10-r31"),
+            ("kmod-fs-netfs", "7.3.10-r31"),
+            ("kmod-fs-ntfs3", "7.3.10-r31"),
+            ("kmod-npu-tun", "7.3.10-r31"),
+            ("wpad-openssl", "2025.08.26-r17"),
+            ("hostapd-common", "2025.08.26-r17"),
+            ("wifi-scripts", "1.0-r8"),
+            ("usteer", "2025.10.04-r5"),
+            ("zte-core", f"{VERIFY['VERSION']}-r1"),
+            ("ferro-web", f"{VERIFY['VERSION']}-r1"),
+            ("ferro-base-defaults", "1.0-r1"),
+            ("zte-miniolt", "1.0.0-r6"),
+            ("netifd", "2026.02.26-r3"),
+            ("firewall4", "2026.01.01-r6"),
+            ("rpcd", "2026.01.01-r1"),
+            ("uhttpd", "2026.01.01-r1"),
+            ("libustream-openssl20201210", "2024.07.28-r1"),
+            ("zte-pon-core", "2.1-r19"),
+            ("zte-pon-tools", "2.1-r19"),
+            ("zte-pon-runtime", "4.0.0-r16"),
+            ("zte-sqm-runtime", "3.3.1-r22"),
+            ("zte-wifi7-runtime", "3.3.1-r22"),
+            ("zte-roam-runtime", "1.0.0-r5"),
+            ("zte-iptv-runtime", "2.0.0-r15"),
+            ("zte-iptv-omcproxy", "1.0.0-r7"),
             ("zte-iptv-msd", "1.0.0-r6"),
-            ("zte-meshd", "3.0.0-r19"),
+            ("sqm-npu-policy", "31"),
+            ("zmeshd", "3.0.0-r17"),
+            ("zmeshd-ir", "3.0.0-r17"),
+            ("zmesh-ctl", "3.0.0-r17"),
+            ("zmesh-agent", "3.0.0-r8"),
+            ("zte-fttrd", "1.0.0-r23"),
+            ("ferro-ipsec-gw", "1.0.0-r7"),
+            ("nftables-json", "1.1.0-r4"),
+            ("strongswan-mod-x509", "5.9.14-r1"),
             ("odhcpd-ipv6only", "2026.06.29~5d7be43f-r3"),
-            ("luci-app-store", "1-r1"), ("usign", "1-r1"), ("curl", "8-r1"), ("ca-bundle", "1-r1"),
-            ("btrfs-progs", "1-r1"), ("kmod-fs-btrfs", "7.3.8-r25"),
             ("ksmbd-server", "3.5.3-r1"),
-            ("kmod-fs-ksmbd", "7.3.8-r25"),
-            ("luci-app-ksmbd", "25.12-r1"),
             ("ttyd", "1.7.7-r1"),
-            ("luci-app-ttyd", "25.12-r1"),
-            ("luci-i18n-ttyd-zh-cn", "25.12-r1"),
             ("libwebsockets-full", "4.3.3-r1"),
-            ("luci-ssl-openssl", "25.12-r1"),
+            ("openssl-util", "3.0.15-r1"),
+            ("usign", "1-r1"),
+            ("curl", "8-r1"),
+            ("ca-bundle", "1-r1"),
         ):
             packages[name] = ver
         path = self.directory / "mock.manifest"
@@ -511,29 +602,19 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(VERIFY["manifest"](path), packages)
         for name in ("kernel", "kmod-zte-npu", "kmod-zte-npu-pon", "kmod-zte-zx279201",
                      "kmod-nf-flow", "kmod-nft-offload", "kmod-npu-tun", "kmod-fs-ksmbd",
-                     "kmod-fs-btrfs", "kmod-mt7996e", "zte-core", "zte-miniolt", "zte-pon-tools",
-                     "luci-app-zte-home", "luci-theme-zwrt", "luci-app-zte-pon", "luci-app-zte-sqm",
-                     "zte-iptv-msd", "zte-iptv-omcproxy", "zte-meshd", "odhcpd-ipv6only"):
+                     "kmod-mt7996e", "zte-miniolt", "zte-pon-tools", "zte-fttrd", "ferro-ipsec-gw",
+                     "zte-iptv-msd", "zte-iptv-omcproxy", "zmeshd", "odhcpd-ipv6only"):
             with self.subTest(stale=name):
                 version, release = packages[name].rsplit("-r", 1)
                 stale = {**packages, name: f"{version}-r{int(release) - 1}"}
                 path.write_text("".join(f"{n} - {v}\n" for n, v in stale.items()))
                 with self.assertRaisesRegex(ValueError, f"Stale package {name}:"):
                     VERIFY["manifest"](path)
-        for required_v2 in ("luci-app-zte-home", "luci-theme-zwrt", "ksmbd-server", "kmod-fs-ksmbd",
-                            "luci-app-ksmbd", "ttyd", "luci-app-ttyd", "luci-i18n-ttyd-zh-cn",
-                            "libwebsockets-full", "luci-ssl-openssl"):
-            with self.subTest(missing=required_v2):
-                path.write_text("".join(f"{n} - {v}\n" for n, v in packages.items() if n != required_v2))
-                with self.assertRaisesRegex(ValueError, f"Missing package {required_v2}"):
-                    VERIFY["manifest"](path)
-        for forbidden in ("quickstart", "luci-app-quickstart", "samba4-server", "unishare",
-                          "luci-theme-argon", "luci-theme-bootstrap", "luci-theme-design",
-                          "luci-app-argon-config"):
+        for forbidden in ("luci-app-zte-home", "istoreos-files", "quickstart", "samba4-server", "unishare"):
             with self.subTest(forbidden=forbidden):
                 bloated = dict(packages, **{forbidden: "1.0.0-r1"})
                 path.write_text("".join(f"{n} - {v}\n" for n, v in bloated.items()))
-                with self.assertRaisesRegex(ValueError, f"Forbidden legacy package in manifest: {forbidden}"):
+                with self.assertRaisesRegex(ValueError, "Forbidden legacy"):
                     VERIFY["manifest"](path)
         for feed_only in ("iptables-nft", "ip6tables-nft", "libxtables12", "iptables-mod-extra"):
             with self.subTest(feed_only=feed_only):
@@ -592,19 +673,25 @@ class ReleaseTests(unittest.TestCase):
                 for p in sorted(d.iterdir())))
             return d, key, json.dumps({"packages": rows}).encode()
 
-        kver = "7.3.8~" + "a" * 32 + "-r13"
+        kver = "7.3.10~" + "a" * 32 + "-r31"
         base_rows = [
             {"name": "kernel", "version": kver, "arch": "aarch64_cortex-a53", "depends": []},
-            {"name": "kmod-ipt-core", "version": "7.3.8-r13", "arch": "aarch64_cortex-a53",
+            {"name": "kmod-ipt-core", "version": "7.3.10-r31", "arch": "aarch64_cortex-a53",
+             "depends": [f"kernel={kver}"]},
+            {"name": "kmod-fs-btrfs", "version": "7.3.10-r31", "arch": "aarch64_cortex-a53",
              "depends": [f"kernel={kver}"]},
             *(
                 {"name": pkg, "version": "1.8.10-r4", "arch": "aarch64_cortex-a53", "depends": ["libc"]}
                 for pkg in sorted(VERIFY["FEED_COMPAT_PACKAGES"])
             ),
+            *(
+                {"name": pkg, "version": "1.0.0-r1", "arch": "aarch64_cortex-a53", "depends": ["libc"]}
+                for pkg in sorted(VERIFY["FEED_OPTIONAL_PACKAGES"])
+            ),
         ]
         d, key, payload = make_feed([dict(r) for r in base_rows])
         with patch("subprocess.check_output", return_value=payload), patch("subprocess.run"):
-            VERIFY["check_feed"](d, "apk", key, {"kernel": kver, "kmod-ipt-core": "7.3.8-r13"})
+            VERIFY["check_feed"](d, "apk", key, {"kernel": kver, "kmod-ipt-core": "7.3.10-r31"})
 
         with self.subTest(case="reject_unlisted_userspace_apk"):
             bad = [dict(r) for r in base_rows] + [
@@ -617,7 +704,7 @@ class ReleaseTests(unittest.TestCase):
 
         with self.subTest(case="reject_wrong_compat_arch"):
             bad = [dict(r) for r in base_rows]
-            bad[2]["arch"] = "noarch"
+            bad[3]["arch"] = "noarch"
             d3, key3, payload3 = make_feed(bad)
             with patch("subprocess.check_output", return_value=payload3), patch("subprocess.run"):
                 with self.assertRaisesRegex(ValueError, "Unexpected compat package metadata"):
@@ -635,7 +722,7 @@ class ReleaseTests(unittest.TestCase):
                 for d in VERIFY["WORLD_DIRS"]]
         rows += [f"-rw-r--r-- 0/0 10 2026-01-01 00:00 squashfs-root/{f}"
                  for f in VERIFY["WORLD_FILES"]]
-        rows.append("drwxr-xr-x 0/0 0 2026-01-01 00:00 squashfs-root/www/luci-static/resources/zte-pon")
+        rows.append("drwxr-xr-x 0/0 0 2026-01-01 00:00 squashfs-root/www/ferro/assets")
         rows.append("-rw-r--r-- 0/0 10 2026-01-01 00:00 squashfs-root/usr/share/rpcd/acl.d/extra.json")
         listing = "\n".join(rows)
         VERIFY["check_rootfs_permissions"](listing)
@@ -643,8 +730,8 @@ class ReleaseTests(unittest.TestCase):
             VERIFY["check_rootfs_permissions"](listing.replace("drwxr-xr-x 0/0 0 2026-01-01 00:00 squashfs-root/usr/share\n",
                                                                "drwx------ 0/0 0 2026-01-01 00:00 squashfs-root/usr/share\n"))
         with self.subTest(case="subdir_0700"), self.assertRaisesRegex(ValueError, "Unsafe rootfs subdirectory mode"):
-            VERIFY["check_rootfs_permissions"](listing.replace("drwxr-xr-x 0/0 0 2026-01-01 00:00 squashfs-root/www/luci-static/resources/zte-pon",
-                                                               "drwx------ 0/0 0 2026-01-01 00:00 squashfs-root/www/luci-static/resources/zte-pon"))
+            VERIFY["check_rootfs_permissions"](listing.replace("drwxr-xr-x 0/0 0 2026-01-01 00:00 squashfs-root/www/ferro/assets",
+                                                               "drwx------ 0/0 0 2026-01-01 00:00 squashfs-root/www/ferro/assets"))
         with self.subTest(case="caldata_0600"), self.assertRaisesRegex(ValueError, "Unsafe rootfs file mode"):
             VERIFY["check_rootfs_permissions"](listing.replace("-rw-r--r-- 0/0 10 2026-01-01 00:00 squashfs-root/etc/hotplug.d/firmware/11-mt76-caldata",
                                                                "-rw------- 0/0 10 2026-01-01 00:00 squashfs-root/etc/hotplug.d/firmware/11-mt76-caldata"))

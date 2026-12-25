@@ -212,6 +212,25 @@ pub struct HttpClient {
     pub rtsp: Option<Box<RtspProxy>>,
 }
 
+/// Format a strict RFC 9112 HTTP/1.1 error response with a clean CRLF-terminated status line
+/// (strips any `\r`/`\n` from the reason phrase while preserving the full plain-text body).
+pub fn format_http_error_response(code: u16, msg: &str) -> String {
+    let reason = msg
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c| c == '\r' || c == '\n')
+        .trim();
+    let reason = if reason.is_empty() { "Error" } else { reason };
+    format!(
+        "HTTP/1.1 {code} {reason}\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n{msg}",
+        msg.len()
+    )
+}
+
 impl HttpClient {
     pub fn new(slot: usize, fd: c_int, peer_ip: Ipv4Addr, now_ms: u64, http_gen: u64) -> Self {
         Self {
@@ -256,14 +275,7 @@ impl HttpClient {
         self.hdr_sent = 0;
         self.static_body.clear();
         self.static_sent = 0;
-        let hdr = format!(
-            "HTTP/1.1 {code} {msg}\r\n\
-             Content-Type: text/plain; charset=utf-8\r\n\
-             Content-Length: {}\r\n\
-             Connection: close\r\n\r\n{msg}",
-            msg.len()
-        );
-        self.hdr_buf = hdr.into_bytes();
+        self.hdr_buf = format_http_error_response(code, msg).into_bytes();
         self.update_epoll(ep_fd, EPOLLOUT);
     }
 

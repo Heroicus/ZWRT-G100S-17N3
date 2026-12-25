@@ -37,8 +37,9 @@ pub use qos::{
     handle_traffic_qos_get, handle_traffic_qos_set, handle_traffic_routing_set,
 };
 
-// ---- pon (3 pub) ----
+// ---- pon (3 pub + 1 pub(crate)) ----
 pub use pon::{handle_wan_pon_get, handle_wan_pon_set, has_pon_hardware_node};
+pub(crate) use pon::handle_wan_pon_set_with_sysroot;
 
 // ---- devices (3 pub(crate)) ----
 pub(crate) use devices::{
@@ -52,7 +53,7 @@ pub use wan::{
     handle_wan_interfaces_set_with_sysroot, handle_wan_iptv_get, handle_wan_iptv_set,
     handle_wan_ipv6, handle_wan_tunnels,
 };
-pub(crate) use wan::{execute_wan_redial, fetch_live_ubus_interfaces};
+pub(crate) use wan::{execute_wan_redial, fetch_live_ubus_interfaces, parse_firewall_zone_map};
 
 // ---- wireless (7 pub + 9 pub(crate)) ----
 pub use wireless::{
@@ -61,7 +62,7 @@ pub use wireless::{
     probe_hostapd_ap_enabled,
 };
 pub(crate) use wireless::{
-    classify_set_mlo_reply, is_uci_11r_enabled, reject_11r_if_mlo_active,
-    resolve_primary_wifi_targets, select_primary_ap_for_radio, select_primary_mlo_section,
-    try_lock_wifi_write, SetMloReplyOutcome, WIFI7_LOCK_PATH,
+    classify_set_mlo_reply, handle_wireless_state_post_with_sysroot, is_uci_11r_enabled,
+    reject_11r_if_mlo_active, resolve_primary_wifi_targets, select_primary_ap_for_radio,
+    select_primary_mlo_section, try_lock_wifi_write, SetMloReplyOutcome, WIFI7_LOCK_PATH,
 };

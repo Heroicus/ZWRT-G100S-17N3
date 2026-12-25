@@ -1318,3 +1318,204 @@ fn n6_rejects_unsupported_mode_without_rewriting_uci() {
         assert_eq!(UciStore::new(&ctx).get("pon.main.mode").as_deref(), Some(mode));
     }
 }
+
+#[test]
+fn runtime_pon_mac_change_downs_pon_before_apply_and_brings_up() {
+    let td = TempDir::new("mac-ebusy-down-up");
+    let ctx = td.ctx();
+    td.write("/dev/zte-pon", b"");
+    td.write("/sys/class/net/pon/address", b"02:01:02:03:04:08\n");
+    td.write(
+        "/etc/config/pon",
+        b"config pon 'main'\n\toption enabled '1'\n\toption mode 'xgpon'\n\toption auto_calibrate '0'\n\toption macaddr '02:AA:BB:CC:DD:EE'\n",
+    );
+    td.write(
+        "/tmp/zte-pon-factory",
+        b"factory_sn=ZTEG12345678\nfactory_mac=02:01:02:03:04:00\n",
+    );
+    let trace_file = td.path.join("trace.log");
+    td.write_exec(
+        "/sbin/ip",
+        &format!(
+            "#!/bin/sh\necho \"ip $*\" >> '{}'\nexit 0\n",
+            trace_file.display()
+        ),
+    );
+    td.write_exec(
+        "/usr/sbin/zte-ponctl",
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in\n  status) echo '{{\"mode\":\"xgpon\"}}' ;;\n  apply) echo \"ponctl apply\" >> '{}' ;;\nesac\nexit 0\n",
+            trace_file.display()
+        ),
+    );
+
+    let (rc, out, err) = dispatch(&ctx, &args(&["zte-pon-mgr", "apply"]), true);
+    assert_eq!(rc, 0, "stderr={err}");
+    assert!(out.contains("\"ok\":true"));
+    let trace = fs::read_to_string(&trace_file).unwrap();
+    let lines: Vec<&str> = trace.lines().collect();
+    let down_pos = lines
+        .iter()
+        .position(|l| *l == "ip link set dev pon down")
+        .expect("pon must be downed before MAC change");
+    let apply_pos = lines
+        .iter()
+        .position(|l| *l == "ponctl apply")
+        .expect("ponctl apply must run");
+    let up_pos = lines
+        .iter()
+        .position(|l| *l == "ip link set dev pon up")
+        .expect("pon must be brought back up after apply");
+    assert!(
+        down_pos < apply_pos && apply_pos < up_pos,
+        "expected down < apply < up, got: {lines:?}"
+    );
+}
+
+#[test]
+fn prepare_start_unifies_apply_then_calibrate_and_handles_disabled_and_n6() {
+    // 1. Non-N6 with calib_status=failed -> apply FIRST, then calibrate --force, then ip link up!
+    let td = TempDir::new("prep-non-n6");
+    let ctx = td.ctx();
+    td.write("/dev/zte-pon", b"");
+    td.write("/sys/class/net/pon/address", b"02:01:02:03:04:08\n");
+    td.write(
+        "/etc/config/pon",
+        b"config pon 'main'\n\toption enabled '1'\n\toption mode 'xgpon'\n\toption auto_calibrate '1'\n",
+    );
+    td.write(
+        "/tmp/zte-pon-factory",
+        b"factory_sn=ZTEG12345678\nfactory_mac=02:01:02:03:04:00\n",
+    );
+    td.write("/var/run/zte-pon-calib.state", b"calib_status=failed\n");
+    let trace = td.path.join("trace.log");
+    td.write_exec(
+        "/sbin/ip",
+        &format!("#!/bin/sh\necho \"ip $*\" >> '{}'\nexit 0\n", trace.display()),
+    );
+    td.write_exec(
+        "/usr/sbin/zte-ponctl",
+        &format!(
+            "#!/bin/sh\necho \"ponctl $*\" >> '{}'\nexit 0\n",
+            trace.display()
+        ),
+    );
+    td.write_exec(
+        "/usr/sbin/zte-pon-calibrate",
+        &format!(
+            "#!/bin/sh\necho \"cal $*\" >> '{}'\nexit 0\n",
+            trace.display()
+        ),
+    );
+
+    let (rc, _, err) = dispatch(&ctx, &args(&["zte-pon-mgr", "prepare-start"]), true);
+    assert_eq!(rc, 0, "stderr={err}");
+    let lines: Vec<String> = fs::read_to_string(&trace)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            "ponctl apply",
+            "cal --force",
+            "ip link set dev pon up",
+        ]
+    );
+
+    // 2. Disabled PON -> downs pon, stops driver, returns exit code 2 (Skip).
+    td.write(
+        "/etc/config/pon",
+        b"config pon 'main'\n\toption enabled '0'\n",
+    );
+    fs::write(&trace, "").unwrap();
+    let (rc_dis, _, _) = dispatch(&ctx, &args(&["zte-pon-mgr", "prepare-start"]), true);
+    assert_eq!(rc_dis, 2);
+    let dis_lines: Vec<String> = fs::read_to_string(&trace)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(dis_lines, vec!["ip link set dev pon down", "ponctl stop"]);
+
+    // 3. N6 calibration failure -> calls ponctl stop and returns rc 1!
+    let td_n6 = TempDir::new("prep-n6-fail");
+    let ctx_n6 = td_n6.ctx();
+    td_n6.write("/dev/zte-pon", b"");
+    td_n6.write(
+        "/proc/device-tree/compatible",
+        b"zte,g100p-17n6\0zte,zx279133\0",
+    );
+    td_n6.write(
+        "/etc/config/pon",
+        b"config pon 'main'\n\toption enabled '1'\n\toption mode 'xgspon'\n\toption auto_calibrate '1'\n",
+    );
+    td_n6.write(
+        "/tmp/zte-pon-factory",
+        b"factory_sn=ZTEG12345678\nfactory_mac=02:01:02:03:04:00\n",
+    );
+    let stop_mark = td_n6.path.join("stopped");
+    td_n6.write_exec(
+        "/usr/sbin/zte-ponctl",
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in stop) echo 1 > '{}' ;; esac\nexit 0\n",
+            stop_mark.display()
+        ),
+    );
+    td_n6.write_exec("/usr/sbin/zte-pon-calibrate", "#!/bin/sh\nexit 1\n");
+    let (rc_n6, _, err_n6) = dispatch(&ctx_n6, &args(&["zte-pon-mgr", "prepare-start"]), true);
+    assert_eq!(rc_n6, 1);
+    assert!(err_n6.contains("xgspon"), "{err_n6}");
+    assert!(stop_mark.exists());
+
+    // 4. Pure Ethernet router (no PON hardware) -> exit code 2 (Skip).
+    let td_eth = TempDir::new("prep-no-hw");
+    let (rc_eth, _, _) = dispatch(&td_eth.ctx(), &args(&["zte-pon-mgr", "prepare-start"]), true);
+    assert_eq!(rc_eth, 2);
+}
+
+#[test]
+fn bind_wan_serializes_under_mgr_lock_then_ferro_net_tx_lock() {
+    use ferro_common::locks;
+
+    let td = TempDir::new("bind-wan-net-tx-lock");
+    td.write("/dev/zte-pon", b"");
+    td.write("/sys/class/net/pon/address", b"02:01:02:03:04:08\n");
+    td.write(
+        "/etc/config/network",
+        b"config interface 'lan'\n\toption proto 'static'\n\toption device 'br-lan'\n\n\
+          config interface 'wan'\n\toption proto 'dhcp'\n\toption device 'lan5'\n",
+    );
+    td.write(
+        "/etc/config/firewall",
+        b"config zone\n\toption name 'wan'\n\tlist network 'wan'\n\toption masq '1'\n",
+    );
+
+    let net_guard = locks::acquire_under(&td.path, locks::FERRO_NET_TX_LOCK).unwrap();
+    let root_path = td.path.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let h = std::thread::spawn(move || {
+        let ctx = SysCtx::with_sysroot(root_path);
+        let res = dispatch(
+            &ctx,
+            &args(&["zte-pon-mgr", "bind-wan", "vid=41", "proto=dhcp"]),
+            true,
+        );
+        tx.send(res).unwrap();
+    });
+
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_millis(80)).is_err(),
+        "bind-wan must block until FERRO_NET_TX_LOCK is released"
+    );
+    drop(net_guard);
+    let (rc, out, err) = rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+    h.join().unwrap();
+    assert_eq!(rc, 0, "stderr={err}");
+    assert!(out.contains("\"ok\":true"), "out={out}");
+    assert_eq!(
+        UciStore::new(&td.ctx()).get("network.wan.device").as_deref(),
+        Some("pon.41")
+    );
+}

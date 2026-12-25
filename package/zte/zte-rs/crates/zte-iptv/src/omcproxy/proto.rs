@@ -2,8 +2,11 @@
 //! Pure IGMPv1/v2/v3 and RFC 3810 MLDv1/v2 protocol codecs, address filters,
 //! checksum math, and CLI configuration parsing for `zte-iptv-omcproxy`.
 
+use std::fmt::Write as _;
+use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use crate::ctl::domain::{is_valid_netdev_name, sanitize_and_truncate_utf8};
 use crate::net_ffi::{
     IGMPMSG_NOCACHE, MLD2_LISTENER_REPORT, MLD_LISTENER_QUERY, MLD_LISTENER_REDUCTION,
     MLD_LISTENER_REPORT, MRT6MSG_NOCACHE,
@@ -425,7 +428,86 @@ fn c_atoi_prefix(s: &str) -> i32 {
     acc.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
-/// Parse getopt-compatible CLI flags: `-u -g -d -q -r -s -6 -L -2 -h`.
+/// Format an [`OmcConfig`] as a line-oriented `runtime.cfg` state file (zero shell quoting).
+pub fn format_omc_state(cfg: &OmcConfig) -> String {
+    let scope = match cfg.ipv6_min_scope {
+        0 => "none",
+        0x03 => "realm",
+        0x04 => "admin",
+        0x05 => "site",
+        0x08 => "organization",
+        _ => "global",
+    };
+    let mut out = String::with_capacity(256);
+    let _ = writeln!(out, "up={}", cfg.up_name);
+    if !cfg.igmp_up_name.is_empty() && cfg.igmp_up_name != cfg.up_name {
+        let _ = writeln!(out, "igmp_up={}", cfg.igmp_up_name);
+    }
+    for d in &cfg.down_names {
+        let _ = writeln!(out, "down={d}");
+    }
+    let _ = writeln!(out, "quickleave={}", if cfg.quickleave { 1 } else { 0 });
+    let _ = writeln!(out, "force_igmpv2={}", if cfg.force_igmpv2 { 1 } else { 0 });
+    let _ = writeln!(out, "query_interval={}", cfg.query_interval.clamp(10, 600));
+    let _ = writeln!(out, "robustness={}", cfg.robustness.clamp(1, 7));
+    let _ = writeln!(out, "ipv6_scope={scope}");
+    let status_safe = sanitize_and_truncate_utf8(&cfg.status_path, 255);
+    let _ = writeln!(out, "status_path={status_safe}");
+    out
+}
+
+/// Parse an `omcproxy` `runtime.cfg` state file into a validated [`OmcConfig`].
+pub fn parse_omc_state_str(text: &str) -> Result<OmcConfig, OmcCliError> {
+    let mut cfg = OmcConfig::default();
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r').trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            return Err(OmcCliError::Usage);
+        };
+        let k = k.trim();
+        let v = v.trim();
+        match k {
+            "up" => {
+                if !is_valid_netdev_name(v) {
+                    return Err(OmcCliError::Usage);
+                }
+                cfg.up_name = v.to_string();
+            }
+            "igmp_up" => {
+                if !v.is_empty() {
+                    if !is_valid_netdev_name(v) {
+                        return Err(OmcCliError::Usage);
+                    }
+                    cfg.igmp_up_name = v.to_string();
+                }
+            }
+            "down" => {
+                if !is_valid_netdev_name(v) {
+                    return Err(OmcCliError::Usage);
+                }
+                if cfg.down_names.len() < MAX_DOWNLINKS && !cfg.down_names.iter().any(|d| d == v) {
+                    cfg.down_names.push(v.to_string());
+                }
+            }
+            "quickleave" => cfg.quickleave = v == "1" || v.eq_ignore_ascii_case("true"),
+            "force_igmpv2" => cfg.force_igmpv2 = v == "1" || v.eq_ignore_ascii_case("true"),
+            "query_interval" => cfg.query_interval = c_atoi_prefix(v).clamp(10, 600),
+            "robustness" => cfg.robustness = c_atoi_prefix(v).clamp(1, 7),
+            "ipv6_scope" => cfg.ipv6_min_scope = parse_v6_scope(v),
+            "status_path" => cfg.status_path = sanitize_and_truncate_utf8(v, 255),
+            _ => {}
+        }
+    }
+    if cfg.up_name.is_empty() || cfg.down_names.is_empty() {
+        return Err(OmcCliError::MissingInterfaces);
+    }
+    Ok(cfg)
+}
+
+/// Parse getopt-compatible CLI flags: `-u -g -d -q -r -s -6 -L -2 -h` and `--from-state <path>`.
 pub fn parse_omc_args(args: &[String]) -> Result<OmcConfig, OmcCliError> {
     let mut cfg = OmcConfig::default();
     let mut i = 0usize;
@@ -434,6 +516,20 @@ pub fn parse_omc_args(args: &[String]) -> Result<OmcConfig, OmcCliError> {
         let arg = args[i].as_str();
         if arg == "--" {
             break;
+        }
+        if arg == "--from-state" || arg.starts_with("--from-state=") {
+            let path = if let Some(p) = arg.strip_prefix("--from-state=") {
+                p.to_string()
+            } else if i + 1 < args.len() {
+                i += 1;
+                args[i].clone()
+            } else {
+                return Err(OmcCliError::Usage);
+            };
+            let text = fs::read_to_string(&path).map_err(|_| OmcCliError::Usage)?;
+            cfg = parse_omc_state_str(&text)?;
+            i += 1;
+            continue;
         }
         if !arg.starts_with('-') || arg == "-" {
             i += 1;
@@ -462,20 +558,23 @@ pub fn parse_omc_args(args: &[String]) -> Result<OmcConfig, OmcCliError> {
 
             match ch {
                 'u' => {
-                    let mut v = val_str.unwrap_or_default();
-                    v.truncate(crate::net_ffi::IFNAMSIZ - 1);
-                    cfg.up_name = v;
+                    cfg.up_name = sanitize_and_truncate_utf8(
+                        &val_str.unwrap_or_default(),
+                        crate::net_ffi::IFNAMSIZ - 1,
+                    );
                 }
                 'g' => {
-                    let mut v = val_str.unwrap_or_default();
-                    v.truncate(crate::net_ffi::IFNAMSIZ - 1);
-                    cfg.igmp_up_name = v;
+                    cfg.igmp_up_name = sanitize_and_truncate_utf8(
+                        &val_str.unwrap_or_default(),
+                        crate::net_ffi::IFNAMSIZ - 1,
+                    );
                 }
                 'd' => {
                     if cfg.down_names.len() < MAX_DOWNLINKS {
-                        let mut v = val_str.unwrap_or_default();
-                        v.truncate(crate::net_ffi::IFNAMSIZ - 1);
-                        cfg.down_names.push(v);
+                        cfg.down_names.push(sanitize_and_truncate_utf8(
+                            &val_str.unwrap_or_default(),
+                            crate::net_ffi::IFNAMSIZ - 1,
+                        ));
                     }
                 }
                 'q' => {
@@ -487,7 +586,7 @@ pub fn parse_omc_args(args: &[String]) -> Result<OmcConfig, OmcCliError> {
                     cfg.robustness = r;
                 }
                 's' => {
-                    cfg.status_path = val_str.unwrap_or_default();
+                    cfg.status_path = sanitize_and_truncate_utf8(&val_str.unwrap_or_default(), 255);
                 }
                 '6' => {
                     cfg.ipv6_min_scope = parse_v6_scope(&val_str.unwrap_or_default());

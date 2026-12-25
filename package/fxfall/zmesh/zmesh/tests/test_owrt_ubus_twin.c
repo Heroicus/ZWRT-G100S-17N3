@@ -14,6 +14,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,8 +41,17 @@ struct mock_ubus_srv {
 	unsigned        hostapd_ubus_calls;
 	unsigned        hostapd_cli_calls;
 	int             uci_mode;
+	unsigned        denied_iwinfo_calls;
+	int             fail_set;	/* ubus code of uci.set, 0 = works */
+	int             apply_rc;
+	bool            radio_off;	/* mode 3: 2.4G is switched off */
+	bool            caps;		/* mode 3: iwinfo answers modes and channels */
+	bool            shared_5g;	/* mode 3: a second 5G radio of the same phy */
+	unsigned        chans_calls;
+	char            radio_sets[2][512];
 	bool            saw_bogus_iwinfo;
 	char            last_uci_set_json[1024];
+	char            first_uci_set_json[1024];
 	char            last_uci_set_2g[512];
 	char            last_uci_set_5g[512];
 	char            last_cli_json[512];
@@ -158,6 +168,56 @@ static void *mock_ubus_thread(void *arg)
 				 "\"board_name\":\"jdcloud,ax1800-pro\","
 				 "\"release\":{\"distribution\":\"QWRT\","
 				 "\"description\":\"QWRT 25.12.2 r26.12.05 @ QWRT\"}}]}");
+		} else if (srv->uci_mode == 3 && strstr(body, "\"uci\",\"get\"") != NULL) {
+			/* OpenWrt 19.07: hwmode, 5G first and on auto, guests after the main network */
+			snprintf(resp, sizeof(resp),
+				 "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[0,{\"values\":{"
+				 "\"radio0\":{\".type\":\"wifi-device\",\"path\":\"pci0\",\"hwmode\":\"11a\",\"channel\":\"auto\",\"htmode\":\"VHT80\"},"
+				 "\"radio1\":{\".type\":\"wifi-device\",\"hwmode\":\"11g\",\"channel\":\"auto\",\"htmode\":\"HT40\"},"
+				 "\"main5\":{\".type\":\"wifi-iface\",\"device\":\"radio0\",\"mode\":\"ap\",\"ssid\":\"Main\"},"
+				 "\"guest5\":{\".type\":\"wifi-iface\",\"device\":\"radio0\",\"mode\":\"ap\",\"ssid\":\"Guest\"},"
+				 "%s"
+				 "\"main2\":{\".type\":\"wifi-iface\",\"device\":\"radio1\",\"mode\":\"ap\",\"ssid\":\"Main\"}"
+				 "}}]}", srv->shared_5g ?
+				 "\"radio2\":{\".type\":\"wifi-device\",\"path\":\"pci0\",\"radio\":\"2\",\"band\":\"5g\"}," : "");
+		} else if (srv->uci_mode == 3 && strstr(body, "\"network.wireless\",\"status\"") != NULL) {
+			snprintf(resp, sizeof(resp),
+				 "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[0,{"
+				 "\"radio0\":{\"up\":true,\"disabled\":false,\"config\":{\"hwmode\":\"11a\",\"channel\":\"auto\",\"htmode\":\"VHT80\"},"
+				 "\"interfaces\":[{\"section\":\"main5\",\"ifname\":\"wlan0\",\"config\":{\"mode\":\"ap\",\"ssid\":\"Main\"}},"
+				 "{\"section\":\"guest5\",\"ifname\":\"wlan0-1\",\"config\":{\"mode\":\"ap\",\"ssid\":\"Guest\"}}]},"
+				 "\"radio1\":{\"up\":%s,\"disabled\":%s,\"config\":{\"hwmode\":\"11g\",\"channel\":\"auto\",\"htmode\":\"HT40\"},"
+				 "\"interfaces\":[{\"section\":\"main2\",%s\"config\":{\"mode\":\"ap\",\"ssid\":\"Main\"}}]}"
+				 "}]}", srv->radio_off ? "false" : "true", srv->radio_off ? "true" : "false",
+				 srv->radio_off ? "" : "\"ifname\":\"wlan1\",");
+		} else if (srv->uci_mode == 3 && strstr(body, "\"iwinfo\",\"info\"") != NULL &&
+			   strstr(body, "\"wlan1\"") != NULL) {
+			srv->denied_iwinfo_calls++;
+			snprintf(resp, sizeof(resp),
+				 "{\"jsonrpc\":\"2.0\",\"id\":1,"
+				 "\"error\":{\"code\":-32002,\"message\":\"Access denied\"}}");
+		} else if (srv->uci_mode == 3 && strstr(body, "\"iwinfo\",\"freqlist\"") != NULL) {
+			srv->chans_calls++;
+			/* 100 is for clients only, 165 has no 80 MHz block */
+			snprintf(resp, sizeof(resp),
+				 "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[0,{\"results\":[%s]}]}",
+				 !srv->caps ? "" : strstr(body, "\"wlan0\"") != NULL ?
+				 "{\"channel\":1,\"mhz\":2412,\"restricted\":false},"
+				 "{\"channel\":36,\"mhz\":5180,\"restricted\":false},"
+				 "{\"channel\":40,\"mhz\":5200,\"restricted\":false},"
+				 "{\"channel\":44,\"mhz\":5220,\"restricted\":false},"
+				 "{\"channel\":48,\"mhz\":5240,\"restricted\":false},"
+				 "{\"channel\":100,\"mhz\":5500,\"restricted\":true},"
+				 "{\"channel\":165,\"mhz\":5825,\"restricted\":false}" :
+				 "{\"channel\":6,\"mhz\":2437,\"restricted\":false}");
+		} else if (srv->uci_mode == 3 && strstr(body, "\"iwinfo\",\"info\"") != NULL) {
+			if (strstr(body, "\"wlan0\"") == NULL)
+				srv->saw_bogus_iwinfo = true;
+			snprintf(resp, sizeof(resp),
+				 "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[0,"
+				 "{\"bssid\":\"68:DB:54:AA:11:35\",\"ssid\":\"Main\","
+				 "\"channel\":100,\"txpower\":17,%s\"htmode\":\"EHT320\"}]}",
+				 srv->caps ? "\"htmodes\":[\"HT20\",\"VHT20\",\"VHT40\",\"VHT80\",\"VHT160\"]," : "");
 		} else if (strstr(body, "\"uci\",\"get\"") != NULL) {
 			if (srv->uci_mode == 1) {
 				snprintf(resp, sizeof(resp),
@@ -238,18 +298,25 @@ static void *mock_ubus_thread(void *arg)
 			}
 		} else if (strstr(body, "\"uci\",\"set\"") != NULL) {
 			srv->uci_set_calls++;
+			if (strstr(body, "\"section\":\"radio1\"") != NULL)
+				snprintf(srv->radio_sets[0], sizeof(srv->radio_sets[0]), "%s", body);
+			if (strstr(body, "\"section\":\"radio0\"") != NULL)
+				snprintf(srv->radio_sets[1], sizeof(srv->radio_sets[1]), "%s", body);
+			if (srv->uci_set_calls == 1U)
+				snprintf(srv->first_uci_set_json,
+					 sizeof(srv->first_uci_set_json), "%s", body);
 			snprintf(srv->last_uci_set_json, sizeof(srv->last_uci_set_json), "%s", body);
 			if (strstr(body, "\"ath0\"") != NULL)
 				snprintf(srv->last_uci_set_2g, sizeof(srv->last_uci_set_2g), "%s", body);
 			else if (strstr(body, "\"ath1\"") != NULL)
 				snprintf(srv->last_uci_set_5g, sizeof(srv->last_uci_set_5g), "%s", body);
 			snprintf(resp, sizeof(resp),
-				 "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[0]}");
+				 "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[%d]}", srv->fail_set);
 		} else if (strstr(body, "\"uci\",\"apply\"") != NULL) {
 			assert(strstr(body, "\"rollback\":true") != NULL);
 			srv->uci_apply_calls++;
 			snprintf(resp, sizeof(resp),
-				 "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[0]}");
+				 "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[%d]}", srv->apply_rc);
 		} else if (strstr(body, "\"uci\",\"confirm\"") != NULL) {
 			srv->uci_confirm_calls++;
 			snprintf(resp, sizeof(resp),
@@ -331,6 +398,8 @@ int main(void)
 	const uint8_t dst_bssid[6] = { 0x68, 0xDB, 0x54, 0xBB, 0x55, 0x66 };
 	unsigned tick;
 
+	/* A request that is dropped closes the socket while the twin answers */
+	(void)signal(SIGPIPE, SIG_IGN);
 	zmeshd_ir_init(&ir);
 	zmeshd_ir_register_builtins(&ir);
 	assert(zmeshd_ir_find_module(&ir, "owrt_ubus") != NULL);
@@ -426,12 +495,19 @@ int main(void)
 	assert(henv.last_cli.tx_mbps == 1201U && henv.last_cli.rx_mbps == 867U);
 	printf("[PASS] Stage Z3 Fragmented HTTP ubus Probe: 2 Radios + STA RSSI/Rate Telemetry\n");
 
-	/* 5. Positive + CP-Z3-04 (FG-ZIR-09/10): Shell-safe uci.set + 2PC uci.apply -> uci.confirm */
+	/*
+	 * 5. Positive + CP-Z3-04 (FG-ZIR-09/10): Shell-safe uci.set + 2PC uci.apply -> uci.confirm.
+	 * Dual-band unification off: the 5G section gets the 5G SSID/key/AKM.
+	 */
+	hapi.split_band = true;
+	snprintf(hapi.ssid_5g, sizeof(hapi.ssid_5g), "ZMesh-5G\"Lab");
+	snprintf(hapi.passphrase_5g, sizeof(hapi.passphrase_5g), "Key5G-Only-2026");
+	hapi.akm_mask_5g = ZMESH_AKM_PSK2;
 	memset(&act, 0, sizeof(act));
 	act.kind = ZMESH_ACT_WIRELESS_SYNC;
 	hapi.now_ms = zmesh_mono_ms();
 	assert(zmeshd_ir_exec_action(&ir, &hapi, &nd, &act) == ZMESH_OK);
-	for (tick = 0U; tick < 30U; ++tick) {
+	for (tick = 0U; tick < 100U; ++tick) {
 		unsigned ap_cnt;
 		sleep_ms(5U);
 		hapi.now_ms = zmesh_mono_ms();
@@ -445,15 +521,19 @@ int main(void)
 	pthread_mutex_lock(&srv.lock);
 	assert(srv.uci_set_calls == 2U);
 	assert(srv.uci_apply_calls == 1U);
-	assert(strstr(srv.last_uci_set_json, "ZMesh\\\"Lab;$(reboot)") != NULL);
-	assert(strstr(srv.last_uci_set_json, "\"encryption\":\"sae-mixed\"") != NULL);
+	assert(strstr(srv.first_uci_set_json, "ZMesh\\\"Lab;$(reboot)") != NULL);
+	assert(strstr(srv.first_uci_set_json, "\"encryption\":\"sae-mixed\"") != NULL);
+	assert(strstr(srv.first_uci_set_json, "Key5G-Only-2026") == NULL);
+	assert(strstr(srv.last_uci_set_json, "\"ssid\":\"ZMesh-5G\\\"Lab\"") != NULL);
+	assert(strstr(srv.last_uci_set_json, "\"key\":\"Key5G-Only-2026\"") != NULL);
+	assert(strstr(srv.last_uci_set_json, "\"encryption\":\"psk2+ccmp\"") != NULL);
 	pthread_mutex_unlock(&srv.lock);
 
 	/* Next tick executes uci.confirm({}) to seal 2PC */
-	for (tick = 0U; tick < 20U; ++tick) {
+	for (tick = 0U; tick < 100U; ++tick) {
 		unsigned cf_cnt;
 		sleep_ms(5U);
-		hapi.now_ms = zmesh_mono_ms() + 6000ULL;
+		hapi.now_ms = zmesh_mono_ms();
 		zmeshd_ir_dispatch_tick(&ir, &hapi, &nd, 1U);
 		pthread_mutex_lock(&srv.lock);
 		cf_cnt = srv.uci_confirm_calls;
@@ -474,12 +554,12 @@ int main(void)
 	memcpy(act.sta_mac, sta_mac, 6U);
 	memcpy(act.target_bssid, dst_bssid, 6U);
 	act.disassoc_timer = 120U;
-	hapi.now_ms = zmesh_mono_ms() + 12000ULL;
+	hapi.now_ms = zmesh_mono_ms();
 	assert(zmeshd_ir_exec_action(&ir, &hapi, &nd, &act) == ZMESH_OK);
-	for (tick = 0U; tick < 30U; ++tick) {
+	for (tick = 0U; tick < 100U; ++tick) {
 		unsigned cli_cnt;
 		sleep_ms(5U);
-		hapi.now_ms = zmesh_mono_ms() + 12000ULL;
+		hapi.now_ms = zmesh_mono_ms();
 		zmeshd_ir_dispatch_tick(&ir, &hapi, &nd, 1U);
 		pthread_mutex_lock(&srv.lock);
 		cli_cnt = srv.hostapd_cli_calls;
@@ -565,6 +645,10 @@ int main(void)
 		assert(strstr(srv.last_uci_set_5g, "\"Home-5G\"") != NULL);
 		assert(strstr(srv.last_uci_set_5g, "\"pass5g5g\"") != NULL);
 		pthread_mutex_unlock(&srv.lock);
+		/* The twin serves one request after the other: leave none open */
+		memset(&act, 0, sizeof(act));
+		act.kind = ZMESH_ACT_UNBIND;
+		assert(zmeshd_ir_exec_action(&ir, &hapi, &qnd, &act) == ZMESH_OK);
 		printf("[PASS] Stage Z3 CP-Z3-07 (#391/#386): QWRT section-name fallback (ath0/ath1) + split-band sync verified\n");
 	}
 
@@ -594,7 +678,194 @@ int main(void)
 		assert(ond.radio_count >= 2U);
 		assert(strcmp(ond.radios[0].ifname, "phy0-ap0") == 0);
 		assert(strcmp(ond.radios[1].ifname, "phy1-ap0") == 0);
+		/* The twin serves one request after the other: leave none open */
+		memset(&act, 0, sizeof(act));
+		act.kind = ZMESH_ACT_UNBIND;
+		assert(zmeshd_ir_exec_action(&ir, &hapi, &ond, &act) == ZMESH_OK);
 		printf("[PASS] Stage Z3 CP-Z3-08 (#391): Standard OpenWrt default_radio0/cfg033579 isolation & phy0-ap0 verified\n");
+	}
+
+	/* 10. hwmode instead of band, guest network, refused iwinfo; radio settings; failed writes */
+	{
+		struct zmesh_node_ir hnd;
+		const uint8_t hmac[6] = { 0x68, 0xDB, 0x54, 0xDD, 0x44, 0x01 };
+		struct zmesh_radio_ir *r2 = NULL, *r5 = NULL;
+		unsigned logins, denied, sets, k;
+		uint64_t skew = 0ULL;
+
+#define RUN_UNTIL(cond, step) do { \
+		for (k = 0U; k < 200U && !(cond); ++k) { \
+			sleep_ms(3U); \
+			skew += (step); \
+			hapi.now_ms = zmesh_mono_ms() + skew; \
+			zmeshd_ir_dispatch_tick(&ir, &hapi, &hnd, 1U); \
+		} \
+		assert(cond); \
+	} while (0)
+#define SRV(x) ({ __typeof__(srv.x) v_; pthread_mutex_lock(&srv.lock); v_ = srv.x; \
+		  pthread_mutex_unlock(&srv.lock); v_; })
+
+		memset(&hnd, 0, sizeof(hnd));
+		memcpy(hnd.al_mac, hmac, 6U);
+		snprintf(hnd.proto_id, sizeof(hnd.proto_id), "owrt_ubus");
+		snprintf(hapi.ssid, sizeof(hapi.ssid), "Main");
+		hapi.split_band = false;
+		pthread_mutex_lock(&srv.lock);
+		srv.uci_mode = 3;
+		srv.saw_bogus_iwinfo = false;
+		logins = srv.login_calls;
+		pthread_mutex_unlock(&srv.lock);
+
+		/* A refused step costs one login and does not stop the others */
+		RUN_UNTIL(hnd.port_count == 0U && strcmp(hnd.tx_status, "synced") == 0, 0U);
+		assert(hnd.radio_count == 2U);
+		r5 = &hnd.radios[hnd.radios[0].band == 1U ? 0 : 1];
+		r2 = &hnd.radios[hnd.radios[0].band == 1U ? 1 : 0];
+		assert(r5->band == 1U && r2->band == 0U);
+		assert(strcmp(r5->ifname, "wlan0") == 0 && strcmp(r5->ssid, "Main") == 0);
+		assert(!SRV(saw_bogus_iwinfo));
+		assert(SRV(login_calls) == logins + 2U && !hnd.need_re_pair);
+		/* Measured values are measured, the others unknown; the settings are apart */
+		assert(r5->channel == 100U && r5->bw_mhz == 320U && r5->txpower == 17);
+		assert((r5->valid & (ZMESH_RV_CHANNEL | ZMESH_RV_BW | ZMESH_RV_TXPOWER)) ==
+		       (ZMESH_RV_CHANNEL | ZMESH_RV_BW | ZMESH_RV_TXPOWER));
+		assert(r5->cfg_known && r5->cfg_channel == 0U && strcmp(r5->cfg_htmode, "VHT80") == 0);
+		assert(r2->channel == 0U && r2->bw_mhz == 0U && r2->htmode[0] == '\0');
+		assert((r2->valid & ZMESH_RV_CHANNEL) == 0U && strcmp(r2->cfg_htmode, "HT40") == 0);
+
+		/* Next round: refused again, but no new login */
+		denied = SRV(denied_iwinfo_calls);
+		RUN_UNTIL(SRV(denied_iwinfo_calls) > denied, 100U);
+		assert(SRV(login_calls) == logins + 2U);
+
+		/* Only given fields are written, and only what is possible is taken */
+		memset(&act, 0, sizeof(act));
+		act.kind = ZMESH_ACT_RADIO_CFG;
+		act.band = 1U;
+		assert(zmeshd_ir_exec_action(&ir, &hapi, &hnd, &act) == ZMESH_ERR_INVAL);
+		act.set = ZMESH_SET_HTMODE | ZMESH_SET_POWER_LEVEL;
+		snprintf(act.htmode, sizeof(act.htmode), "VHT40");
+		assert(zmeshd_ir_exec_action(&ir, &hapi, &hnd, &act) == ZMESH_ERR_UNSUPPORTED);
+		act.set = ZMESH_SET_TXPOWER;	/* 0 dBm: the default */
+		assert(zmeshd_ir_exec_action(&ir, &hapi, &hnd, &act) == ZMESH_ERR_UNSUPPORTED);
+		act.set = ZMESH_SET_HTMODE;
+		act.subband = 1U;
+		assert(zmeshd_ir_exec_action(&ir, &hapi, &hnd, &act) == ZMESH_ERR_UNSUPPORTED);
+		act.subband = 0U;
+		act.set |= ZMESH_SET_CHANNEL;
+		act.channel = 6U;
+		assert(zmeshd_ir_exec_action(&ir, &hapi, &hnd, &act) == ZMESH_ERR_INVAL);
+		/* Nothing is written while the node has not said what the radio can do */
+		act.set = ZMESH_SET_HTMODE;
+		sets = SRV(uci_set_calls);
+		assert(zmeshd_ir_exec_action(&ir, &hapi, &hnd, &act) == ZMESH_ERR_NOT_READY);
+		act.set = ZMESH_SET_CHANNEL;
+		act.channel = 36U;
+		assert(zmeshd_ir_exec_action(&ir, &hapi, &hnd, &act) == ZMESH_ERR_NOT_READY);
+		pthread_mutex_lock(&srv.lock);
+		srv.caps = true;
+		denied = srv.chans_calls;
+		pthread_mutex_unlock(&srv.lock);
+		RUN_UNTIL(r5->modes != 0U && r5->chans != 0U && r2->chans != 0U, 1000U);
+		/* Not again and again: 30 s without an answer, 5 minutes with one */
+		assert(SRV(chans_calls) <= denied + 3U);
+		assert(r5->chans == (0xFULL | (1ULL << 24)));
+		/* Channel, mode and width of this radio, also with what it has (VHT80) */
+		act.channel = 52U;
+		assert(zmeshd_ir_exec_action(&ir, &hapi, &hnd, &act) == ZMESH_ERR_CHANNEL);
+		act.channel = 100U;
+		assert(zmeshd_ir_exec_action(&ir, &hapi, &hnd, &act) == ZMESH_ERR_CHANNEL);
+		act.channel = 165U;
+		assert(zmeshd_ir_exec_action(&ir, &hapi, &hnd, &act) == ZMESH_ERR_CHANNEL);
+		act.set = ZMESH_SET_HTMODE;
+		snprintf(act.htmode, sizeof(act.htmode), "HE40");
+		assert(zmeshd_ir_exec_action(&ir, &hapi, &hnd, &act) == ZMESH_ERR_MODE);
+		act.set |= ZMESH_SET_CHANNEL;
+		act.channel = 36U;
+		snprintf(act.htmode, sizeof(act.htmode), "VHT160");
+		assert(zmeshd_ir_exec_action(&ir, &hapi, &hnd, &act) == ZMESH_ERR_MODE);
+		assert(SRV(uci_set_calls) == sets && !SRV(radio_sets[1][0]));
+
+		act.set = ZMESH_SET_HTMODE;
+		snprintf(act.htmode, sizeof(act.htmode), "VHT40");
+		sets = SRV(uci_confirm_calls);
+		assert(zmeshd_ir_exec_action(&ir, &hapi, &hnd, &act) == ZMESH_OK);
+		RUN_UNTIL(SRV(radio_sets[1][0]) && SRV(uci_confirm_calls) > sets &&
+			  strcmp(hnd.tx_status, "synced") == 0, 50U);
+		act.band = 0U;
+		act.set = ZMESH_SET_CHANNEL | ZMESH_SET_DISABLED;
+		act.channel = 0U;
+		act.disabled = true;
+		sets = SRV(uci_confirm_calls);
+		assert(zmeshd_ir_exec_action(&ir, &hapi, &hnd, &act) == ZMESH_OK);
+		RUN_UNTIL(SRV(radio_sets[0][0]) &&
+			  strcmp(hnd.tx_status, "2pc_applied") == 0, 0U);
+		/* The confirm waits for the radio, the rollback guards the change */
+		for (k = 0U; k < 20U; ++k) {
+			sleep_ms(3U);
+			hapi.now_ms = zmesh_mono_ms() + skew;
+			zmeshd_ir_dispatch_tick(&ir, &hapi, &hnd, 1U);
+		}
+		assert(SRV(uci_confirm_calls) == sets);
+		RUN_UNTIL(SRV(uci_confirm_calls) > sets, 50U);
+		pthread_mutex_lock(&srv.lock);
+		assert(strstr(srv.radio_sets[1], "\"values\":{\"htmode\":\"VHT40\"}") != NULL);
+		assert(strstr(srv.radio_sets[0], "\"values\":{\"channel\":\"auto\",\"disabled\":\"1\"}") != NULL);
+		srv.radio_off = true;
+		pthread_mutex_unlock(&srv.lock);
+
+		/* Switched off: shown so, the interface that is gone is not asked for */
+		RUN_UNTIL(r2->disabled, 100U);
+		assert(!r2->up && (r2->valid & ZMESH_RV_STATE) != 0U);
+		denied = SRV(denied_iwinfo_calls);
+		RUN_UNTIL((r5->valid & ZMESH_RV_STA) != 0U && k > 100U, 100U);
+		assert(SRV(denied_iwinfo_calls) == denied);
+
+		/* No changes: in sync. Refused: given up after three tries, telemetry goes on */
+		RUN_UNTIL(strcmp(hnd.tx_status, "synced") == 0, 0U);
+		snprintf(hnd.tx_status, sizeof(hnd.tx_status), "test");
+		pthread_mutex_lock(&srv.lock);
+		srv.apply_rc = 5;
+		pthread_mutex_unlock(&srv.lock);
+		assert(zmeshd_ir_exec_action(&ir, &hapi, &hnd, &act) == ZMESH_OK);
+		RUN_UNTIL(strcmp(hnd.tx_status, "synced") == 0, 0U);
+		pthread_mutex_lock(&srv.lock);
+		srv.fail_set = 4;
+		sets = srv.uci_set_calls;
+		pthread_mutex_unlock(&srv.lock);
+		assert(zmeshd_ir_exec_action(&ir, &hapi, &hnd, &act) == ZMESH_OK);
+		RUN_UNTIL(strcmp(hnd.tx_status, "apply_failed") == 0, 200U);
+		assert(SRV(uci_set_calls) == sets + 3U);
+		r5->valid = 0U;
+		RUN_UNTIL((r5->valid & ZMESH_RV_CHANNEL) != 0U, 100U);
+		assert(SRV(uci_set_calls) == sets + 3U);
+		/* The twin serves one request after the other: leave none open */
+		memset(&act, 0, sizeof(act));
+		act.kind = ZMESH_ACT_UNBIND;
+		assert(zmeshd_ir_exec_action(&ir, &hapi, &hnd, &act) == ZMESH_OK);
+
+		/* Two 5G radios of one phy: whose channels these are is not known */
+		pthread_mutex_lock(&srv.lock);
+		srv.fail_set = 0;
+		srv.apply_rc = 0;
+		srv.shared_5g = true;
+		pthread_mutex_unlock(&srv.lock);
+		memset(&hnd, 0, sizeof(hnd));
+		memcpy(hnd.al_mac, hmac, 6U);
+		snprintf(hnd.proto_id, sizeof(hnd.proto_id), "owrt_ubus");
+		RUN_UNTIL(hnd.radio_count == 2U && hnd.radios[hnd.radios[0].band == 1U ? 0 : 1].modes != 0U &&
+			  hnd.radios[hnd.radios[0].band == 1U ? 1 : 0].chans != 0U, 100U);
+		assert(hnd.radios[hnd.radios[0].band == 1U ? 0 : 1].chans == 0U);
+		memset(&act, 0, sizeof(act));
+		act.kind = ZMESH_ACT_RADIO_CFG;
+		act.band = 1U;
+		act.set = ZMESH_SET_CHANNEL;
+		act.channel = 36U;
+		assert(zmeshd_ir_exec_action(&ir, &hapi, &hnd, &act) == ZMESH_ERR_UNSUPPORTED);
+		memset(&act, 0, sizeof(act));
+		act.kind = ZMESH_ACT_UNBIND;
+		assert(zmeshd_ir_exec_action(&ir, &hapi, &hnd, &act) == ZMESH_OK);
+		printf("[PASS] Stage Z3 CP-Z3-09: hwmode, guest network, refused steps, radio settings, failed writes\n");
 	}
 
 	pthread_mutex_lock(&srv.lock);

@@ -5,10 +5,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 
 use zte_sys::json::JsonWriter;
 
 use crate::http::{extract_json_string, HttpResponse};
+use crate::infra::tx::{
+    apply_sync_bundle, commit_timed_tx, confirm_tx, rollback_tx, ReloadHook, TxBundle,
+    TxCommitResult, TxError, TxFileChange, DEFAULT_MIN_CONFIRM_MS, DEFAULT_TX_TIMEOUT_SECS,
+};
+use crate::infra::tx_schema::validate_network_uci;
 use crate::receipt::HwProgrammed;
 use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 
@@ -895,9 +901,90 @@ fn find_bridge_owning_port(
     find_bridge_owning_port_except(doc, port, skip_name)
 }
 
-pub(super) fn lock_net_write(sysroot: Option<&Path>, request_id: &str) -> Result<crate::wan_mode::NetworkWriteGuard, HttpResponse> {
+/// Compatibility lock wrapper preserved for sibling modules (e.g. `wan/iptv.rs`).
+#[allow(dead_code)]
+pub(super) fn lock_net_write(
+    sysroot: Option<&Path>,
+    request_id: &str,
+) -> Result<crate::wan_mode::NetworkWriteGuard, HttpResponse> {
     crate::wan_mode::lock_network_write(sysroot)
         .map_err(|e| HttpResponse::error_json(409, "NET_TX_ERROR", &e, request_id))
+}
+
+static NET_OP_SERIAL_LOCK: Mutex<()> = Mutex::new(());
+
+/// Serialize intra-process network UCI read-modify-write sequences strictly ABOVE `infra::tx::lock_tx`
+/// (`NET_OP_SERIAL_LOCK -> TX_MUTEX -> FERRO_NET_TX_LOCK`) so callers never deadlock on re-entrant
+/// `FERRO_NET_TX_LOCK` acquisition.
+pub(super) fn lock_net_op() -> MutexGuard<'static, ()> {
+    NET_OP_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(super) fn collect_wan_bound_devices(
+    doc: &crate::wan_mode::UciDocument,
+    sysroot: Option<&Path>,
+) -> BTreeSet<String> {
+    let (fw_zones, _) = super::wan::parse_firewall_zone_map(sysroot);
+    let mut stack = Vec::new();
+    for sec in &doc.sections {
+        if sec.stype != "interface" {
+            continue;
+        }
+        let Some(name) = sec.name.as_deref() else {
+            continue;
+        };
+        if matches!(name, "lan" | "loopback") {
+            continue;
+        }
+        if matches!(sec.get_option("auto"), Some("0" | "false" | "no" | "off"))
+            || matches!(sec.get_option("disabled"), Some("1" | "true" | "yes" | "on"))
+        {
+            continue;
+        }
+        let proto = sec.get_option("proto").unwrap_or("dhcp");
+        if proto == "none" {
+            continue;
+        }
+        let is_wan = name.starts_with("wan")
+            || proto == "pppoe"
+            || fw_zones.get(name).is_some_and(|z| z == "wan");
+        if !is_wan {
+            continue;
+        }
+        for key in ["device", "ifname"] {
+            for tok in sec.get_list(key) {
+                let d = port_base(&tok);
+                if !d.is_empty() && !d.starts_with('@') {
+                    stack.push(d.to_string());
+                }
+            }
+        }
+    }
+    let mut deps = BTreeSet::new();
+    while let Some(cur) = stack.pop() {
+        if cur.is_empty() || !deps.insert(cur.clone()) {
+            continue;
+        }
+        if let Some((parent, _)) = split_valid_vlan_suffix(&cur) {
+            stack.push(parent.to_string());
+        }
+        for sec in &doc.sections {
+            let matches_dev = sec.stype == "device" && sec.get_option("name") == Some(cur.as_str());
+            let matches_bv =
+                sec.stype == "bridge-vlan" && sec.get_option("device") == Some(cur.as_str());
+            if matches_dev {
+                if let Some(ifn) = sec.get_option("ifname").filter(|s| !s.is_empty()) {
+                    stack.push(ifn.to_string());
+                }
+            }
+            if matches_dev || matches_bv {
+                for p in sec.get_list("ports") {
+                    stack.push(port_base(&p).to_string());
+                }
+            }
+        }
+    }
+    deps
 }
 
 pub(super) fn reload_network_sync() -> Result<(), String> {
@@ -911,96 +998,69 @@ pub(super) fn reload_network_sync() -> Result<(), String> {
     }
 }
 
-pub(super) fn apply_network_doc_atomic(
+/// Class B atomic schema-validated sync bundle for non-lockout `/etc/config/network` writes
+/// (zero 90s confirm banner, zero `/tmp/ferro-net-tx`, immediate atomic rollback on reload failure).
+pub(super) fn apply_network_doc_sync(
     sysroot: Option<&Path>,
     net_path: &Path,
-    orig_raw: &str,
     new_raw: &str,
     live: bool,
-    tx_id: Option<&str>,
-) -> Result<bool, String> {
-    if let Err(e) = crate::wan_mode::validate_rendered_network_uci(new_raw) {
-        if let Some(id) = tx_id {
-            crate::wan_mode::abort_net_tx(sysroot, id);
-        }
-        return Err(e);
-    }
-    if let Err(e) = crate::wan_mode::write_atomic_0644(net_path, new_raw) {
-        if let Some(id) = tx_id {
-            crate::wan_mode::abort_net_tx(sysroot, id);
-        }
-        return Err(e);
-    }
-    if !live || tx_id.is_some() {
-        return Ok(false);
-    }
-    let res = crate::wan_mode::run_uci_commit_network().and_then(|()| reload_network_sync());
-    if let Err(e) = res {
-        let _ = crate::wan_mode::write_atomic_0644(net_path, orig_raw);
-        return Err(e);
-    }
-    Ok(true)
+    should_reload: bool,
+) -> Result<bool, TxError> {
+    let bundle = TxBundle::new("network_core")
+        .with_file(TxFileChange::uci("network", net_path, new_raw, 0))
+        .with_hook(ReloadHook::Network);
+    let mut reloaded = false;
+    apply_sync_bundle(
+        sysroot,
+        &bundle,
+        |files| validate_network_uci(files, sysroot),
+        || {
+            if live && should_reload {
+                reload_network_sync()?;
+                reloaded = true;
+            }
+            Ok(())
+        },
+    )?;
+    Ok(reloaded)
 }
 
+#[cfg(test)]
+pub(in crate::domains_net) fn apply_network_doc_atomic(
+    sysroot: Option<&Path>,
+    net_path: &Path,
+    _orig_raw: &str,
+    new_raw: &str,
+    live: bool,
+    _tx_id: Option<&str>,
+) -> Result<bool, String> {
+    apply_network_doc_sync(sysroot, net_path, new_raw, live, live).map_err(|e| e.message)
+}
+
+/// Class A 90s auto-rollback transaction via `crate::infra::tx::commit_timed_tx`.
 pub(super) fn commit_mgmt_network_tx(
     sysroot: Option<&Path>,
     net_path: &Path,
-    orig_raw: &str,
+    _orig_raw: &str,
     new_raw: &str,
     live: bool,
     request_id: &str,
-) -> Result<crate::wan_mode::NetTxHandle, HttpResponse> {
-    crate::wan_mode::validate_rendered_network_uci(new_raw)
-        .map_err(|e| HttpResponse::error_json(500, "UCI_VALIDATION_ERROR", &e, request_id))?;
-    let tx_dir = resolve_in_sysroot(sysroot, crate::wan_mode::NET_TX_DIR);
-    let prev_active = crate::wan_mode::net_tx_status(sysroot).and_then(|st| {
-        fs::read_to_string(tx_dir.join("active.tx"))
-            .ok()
-            .map(|raw| (st, raw))
-    });
-    let restore_tx = |tx_id: &str| {
-        if let Some((ref prev_st, ref prev_raw)) = prev_active {
-            let _ = crate::wan_mode::write_atomic_0644(&tx_dir.join("active.tx"), prev_raw);
-            if live {
-                let _ = crate::wan_mode::spawn_net_tx_watchdog(
-                    sysroot,
-                    &crate::wan_mode::NetTxHandle {
-                        tx_id: prev_st.tx_id.clone(),
-                        deadline_sec: prev_st.deadline_sec,
-                        remaining_sec: prev_st.remaining_sec.max(1),
-                    },
-                    true,
-                );
-            }
-        } else {
-            crate::wan_mode::abort_net_tx(sysroot, tx_id);
-        }
-    };
-
-    let tx = crate::wan_mode::begin_net_tx(sysroot, net_path, orig_raw, live)
-        .map_err(|e| HttpResponse::error_json(500, "NET_TX_ERROR", &e, request_id))?;
-    if let Err(e) = crate::wan_mode::write_atomic_0644(net_path, new_raw) {
-        restore_tx(&tx.tx_id);
-        return Err(HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id));
-    }
-    if live {
-        if let Err(e) = crate::wan_mode::run_uci_commit_network() {
-            let _ = crate::wan_mode::write_atomic_0644(net_path, orig_raw);
-            let _ = crate::wan_mode::run_uci_revert_network();
-            restore_tx(&tx.tx_id);
-            return Err(HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id));
-        }
-    }
-    if let Err(e) = crate::wan_mode::spawn_net_tx_watchdog(sysroot, &tx, live) {
-        let _ = crate::wan_mode::write_atomic_0644(net_path, orig_raw);
-        if live {
-            let _ = crate::wan_mode::run_uci_revert_network();
-        }
-        restore_tx(&tx.tx_id);
-        return Err(HttpResponse::error_json(500, "NET_TX_ERROR", &e, request_id));
-    }
-    crate::wan_mode::schedule_live_network_reload(live);
-    Ok(tx)
+) -> Result<TxCommitResult, HttpResponse> {
+    let bundle = TxBundle::new("network_core")
+        .with_file(TxFileChange::uci("network", net_path, new_raw, 0))
+        .with_hook(ReloadHook::Network)
+        .with_min_confirm_ms(if live { DEFAULT_MIN_CONFIRM_MS } else { 0 });
+    commit_timed_tx(
+        sysroot,
+        &bundle,
+        |files| validate_network_uci(files, sysroot),
+        || {
+            crate::wan_mode::schedule_live_network_reload(live);
+            Ok(())
+        },
+    )
+    .map_err(|err| err.to_http_response(request_id))
 }
 
 fn apply_device_fields(sec: &mut crate::wan_mode::UciSection, dev_type: &str, f: &StrictDeviceFields) {
@@ -1462,44 +1522,80 @@ pub(super) fn handle_net_tx_action(
     body: &str,
     sysroot: Option<&Path>,
     board: &BoardCapabilities,
-    live: bool,
+    _live: bool,
     request_id: &str,
 ) -> HttpResponse {
-    let _net_guard = match lock_net_write(sysroot, request_id) {
-        Ok(g) => g,
-        Err(resp) => return resp,
-    };
     let req_tx = extract_json_string(body, "tx_id");
+    let req_kind = extract_json_string(body, "tx_kind");
     let res = if action == "confirm_tx" {
-        crate::wan_mode::confirm_net_tx(sysroot, req_tx.as_deref())
+        confirm_tx(sysroot, req_tx.as_deref(), req_kind.as_deref())
     } else {
-        crate::wan_mode::rollback_net_tx(sysroot, req_tx.as_deref(), live)
+        rollback_tx(sysroot, req_tx.as_deref(), req_kind.as_deref())
     };
     match res {
-        Ok(tx_id) => {
+        Ok(act) => {
             let receipt = build_write_receipt(
                 board,
                 HwProgrammed::NotApplicable,
                 if action == "confirm_tx" {
-                    format!("network tx '{tx_id}' confirmed")
+                    format!("network tx '{}' confirmed", act.tx_id)
                 } else {
-                    format!("network tx '{tx_id}' rolled back")
+                    format!("network tx '{}' rolled back", act.tx_id)
                 },
             );
-            let mut w = JsonWriter::with_capacity(320);
+            let mut w = JsonWriter::with_capacity(512);
             w.begin_obj();
             write_board_header(&mut w, board);
             w.kv_bool("ok", true);
             w.kv_str("action", action);
-            w.kv_str("tx_id", &tx_id);
+            w.kv_str("tx_kind", &act.tx_kind);
+            w.kv_str("tx_id", &act.tx_id);
+            w.kv_str("net_tx_id", &act.tx_id);
+            w.kv_str("status", &act.phase);
+            w.kv_str("phase", &act.phase);
+            w.kv_str("state", &act.phase);
+            w.kv_bool("pending", false);
+            w.kv_bool("confirm_required", false);
+            w.kv_bool("confirmation_required", false);
             w.kv_bool("confirmed", action == "confirm_tx");
             w.kv_bool("rolled_back", action == "rollback_tx");
+            w.key_arr("domains");
+            for d in &act.domains {
+                w.val_str(d);
+            }
+            w.end_arr();
+            if let Some(ref detail) = act.detail {
+                w.kv_str("detail", detail);
+            }
+            w.key_obj("tx");
+            w.kv_str("id", &act.tx_id);
+            w.kv_str("tx_id", &act.tx_id);
+            w.kv_str("kind", &act.tx_kind);
+            w.kv_str("tx_kind", &act.tx_kind);
+            if let Some(first) = act.domains.first() {
+                w.kv_str("domain", first);
+            } else {
+                w.kv_null("domain");
+            }
+            w.key_arr("domains");
+            for d in &act.domains {
+                w.val_str(d);
+            }
+            w.end_arr();
+            w.kv_str("status", &act.phase);
+            w.kv_str("phase", &act.phase);
+            w.kv_str("state", &act.phase);
+            w.kv_bool("pending", false);
+            w.kv_u64("deadline_remaining_s", 0);
+            w.kv_u64("remaining_secs", 0);
+            w.kv_u64("rollback_timeout_s", DEFAULT_TX_TIMEOUT_SECS);
+            w.end_obj();
             w.key("receipt");
             receipt.write_json(&mut w);
             w.end_obj();
             HttpResponse::json(200, w.into_string())
         }
-        Err((status, code, msg)) => HttpResponse::error_json(status, code, &msg, request_id),
+        Err(err) => err.to_http_response(request_id),
     }
 }
 
@@ -1541,13 +1637,10 @@ pub(super) fn handle_create_device(
         Err(resp) => return resp,
     };
 
-    let _net_guard = match lock_net_write(sysroot, request_id) {
-        Ok(g) => g,
-        Err(resp) => return resp,
-    };
+    let _op_guard = lock_net_op();
     let use_uci = live || sysroot.is_some();
     let net_path = crate::wan_mode::network_uci_path(sysroot);
-    let (orig_raw, mut doc) = if use_uci {
+    let (_orig_raw, mut doc) = if use_uci {
         match crate::wan_mode::read_network_uci_strict(&net_path) {
             Ok(v) => v,
             Err(e) => return HttpResponse::error_json(500, "UCI_READ_ERROR", &e, request_id),
@@ -1618,14 +1711,14 @@ pub(super) fn handle_create_device(
         let bound_refs = collect_device_references(&doc, &name, None);
         doc.sections.push(sec);
         let new_raw = doc.render();
-        match apply_network_doc_atomic(sysroot, &net_path, &orig_raw, &new_raw, live, None) {
+        match apply_network_doc_sync(sysroot, &net_path, &new_raw, live, !bound_refs.is_empty()) {
             Ok(reloaded) => {
                 if !bound_refs.is_empty() {
                     dev_state = if reloaded { "reloaded" } else { "staged" };
                     applied_live = reloaded;
                 }
             }
-            Err(e) => return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id),
+            Err(err) => return err.to_http_response(request_id),
         }
     } else {
         let path = tx_state_dir.join("wan_devices.tsv");
@@ -1709,10 +1802,7 @@ pub(super) fn handle_save_device(
         }
     }
 
-    let _net_guard = match lock_net_write(sysroot, request_id) {
-        Ok(g) => g,
-        Err(resp) => return resp,
-    };
+    let _op_guard = lock_net_op();
     let use_uci = live || sysroot.is_some();
     let net_path = crate::wan_mode::network_uci_path(sysroot);
     let (orig_raw, mut doc) = if use_uci {
@@ -1907,10 +1997,13 @@ pub(super) fn handle_save_device(
         .unwrap_or("br-lan")
         .to_string();
     let mgmt_deps = collect_mgmt_path_devices(&doc, &mgmt_br, &lan_raw_dev);
+    let wan_deps = collect_wan_bound_devices(&doc, sysroot);
     let touches_mgmt_path = use_uci && mgmt_deps.contains(&name);
+    let touches_wan_device = use_uci && wan_deps.contains(&name);
+    let requires_timed_tx = touches_mgmt_path || touches_wan_device;
     let mut applied_live = false;
     let mut dev_state = "configured_idle";
-    let mut tx_handle: Option<crate::wan_mode::NetTxHandle> = None;
+    let mut tx_commit: Option<TxCommitResult> = None;
 
     if use_uci {
         let target_idx = if let Some(i) = existing_idx {
@@ -1936,7 +2029,7 @@ pub(super) fn handle_save_device(
 
         let bound_refs = collect_device_references(&doc, &name, Some(target_idx));
         let new_raw = doc.render();
-        if touches_mgmt_path {
+        if requires_timed_tx {
             let tx = match commit_mgmt_network_tx(
                 sysroot, &net_path, &orig_raw, &new_raw, live, request_id,
             ) {
@@ -1944,16 +2037,16 @@ pub(super) fn handle_save_device(
                 Err(resp) => return resp,
             };
             dev_state = "pending_confirm";
-            tx_handle = Some(tx);
+            tx_commit = Some(tx);
         } else {
-            match apply_network_doc_atomic(sysroot, &net_path, &orig_raw, &new_raw, live, None) {
+            match apply_network_doc_sync(sysroot, &net_path, &new_raw, live, !bound_refs.is_empty()) {
                 Ok(reloaded) => {
                     if !bound_refs.is_empty() {
                         dev_state = if reloaded { "reloaded" } else { "staged" };
                         applied_live = reloaded;
                     }
                 }
-                Err(e) => return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id),
+                Err(err) => return err.to_http_response(request_id),
             }
         }
     } else {
@@ -1977,22 +2070,21 @@ pub(super) fn handle_save_device(
         HwProgrammed::NotApplicable,
         format!("device '{name}' state={dev_state}"),
     );
-    if tx_handle.is_some() {
+    if tx_commit.is_some() {
         receipt.runtime_applied = false;
     }
-    let mut w = JsonWriter::with_capacity(640);
+    let mut w = JsonWriter::with_capacity(768);
     w.begin_obj();
     write_board_header(&mut w, board);
     w.kv_str("name", &name);
     w.kv_str("type", &effective_type);
     w.kv_str("action", "save_device");
-    w.kv_str("state", dev_state);
     w.kv_bool("saved", true);
     w.kv_bool("applied_live", applied_live);
-    if let Some(ref t) = tx_handle {
-        w.kv_str("tx_id", &t.tx_id);
-        w.kv_bool("confirm_required", true);
-        w.kv_u64("rollback_timeout_s", t.remaining_sec);
+    if let Some(ref t) = tx_commit {
+        t.to_json_fields(&mut w);
+    } else {
+        w.kv_str("state", dev_state);
     }
     w.key("receipt");
     receipt.write_json(&mut w);
@@ -2028,15 +2120,12 @@ pub(super) fn handle_delete_device(
             );
         }
     }
-    let _net_guard = match lock_net_write(sysroot, request_id) {
-        Ok(g) => g,
-        Err(resp) => return resp,
-    };
+    let _op_guard = lock_net_op();
     let use_uci = live || sysroot.is_some();
     let mut applied_live = false;
     if use_uci {
         let net_path = crate::wan_mode::network_uci_path(sysroot);
-        let (orig_raw, mut doc) = match crate::wan_mode::read_network_uci_strict(&net_path) {
+        let (_orig_raw, mut doc) = match crate::wan_mode::read_network_uci_strict(&net_path) {
             Ok(v) => v,
             Err(e) => return HttpResponse::error_json(500, "UCI_READ_ERROR", &e, request_id),
         };
@@ -2092,9 +2181,9 @@ pub(super) fn handle_delete_device(
         // Delete ONLY the UCI `config device` section (never run `ip link del`).
         doc.remove_section_at(idx);
         let new_raw = doc.render();
-        match apply_network_doc_atomic(sysroot, &net_path, &orig_raw, &new_raw, live, None) {
+        match apply_network_doc_sync(sysroot, &net_path, &new_raw, live, live) {
             Ok(al) => applied_live = al,
-            Err(e) => return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id),
+            Err(err) => return err.to_http_response(request_id),
         }
     } else {
         let path = tx_state_dir.join("wan_devices.tsv");
@@ -2152,6 +2241,7 @@ mod tests {
         let sys = dir.join("sys");
         let tx = dir.join("tx");
         fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::create_dir_all(sys.join("sys/class/net/lan1")).unwrap();
         fs::create_dir_all(sys.join("sys/class/net/lan4")).unwrap();
         fs::create_dir_all(sys.join("sys/class/net/lan3")).unwrap();
         fs::create_dir_all(sys.join("sys/class/net/eth0")).unwrap();
@@ -2178,6 +2268,7 @@ config device
 config interface 'lan'
 \toption device 'br-lan'
 \toption proto 'static'
+\toption ipaddr '192.168.10.1'
 
 config interface 'zx201_conduit'
 \toption device 'eth0'
@@ -2297,6 +2388,7 @@ config bridge-vlan
 config interface 'lan'
 \toption device 'br-lan.10'
 \toption proto 'static'
+\toption ipaddr '192.168.10.1'
 
 config interface 'wan'
 \toption device 'eth1'
@@ -2484,6 +2576,7 @@ config bridge-vlan
 config interface 'lan'
 \toption device 'br-lan.10'
 \toption proto 'static'
+\toption ipaddr '192.168.10.1'
 
 config interface 'wan'
 \toption device 'eth1'
@@ -2697,6 +2790,7 @@ config device
 config interface 'lan'
 \toption device 'br-alt'
 \toption proto 'static'
+\toption ipaddr '192.168.10.1'
 ",
         )
         .unwrap();
@@ -2821,6 +2915,7 @@ config device
 config interface 'lan'
 \toption device 'br-lan'
 \toption proto 'static'
+\toption ipaddr '192.168.10.1'
 
 config interface 'wan'
 \toption device 'eth1.41'
@@ -2940,18 +3035,19 @@ config interface 'zx201_conduit'
         let _ = fs::remove_dir_all(sys.join("sys/class/net/br-wan-bridge/brif"));
         fs::write(&net_path, base_net).unwrap();
 
-        // commit_mgmt_network_tx failure on tx2 must preserve tx1 baseline.network & active.tx
+        // commit_mgmt_network_tx failure on tx2 must preserve tx1 v2 manifest & pre-tx1 backup
         let tx1 = crate::wan_mode::begin_net_tx(Some(&sys), &net_path, base_net, false).unwrap();
         let tx_dir = resolve_in_sysroot(Some(&sys), crate::wan_mode::NET_TX_DIR);
         let dir_target = dir.join("not_a_file");
         fs::create_dir_all(&dir_target).unwrap();
         let tx2_err = commit_mgmt_network_tx(Some(&sys), &dir_target, base_net, base_net, false, "tx2-fail");
         assert!(tx2_err.is_err());
-        assert_eq!(
-            fs::read_to_string(tx_dir.join("baseline.network")).unwrap(),
-            base_net
-        );
+        let manifest = ferro_common::tx::read_manifest(&tx_dir).unwrap().expect("v2 manifest intact");
+        assert_eq!(manifest.tx_id, tx1.tx_id);
+        let backup_raw = fs::read_to_string(tx_dir.join("backups").join(&manifest.files[0].backup_name)).unwrap();
+        assert_eq!(backup_raw, base_net);
         assert_eq!(crate::wan_mode::net_tx_status(Some(&sys)).unwrap().tx_id, tx1.tx_id);
+        crate::wan_mode::abort_net_tx(Some(&sys), &tx1.tx_id);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2978,6 +3074,7 @@ config device
 config interface 'lan'
 \toption device 'br-lan'
 \toption proto 'static'
+\toption ipaddr '192.168.10.1'
 
 config interface 'wan'
 \toption device 'eth1.41'
@@ -3032,6 +3129,128 @@ config interface 'wan'
         assert_eq!(edit_bad.status, 400, "{}", resp_body(&edit_bad));
         assert!(resp_body(&edit_bad).contains("VALIDATION_ERROR"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave3_devices_class_a_wan_bound_class_b_unreferenced_and_schema_reject() {
+        let dir = temp_dir("w3_devices_tx");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        let net_path = sys.join("etc/config/network");
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+        for n in ["lan1", "lan3", "lan4", "lan5"] {
+            fs::create_dir_all(sys.join(format!("sys/class/net/{n}"))).unwrap();
+        }
+        fs::write(
+            sys.join("etc/config/firewall"),
+            "config zone\n\toption name 'wan'\n\tlist network 'uplink_backup'\n",
+        )
+        .unwrap();
+        let base_net = "\
+config device
+\toption name 'br-lan'
+\toption type 'bridge'
+\tlist ports 'lan1'
+
+config device
+\toption name 'wan_mv0'
+\toption type 'macvlan'
+\toption ifname 'lan5'
+\toption mode 'bridge'
+
+config interface 'lan'
+\toption device 'br-lan'
+\toption proto 'static'
+\toption ipaddr '192.168.10.1'
+\toption netmask '255.255.255.0'
+
+config interface 'uplink_backup'
+\toption device 'wan_mv0'
+\toption proto 'dhcp'
+";
+        fs::write(&net_path, base_net).unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+
+        // 1. Class B create_device + unreferenced save_device + delete_device -> ZERO /tmp/ferro-net-tx!
+        let cr = handle_wan_interfaces_set_with_sysroot(
+            &make_req(r#"{"action":"create_device","name":"br-guest","type":"bridge","ports":["lan4"]}"#),
+            Some(&sys),
+            &tx,
+            &board,
+            "w3-b-cr",
+        );
+        assert_eq!(cr.status, 200, "{}", resp_body(&cr));
+        assert!(!resp_body(&cr).contains(r#""confirm_required":true"#));
+        assert!(!ferro_common::tx::tx_dir_path(Some(&sys)).exists());
+
+        let sv = handle_wan_interfaces_set_with_sysroot(
+            &make_req(r#"{"action":"save_device","name":"br-guest","mtu":1400}"#),
+            Some(&sys),
+            &tx,
+            &board,
+            "w3-b-sv",
+        );
+        assert_eq!(sv.status, 200, "{}", resp_body(&sv));
+        assert!(!resp_body(&sv).contains(r#""confirm_required":true"#));
+        assert!(!ferro_common::tx::tx_dir_path(Some(&sys)).exists());
+
+        let dl = handle_wan_interfaces_set_with_sysroot(
+            &make_req(r#"{"action":"delete_device","name":"br-guest"}"#),
+            Some(&sys),
+            &tx,
+            &board,
+            "w3-b-dl",
+        );
+        assert_eq!(dl.status, 200, "{}", resp_body(&dl));
+        assert!(!ferro_common::tx::tx_dir_path(Some(&sys)).exists());
+
+        // 2. Class A save_device on WAN-bound device (`wan_mv0`) -> 90s tx with `tx_id` & nested `tx`!
+        let wan_sv = handle_wan_interfaces_set_with_sysroot(
+            &make_req(r#"{"action":"save_device","name":"wan_mv0","mtu":1492}"#),
+            Some(&sys),
+            &tx,
+            &board,
+            "w3-a-wan",
+        );
+        assert_eq!(wan_sv.status, 200, "{}", resp_body(&wan_sv));
+        let wb = resp_body(&wan_sv);
+        assert!(wb.contains(r#""confirm_required":true"#), "{wb}");
+        assert!(wb.contains(r#""tx":{"id":""#), "{wb}");
+        assert!(wb.contains(r#""domains":["network_core"]"#), "{wb}");
+        let tx_id = extract_json_string(&wb, "tx_id").expect("tx_id");
+        let rb = handle_wan_interfaces_set_with_sysroot(
+            &make_req(&format!(r#"{{"action":"rollback_tx","tx_id":"{tx_id}"}}"#)),
+            Some(&sys),
+            &tx,
+            &board,
+            "w3-a-rb",
+        );
+        assert_eq!(rb.status, 200, "{}", resp_body(&rb));
+        assert!(!fs::read_to_string(&net_path).unwrap().contains("option mtu '1492'"));
+
+        // 3. Pre-commit schema rejection (invalid LAN IP in network UCI) -> 400 & 0 disk writes!
+        let bad_dir = temp_dir("w3_devices_bad_schema");
+        let bad_sys = bad_dir.join("sys");
+        fs::create_dir_all(bad_sys.join("etc/config")).unwrap();
+        fs::create_dir_all(bad_sys.join("sys/class/net/lan1")).unwrap();
+        fs::create_dir_all(bad_sys.join("sys/class/net/lan4")).unwrap();
+        let bad_net = bad_sys.join("etc/config/network");
+        let broken_content = base_net.replace("192.168.10.1", "0.0.0.0");
+        fs::write(&bad_net, &broken_content).unwrap();
+        let rej = handle_wan_interfaces_set_with_sysroot(
+            &make_req(r#"{"action":"create_device","name":"br-guest","type":"bridge","ports":["lan4"]}"#),
+            Some(&bad_sys),
+            &tx,
+            &board,
+            "w3-bad-schema",
+        );
+        assert_eq!(rej.status, 400, "{}", resp_body(&rej));
+        assert_eq!(fs::read_to_string(&bad_net).unwrap(), broken_content);
+        assert!(!ferro_common::tx::tx_dir_path(Some(&bad_sys)).exists());
+
+        let _ = fs::remove_dir_all(&bad_dir);
         let _ = fs::remove_dir_all(&dir);
     }
 }

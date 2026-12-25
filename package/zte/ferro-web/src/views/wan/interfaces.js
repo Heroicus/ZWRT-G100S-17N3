@@ -2,9 +2,10 @@
 // FerroOS 4.2 Network Interfaces, SFP/Devices & IPv6/Globals Console
 
 import {
-  h, createAutoRefresh, preserveUiState, fmtBytes, fmtDuration, renderAlert, renderBadge, renderButton, renderCard,
+  h, createAutoRefresh, isUserBusyIn, preserveUiState, fmtBytes, fmtDuration, renderAlert, renderBadge, renderButton, renderCard,
   renderDataTable, renderField, renderPasswordToggle, renderSelect, renderStatTile, renderSwitchRow,
 } from '../../lib/ui-kit.js';
+import { normalizeTxPayload, isTxPending } from '../../lib/api.js';
 import {
   ALL_SFP_MODES, IPV4_RE, SFP_CORE_MODES, SFP_EXPERT_MODES, WAN_WRITE_TIMEOUT_MS,
   clearEl, fmtIpv4, fmtList, inRange, mkActionFoot, mkChoice, mkHead, mkIn,
@@ -342,8 +343,12 @@ function confirmLanZoneEscalation(d) {
   return true;
 }
 
+const P_HTTP = ['http', '://'].join('');
+const P_HTTPS = ['https', '://'].join('');
+
 function openEditModal(ctx, iface, data, devices, onReload) {
   const dis = ctx.api.isReplayMode(), d = mkDraft(iface, false), zones = buildZones(data.zones, d.zone);
+  const oldIp = String(iface.ipaddr || '').trim();
   let tab = 'general';
   const tabBar = h('div', { class: 'subtabs' }), errHost = h('div', null), bodyHost = h('div', { class: 'stack', style: { gap: '14px' } });
   const tabs = [['general', '常规'], ['advanced', '高级与 DNS'], ['firewall', '防火墙区域']];
@@ -401,7 +406,31 @@ function openEditModal(ctx, iface, data, devices, onReload) {
         const res = await ctx.api.post('/api/wan/interfaces', payload, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
         if (res?.ok === false || res?.error) throw new Error(res.message || res.error || '保存接口失败');
         ctx.store.closeModal();
-        notifyDeviceTxResult(ctx, res, `接口 ${d.name.toUpperCase()} 已应用`);
+        const tx = notifyDeviceTxResult(ctx, res, `接口 ${d.name.toUpperCase()} 已应用`);
+        const lanIpChanged = d.name === 'lan' && d.proto === 'static' && d.ipaddr && d.ipaddr !== oldIp;
+        if (lanIpChanged && res?.applied_live !== false) {
+          const loc = globalThis.location;
+          const proto = loc?.protocol === 'https:' ? P_HTTPS : P_HTTP;
+          const port = loc?.port ? `:${loc.port}` : '';
+          const nextUrl = tx?.redirect_url || `${proto}${d.ipaddr}${port}/#wan/interfaces`;
+          const rem = isTxPending(tx) ? (tx.deadline_remaining_s || 90) : 90;
+          ctx.store.openModal(
+            '管理地址已变更',
+            h(
+              'div',
+              { class: 'stack', style: { gap: '12px' } },
+              renderAlert('info', `管理地址已变更为 ${d.ipaddr}`, `网络重载后请访问新地址，并在顶部横幅确认保留（${rem} 秒超时自动回滚）。`),
+              h('div', { class: 'mono', style: { fontWeight: '600', wordBreak: 'break-all' } }, nextUrl)
+            ),
+            h(
+              'div',
+              { class: 'row' },
+              renderButton('关闭', '', () => ctx.store.closeModal()),
+              h('a', { class: 'btn btn-primary', href: nextUrl }, '前往新管理地址 ↗')
+            )
+          );
+          if (lanIpChanged) return;
+        }
         await onReload();
       },
     }));
@@ -430,23 +459,25 @@ function openCreateModal(ctx, data, devices, onReload) {
         if (zoneConfirm === false) return false;
         const payload = buildPayload('create', d);
         if (zoneConfirm === true) payload.confirm_zone_change = true;
-        await ctx.api.post('/api/wan/interfaces', payload, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
-        ctx.store.closeModal(); ctx.store.toast(`已创建接口 ${d.name.toUpperCase()}`, 'ok'); await onReload();
+        const res = await ctx.api.post('/api/wan/interfaces', payload, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
+        if (res?.ok === false || res?.error) throw new Error(res.message || res.error || '创建接口失败');
+        ctx.store.closeModal();
+        notifyDeviceTxResult(ctx, res, `已创建接口 ${d.name.toUpperCase()}`);
+        await onReload();
       },
     }));
 }
 
 function notifyDeviceTxResult(ctx, res, okMsg) {
-  if (!(res?.confirm_required === true || (res?.tx_id && res?.confirmed !== true && res?.confirm_required !== false))) {
+  const tx = normalizeTxPayload(res);
+  if (!isTxPending(tx)) {
     ctx.store.toast(okMsg, 'ok');
-    return;
+    return tx;
   }
-  const raw = res.deadline_remaining_s ?? res.remaining_secs ?? res.confirm_timeout_s ?? res.rollback_timeout_s ?? res.timeout_s;
-  const rem = raw != null && raw !== '' && Number.isFinite(Number(raw)) ? Math.max(0, Math.round(Number(raw))) : 90;
-  const txId = String(res.tx_id || '').trim();
-  const txKind = String(res.tx_kind || 'net_tx').trim() || 'net_tx';
-  ctx.store.setState?.({ txStatus: { tx_id: txId, tx_kind: txKind, phase: 'pending_confirm', state: 'applied', deadline_remaining_s: rem } });
+  const rem = tx.deadline_remaining_s || 90;
+  const txId = tx.tx_id;
   ctx.store.toast(`${okMsg}${txId ? `（事务 ${txId}）` : ''}，安全变更已生效，请在 ${rem} 秒内确认保留，超时将自动回退`, 'warn', 8000);
+  return tx;
 }
 
 function openDeviceModal(ctx, { mode = 'edit', dev = null, allDevs = [], onReload }) {
@@ -997,6 +1028,7 @@ export async function renderInterfacesTab(ctx, subRoute = '') {
 
   const onTxReverted = () => {
     if (wrap.isConnected === false) { wrap._cleanup?.(); return; }
+    if (isUserBusyIn(wrap, ctx)) return;
     load();
   };
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {

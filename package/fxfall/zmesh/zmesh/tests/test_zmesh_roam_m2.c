@@ -169,14 +169,29 @@ static void *mock_hapd_thread(void *arg)
 					"state=ENABLED\n"
 					"freq=5180\n"
 					"channel=36\n"
+					"eht_oper_chwidth=2\n"
 					"he_oper_chwidth=1\n"
 					"ieee80211ax=1\n"
-					"bssid[0]=02:5a:4d:00:01:05\n"
-					"ssid[0]=中兴 \\\"Mesh\\\" 客厅\n";
+					"ieee80211be=1\n"
+					"bss[0]=phy1-ap00\n"
+					"bssid[0]=02:5a:4d:00:01:04\n"
+					"ssid[0]=Guest\n"
+					"num_sta[0]=9\n"
+					"bss[1]=phy1-ap0\n"
+					"bssid[1]=02:5a:4d:00:01:05\n"
+					"ssid[1]=中兴 \\\"Mesh\\\" 客厅\n"
+					"num_sta[1]=1\n"
+					"chan_util_avg=128\n";
 				(void)send(tw->cmd_srv, st_resp, strlen(st_resp), 0);
 			} else if (strcmp(buf, "STA-FIRST") == 0) {
+				/* One that never got through the handshake */
+				const char *s0 = "aa:bb:cc:00:00:02\nflags=[AUTH][ASSOC][HT]\n";
+
+				(void)send(tw->cmd_srv, s0, strlen(s0), 0);
+			} else if (strcmp(buf, "STA-NEXT aa:bb:cc:00:00:02") == 0) {
 				const char *s1 =
 					"aa:bb:cc:00:00:01\n"
+					"flags=[AUTH][ASSOC][AUTHORIZED][HT][VHT][HE][EHT]\n"
 					"signal=-63\n"
 					"tx_rate_info=8660\n"
 					"rx_rate_info=7200\n"
@@ -291,7 +306,12 @@ static void test_m2_r3_r4_special_ssid_gc_frag_and_twin_hapd(void)
 	zmeshd_local_hapd_poll(&st->local_hapd, 1000ULL);
 	assert(st->local_hapd.radios[0].present && st->local_hapd.radios[0].bssid_verified);
 	assert(strcmp(st->local_hapd.radios[0].ssid, special_ssid) == 0);
-	assert(st->local_hapd.client_count == 1U);
+	assert(st->local_hapd.radios[0].bssid[5] == 0x05U);
+	assert(strcmp(st->local_hapd.radios[0].htmode, "EHT160") == 0);
+	assert(st->local_hapd.radios[0].chan_util_pct == 50U);
+	assert(strcmp(st->local_hapd.clients[0].phy_mode, "11be") == 0);
+	assert(st->local_hapd.client_count == 1U && st->local_hapd.radios[0].sta_count == 1U);
+	assert(st->local_hapd.clients[0].mac[5] == 0x01U);
 	assert(st->local_hapd.clients[0].btm_capable && st->local_hapd.clients[0].rrm_capable);
 
 	/* Add online remote node with same special SSID -> force reconcile pushes SET_NEIGHBOR */

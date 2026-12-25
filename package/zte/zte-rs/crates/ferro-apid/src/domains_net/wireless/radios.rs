@@ -6,10 +6,16 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
+use ferro_common::uci::UciPackage;
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::monotonic_ms;
 
 use crate::http::{extract_json_bool, extract_json_string, HttpResponse};
+use crate::infra::tx::{
+    apply_sync_bundle, commit_timed_tx, ReloadHook, TxBundle, TxCommitResult, TxFileChange,
+    DEFAULT_MIN_CONFIRM_MS,
+};
+use crate::infra::tx_schema::validate_wireless_uci;
 use crate::receipt::{
     EvidenceLevel, ExecutionStage, Freshness, HealthStatus, HwProgrammed, Receipt5D,
 };
@@ -17,9 +23,8 @@ use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 
 use super::super::shared::{
     canonical_uci_ref, extract_json_str_flex, find_json_array_body, find_json_object_body,
-    is_valid_netdev_name, is_valid_uci_section, parse_uci_file, read_sys_str, run_uci,
-    run_uci_quiet, run_uci_set_kv, split_json_array_objects, split_json_object_entries,
-    write_board_header, UciSection,
+    is_valid_netdev_name, is_valid_uci_section, parse_uci_file, read_sys_str,
+    split_json_array_objects, split_json_object_entries, write_board_header, UciSection,
 };
 use super::lock::{spawn_full_wifi_restart, try_lock_wifi_write, WIFI7_LOCK_PATH};
 use super::mlo::{
@@ -229,6 +234,83 @@ pub(super) fn probe_hostapd_candidates(
 
 pub(super) fn fetch_mru_status_json(sysroot: Option<&Path>) -> Option<String> {
     crate::live_hw::fetch_mru_status_json(sysroot)
+}
+
+fn patch_mt7996e_mru_line(raw: &str, enabled: bool) -> String {
+    let want = if enabled { "1" } else { "0" };
+    let mut lines: Vec<String> = Vec::new();
+    let mut patched = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !patched && (trimmed == "mt7996e" || trimmed.starts_with("mt7996e ")) {
+            let (code, comment) = match line.find('#') {
+                Some(pos) => (line[..pos].trim_end(), &line[pos..]),
+                None => (line.trim_end(), ""),
+            };
+            let mut toks: Vec<String> = code
+                .split_ascii_whitespace()
+                .map(str::to_string)
+                .collect();
+            let mut replaced = false;
+            for tok in &mut toks {
+                if tok.starts_with("zte_mru=") {
+                    *tok = format!("zte_mru={want}");
+                    replaced = true;
+                }
+            }
+            if !replaced {
+                toks.push(format!("zte_mru={want}"));
+            }
+            let joined = toks.join(" ");
+            if comment.is_empty() {
+                lines.push(joined);
+            } else {
+                lines.push(format!("{joined} {comment}"));
+            }
+            patched = true;
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if !patched {
+        lines.push(format!("mt7996e zte_mru={want}"));
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+/// Class B atomic sync bundle for Wi-Fi 7 MRU (`set_mru`) — zero 90s confirm banner.
+pub(super) fn apply_wireless_mru_sync(
+    enabled: bool,
+    sysroot: Option<&Path>,
+    live: bool,
+) -> Result<(bool, Option<String>), (u16, &'static str, String)> {
+    let lock_path = resolve_in_sysroot(sysroot, WIFI7_LOCK_PATH);
+    let _wifi_lock =
+        try_lock_wifi_write(&lock_path, 250).map_err(|e| (409, "WIFI_BUSY", e))?;
+    let mut bundle = TxBundle::new("wireless_core");
+    let mod_path = resolve_in_sysroot(sysroot, "/etc/modules.d/mt7996e");
+    if !live && mod_path.exists() {
+        let raw = fs::read_to_string(&mod_path).unwrap_or_default();
+        let next = patch_mt7996e_mru_line(&raw, enabled);
+        bundle = bundle.with_file(TxFileChange::file(
+            "/etc/modules.d/mt7996e",
+            next.into_bytes(),
+            0o644,
+        ));
+    }
+    let mut mru_json = None;
+    let mut applied_live = false;
+    apply_sync_bundle(sysroot, &bundle, |_| Ok(()), || {
+        if live {
+            mru_json = apply_live_wireless_mru(enabled)?;
+            applied_live = true;
+        }
+        Ok(())
+    })
+    .map_err(|e| e.into_tuple())?;
+    Ok((applied_live, mru_json))
 }
 
 pub(super) fn apply_live_wireless_mru(enabled: bool) -> Result<Option<String>, String> {
@@ -809,16 +891,24 @@ pub(super) fn validate_mlo_unified_constraints(
     Ok(())
 }
 
-pub(super) fn apply_live_wireless_radios(body: &str) -> Result<bool, (u16, &'static str, String)> {
-    let _wifi_lock = try_lock_wifi_write(Path::new(WIFI7_LOCK_PATH), 250)
-        .map_err(|e| (409, "WIFI_BUSY", e))?;
+pub(super) fn apply_wireless_radios_tx(
+    body: &str,
+    sysroot: Option<&Path>,
+    live: bool,
+) -> Result<(bool, Option<TxCommitResult>), (u16, &'static str, String)> {
+    let lock_path = resolve_in_sysroot(sysroot, WIFI7_LOCK_PATH);
+    let _wifi_lock =
+        try_lock_wifi_write(&lock_path, 250).map_err(|e| (409, "WIFI_BUSY", e))?;
     let action = extract_json_string(body, "action").unwrap_or_default();
     if action == "reload" {
-        spawn_full_wifi_restart();
-        return Ok(true);
+        if live {
+            spawn_full_wifi_restart();
+        }
+        return Ok((live, None));
     }
 
-    let w_uci = parse_uci_file(Path::new("/etc/config/wireless"));
+    let wireless_path = resolve_in_sysroot(sysroot, "/etc/config/wireless");
+    let w_uci = parse_uci_file(&wireless_path);
     let patches = parse_and_validate_radio_patches(body, Some(&w_uci))?;
     check_mlo_radio_patch_conflicts(&w_uci, &patches)?;
     let is_unified = action == "save_mlo_unified"
@@ -827,8 +917,10 @@ pub(super) fn apply_live_wireless_radios(body: &str) -> Result<bool, (u16, &'sta
         || find_json_array_body(body, "radios").is_some();
 
     if patches.is_empty() && !is_unified {
-        spawn_full_wifi_restart();
-        return Ok(true);
+        if live {
+            spawn_full_wifi_restart();
+        }
+        return Ok((live, None));
     }
 
     // Validate unified MLO target, dual-band EHT, SSID (1..=32B), encryption, and key (8..=63B)
@@ -893,26 +985,29 @@ pub(super) fn apply_live_wireless_radios(body: &str) -> Result<bool, (u16, &'sta
         Vec::new()
     };
 
-    let uci_set = |k: &str, v: &str| run_uci_set_kv(k, v).map_err(|e| (500, "UCI_APPLY_ERROR", e));
+    let root = sysroot.unwrap_or_else(|| Path::new("/"));
+    let mut pkg = UciPackage::load(root, "wireless")
+        .map_err(|e| (500, "UCI_READ_ERROR", format!("读取 /etc/config/wireless 失败: {e}")))?;
+
     for p in &patches {
         if let Some(ref ch) = p.channel {
-            uci_set(&format!("wireless.{}.channel", p.name), ch)?;
+            pkg.set(&p.name, "channel", ch);
         }
         if let Some(ref ht) = p.htmode {
-            uci_set(&format!("wireless.{}.htmode", p.name), ht)?;
+            pkg.set(&p.name, "htmode", ht);
         }
         if let Some(ref pwr) = p.txpower {
             if pwr.is_empty() || pwr.eq_ignore_ascii_case("auto") {
-                let _ = run_uci_quiet(&["delete", &format!("wireless.{}.txpower", p.name)]);
+                pkg.delete_option(&p.name, "txpower");
             } else {
-                uci_set(&format!("wireless.{}.txpower", p.name), pwr)?;
+                pkg.set(&p.name, "txpower", pwr);
             }
         }
         if let Some(ref cc) = p.country {
-            uci_set(&format!("wireless.{}.country", p.name), cc)?;
+            pkg.set(&p.name, "country", cc);
         }
         if let Some(dis) = p.disabled {
-            uci_set(&format!("wireless.{}.disabled", p.name), if dis { "1" } else { "0" })?;
+            pkg.set(&p.name, "disabled", if dis { "1" } else { "0" });
         }
     }
 
@@ -920,44 +1015,158 @@ pub(super) fn apply_live_wireless_radios(body: &str) -> Result<bool, (u16, &'sta
         for (uref, _, is_mld) in &target_ifaces {
             if let Some(ref enc) = unified_enc {
                 if matches!(enc.as_str(), "sae" | "sae-compat") {
-                    uci_set(&format!("wireless.{uref}.encryption"), enc)?;
-                    uci_set(&format!("wireless.{uref}.ieee80211w"), if enc == "sae-compat" { "0" } else { "2" })?;
+                    pkg.set(uref, "encryption", enc);
+                    pkg.set(uref, "ieee80211w", if enc == "sae-compat" { "0" } else { "2" });
                     if enc == "sae-compat" || *is_mld {
-                        uci_set(&format!("wireless.{uref}.gcmp256"), "1")?;
-                        uci_set(&format!("wireless.{uref}.sae_ext_key"), "1")?;
+                        pkg.set(uref, "gcmp256", "1");
+                        pkg.set(uref, "sae_ext_key", "1");
                     } else {
-                        let _ = run_uci_quiet(&["delete", &format!("wireless.{uref}.gcmp256")]);
-                        let _ = run_uci_quiet(&["delete", &format!("wireless.{uref}.sae_ext_key")]);
+                        pkg.delete_option(uref, "gcmp256");
+                        pkg.delete_option(uref, "sae_ext_key");
                     }
                 } else {
-                    let _ = run_uci_quiet(&["delete", &format!("wireless.{uref}.gcmp256")]);
-                    let _ = run_uci_quiet(&["delete", &format!("wireless.{uref}.sae_ext_key")]);
+                    pkg.delete_option(uref, "gcmp256");
+                    pkg.delete_option(uref, "sae_ext_key");
                 }
             }
             if let Some(ref s) = unified_ssid {
-                uci_set(&format!("wireless.{uref}.ssid"), s.trim())?;
+                pkg.set(uref, "ssid", s.trim());
             }
             if let Some(ref k) = unified_key {
                 if !k.is_empty() {
-                    uci_set(&format!("wireless.{uref}.key"), k)?;
+                    pkg.set(uref, "key", k);
                 }
             }
             if let Some(hid) = unified_hidden {
-                uci_set(&format!("wireless.{uref}.hidden"), if hid { "1" } else { "0" })?;
+                pkg.set(uref, "hidden", if hid { "1" } else { "0" });
             }
             if let Some(dis) = unified_disabled {
-                uci_set(&format!("wireless.{uref}.disabled"), if dis { "1" } else { "0" })?;
+                pkg.set(uref, "disabled", if dis { "1" } else { "0" });
             }
         }
     }
 
-    run_uci(&["commit", "wireless"]).map_err(|e| (500, "UCI_APPLY_ERROR", e))?;
-    crate::live_hw::invalidate_live_caches_for_pkg("wireless");
-    if is_unified {
-        if let Some(mru_en) = extract_json_bool(body, "mru") {
-            let _ = apply_live_wireless_mru(mru_en);
-        }
+    let new_raw = pkg.render();
+    let bundle = TxBundle::new("wireless_core")
+        .with_file(TxFileChange::uci("wireless", "/etc/config/wireless", new_raw, 0))
+        .with_hook(ReloadHook::Wireless)
+        .with_min_confirm_ms(if live { DEFAULT_MIN_CONFIRM_MS } else { 0 });
+
+    let mutated_radios: Vec<String> = patches.iter().map(|p| p.name.clone()).collect();
+    let mru_opt = is_unified.then(|| extract_json_bool(body, "mru")).flatten();
+    let tx_res = commit_timed_tx(
+        sysroot,
+        &bundle,
+        |files| {
+            validate_wireless_uci(files)?;
+            // Enforce non-`auto` fixed channel on every mutated radio while still permitting
+            // untouched sibling radios with legacy `channel='auto'`.
+            if let Some(change) = files
+                .iter()
+                .find(|f| f.path.to_string_lossy().ends_with("/etc/config/wireless"))
+            {
+                if let Some(raw) = change
+                    .content
+                    .as_deref()
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                {
+                    let staged_pkg = UciPackage::parse(raw);
+                    for rname in &mutated_radios {
+                        if let Some(radio) = staged_pkg.section_by_name(rname) {
+                            if let Some(ch) = radio.get("channel") {
+                                if ch.eq_ignore_ascii_case("auto") || ch == "0" {
+                                    return Err(crate::infra::tx::TxError::validation(format!(
+                                        "射频 '{rname}' 禁止使用 channel=auto，请指定固定信道"
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+        || {
+            if live {
+                crate::live_hw::invalidate_live_caches_for_pkg("wireless");
+                if let Some(mru_en) = mru_opt {
+                    let _ = apply_live_wireless_mru(mru_en);
+                }
+                spawn_full_wifi_restart();
+            }
+            Ok(())
+        },
+    )
+    .map_err(|e| e.into_tuple())?;
+
+    Ok((false, Some(tx_res)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static RADIO_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_radio_sysroot(tag: &str) -> PathBuf {
+        let id = RADIO_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ferro-radio-p1-3-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("etc/config")).unwrap();
+        dir
     }
-    spawn_full_wifi_restart();
-    Ok(true)
+
+    #[test]
+    fn p1_3_radios_allows_untouched_sibling_auto_channel_while_rejecting_mutated_auto_channel() {
+        let root = temp_radio_sysroot("sibling-auto");
+        let wireless = "\
+config wifi-device 'radio0'
+\toption type 'mac80211'
+\toption band '2g'
+\toption country 'CN'
+\toption channel '6'
+\toption htmode 'HT40+'
+
+config wifi-device 'radio1'
+\toption type 'mac80211'
+\toption band '5g'
+\toption country 'CN'
+\toption channel 'auto'
+\toption htmode 'NOHT'
+
+config wifi-iface 'default_radio0'
+\toption device 'radio0'
+\toption mode 'ap'
+\toption ssid 'Ferro-2G'
+\toption encryption 'psk2'
+\toption key 'SuperSecretPass1'
+";
+        fs::write(root.join("etc/config/wireless"), wireless).unwrap();
+
+        // Editing radio0 while untouched sibling radio1 has channel='auto' + htmode='NOHT' -> PASS
+        let (_, tx_ok) = apply_wireless_radios_tx(
+            r#"{"name":"radio0","channel":"11","txpower":"20"}"#,
+            Some(&root),
+            false,
+        )
+        .expect("sibling legacy auto/NOHT must not block editing radio0");
+        let tx = tx_ok.expect("tx commit");
+        crate::infra::tx::confirm_tx(Some(&root), Some(&tx.tx_id), None).unwrap();
+
+        // Mutating radio1's txpower alone while radio1 itself still has channel='auto' -> REJECTED (400)
+        let err = apply_wireless_radios_tx(
+            r#"{"name":"radio1","txpower":"20"}"#,
+            Some(&root),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, 400, "mutated radio with channel=auto must be rejected: {err:?}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

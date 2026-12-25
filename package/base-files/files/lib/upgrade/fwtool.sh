@@ -72,7 +72,7 @@ fwtool_check_image() {
 		# so we add the secondary check [ "$dev" = "$oem" ];
 		# If in Step 1 the oem_file was found and valid, the $oem == "b3000" so
 		# [ ("$dev" == "b3000) == ("$oem" == "b3000") ] so firmware is valid oem
-		if [ "$dev" = "$device" ] || [ "$dev" = "$oem" ]; then
+		if [ "$dev" = "$device" ] || { [ -n "$oem" ] && [ "$dev" = "$oem" ]; }; then
 			# major compat version -> no sysupgrade
 			if [ "${devicecompat%.*}" != "${imagecompat%.*}" ]; then
 				v "The device is supported, but this image is incompatible for sysupgrade based on the image version ($devicecompat->$imagecompat)."
@@ -83,14 +83,14 @@ fwtool_check_image() {
 			# minor compat version -> sysupgrade with -n required
 			# Step 3.
 			# here we must check if $dev == $oem to use this native compatability check
-			# so we add the check for [ "$dev" = "$oem" ]
-			if (([ "${devicecompat#.*}" != "${imagecompat#.*}" ] || [ "$dev" = "$oem" ])) && [ "$SAVE_CONFIG" = "1" ]; then
+			# so we add the check for [ -n "$oem" ] && [ "$dev" = "$oem" ]
+			if (([ "${devicecompat#*.}" != "${imagecompat#*.}" ] || { [ -n "$oem" ] && [ "$dev" = "$oem" ]; })) && [ "$SAVE_CONFIG" = "1" ]; then
 				# Step 4.
-				# here we have to gaurd against the default case, oem may exsist and default will pass 
-				# the original check [ "${devicecompat#.*}" != "${imagecompat#.*}" ] so we must
-				# explicitly check $dev == $oem, if it is we update(reuse) the $devicecompat and imagecompat
-				# variable to reflect the case - ( Openwrt -> OEM )
-				[ "$dev" = "$oem" ] && devicecompat="Openwrt " && imagecompat=" OEM"
+				# here we have to guard against the default case, oem may exist and default will pass
+				# the original check [ "${devicecompat#*.}" != "${imagecompat#*.}" ] so we must
+				# explicitly check [ -n "$oem" ] && [ "$dev" = "$oem" ], if it is we update(reuse)
+				# the $devicecompat and imagecompat variable to reflect the case - ( Openwrt -> OEM )
+				[ -n "$oem" ] && [ "$dev" = "$oem" ] && devicecompat="Openwrt " && imagecompat=" OEM"
 				[ "$IGNORE_MINOR_COMPAT" = 1 ] && return 0
 				v "The device is supported, but the config is incompatible to the new image ($devicecompat->$imagecompat). Please upgrade without keeping config (sysupgrade -n)."
 				[ -n "$compatmessage" ] && v "$compatmessage"

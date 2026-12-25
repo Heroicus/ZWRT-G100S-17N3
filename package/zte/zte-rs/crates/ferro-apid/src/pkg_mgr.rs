@@ -12,13 +12,24 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::thread;
 
+use ferro_common::atomic_io::write_atomic_str;
+use ferro_common::flock::FileLock;
+use ferro_common::json::{self as ferro_json, JsonValue};
+use ferro_common::manifest::{
+    PkgItemStatus, PkgRestoreCounts, PkgRestoreState, RestoreOverallState, TerminalReason,
+    FERRO_APK_LOCK_PATH,
+};
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::monotonic_ms;
 
 use crate::http::{extract_json_string, HttpRequest, HttpResponse};
+use crate::infra::sys::setsid_current;
 use crate::receipt::{
     EvidenceLevel, ExecutionStage, Freshness, HealthStatus, HwProgrammed, Receipt5D, SupportLevel,
 };
@@ -68,8 +79,123 @@ pub const PROTECTED_CORE_PACKAGES: &[&str] = &[
 
 const MIN_OVERLAY_FREE_BYTES_APK: u64 = 8 * 1024 * 1024;
 const MIN_OVERLAY_FREE_BYTES_PROXY_APK: u64 = 24 * 1024 * 1024;
+const FERRO_PKG_RESTORE_BIN: &str = "/usr/sbin/ferro-pkg-restore";
 
 static APK_LOCK: Mutex<()> = Mutex::new(());
+
+fn acquire_apk_file_lock(sysroot: Option<&Path>) -> Result<FileLock, String> {
+    let lock_path = resolve_path(sysroot, FERRO_APK_LOCK_PATH);
+    FileLock::lock(&lock_path)
+        .map_err(|e| format!("failed to acquire cross-process APK lock {}: {e}", lock_path.display()))
+}
+
+fn clear_app_enabled_on_remove(sysroot: Option<&Path>, pkg: &str) {
+    let rel = match pkg {
+        "frpc" => "/etc/ferro/app-frpc.json",
+        "tailscale" => "/etc/ferro/app-tailscale.json",
+        "lucky" => "/etc/ferro/app-lucky.json",
+        _ => return,
+    };
+    let path = resolve_path(sysroot, rel);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return;
+    };
+    let updated = match ferro_json::parse(&raw) {
+        Ok(mut val) => {
+            if let Some(entries) = val.as_obj_mut() {
+                if let Some((_, v)) = entries.iter_mut().find(|(k, _)| k == "enabled") {
+                    *v = JsonValue::Bool(false);
+                } else {
+                    entries.push(("enabled".to_string(), JsonValue::Bool(false)));
+                }
+                val.to_json_string()
+            } else {
+                r#"{"enabled":false}"#.to_string()
+            }
+        }
+        Err(_) => r#"{"enabled":false}"#.to_string(),
+    };
+    let _ = write_atomic_str(&path, &updated, 0o600);
+}
+
+fn spawn_pkg_restore_manual() -> Result<(), String> {
+    if !Path::new(FERRO_PKG_RESTORE_BIN).exists() {
+        return Err(format!("{FERRO_PKG_RESTORE_BIN} 不存在，无法触发后台恢复"));
+    }
+    let mut cmd = Command::new(FERRO_PKG_RESTORE_BIN);
+    cmd.args(["run", "--reason", "manual"])
+        .env_remove("LD_PRELOAD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            setsid_current();
+            Ok(())
+        });
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 {FERRO_PKG_RESTORE_BIN} 失败: {e}"))?;
+    let _ = thread::Builder::new()
+        .name("ferro-pkg-restore-reap".to_string())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
+
+fn is_failed_restore_item(status: PkgItemStatus) -> bool {
+    matches!(
+        status,
+        PkgItemStatus::FailedTransient
+            | PkgItemStatus::FailedTerminal(
+                TerminalReason::NotFound
+                    | TerminalReason::AbiMismatch
+                    | TerminalReason::LocalKmodsDisabled
+                    | TerminalReason::NoSpace
+            )
+    )
+}
+
+fn is_clean_asset_status(status: &str) -> bool {
+    status == "preserved" || status == "verified"
+}
+
+fn restore_has_warnings(st: &PkgRestoreState) -> bool {
+    if st.dismissed {
+        return false;
+    }
+    st.items.iter().any(|i| is_failed_restore_item(i.status))
+        || st.raw_binaries.iter().any(|b| !is_clean_asset_status(&b.status))
+        || st.geo_assets.iter().any(|g| !is_clean_asset_status(&g.status))
+}
+
+fn write_pkg_restore_summary(w: &mut JsonWriter, st: &PkgRestoreState) {
+    let counts = st.counts();
+    let failed_items: Vec<JsonValue> = st
+        .items
+        .iter()
+        .filter(|i| is_failed_restore_item(i.status))
+        .map(|i| i.to_json())
+        .collect();
+    let raw_bins = JsonValue::Array(st.raw_binaries.iter().map(|b| b.to_json()).collect());
+    let geo_assets = JsonValue::Array(st.geo_assets.iter().map(|g| g.to_json()).collect());
+
+    w.begin_obj();
+    w.kv_str("state", st.state.as_str());
+    w.kv_opt_str("reason", st.reason.as_deref());
+    w.kv_u64("updated_at", st.updated_at);
+    w.kv_bool("dismissed", st.dismissed);
+    w.kv_bool("npu_offload_rearmed", st.npu_offload_rearmed);
+    w.kv_bool("has_warnings", restore_has_warnings(st));
+    w.kv_raw("counts", &counts.to_json().to_json_string());
+    w.kv_raw("failed_items", &JsonValue::Array(failed_items).to_json_string());
+    w.kv_raw("raw_binaries", &raw_bins.to_json_string());
+    w.kv_raw("geo_assets", &geo_assets.to_json_string());
+    w.end_obj();
+}
 
 fn resolve_path(sysroot: Option<&Path>, abs: &str) -> PathBuf {
     match sysroot {
@@ -1003,6 +1129,102 @@ pub fn handle_system_packages_get(
         w.val_str(r);
     }
     w.end_arr();
+    let restore_root = sysroot.unwrap_or_else(|| Path::new("/"));
+    w.key("pkg_restore");
+    match ferro_pkg_restore::read_restore_status(restore_root) {
+        Some(ref st) => write_pkg_restore_summary(&mut w, st),
+        None => w.val_null(),
+    }
+    w.key("receipt");
+    receipt.write_json(&mut w);
+    w.end_obj();
+    HttpResponse::json(200, w.into_string())
+}
+
+/// `GET /api/system/packages/restore` — return full post-upgrade package & raw-binary restore status.
+pub fn handle_system_packages_restore_get(
+    sysroot: Option<&Path>,
+    board: &BoardCapabilities,
+) -> HttpResponse {
+    let restore_root = sysroot.unwrap_or_else(|| Path::new("/"));
+    let status_opt = ferro_pkg_restore::read_restore_status(restore_root);
+    let present = status_opt.is_some();
+    let (state_str, health, summary) = match &status_opt {
+        Some(st) => {
+            let counts = st.counts();
+            let h = if restore_has_warnings(st) || st.state == RestoreOverallState::Failed {
+                HealthStatus::Degraded
+            } else {
+                HealthStatus::Healthy
+            };
+            (
+                st.state.as_str(),
+                h,
+                format!(
+                    "pkg restore state={} ({}/{} done, {} pending, {} failed)",
+                    st.state.as_str(),
+                    counts.installed + counts.satisfied_in_rom,
+                    counts.total,
+                    counts.pending,
+                    counts.failed_transient + counts.failed_terminal
+                ),
+            )
+        }
+        None => (
+            RestoreOverallState::Idle.as_str(),
+            HealthStatus::Healthy,
+            "no pending or recorded package restore state".to_string(),
+        ),
+    };
+
+    let receipt = Receipt5D {
+        config_saved: true,
+        runtime_applied: true,
+        hw_programmed: HwProgrammed::NotApplicable,
+        evidence_verified: EvidenceLevel::Direct,
+        rollback_ready: true,
+        stage: ExecutionStage::Observed,
+        health,
+        evidence: EvidenceLevel::Direct,
+        freshness: Freshness::Fresh,
+        support: SupportLevel::Supported,
+        sampled_mono_ms: monotonic_ms(),
+        ttl_ms: 2000,
+        summary,
+    };
+
+    let mut w = JsonWriter::with_capacity(2048);
+    w.begin_obj();
+    w.kv_bool("ok", true);
+    w.kv_str("board_id", &board.board_id);
+    w.kv_str("compatible", &board.compatible);
+    w.kv_bool("present", present);
+    if let Some(ref st) = status_opt {
+        let items = JsonValue::Array(st.items.iter().map(|i| i.to_json()).collect());
+        let raw_bins = JsonValue::Array(st.raw_binaries.iter().map(|b| b.to_json()).collect());
+        let geo_assets = JsonValue::Array(st.geo_assets.iter().map(|g| g.to_json()).collect());
+        w.kv_str("state", st.state.as_str());
+        w.kv_opt_str("reason", st.reason.as_deref());
+        w.kv_u64("updated_at", st.updated_at);
+        w.kv_bool("dismissed", st.dismissed);
+        w.kv_bool("npu_offload_rearmed", st.npu_offload_rearmed);
+        w.kv_bool("has_warnings", restore_has_warnings(st));
+        w.kv_raw("counts", &st.counts().to_json().to_json_string());
+        w.kv_raw("items", &items.to_json_string());
+        w.kv_raw("raw_binaries", &raw_bins.to_json_string());
+        w.kv_raw("geo_assets", &geo_assets.to_json_string());
+    } else {
+        w.kv_str("state", state_str);
+        w.kv_null("reason");
+        w.kv_u64("updated_at", 0);
+        w.kv_bool("dismissed", false);
+        w.kv_bool("npu_offload_rearmed", false);
+        w.kv_bool("has_warnings", false);
+        w.kv_raw("counts", &PkgRestoreCounts::default().to_json().to_json_string());
+        w.kv_raw("items", "[]");
+        w.kv_raw("raw_binaries", "[]");
+        w.kv_raw("geo_assets", "[]");
+    }
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -1026,6 +1248,10 @@ pub fn handle_system_packages_post(
 
     match action.as_str() {
         "update" => {
+            let _apk_flock = match acquire_apk_file_lock(sysroot) {
+                Ok(g) => g,
+                Err(e) => return HttpResponse::error_json(500, "APK_LOCK_ERROR", &e, request_id),
+            };
             let (exit_code, output, applied_live) = if sysroot.is_none() {
                 match run_apk_command(&["update"]) {
                     Ok((c, out)) => (c, out, true),
@@ -1237,26 +1463,37 @@ pub fn handle_system_packages_post(
                     }
                 }
             }
-            let (exit_code, output, applied_live) = if sysroot.is_none() {
-                let mut args: Vec<&str> = Vec::with_capacity(pkg_list.len() + 1);
-                args.push("add");
-                for p in &pkg_list {
-                    args.push(p.as_str());
-                }
-                match run_apk_command(&args) {
-                    Ok((0, out)) => (0, out, true),
-                    Ok((_, first_out)) => {
-                        // On freshly booted routers without a cached APK index, auto-refresh once and retry.
-                        let _ = run_apk_command(&["update"]);
-                        match run_apk_command(&args) {
-                            Ok((c2, out2)) => (c2, if out2.is_empty() { first_out } else { out2 }, true),
-                            Err(e) => return HttpResponse::error_json(500, "APK_ERROR", &e, request_id),
-                        }
+            let (exit_code, output, applied_live) = {
+                let _apk_flock = match acquire_apk_file_lock(sysroot) {
+                    Ok(g) => g,
+                    Err(e) => return HttpResponse::error_json(500, "APK_LOCK_ERROR", &e, request_id),
+                };
+                if sysroot.is_none() {
+                    let mut args: Vec<&str> = Vec::with_capacity(pkg_list.len() + 2);
+                    args.push("add");
+                    args.push("--");
+                    for p in &pkg_list {
+                        args.push(p.as_str());
                     }
-                    Err(e) => return HttpResponse::error_json(500, "APK_ERROR", &e, request_id),
+                    match run_apk_command(&args) {
+                        Ok((0, out)) => (0, out, true),
+                        Ok((_, first_out)) => {
+                            // On freshly booted routers without a cached APK index, auto-refresh once and retry.
+                            let _ = run_apk_command(&["update"]);
+                            match run_apk_command(&args) {
+                                Ok((c2, out2)) => {
+                                    (c2, if out2.is_empty() { first_out } else { out2 }, true)
+                                }
+                                Err(e) => {
+                                    return HttpResponse::error_json(500, "APK_ERROR", &e, request_id);
+                                }
+                            }
+                        }
+                        Err(e) => return HttpResponse::error_json(500, "APK_ERROR", &e, request_id),
+                    }
+                } else {
+                    (0, format!("OK: offline sysroot installed {pkg_joined}"), false)
                 }
-            } else {
-                (0, format!("OK: offline sysroot installed {pkg_joined}"), false)
             };
 
             if exit_code == 0
@@ -1315,30 +1552,47 @@ pub fn handle_system_packages_post(
                     request_id,
                 );
             }
-            let (exit_code, output, applied_live) = if sysroot.is_none() {
-                if let Some(proxy_app) = match pkg.as_str() {
-                    "sing-box" => Some("sing-box"),
-                    "xray-core" | "xray" => Some("xray-core"),
-                    "mihomo" => Some("mihomo"),
-                    _ => None,
-                } {
-                    let stop_req = HttpRequest {
-                        method: "POST".to_string(),
-                        target: "/api/system/app-config".to_string(),
-                        path: "/api/system/app-config".to_string(),
-                        query: String::new(),
-                        headers: std::collections::BTreeMap::new(),
-                        body: format!(r#"{{"app":"{proxy_app}","action":"stop"}}"#).into_bytes(),
-                    };
-                    let _ = crate::app_store::handle_app_config_post(&stop_req, None, board, request_id);
+            let restore_root = sysroot.unwrap_or_else(|| Path::new("/"));
+            let (exit_code, output, applied_live) = {
+                let _apk_flock = match acquire_apk_file_lock(sysroot) {
+                    Ok(g) => g,
+                    Err(e) => return HttpResponse::error_json(500, "APK_LOCK_ERROR", &e, request_id),
+                };
+                // Mark removed under `_apk_flock` (safe because `mark_package_removed_by_user`
+                // uses its own leaf state lock) so `ferro-pkg-restore` can never race in and
+                // reinstall a package the user explicitly uninstalled.
+                let _ = ferro_pkg_restore::mark_package_removed_by_user(restore_root, &pkg);
+                if sysroot.is_none() {
+                    if let Some(proxy_app) = match pkg.as_str() {
+                        "sing-box" => Some("sing-box"),
+                        "xray-core" | "xray" => Some("xray-core"),
+                        "mihomo" => Some("mihomo"),
+                        _ => None,
+                    } {
+                        let stop_req = HttpRequest {
+                            method: "POST".to_string(),
+                            target: "/api/system/app-config".to_string(),
+                            path: "/api/system/app-config".to_string(),
+                            query: String::new(),
+                            headers: std::collections::BTreeMap::new(),
+                            body: format!(r#"{{"app":"{proxy_app}","action":"stop"}}"#).into_bytes(),
+                        };
+                        let _ = crate::app_store::handle_app_config_post(
+                            &stop_req, None, board, request_id,
+                        );
+                    }
+                    match run_apk_command(&["del", "--", &pkg]) {
+                        Ok((c, out)) => (c, out, true),
+                        Err(e) => return HttpResponse::error_json(500, "APK_ERROR", &e, request_id),
+                    }
+                } else {
+                    (0, format!("OK: offline sysroot removed {pkg}"), false)
                 }
-                match run_apk_command(&["del", &pkg]) {
-                    Ok((c, out)) => (c, out, true),
-                    Err(e) => return HttpResponse::error_json(500, "APK_ERROR", &e, request_id),
-                }
-            } else {
-                (0, format!("OK: offline sysroot removed {pkg}"), false)
             };
+
+            if exit_code == 0 {
+                clear_app_enabled_on_remove(sysroot, &pkg);
+            }
 
             let mut w = JsonWriter::with_capacity(output.len() + 256);
             w.begin_obj();
@@ -1362,10 +1616,50 @@ pub fn handle_system_packages_post(
             w.end_obj();
             HttpResponse::json(200, w.into_string())
         }
+        "retry_restore" => {
+            let applied_live = if sysroot.is_none() {
+                if let Err(e) = spawn_pkg_restore_manual() {
+                    return HttpResponse::error_json(500, "PKG_RESTORE_ERROR", &e, request_id);
+                }
+                true
+            } else {
+                false
+            };
+            let mut w = JsonWriter::with_capacity(256);
+            w.begin_obj();
+            w.kv_bool("ok", true);
+            w.kv_str("board_id", &board.board_id);
+            w.kv_str("compatible", &board.compatible);
+            w.kv_str("action", "retry_restore");
+            w.kv_bool("started", true);
+            w.kv_bool("applied_live", applied_live);
+            w.kv_str("message", "已触发后台软件包与插件自动恢复");
+            w.end_obj();
+            HttpResponse::json(200, w.into_string())
+        }
+        "dismiss_restore" => {
+            let restore_root = sysroot.unwrap_or_else(|| Path::new("/"));
+            let dismissed = match ferro_pkg_restore::dismiss_restore_warnings(restore_root) {
+                Ok(changed) => changed,
+                Err(e) => {
+                    return HttpResponse::error_json(500, "PKG_RESTORE_ERROR", &e, request_id);
+                }
+            };
+            let mut w = JsonWriter::with_capacity(256);
+            w.begin_obj();
+            w.kv_bool("ok", true);
+            w.kv_str("board_id", &board.board_id);
+            w.kv_str("compatible", &board.compatible);
+            w.kv_str("action", "dismiss_restore");
+            w.kv_bool("dismissed", dismissed);
+            w.kv_str("message", "已确认并忽略升级恢复提示");
+            w.end_obj();
+            HttpResponse::json(200, w.into_string())
+        }
         _ => HttpResponse::error_json(
             400,
             "VALIDATION_ERROR",
-            "action must be update, search, install, or remove",
+            "action must be update, search, install, remove, retry_restore, or dismiss_restore",
             request_id,
         ),
     }
@@ -1752,6 +2046,233 @@ P:miniupnpd-nftables\nV:2.3.7-r1\np:miniupnpd=2.3.7-r1 cmd:miniupnpd\nF:etc/init
         fs::remove_file(dir.join("rom/lib/apk/db/installed")).unwrap();
         fs::create_dir_all(dir.join("rom/lib/apk/db/installed")).unwrap();
         assert!(detect_user_installed_names(Some(&dir), &pkgs).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pkg_restore_status_api_dismiss_remove_app_disable_and_cross_process_lock() {
+        use ferro_common::manifest::{
+            GeoAssetEntry, PkgItemState, RawBinaryEntry, TerminalReason,
+            PKG_RESTORE_STATE_REL_PATH,
+        };
+
+        let dir = PathBuf::from(format!("/tmp/ferro_pkg_restore_api_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("lib/apk/db")).unwrap();
+        fs::create_dir_all(dir.join("etc/backup")).unwrap();
+        fs::create_dir_all(dir.join("etc/ferro")).unwrap();
+        fs::write(dir.join("lib/apk/db/installed"), "").unwrap();
+
+        let board = BoardCapabilities::g100s_17n3();
+
+        // 1. No state file yet -> `pkg_restore: null` on GET /packages, `state: "idle"` on GET /packages/restore
+        let g_empty = handle_system_packages_get(Some(&dir), &board);
+        assert_eq!(g_empty.status, 200);
+        let ge = String::from_utf8_lossy(&g_empty.body);
+        assert!(ge.contains(r#""pkg_restore":null"#), "{ge}");
+
+        let r_empty = handle_system_packages_restore_get(Some(&dir), &board);
+        assert_eq!(r_empty.status, 200);
+        let re = String::from_utf8_lossy(&r_empty.body);
+        assert!(re.contains(r#""present":false"#), "{re}");
+        assert!(re.contains(r#""state":"idle""#), "{re}");
+
+        // 2. Write a rich PkgRestoreState with installed, pending, terminal failure, and skipped raw binary
+        let state = PkgRestoreState {
+            schema: 1,
+            state: RestoreOverallState::CompletedWithWarnings,
+            reason: Some("boot".to_string()),
+            updated_at: 1_766_620_500,
+            dismissed: false,
+            npu_offload_rearmed: true,
+            items: vec![
+                PkgItemState {
+                    name: "tailscale".to_string(),
+                    status: PkgItemStatus::Pending,
+                    detail: None,
+                    attempts: 1,
+                },
+                PkgItemState {
+                    name: "kmod-fs-btrfs".to_string(),
+                    status: PkgItemStatus::FailedTerminal(TerminalReason::AbiMismatch),
+                    detail: Some("kernel vermagic mismatch".to_string()),
+                    attempts: 1,
+                },
+                PkgItemState {
+                    name: "frpc".to_string(),
+                    status: PkgItemStatus::Installed,
+                    detail: None,
+                    attempts: 1,
+                },
+            ],
+            raw_binaries: vec![RawBinaryEntry {
+                id: "lucky".to_string(),
+                path: "/usr/bin/lucky".to_string(),
+                sha256: None,
+                size: 12_000_000,
+                status: "skipped".to_string(),
+                skip_reason: Some("low_tmp_budget".to_string()),
+                init_script: None,
+                enabled: true,
+            }],
+            geo_assets: vec![GeoAssetEntry {
+                path: "/etc/mihomo/geoip.metadb".to_string(),
+                sha256: None,
+                size: 4_000_000,
+                status: "preserved".to_string(),
+                skip_reason: None,
+            }],
+        };
+        write_atomic_str(
+            &dir.join(PKG_RESTORE_STATE_REL_PATH),
+            &state.to_json_pretty(),
+            0o600,
+        )
+        .unwrap();
+
+        // 3. GET /api/system/packages embeds concise `pkg_restore` summary
+        let g_pop = handle_system_packages_get(Some(&dir), &board);
+        assert_eq!(g_pop.status, 200);
+        let gp = String::from_utf8_lossy(&g_pop.body);
+        assert!(gp.contains(r#""pkg_restore":{"state":"completed_with_warnings""#), "{gp}");
+        assert!(gp.contains(r#""npu_offload_rearmed":true"#), "{gp}");
+        assert!(gp.contains(r#""has_warnings":true"#), "{gp}");
+        assert!(gp.contains(r#""failed_terminal":1"#), "{gp}");
+        assert!(gp.contains(r#""id":"lucky""#), "{gp}");
+
+        // 4. GET /api/system/packages/restore returns full detail
+        let r_pop = handle_system_packages_restore_get(Some(&dir), &board);
+        assert_eq!(r_pop.status, 200);
+        let rp = String::from_utf8_lossy(&r_pop.body);
+        assert!(rp.contains(r#""present":true"#), "{rp}");
+        assert!(rp.contains(r#""state":"completed_with_warnings""#), "{rp}");
+        assert!(rp.contains(r#""name":"kmod-fs-btrfs""#), "{rp}");
+        assert!(rp.contains(r#""terminal_reason":"abi_mismatch""#), "{rp}");
+        assert!(rp.contains(r#""/etc/mihomo/geoip.metadb""#), "{rp}");
+
+        // 5. Removing `tailscale`, `frpc`, or `lucky` marks RemovedByUser in restore state
+        //    AND clears `enabled: false` in `/etc/ferro/app-*.json` while preserving other fields!
+        fs::write(
+            dir.join("etc/ferro/app-tailscale.json"),
+            r#"{"enabled":true,"hostname":"my-g100s","accept_routes":true}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("etc/ferro/app-frpc.json"), r#"{"enabled":true}"#).unwrap();
+        fs::write(dir.join("etc/ferro/app-lucky.json"), r#"{"enabled":true}"#).unwrap();
+
+        for app in ["tailscale", "frpc", "lucky"] {
+            let rem = handle_system_packages_post(
+                &make_req(&format!(r#"{{"action":"remove","package":"{app}"}}"#)),
+                Some(&dir),
+                &board,
+                "r-rm",
+            );
+            assert_eq!(rem.status, 200);
+        }
+        let ts_after = fs::read_to_string(dir.join("etc/ferro/app-tailscale.json")).unwrap();
+        assert!(ts_after.contains(r#""enabled":false"#), "{ts_after}");
+        assert!(ts_after.contains(r#""hostname":"my-g100s""#), "{ts_after}");
+        assert!(
+            fs::read_to_string(dir.join("etc/ferro/app-frpc.json"))
+                .unwrap()
+                .contains(r#""enabled":false"#)
+        );
+        assert!(
+            fs::read_to_string(dir.join("etc/ferro/app-lucky.json"))
+                .unwrap()
+                .contains(r#""enabled":false"#)
+        );
+        assert!(dir.join(FERRO_APK_LOCK_PATH.trim_start_matches('/')).exists());
+
+        // Verify `tailscale` was marked `removed_by_user` in restore state
+        let after_rm_state = ferro_pkg_restore::read_restore_status(&dir).expect("restore state");
+        let ts_item = after_rm_state
+            .items
+            .iter()
+            .find(|i| i.name == "tailscale")
+            .unwrap();
+        assert_eq!(
+            ts_item.status,
+            PkgItemStatus::FailedTerminal(TerminalReason::RemovedByUser)
+        );
+
+        // 6. POST retry_restore & dismiss_restore actions
+        let retry = handle_system_packages_post(
+            &make_req(r#"{"action":"retry_restore"}"#),
+            Some(&dir),
+            &board,
+            "r-retry",
+        );
+        assert_eq!(retry.status, 200);
+        assert!(String::from_utf8_lossy(&retry.body).contains(r#""started":true"#));
+
+        let dismiss = handle_system_packages_post(
+            &make_req(r#"{"action":"dismiss_restore"}"#),
+            Some(&dir),
+            &board,
+            "r-dismiss",
+        );
+        assert_eq!(dismiss.status, 200);
+        let r_after = handle_system_packages_restore_get(Some(&dir), &board);
+        let r_after_s = String::from_utf8_lossy(&r_after.body);
+        assert!(r_after_s.contains(r#""dismissed":true"#), "{r_after_s}");
+        assert!(r_after_s.contains(r#""has_warnings":false"#), "{r_after_s}");
+
+        // 7. Healthy completed state with `"verified"` raw/geo assets and a `RemovedByUser` item
+        //    MUST report `has_warnings: false`, `health: "Healthy"`, and empty `failed_items: []`!
+        let clean_state = PkgRestoreState {
+            schema: 1,
+            state: RestoreOverallState::Completed,
+            reason: Some("boot".to_string()),
+            updated_at: 1_766_620_999,
+            dismissed: false,
+            npu_offload_rearmed: true,
+            items: vec![
+                PkgItemState {
+                    name: "frpc".to_string(),
+                    status: PkgItemStatus::Installed,
+                    detail: None,
+                    attempts: 1,
+                },
+                PkgItemState {
+                    name: "tailscale".to_string(),
+                    status: PkgItemStatus::FailedTerminal(TerminalReason::RemovedByUser),
+                    detail: Some("removed by user".to_string()),
+                    attempts: 0,
+                },
+            ],
+            raw_binaries: vec![RawBinaryEntry {
+                id: "mihomo".to_string(),
+                path: "/usr/bin/mihomo".to_string(),
+                sha256: None,
+                size: 20_000_000,
+                status: "verified".to_string(),
+                skip_reason: None,
+                init_script: Some("/etc/init.d/mihomo".to_string()),
+                enabled: true,
+            }],
+            geo_assets: vec![GeoAssetEntry {
+                path: "/etc/mihomo/geoip.metadb".to_string(),
+                sha256: None,
+                size: 4_000_000,
+                status: "verified".to_string(),
+                skip_reason: None,
+            }],
+        };
+        ferro_pkg_restore::state::persist_state_locked(&dir, &clean_state).unwrap();
+
+        let g_clean = handle_system_packages_get(Some(&dir), &board);
+        assert_eq!(g_clean.status, 200);
+        let gc = String::from_utf8_lossy(&g_clean.body);
+        assert!(gc.contains(r#""has_warnings":false"#), "{gc}");
+        assert!(gc.contains(r#""failed_items":[]"#), "{gc}");
+
+        let r_clean = handle_system_packages_restore_get(Some(&dir), &board);
+        assert_eq!(r_clean.status, 200);
+        let rc = String::from_utf8_lossy(&r_clean.body);
+        assert!(rc.contains(r#""has_warnings":false"#), "{rc}");
+        assert!(rc.contains(r#""health":"Healthy""#), "{rc}");
 
         let _ = fs::remove_dir_all(&dir);
     }

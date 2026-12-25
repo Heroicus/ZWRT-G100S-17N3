@@ -13,13 +13,13 @@ define Package/zte-pon-core
   SECTION:=utils
   CATEGORY:=Utilities
   TITLE:=ZTE ZX279133 Headless PON v2.1 Daemon, SeqLock SHM & Board Init Runtime
-  DEPENDS:=@TARGET_zte +zte-core +kmod-zte-npu-pon +kmod-i2c-gpio +jq
+  DEPENDS:=@TARGET_zte +zte-core +kmod-zte-npu-pon +kmod-i2c-gpio
 endef
 
 define Package/zte-pon-core/description
   Headless zero-LuCI/zero-rpcd runtime for ZTE ZX279133 GPON/XG-PON/XGS-PON/10G-EPON
   over /dev/zte-pon (linked via /usr/sbin/zte-core): zte-pond daemon with SeqLock SHM v4
-  telemetry, board-aware 99-zte-onu-network initialization, diagnostics, and zte-ponctl.
+  telemetry, runtime MAC application, diagnostics, and zte-ponctl.
 endef
 
 define Package/zte-pon-core/conffiles
@@ -59,13 +59,12 @@ define Build/Compile
 endef
 
 define Package/zte-pon-core/install
-	$(INSTALL_DIR) $(1)/etc/config $(1)/etc/init.d $(1)/etc/uci-defaults \
+	$(INSTALL_DIR) $(1)/etc/config $(1)/etc/init.d \
 		$(1)/lib/preinit $(1)/lib/upgrade/keep.d $(1)/usr/bin $(1)/usr/sbin
 	$(INSTALL_CONF) ./files/pon.config $(1)/etc/config/pon
 	$(INSTALL_DATA) ./files/zte-pon-tools.keep $(1)/lib/upgrade/keep.d/zte-pon-tools
 	$(INSTALL_BIN) ./files/zte-pon-mac.init $(1)/etc/init.d/zte-pon-mac
 	$(INSTALL_BIN) ./files/zte-pond.init $(1)/etc/init.d/zte-pond
-	$(INSTALL_BIN) ./files/99-zte-onu-network $(1)/etc/uci-defaults/99-zte-onu-network
 	$(INSTALL_DATA) ./files/99_09_zte_onu_diag $(1)/lib/preinit/99_09_zte_onu_diag
 	$(INSTALL_BIN) ./files/zte-onu-diag $(1)/usr/bin/zte-onu-diag
 	$(INSTALL_BIN) ./files/zte-pon-debug $(1)/usr/sbin/zte-pon-debug

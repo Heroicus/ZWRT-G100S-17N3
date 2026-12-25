@@ -427,7 +427,8 @@ fn print_cli_help() {
          \x20 alarms [--all]                                         查询光衰/断纤/掉电告警\n\
          \x20 isolate [on|off|status]                                控制或查询 fttr0 客户端隔离\n\
          \x20 reg-peek <hex_addr>                                    读取 ZX279201 SPI 寄存器（调试）\n\
-         \x20 reg-poke <hex_addr> <hex_val>                          写入 ZX279201 SPI 寄存器（调试）"
+         \x20 reg-poke <hex_addr> <hex_val>                          写入 ZX279201 SPI 寄存器（调试）\n\
+         \x20 owner-lock <check|acquire|release|quiesce> --stack <zwrt-olt|zte-fttrd|zte-miniolt> [--pid <pid>] [--root <dir>]"
     );
 }
 
@@ -860,6 +861,10 @@ pub fn run_cli(args: &[String]) -> i32 {
                 i += 1;
             }
         }
+    }
+
+    if matches!(sub_args.first().copied(), Some("owner-lock" | "owner_lock")) {
+        return owner_lock::run_owner_lock_cli(&sub_args[1..]);
     }
 
     let explicit_spi = spi_dev.is_some();

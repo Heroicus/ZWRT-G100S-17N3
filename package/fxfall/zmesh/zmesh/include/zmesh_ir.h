@@ -122,7 +122,87 @@ struct zmesh_radio_ir {
 	char            power_level[16];       /* "high", "middle", "low", "" */
 	char            txpower_label[16];     /* human-readable level or "" */
 	char            chan_pref_summary[64]; /* Summary parsed from 0x8005 Channel Preference Report */
+	/*
+	 * ABI v4. valid: ZMESH_RV_* bits of the live values the node really
+	 * measured. A field with its bit set is stored as it is, also when it
+	 * is 0; without the bit only a non-zero value is taken, as before.
+	 */
+	uint16_t        valid;
+	uint8_t         subband;        /* 0 = first radio of the band, 1 = second 5G ("5gh") */
+	bool            up;             /* with ZMESH_RV_STATE */
+	uint32_t        modes;          /* supported modes, ZMESH_MODE_BIT(), 0 = unknown */
+	uint64_t        chans;          /* supported channels, zmesh_chan_bit(), 0 = unknown */
+	bool            cfg_known;      /* the cfg_* fields are what the node has configured */
+	uint8_t         cfg_channel;    /* 0 = auto */
+	char            cfg_htmode[12];
+	int8_t          cfg_txpower;    /* dBm, 0 = driver default */
+	uint8_t         cfg_err;        /* ZMESH_RCFG_ERR_*: why the last settings were refused */
 };
+
+#define ZMESH_RV_CHANNEL         (1U << 0)
+#define ZMESH_RV_BW              (1U << 1)	/* bw_mhz and htmode */
+#define ZMESH_RV_TXPOWER         (1U << 2)
+#define ZMESH_RV_UTIL            (1U << 3)
+#define ZMESH_RV_STA             (1U << 4)
+#define ZMESH_RV_STATE           (1U << 5)	/* disabled and up */
+
+#define ZMESH_RCFG_OK            0U
+#define ZMESH_RCFG_ERR_CHANNEL   1U	/* channel not possible on this radio */
+#define ZMESH_RCFG_ERR_MODE      2U	/* mode or width not possible on it */
+#define ZMESH_RCFG_ERR_BACKHAUL  3U	/* the radio carries the wireless backhaul */
+#define ZMESH_RCFG_ERR_WRITE     4U	/* the configuration could not be written */
+#define ZMESH_RCFG_ERR_NORADIO   5U	/* no such radio */
+#define ZMESH_RCFG_WAIT          6U	/* not refused: the radio has not reported its channels yet */
+
+/* PHY generation as in "HT20", "VHT80", "HE160", "EHT320" */
+#define ZMESH_GEN_HT             0U
+#define ZMESH_GEN_VHT            1U
+#define ZMESH_GEN_HE             2U
+#define ZMESH_GEN_EHT            3U
+/* w: 0 = 20, 1 = 40, 2 = 80, 3 = 160, 4 = 320 MHz */
+#define ZMESH_MODE_BIT(gen, w)   (1UL << ((gen) * 5U + (w)))
+
+/* Bit of a channel in zmesh_radio_ir.chans, -1 when there is none */
+static inline int zmesh_chan_bit(uint8_t band, uint8_t ch)
+{
+	if (band == 0U)
+		return (ch >= 1U && ch <= 14U) ? (int)ch - 1 : -1;
+	if (band == 1U) {
+		if (ch >= 36U && ch <= 64U && (ch - 36U) % 4U == 0U)
+			return (int)(ch - 36U) / 4;
+		if (ch >= 100U && ch <= 144U && (ch - 100U) % 4U == 0U)
+			return 8 + (int)(ch - 100U) / 4;
+		if (ch >= 149U && ch <= 177U && (ch - 149U) % 4U == 0U)
+			return 20 + (int)(ch - 149U) / 4;
+		return -1;
+	}
+	return (ch >= 1U && ch <= 233U && (ch - 1U) % 4U == 0U) ? (int)(ch - 1U) / 4 : -1;
+}
+
+/*
+ * Radio settings the user made on the controller for one radio of a node.
+ * A field without its ZMESH_SET_* bit is not managed: the node goes back to
+ * what it had before.
+ */
+struct zmesh_radio_cfg_ir {
+	uint8_t  band;                  /* 0=2.4G, 1=5G, 2=6G */
+	uint8_t  subband;               /* 1 = second 5G */
+	uint8_t  set;                   /* ZMESH_SET_* */
+	uint8_t  channel;               /* 0 = auto */
+	char     htmode[12];
+	int8_t   txpower_dbm;           /* 1..30 */
+	uint8_t  power_level;           /* 1 high, 2 middle, 3 low */
+	bool     disabled;
+};
+
+/* Fields present in a radio action or in struct zmesh_radio_cfg_ir */
+#define ZMESH_SET_CHANNEL        (1U << 0)
+#define ZMESH_SET_HTMODE         (1U << 1)
+#define ZMESH_SET_TXPOWER        (1U << 2)
+#define ZMESH_SET_POWER_LEVEL    (1U << 3)
+#define ZMESH_SET_DISABLED       (1U << 4)
+
+#define ZMESH_MAX_RADIO_CFG      4U
 
 struct zmesh_node_ir {
 	uint8_t               al_mac[6];
@@ -235,6 +315,9 @@ struct zmesh_action_ir {
 	bool                            ft_enable;
 	uint16_t                        mdid;
 	char                            kh_key_hex[33];
+	/* ABI v4: which of channel, htmode, ... were given (ZMESH_SET_*) */
+	uint8_t                         set;
+	uint8_t                         subband;         /* 1 = second 5G */
 };
 
 struct zmesh_intent_ir {

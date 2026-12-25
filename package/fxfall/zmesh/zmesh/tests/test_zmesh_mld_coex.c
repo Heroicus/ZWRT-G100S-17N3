@@ -143,7 +143,7 @@ static void test_alias_socket_dedup(void)
 		       "mld_addr[0]=02:5a:4d:10:00:ff\n"
 		       "mld_link_id[0]=0\n"
 		       "ssid[0]=Home\n",
-		       "aa:bb:cc:11:22:33\nsignal=-55\ntx_rate_info=2880\n"
+		       "aa:bb:cc:11:22:33\nflags=[AUTH][ASSOC][AUTHORIZED]\nsignal=-55\ntx_rate_info=2880\n"
 		       "rx_rate_info=2880\nmld_addr=aa:bb:cc:11:22:ff\n",
 		       &th[1]);
 	start_mock_srv(&srv[2], ctrl_dir, "zte-mld0_link1",
@@ -818,7 +818,7 @@ static void test_full_slot_replace_rollback_and_status_timeout(void)
 
 	start_mock_srv(&srv[0], ctrl_dir, "phy0-ap0",
 		       "state=ENABLED\nfreq=2412\nchannel=1\nbssid[0]=02:5a:4d:60:00:01\nssid[0]=A\n",
-		       "aa:bb:cc:dd:ee:11\nsignal=-55\nconnected_time=12\n", &th[0]);
+		       "aa:bb:cc:dd:ee:11\nflags=[AUTH][ASSOC][AUTHORIZED]\nsignal=-55\nconnected_time=12\n", &th[0]);
 	start_mock_srv(&srv[1], ctrl_dir, "phy0-ap1",
 		       "state=ENABLED\nfreq=2437\nchannel=6\nbssid[0]=02:5a:4d:60:00:02\nssid[0]=B\n",
 		       NULL, &th[1]);

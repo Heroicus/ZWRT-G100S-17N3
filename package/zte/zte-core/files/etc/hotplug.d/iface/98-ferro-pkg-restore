@@ -1,0 +1,41 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Wake ferro-pkg-restore when a non-loopback/non-LAN interface comes up if
+# package restoration is still pending (never blocks netifd).
+
+[ "${ACTION:-}" = "ifup" ] || exit 0
+
+case "${INTERFACE:-}" in
+	""|loopback|lo|lan|lan[0-9]*|lan_*) exit 0 ;;
+esac
+
+[ -x /usr/sbin/ferro-pkg-restore ] || exit 0
+
+if [ ! -f /etc/backup/pkg-restore-manifest.json ]; then
+	if [ -f /etc/backup/restore-user-packages.done ]; then
+		exit 0
+	fi
+	if [ ! -f /etc/backup/user_world_packages.txt ] && \
+	   [ ! -f /etc/backup/installed_packages.txt ]; then
+		exit 0
+	fi
+fi
+
+if [ -f /etc/backup/pkg-restore-state.json ] && \
+   grep -Eq '"state"[[:space:]]*:[[:space:]]*"completed(_with_warnings)?"' /etc/backup/pkg-restore-state.json 2>/dev/null; then
+	exit 0
+fi
+
+(
+	err="$(/usr/sbin/ferro-pkg-restore run --reason iface </dev/null 2>&1 >/dev/null)"
+	rc=$?
+	if [ -n "$err" ]; then
+		printf '%s\n' "$err" | logger -t ferro-pkg-restore -p daemon.warn
+	fi
+	if [ "$rc" -ne 0 ]; then
+		logger -t ferro-pkg-restore -p daemon.warn "hotplug iface(${INTERFACE:-unknown}) failed (rc=$rc)"
+	fi
+) </dev/null >/dev/null 2>&1 &
+
+exit 0

@@ -82,7 +82,7 @@ g100_layout() {
 }
 
 g100_archive() {
-	local prefix devices=supported_devices name
+	local prefix devices=supported_devices name inspect_signed
 	prefix="$(zte_g100s_device)" || return 1
 	prefix="sysupgrade-$prefix"
 	[ "$compat" = 1.0 ] || devices=new_supported_devices
@@ -98,6 +98,27 @@ g100_archive() {
 		END { exit (!found || bad) }
 	' "$work/boards" || return 1
 
+	# Fast zero-byte /tmp streaming path via ferro-upgrade when available:
+	# - `check` (`sysupgrade -T`) writes 0 bytes of kernel/root to /tmp!
+	# - `write` extracts kernel/root/release/sig in a single streaming tar pass.
+	if command -v ferro-upgrade >/dev/null 2>&1; then
+		if [ "$action" = check ]; then
+			ferro-upgrade inspect-image "$img" --board "$board" --extract-sig-dir "$work" >"$work/inspect.json" || return 1
+		else
+			ferro-upgrade inspect-image "$img" --board "$board" --extract-dir "$work" >"$work/inspect.json" || return 1
+		fi
+		ksz="$(g100_field "$work/inspect.json" kernel_size)" &&
+			rsz="$(g100_field "$work/inspect.json" root_size)" &&
+			ksha="$(g100_field "$work/inspect.json" kernel_sha256)" &&
+			rsha="$(g100_field "$work/inspect.json" root_sha256)" &&
+			inspect_signed="$(g100_field "$work/inspect.json" signed)" || return 1
+		case "$ksz:$rsz" in ''|*[!0-9:]*) return 1 ;; esac
+		[ "${#ksha}" = 64 ] && [ "${#rsha}" = 64 ] || return 1
+		[ "$inspect_signed" = true ] && signed=1 || signed=0
+		return 0
+	fi
+
+	# Minimal fallback when ferro-upgrade binary is absent (e.g. legacy transit.itb)
 	tar tf "$img" >"$work/entries" || return 1
 	awk -v p="$prefix/" '
 		index($0,p) != 1 || seen[$0]++ { exit 1 }
@@ -195,12 +216,22 @@ g100_bind_handoff() {
 		"$tx" "$boot" "$version" "$build" "$sequence" "$sha" "$keep" "$keep" "$board" "$compat" >"$work/receipt"
 }
 
+g100_cleanup_work() {
+	[ -n "$work" ] && [ -d "$work" ] || return 0
+	# On failure a recovery shell may still need the verified payload and
+	# an unmount may have failed. Never recurse into a mounted data volume.
+	if [ "$action" = check ] || [ ! -f /tmp/zwrt-upgrade-recovery ]; then
+		rm -rf "$work"
+	fi
+}
+
 g100_transaction() {
 	local img="$1" action="$2" work rc signed=0 online=0
 	local board compat kmtd umtd ksz rsz ksha rsha version build sequence
 	case "$img" in /tmp/zte-ota/*) online=1 ;; esac
 	[ "$UPGRADE_OPT_ZWRT_ONLINE" != 1 ] || online=1
 	work="$(mktemp -d /tmp/zwrt-flash.XXXXXX)" || return 74
+	trap 'g100_cleanup_work' EXIT INT TERM HUP
 	g100_validate
 	rc=$?
 	if [ "$action" = write ]; then
@@ -216,10 +247,7 @@ g100_transaction() {
 			rc=$?
 		fi
 	fi
-	# On failure a recovery shell may still need the verified payload and
-	# an unmount may have failed. Never recurse into a mounted data volume.
-	if [ "$action" = check ] || [ ! -f /tmp/zwrt-upgrade-recovery ]; then
-		rm -rf "$work"
-	fi
+	g100_cleanup_work
+	trap - EXIT INT TERM HUP
 	return "$rc"
 }

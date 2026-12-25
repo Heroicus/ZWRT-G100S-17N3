@@ -1156,3 +1156,1244 @@ fn test_omcproxy_asymmetric_igmp_uplink_and_vlan_mtu() {
     assert!(mcast_kvs.iter().any(|kv| kv == "network.zte_iptv_mcast_dev.name=pon.51"));
     assert!(mcast_kvs.iter().any(|kv| kv == "network.zte_iptv_mcast_dev.vid=51"));
 }
+
+/* ==================== 6. Wave 2 Consolidation & Regression Test Matrix ==================== */
+
+use crate::ctl::apply::apply_config_with;
+use crate::ctl::daemon_init::{
+    is_public_wan_dev, msd_init_prepare_with, msd_init_stop_with, msd_init_triggers,
+    omc_init_prepare_with, omc_init_stop_with, omc_init_triggers, resolve_msd_bind_ip,
+    DaemonInitAction, PrepareOutcome, UbusIfaceInfo,
+};
+use crate::ctl::domain::{
+    is_safe_main_opt121_route, is_valid_netdev_name, parse_bind_cpu_cli, parse_bind_cpu_uci,
+    parse_classless_routes, plan_dhcp_routes, resolve_force_igmp_version,
+    sanitize_and_truncate_utf8, update_dhcp_option_6, ClasslessRoute,
+};
+use crate::ctl::hooks::{
+    hook_iface_with, hook_net_with, hook_udhcpc_with, sync_iptv_dhcp_dns_option, IfaceHookEnv,
+    NetHookEnv, UdhcpcHookEnv,
+};
+use crate::ctl::sys_ops::{
+    reconcile_iptv_sysctls, seed_runtime_table_guard_with, RouteBackend, SysctlReconcileOpts,
+    MSD_LEGACY_NFT_IN, MSD_NFT_IN, MSD_RUNTIME_CFG, OMC_LEGACY_NFT_FWD, OMC_LEGACY_NFT_IN,
+    OMC_NFT_FWD, OMC_NFT_IN, OMC_RUNTIME_CFG,
+};
+use crate::msd::http::format_http_error_response;
+use crate::msd::proto::{format_msd_state, MsdConfig};
+use crate::omcproxy::mroute::{DownlinkIface, OmcRuntime};
+use crate::omcproxy::proto::{format_omc_state, OmcConfig};
+
+#[derive(Default)]
+struct MockRouteBackend {
+    ops: Vec<Vec<String>>,
+    table108_guard_resident: bool,
+    table108_ever_flushed: bool,
+    table108_dropped_guard_window: bool,
+}
+
+impl RouteBackend for MockRouteBackend {
+    fn ip4_route(&mut self, args: &[&str]) -> bool {
+        let row: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let is_t108 = args.windows(2).any(|w| w == ["table", "108"]);
+        if is_t108 {
+            if args.first().copied() == Some("flush") {
+                self.table108_ever_flushed = true;
+                self.table108_guard_resident = false;
+            } else if args.starts_with(&["replace", "unreachable", "default", "metric", "65535"]) {
+                self.table108_guard_resident = true;
+            } else if args.first().copied() == Some("del") && !self.table108_guard_resident {
+                // Deleting routes from Table 108 while the unreachable guard is NOT resident!
+                self.table108_dropped_guard_window = true;
+            }
+        }
+        self.ops.push(row);
+        true
+    }
+}
+
+impl MockRouteBackend {
+    fn joined_ops(&self) -> Vec<String> {
+        self.ops.iter().map(|r| r.join(" ")).collect()
+    }
+}
+
+fn new_test_sysroot(tag: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "zte_iptv_w2_{tag}_{}_{}",
+        std::process::id(),
+        zte_sys::libc_ffi::monotonic_ns()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("etc/config")).unwrap();
+    root
+}
+
+/* ---- Group 1: Option 121/249 & Main-Table Guard ---- */
+
+#[test]
+fn test_w2_g1_opt121_249_rfc3442_and_main_table_guard() {
+    let forbidden = vec![
+        (Ipv4Addr::new(192, 168, 1, 0), 24),   // br-lan
+        (Ipv4Addr::new(192, 168, 88, 0), 24),  // br-iptv
+        (Ipv4Addr::new(10, 200, 0, 0), 16),    // VPN (wg0/xfrm0)
+    ];
+
+    // 1. RFC 3442 §3: when Option 121 carries valid routes, Option 3 `router` MUST be ignored.
+    //    Also test on-link first route (0.0.0.0) + 2nd-line GW fallback!
+    let plan1 = plan_dhcp_routes(
+        Some(Ipv4Addr::new(10, 10, 20, 30)),
+        Some("255.255.255.0"),
+        "10.10.20.254", // Option 3 router MUST be ignored!
+        "10.10.0.0/16 0.0.0.0 10.100.0.0/16 10.255.0.1",
+        "172.16.0.0/12 10.255.0.2",
+        true,
+        &forbidden,
+    );
+    assert_eq!(plan1.option3_default_gw, None, "RFC 3442 §3 must ignore Option 3");
+    assert_eq!(
+        plan1.fallback_default_gw,
+        Some(Ipv4Addr::new(10, 255, 0, 1)),
+        "must skip on-link 0.0.0.0 in line 1 and pick 2nd-line GW fallback"
+    );
+    assert_eq!(plan1.classless_routes.len(), 3);
+    // Off-subnet GWs must be queued for main /32 host routes
+    assert_eq!(
+        plan1.main_gw_hosts,
+        vec![Ipv4Addr::new(10, 255, 0, 1), Ipv4Addr::new(10, 255, 0, 2)]
+    );
+    assert_eq!(plan1.main_routes.len(), 3);
+
+    // 2. Explicit 0.0.0.0/0 in Option 121 -> NO duplicate metric-500 fallback default!
+    let plan_def = plan_dhcp_routes(
+        Some(Ipv4Addr::new(10, 10, 20, 30)),
+        Some("255.255.255.0"),
+        "10.10.20.254",
+        "0.0.0.0/0 10.10.20.1 10.100.0.0/16 10.10.20.1",
+        "",
+        true,
+        &forbidden,
+    );
+    assert_eq!(plan_def.option3_default_gw, None);
+    assert_eq!(
+        plan_def.fallback_default_gw, None,
+        "explicit 0.0.0.0/0 must not produce duplicate metric-500 fallback"
+    );
+    assert_eq!(plan_def.effective_router, "10.10.20.1");
+    // 0.0.0.0/0 must NEVER leak into main!
+    assert_eq!(plan_def.main_routes.len(), 1);
+    assert_eq!(plan_def.main_routes[0].cidr(), "10.100.0.0/16");
+
+    // 3. Main-table hijack & reserved range exclusions
+    assert!(!is_safe_main_opt121_route(Ipv4Addr::new(0, 0, 0, 0), 0, &forbidden));
+    assert!(!is_safe_main_opt121_route(Ipv4Addr::new(10, 0, 0, 0), 7, &forbidden));
+    assert!(!is_safe_main_opt121_route(Ipv4Addr::new(0, 0, 0, 0), 8, &forbidden));
+    assert!(!is_safe_main_opt121_route(Ipv4Addr::new(127, 0, 0, 0), 8, &forbidden));
+    assert!(!is_safe_main_opt121_route(Ipv4Addr::new(127, 0, 0, 1), 32, &forbidden));
+    assert!(!is_safe_main_opt121_route(Ipv4Addr::new(169, 254, 0, 0), 16, &forbidden));
+    assert!(!is_safe_main_opt121_route(Ipv4Addr::new(169, 254, 5, 0), 24, &forbidden));
+    assert!(!is_safe_main_opt121_route(Ipv4Addr::new(224, 0, 0, 0), 4, &forbidden));
+    assert!(!is_safe_main_opt121_route(Ipv4Addr::new(239, 3, 1, 0), 24, &forbidden));
+    assert!(!is_safe_main_opt121_route(Ipv4Addr::new(240, 0, 0, 0), 4, &forbidden));
+    assert!(!is_safe_main_opt121_route(Ipv4Addr::new(255, 255, 255, 255), 32, &forbidden));
+    // LAN / IPTV / VPN overlaps (more specific, exact, and supernet!)
+    assert!(!is_safe_main_opt121_route(Ipv4Addr::new(192, 168, 1, 128), 25, &forbidden));
+    assert!(!is_safe_main_opt121_route(Ipv4Addr::new(192, 168, 0, 0), 16, &forbidden));
+    assert!(!is_safe_main_opt121_route(Ipv4Addr::new(192, 168, 88, 0), 24, &forbidden));
+    assert!(!is_safe_main_opt121_route(Ipv4Addr::new(10, 200, 1, 0), 24, &forbidden));
+    // Safe IPTV route
+    assert!(is_safe_main_opt121_route(Ipv4Addr::new(10, 100, 0, 0), 16, &forbidden));
+
+    // Gateway targeting br-lan must also block main sync!
+    let plan_bad_gw = plan_dhcp_routes(
+        Some(Ipv4Addr::new(10, 10, 20, 30)),
+        Some("255.255.255.0"),
+        "",
+        "10.100.0.0/16 192.168.1.1",
+        "",
+        true,
+        &forbidden,
+    );
+    assert!(plan_bad_gw.main_routes.is_empty());
+    assert!(plan_bad_gw.main_gw_hosts.is_empty());
+
+    // 4. Fuzz / shell-injection tokens rejected cleanly
+    let fuzz = "; $(id) * 10.0.0.0/33 10.1.1.1 999.0.0.1/24 10.1.1.1 10.50.0.0/16 239.0.0.1 10.60.0.0/16 10.60.0.1 bad/cidr ;rm";
+    let parsed = parse_classless_routes(fuzz, 128);
+    assert_eq!(
+        parsed,
+        vec![ClasslessRoute {
+            network: Ipv4Addr::new(10, 60, 0, 0),
+            prefix: 16,
+            gateway: Some(Ipv4Addr::new(10, 60, 0, 1)),
+        }]
+    );
+}
+
+/* ---- Group 2: Table 108 Leak-Guard State Machine ---- */
+
+#[test]
+fn test_w2_g2_table108_leak_guard_state_machine() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let root = new_test_sysroot("g2_t108");
+    fs::create_dir_all(root.join("sys/class/net/br-iptv")).unwrap();
+    fs::create_dir_all(root.join("sys/class/net/pon.45")).unwrap();
+    fs::write(
+        root.join("etc/config/zte_iptv"),
+        "config iptv 'main'\n\
+         \toption enabled '1'\n\
+         \toption mode 'ipoe_route'\n\
+         \toption vlan_id '45'\n\
+         \toption ip4table '108'\n\
+         \toption lan_ipaddr '192.168.88.1'\n\
+         \toption lan_netmask '255.255.255.0'\n\
+         \toption sync_opt121_main '1'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("etc/config/network"),
+        "config interface 'lan'\n\toption device 'br-lan'\n\toption ipaddr '192.168.1.1/24'\n",
+    )
+    .unwrap();
+
+    std::env::set_var("ZTE_SYSROOT", &root);
+    std::env::remove_var("ZTE_UCI_USE_CLI");
+
+    // A. udhcpc bound -> renew diffs dropped Option 121 & replaced GW /32 -> deconfig keeps guard!
+    let mut mock = MockRouteBackend::default();
+    let env_bound = UdhcpcHookEnv {
+        uci_interface: "zte_iptv_wan".into(),
+        dev: "pon.45".into(),
+        ip: "10.10.20.30".into(),
+        subnet: "255.255.255.0".into(),
+        mask: "24".into(),
+        router: "10.10.20.254".into(), // ignored by RFC 3442 §3
+        staticroutes: "10.100.0.0/16 10.255.0.1 172.16.0.0/12 10.255.0.1".into(),
+        msstaticroutes: String::new(),
+        dns: "202.96.128.86".into(),
+        serverid: "10.10.20.1".into(),
+        lease: "3600".into(),
+        extra_forbidden_subnets: vec![],
+    };
+    assert_eq!(hook_udhcpc_with("bound", &env_bound, &mut mock), 0);
+    assert!(mock.table108_guard_resident);
+    assert!(!mock.table108_ever_flushed);
+    assert!(!mock.table108_dropped_guard_window);
+
+    let ops_bound = mock.joined_ops();
+    // Off-subnet GW /32 MUST be installed into main BEFORE main prefix route!
+    let main_gw_pos = ops_bound
+        .iter()
+        .position(|s| s == "replace 10.255.0.1/32 dev pon.45 scope link src 10.10.20.30 metric 208")
+        .expect("off-subnet GW /32 in main");
+    let main_dst_pos = ops_bound
+        .iter()
+        .position(|s| s == "replace 10.100.0.0/16 via 10.255.0.1 dev pon.45 src 10.10.20.30 metric 208")
+        .expect("main opt121 route");
+    assert!(main_gw_pos < main_dst_pos);
+
+    // Renew: drop 172.16.0.0/12 and change GW from 10.255.0.1 -> 10.255.0.2
+    mock.ops.clear();
+    let mut env_renew = env_bound.clone();
+    env_renew.staticroutes = "10.100.0.0/16 10.255.0.2".into();
+    assert_eq!(hook_udhcpc_with("renew", &env_renew, &mut mock), 0);
+    let ops_renew = mock.joined_ops();
+    assert!(
+        ops_renew.iter().any(|s| s == "del 172.16.0.0/12 via 10.255.0.1 dev pon.45 table 108"),
+        "renew must prune dropped Option 121 route: {ops_renew:?}"
+    );
+    assert!(
+        ops_renew.iter().any(|s| s == "del 10.255.0.1/32 dev pon.45 scope link table 108"),
+        "renew must prune replaced GW /32: {ops_renew:?}"
+    );
+    assert!(
+        ops_renew.iter().any(|s| s == "del 10.255.0.1/32 dev pon.45 metric 208"),
+        "renew must prune replaced main GW /32: {ops_renew:?}"
+    );
+
+    // Deconfig: MUST keep unreachable guard resident and NEVER flush Table 108!
+    mock.ops.clear();
+    assert_eq!(hook_udhcpc_with("deconfig", &env_renew, &mut mock), 0);
+    assert!(mock.table108_guard_resident);
+    assert!(
+        !mock.table108_ever_flushed,
+        "deconfig while enabled must NEVER flush Table 108"
+    );
+    assert!(!mock.table108_dropped_guard_window);
+    let ops_deconf = mock.joined_ops();
+    let guard_idx = ops_deconf
+        .iter()
+        .position(|s| s == "replace unreachable default metric 65535 table 108")
+        .expect("deconfig ensures unreachable guard");
+    let first_t108_del = ops_deconf
+        .iter()
+        .position(|s| s.starts_with("del ") && s.ends_with("table 108"))
+        .expect("deconfig deletes tracked dynamic routes");
+    assert!(guard_idx < first_t108_del);
+
+    // B. enabled=0 short-circuits bound & renew (zero route mutations!)
+    fs::write(
+        root.join("etc/config/zte_iptv"),
+        "config iptv 'main'\n\toption enabled '0'\n\toption ip4table '108'\n",
+    )
+    .unwrap();
+    mock.ops.clear();
+    assert_eq!(hook_udhcpc_with("bound", &env_bound, &mut mock), 0);
+    assert_eq!(hook_udhcpc_with("renew", &env_bound, &mut mock), 0);
+    assert!(mock.ops.is_empty(), "enabled=0 must short-circuit bound/renew");
+    assert!(!root.join("var/run/zte-iptv/lease.env").exists());
+
+    // C. PPPoE ifup -> ifdown order: replace unreachable BEFORE del default + del peer/32!
+    fs::write(
+        root.join("etc/config/zte_iptv"),
+        "config iptv 'main'\n\toption enabled '1'\n\toption mode 'ipoe_wan_only'\n\toption auth_type 'pppoe'\n\toption ip4table '108'\n",
+    )
+    .unwrap();
+    let mut mock_ppp = MockRouteBackend::default();
+    let ppp_up = IfaceHookEnv {
+        action: "ifup".into(),
+        interface: "zte_iptv_wan".into(),
+        device: "pppoe-zte_iptv_wan".into(),
+        ubus_wan_json_override: Some(
+            r#"{"up":true,"proto":"pppoe","l3_device":"pppoe-zte_iptv_wan","ipv4-address":[{"address":"10.22.33.44","mask":32,"ptp":"10.22.33.1"}],"dns-server":["202.96.128.86"]}"#.into(),
+        ),
+    };
+    assert_eq!(hook_iface_with(&ppp_up, &mut mock_ppp), 0);
+    mock_ppp.ops.clear();
+    mock_ppp.table108_guard_resident = false; // simulate fresh process verifying strict ordering
+    let ppp_down = IfaceHookEnv {
+        action: "ifdown".into(),
+        interface: "zte_iptv_wan".into(),
+        device: "pppoe-zte_iptv_wan".into(),
+        ubus_wan_json_override: None,
+    };
+    assert_eq!(hook_iface_with(&ppp_down, &mut mock_ppp), 0);
+    assert!(!mock_ppp.table108_dropped_guard_window);
+    let ops_pd = mock_ppp.joined_ops();
+    let p_guard = ops_pd
+        .iter()
+        .position(|s| s == "replace unreachable default metric 65535 table 108")
+        .expect("pppoe ifdown guard");
+    let p_del_def = ops_pd
+        .iter()
+        .position(|s| s.starts_with("del default ") && s.ends_with("table 108"))
+        .expect("pppoe ifdown del default");
+    let p_del_peer = ops_pd
+        .iter()
+        .position(|s| s == "del 10.22.33.1/32 dev pppoe-zte_iptv_wan scope link table 108")
+        .expect("pppoe ifdown del peer/32");
+    assert!(p_guard < p_del_def && p_del_def < p_del_peer);
+
+    // D. static_unauth ifup -> ifdown order + ipoe_bridge+bridge_router_ipoe=1 guard seeding!
+    fs::write(
+        root.join("etc/config/zte_iptv"),
+        "config iptv 'main'\n\toption enabled '1'\n\toption mode 'ipoe_bridge'\n\toption bridge_router_ipoe '1'\n\toption auth_type 'static_unauth'\n\toption static_ipaddr '10.254.253.2'\n\toption static_netmask '255.255.255.0'\n\toption static_gateway '10.254.253.1'\n\toption ip4table '108'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("etc/config/network"),
+        "config interface 'zte_iptv_wan'\n\toption proto 'static'\n\toption device 'br-iptv'\n\toption ipaddr '10.254.253.2'\n\toption netmask '255.255.255.0'\n\toption gateway '10.254.253.1'\n",
+    )
+    .unwrap();
+    let mut mock_st = MockRouteBackend::default();
+    seed_runtime_table_guard_with(
+        108,
+        "ipoe_bridge",
+        true,
+        "",
+        "",
+        "br-iptv",
+        "static_unauth",
+        &mut mock_st,
+    );
+    let st_seed_ops = mock_st.joined_ops();
+    assert!(
+        st_seed_ops.iter().any(|s| s == "replace 10.254.253.0/24 dev br-iptv scope link src 10.254.253.2 table 108"),
+        "ipoe_bridge+bridge_router_ipoe=1 must seed static_unauth on br-iptv: {st_seed_ops:?}"
+    );
+    // Verify status.rs reports mask "24" (not hardcoded "30") for static_unauth 255.255.255.0!
+    let st_json = build_status_json();
+    assert!(st_json.contains(r#""mask":"24""#), "status.rs must compute static_unauth mask dynamically: {st_json}");
+
+    // static_unauth ifup -> ifdown
+    mock_st.ops.clear();
+    let st_up = IfaceHookEnv {
+        action: "ifup".into(),
+        interface: "zte_iptv_wan".into(),
+        device: "br-iptv".into(),
+        ubus_wan_json_override: None,
+    };
+    assert_eq!(hook_iface_with(&st_up, &mut mock_st), 0);
+    mock_st.ops.clear();
+    mock_st.table108_guard_resident = false;
+    let st_down = IfaceHookEnv {
+        action: "ifdown".into(),
+        interface: "zte_iptv_wan".into(),
+        device: "br-iptv".into(),
+        ubus_wan_json_override: None,
+    };
+    assert_eq!(hook_iface_with(&st_down, &mut mock_st), 0);
+    assert!(!mock_st.table108_dropped_guard_window);
+    let ops_sd = mock_st.joined_ops();
+    assert!(ops_sd.iter().any(|s| s == "del default via 10.254.253.1 dev br-iptv table 108"));
+    assert!(ops_sd.iter().any(|s| s == "del 10.254.253.1/32 dev br-iptv scope link table 108"));
+    assert!(ops_sd.iter().any(|s| s == "del 10.254.253.0/24 dev br-iptv scope link table 108"));
+
+    std::env::remove_var("ZTE_SYSROOT");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/* ---- Group 3: DHCP Option Preservation ---- */
+
+#[test]
+fn test_w2_g3_dhcp_option_preservation_and_ipv4_dns_validation() {
+    // Pure helper checks
+    let existing = vec![
+        "43,010203".to_string(),
+        "6,1.1.1.1".to_string(),
+        "121,10.0.0.0/8,10.10.20.1".to_string(),
+        "125,00000de9".to_string(),
+    ];
+    let updated = update_dhcp_option_6(&existing, Some("6,202.96.128.86,202.96.128.166")).unwrap();
+    assert_eq!(
+        updated,
+        vec![
+            "43,010203",
+            "121,10.0.0.0/8,10.10.20.1",
+            "125,00000de9",
+            "6,202.96.128.86,202.96.128.166",
+        ]
+    );
+    // Clean / no-op when already identical
+    assert_eq!(
+        update_dhcp_option_6(&updated, Some("6,202.96.128.86,202.96.128.166")),
+        None
+    );
+
+    // End-to-end offline sysroot test for both hook-udhcpc and hook-iface
+    let _guard = ENV_LOCK.lock().unwrap();
+    let root = new_test_sysroot("g3_dhcp");
+    fs::create_dir_all(root.join("sys/class/net/pon.45")).unwrap();
+    fs::write(
+        root.join("etc/config/zte_iptv"),
+        "config iptv 'main'\n\
+         \toption enabled '1'\n\
+         \toption mode 'ipoe_route'\n\
+         \toption dhcp_enable '1'\n\
+         \toption pass_iptv_dns '1'\n\
+         \toption ip4table '108'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("etc/config/dhcp"),
+        "config dhcp 'zte_iptv_lan'\n\
+         \toption interface 'zte_iptv_lan'\n\
+         \tlist dhcp_option '43,010203'\n\
+         \tlist dhcp_option '6,10.0.0.1'\n\
+         \tlist dhcp_option '121,10.0.0.0/8,10.10.20.1'\n\
+         \tlist dhcp_option '125,00000de9'\n",
+    )
+    .unwrap();
+
+    std::env::set_var("ZTE_SYSROOT", &root);
+    std::env::remove_var("ZTE_UCI_USE_CLI");
+
+    // 1. hook-udhcpc bound with mixed valid + malicious/IPv6/invalid DNS tokens
+    let mut mock = MockRouteBackend::default();
+    let env = UdhcpcHookEnv {
+        uci_interface: "zte_iptv_wan".into(),
+        dev: "pon.45".into(),
+        ip: "10.10.20.30".into(),
+        subnet: "255.255.255.0".into(),
+        mask: "24".into(),
+        router: "10.10.20.1".into(),
+        staticroutes: String::new(),
+        msstaticroutes: String::new(),
+        dns: "2001:db8::53 0.0.0.0 202.96.128.86 bad;rm 224.0.0.1 202.96.128.166".into(),
+        serverid: "10.10.20.1".into(),
+        lease: "3600".into(),
+        extra_forbidden_subnets: vec![],
+    };
+    assert_eq!(hook_udhcpc_with("bound", &env, &mut mock), 0);
+
+    let dhcp_pkg = ferro_common::uci::UciPackage::load(&root, "dhcp").unwrap();
+    let opts = dhcp_pkg.get_list("zte_iptv_lan", "dhcp_option");
+    assert_eq!(
+        opts,
+        vec![
+            "43,010203",
+            "121,10.0.0.0/8,10.10.20.1",
+            "125,00000de9",
+            "6,202.96.128.86,202.96.128.166",
+        ]
+    );
+    // Idempotent second call returns false (no dnsmasq reload!)
+    assert!(!sync_iptv_dhcp_dns_option("202.96.128.86 202.96.128.166"));
+
+    // 2. hook-iface PPPoE ifup updates ONLY 6,* and preserves 43/121/125
+    fs::write(
+        root.join("etc/config/zte_iptv"),
+        "config iptv 'main'\n\
+         \toption enabled '1'\n\
+         \toption mode 'ipoe_route'\n\
+         \toption auth_type 'pppoe'\n\
+         \toption dhcp_enable '1'\n\
+         \toption pass_iptv_dns '1'\n\
+         \toption ip4table '108'\n",
+    )
+    .unwrap();
+    let ppp_env = IfaceHookEnv {
+        action: "ifup".into(),
+        interface: "zte_iptv_wan".into(),
+        device: "pppoe-zte_iptv_wan".into(),
+        ubus_wan_json_override: Some(
+            r#"{"up":true,"proto":"pppoe","l3_device":"pppoe-zte_iptv_wan","ipv4-address":[{"address":"10.22.33.44","mask":32,"ptp":"10.22.33.1"}],"dns-server":["fe80::1","114.114.114.114","bad-token"]}"#.into(),
+        ),
+    };
+    assert_eq!(hook_iface_with(&ppp_env, &mut mock), 0);
+    let dhcp_pkg2 = ferro_common::uci::UciPackage::load(&root, "dhcp").unwrap();
+    assert_eq!(
+        dhcp_pkg2.get_list("zte_iptv_lan", "dhcp_option"),
+        vec![
+            "43,010203",
+            "121,10.0.0.0/8,10.10.20.1",
+            "125,00000de9",
+            "6,114.114.114.114",
+        ]
+    );
+
+    std::env::remove_var("ZTE_SYSROOT");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/* ---- Group 4: Daemon Init, Public-WAN Guard & nftables Diffing ---- */
+
+#[test]
+fn test_w2_g4_daemon_init_public_wan_guard_and_nft_diffing() {
+    // 1. Strict netdev name validation
+    assert!(is_valid_netdev_name("pon.45"));
+    assert!(is_valid_netdev_name("br-iptv"));
+    assert!(is_valid_netdev_name("pppoe-zte_iptv_")); // 15 chars
+    assert!(!is_valid_netdev_name(""));
+    assert!(!is_valid_netdev_name("."));
+    assert!(!is_valid_netdev_name(".."));
+    assert!(!is_valid_netdev_name("a..b"));
+    assert!(!is_valid_netdev_name("a/b"));
+    assert!(!is_valid_netdev_name("eth\"0"));
+    assert!(!is_valid_netdev_name("eth'0"));
+    assert!(!is_valid_netdev_name("eth 0"));
+    assert!(!is_valid_netdev_name("-eth0"));
+    assert!(!is_valid_netdev_name("0123456789abcdef")); // 16 chars (>15)
+
+    let _guard = ENV_LOCK.lock().unwrap();
+    let root = new_test_sysroot("g4_init");
+    for d in [
+        "pon.45", "pon.51", "br-lan", "eth1.100", "eth2", "wan", "wan6", "wan2", "wan_eth",
+        "pppoe-fiber",
+    ] {
+        fs::create_dir_all(root.join(format!("sys/class/net/{d}"))).unwrap();
+    }
+    fs::create_dir_all(root.join("proc/net")).unwrap();
+    fs::write(
+        root.join("proc/net/route"),
+        "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+         pppoe-fiber\t00000000\t0101010A\t0003\t0\t0\t0\t00000000\t0\t0\t0\n\
+         br-lan\t0001A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("etc/config/network"),
+        "config interface 'lan'\n\toption device 'br-lan'\n\toption ipaddr '192.168.1.1/24'\n\
+         config interface 'wan'\n\toption device 'pon.41'\n\
+         config interface 'wan2'\n\toption device 'eth1.100'\n\
+         config interface 'isp_alt'\n\toption device 'eth2'\n\
+         config interface 'zte_iptv_wan'\n\toption device 'pon.45'\n\
+         config interface 'zte_iptv_mcast'\n\toption device 'pon.51'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("etc/config/firewall"),
+        "config zone\n\toption name 'wan'\n\tlist network 'wan'\n\tlist network 'isp_alt'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("etc/config/zte_iptv"),
+        "config iptv 'main'\n\toption enabled '1'\n\toption mode 'ipoe_wan_only'\n\toption vlan_id '45'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("etc/config/zte_omcproxy"),
+        "config omcproxy 'main'\n\toption enabled '0'\n\toption uplink 'auto'\n\tlist downlink 'lan'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("etc/config/zte_msd"),
+        "config msd 'main'\n\toption enabled '0'\n\toption port '4022'\n",
+    )
+    .unwrap();
+
+    std::env::set_var("ZTE_SYSROOT", &root);
+    std::env::remove_var("ZTE_UCI_USE_CLI");
+
+    // 2. triggers outputs EMPTY when disabled (ZERO network reload trigger!)
+    assert_eq!(omc_init_triggers(), "");
+    assert_eq!(msd_init_triggers(), "");
+
+    // 3. is_public_wan_dev catches wan, wan6, wan2, wan_eth, wan2 device, wan-zone dev, default-route dev
+    let ubus = vec![UbusIfaceInfo {
+        interface: "wan".into(),
+        device: "pon.41".into(),
+        l3_device: "pppoe-wan".into(),
+    }];
+    for blocked in [
+        "wan",
+        "wan6",
+        "wan2",
+        "wan_eth",
+        "eth1.100",
+        "eth2",
+        "pppoe-fiber",
+        "pppoe-wan",
+    ] {
+        assert!(
+            is_public_wan_dev(None, blocked, &ubus),
+            "{blocked} must be blocked as public WAN"
+        );
+    }
+    assert!(!is_public_wan_dev(Some("zte_iptv_wan"), "pon.45", &ubus));
+    assert!(!is_public_wan_dev(Some("zte_iptv_mcast"), "pon.51", &ubus));
+
+    // 4. MSD blocks public WAN across ALL 3 roles (mdev, idev, udev)!
+    fs::write(
+        root.join("etc/config/zte_msd"),
+        "config msd 'main'\n\
+         \toption enabled '1'\n\
+         \toption mcast_iface 'eth1.100'\n\
+         \toption igmp_iface 'wan_eth'\n\
+         \toption ucast_iface 'pppoe-fiber'\n\
+         \toption enable_fcc '1'\n",
+    )
+    .unwrap();
+    let msd_trig = msd_init_triggers();
+    assert!(msd_trig.contains("cfg:network\n"));
+    assert!(msd_trig.contains("if:eth1.100\n"));
+    assert!(msd_trig.contains("if:wan_eth\n"));
+    assert!(msd_trig.contains("if:pppoe-fiber\n"));
+
+    let mut fw4_reloads = 0usize;
+    let res_blocked = msd_init_prepare_with(&ubus, &mut || fw4_reloads += 1).unwrap();
+    assert_eq!(res_blocked, PrepareOutcome::Standby);
+    assert!(!root.join(MSD_NFT_IN.trim_start_matches('/')).exists());
+
+    // 5. MSD valid prepare + legacy cleanup + content-diffed nftables + runtime.cfg round-trip!
+    let legacy_msd = root.join(MSD_LEGACY_NFT_IN.trim_start_matches('/'));
+    fs::create_dir_all(legacy_msd.parent().unwrap()).unwrap();
+    fs::write(&legacy_msd, "stale\n").unwrap();
+    fs::write(
+        root.join("etc/config/zte_msd"),
+        "config msd 'main'\n\
+         \toption enabled '1'\n\
+         \toption port '4022'\n\
+         \toption bind_scope 'lan'\n\
+         \toption mcast_iface 'pon.51'\n\
+         \toption igmp_iface 'pon.45'\n\
+         \toption ucast_iface 'pon.45'\n\
+         \toption enable_fcc '1'\n\
+         \toption bind_cpu 'cpu1'\n\
+         \toption token 'sec123'\n",
+    )
+    .unwrap();
+    fw4_reloads = 0;
+    let res_ok = msd_init_prepare_with(&ubus, &mut || fw4_reloads += 1).unwrap();
+    assert_eq!(
+        res_ok,
+        PrepareOutcome::Ready {
+            netdevs: vec!["pon.51".into(), "pon.45".into()]
+        }
+    );
+    assert_eq!(fw4_reloads, 1, "first prepare writes .nft and reloads fw4 once");
+    assert!(!legacy_msd.exists(), "legacy chain-prepend hook must be removed");
+    let msd_nft = fs::read_to_string(root.join(MSD_NFT_IN.trim_start_matches('/'))).unwrap();
+    assert!(msd_nft.contains("udp dport 32000-51999"), "FCC range must match hub.rs: {msd_nft}");
+
+    // Second identical prepare -> ZERO fw4 reloads!
+    let _ = msd_init_prepare_with(&ubus, &mut || fw4_reloads += 1).unwrap();
+    assert_eq!(fw4_reloads, 1, "unchanged .nft must NOT trigger fw4 reload");
+
+    // Round-trip MSD runtime.cfg via `--from-state`!
+    let msd_cfg_path = root.join(MSD_RUNTIME_CFG.trim_start_matches('/'));
+    let parsed_msd = parse_msd_args(&[
+        "--from-state".into(),
+        msd_cfg_path.to_string_lossy().into_owned(),
+    ])
+    .expect("msd --from-state round-trip");
+    assert_eq!(parsed_msd.bind_ip, "192.168.1.1");
+    assert_eq!(parsed_msd.bind_port, 4022);
+    assert_eq!(parsed_msd.mcast_ifname, "pon.51");
+    assert_eq!(parsed_msd.igmp_ifname, "pon.45");
+    assert_eq!(parsed_msd.ucast_ifname, "pon.45");
+    assert_eq!(parsed_msd.bind_cpu, 1);
+    assert_eq!(parsed_msd.token, "sec123");
+
+    // Stop runs fw4 reload iff a file was deleted; 2nd stop -> 0 reloads!
+    assert_eq!(msd_init_stop_with(&mut || fw4_reloads += 1), 0);
+    assert_eq!(fw4_reloads, 2);
+    assert_eq!(msd_init_stop_with(&mut || fw4_reloads += 1), 0);
+    assert_eq!(fw4_reloads, 2, "stop on already-clean state must NOT reload fw4");
+
+    // 6. OMCProxy prepare + legacy cleanup + content-diffed nftables + runtime.cfg round-trip!
+    for lp in [OMC_LEGACY_NFT_IN, OMC_LEGACY_NFT_FWD] {
+        let p = root.join(lp.trim_start_matches('/'));
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, "stale\n").unwrap();
+    }
+    fs::write(
+        root.join("etc/config/zte_omcproxy"),
+        "config omcproxy 'main'\n\
+         \toption enabled '1'\n\
+         \toption uplink 'zte_iptv_mcast'\n\
+         \toption igmp_uplink 'zte_iptv_wan'\n\
+         \tlist downlink 'lan'\n\
+         \toption igmp_version '2'\n\
+         \toption quickleave '1'\n\
+         \toption query_interval '45'\n\
+         \toption robustness '3'\n\
+         \toption ipv6_scope 'site'\n",
+    )
+    .unwrap();
+    let mut omc_fw4 = 0usize;
+    let omc_res = omc_init_prepare_with(&ubus, &mut || omc_fw4 += 1).unwrap();
+    assert_eq!(
+        omc_res,
+        PrepareOutcome::Ready {
+            netdevs: vec!["pon.51".into(), "pon.45".into(), "br-lan".into()]
+        }
+    );
+    assert_eq!(omc_fw4, 1);
+    assert!(!root.join(OMC_LEGACY_NFT_IN.trim_start_matches('/')).exists());
+    assert!(!root.join(OMC_LEGACY_NFT_FWD.trim_start_matches('/')).exists());
+    let omc_in = fs::read_to_string(root.join(OMC_NFT_IN.trim_start_matches('/'))).unwrap();
+    let omc_fwd = fs::read_to_string(root.join(OMC_NFT_FWD.trim_start_matches('/'))).unwrap();
+    assert!(omc_in.contains("allow asymmetric IGMP uplink"));
+    assert!(omc_fwd.contains("meta nfproto ipv6"));
+    // Second identical prepare -> 0 extra fw4 reloads
+    let _ = omc_init_prepare_with(&ubus, &mut || omc_fw4 += 1).unwrap();
+    assert_eq!(omc_fw4, 1);
+
+    let omc_cfg_path = root.join(OMC_RUNTIME_CFG.trim_start_matches('/'));
+    let parsed_omc = parse_omc_args(&[
+        "--from-state".into(),
+        omc_cfg_path.to_string_lossy().into_owned(),
+    ])
+    .expect("omc --from-state round-trip");
+    assert_eq!(parsed_omc.up_name, "pon.51");
+    assert_eq!(parsed_omc.igmp_up_name, "pon.45");
+    assert_eq!(parsed_omc.down_names, vec!["br-lan"]);
+    assert!(parsed_omc.quickleave);
+    assert!(parsed_omc.force_igmpv2);
+    assert_eq!(parsed_omc.query_interval, 45);
+    assert_eq!(parsed_omc.robustness, 3);
+    assert_eq!(parsed_omc.ipv6_min_scope, 0x05);
+
+    assert_eq!(omc_init_stop_with(&mut || omc_fw4 += 1), 0);
+    assert_eq!(omc_fw4, 2);
+    assert_eq!(omc_init_stop_with(&mut || omc_fw4 += 1), 0);
+    assert_eq!(omc_fw4, 2);
+
+    std::env::remove_var("ZTE_SYSROOT");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/* ---- Group 5: Sysctl & Bridge Reconciliation ---- */
+
+#[test]
+fn test_w2_g5_sysctl_and_bridge_reconciliation() {
+    // 1. Single force_igmp_version precedence rule
+    assert_eq!(resolve_force_igmp_version(true, "2", true, "0"), 2);
+    assert_eq!(resolve_force_igmp_version(true, "2", true, "3"), 2);
+    assert_eq!(resolve_force_igmp_version(true, "3", true, "2"), 2);
+    assert_eq!(resolve_force_igmp_version(false, "2", true, "0"), 0);
+    assert_eq!(resolve_force_igmp_version(false, "2", true, "3"), 3);
+
+    let _guard = ENV_LOCK.lock().unwrap();
+    let root = new_test_sysroot("g5_sysctl");
+
+    // Seed procfs rp_filter & force_igmp_version files (including sentinel default/rp_filter = 1!)
+    for d in ["default", "all", "pon.45", "pon.51", "br-iptv", "br-lan", "pppoe-zte_iptv_wan"] {
+        let dir = root.join(format!("proc/sys/net/ipv4/conf/{d}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("rp_filter"), "1\n").unwrap();
+        fs::write(dir.join("force_igmp_version"), "2\n").unwrap();
+    }
+    fs::create_dir_all(root.join("sys/class/net/pon")).unwrap();
+    fs::create_dir_all(root.join("sys/class/net/pon.45")).unwrap();
+    fs::create_dir_all(root.join("sys/class/net/pon.51")).unwrap();
+    fs::create_dir_all(root.join("sys/class/net/br-lan/bridge")).unwrap();
+    fs::create_dir_all(root.join("sys/class/net/br-iptv/bridge")).unwrap();
+    fs::create_dir_all(root.join("sys/class/net/br-iptv/brif/pon.45")).unwrap();
+    fs::create_dir_all(root.join("sys/class/net/br-iptv/brif/pon.51")).unwrap();
+    fs::write(root.join("sys/class/net/br-iptv/bridge/multicast_snooping"), "0\n").unwrap();
+    fs::write(root.join("sys/class/net/br-iptv/bridge/multicast_querier"), "1\n").unwrap();
+    fs::write(root.join("sys/class/net/br-iptv/brif/pon.51/unicast_flood"), "1\n").unwrap();
+    fs::write(root.join("sys/class/net/br-iptv/brif/pon.51/learning"), "1\n").unwrap();
+    fs::write(root.join("sys/class/net/br-iptv/brif/pon.45/multicast_router"), "1\n").unwrap();
+    fs::write(root.join("sys/class/net/br-lan/bridge/multicast_snooping"), "0\n").unwrap();
+    fs::write(root.join("sys/class/net/br-lan/bridge/multicast_querier"), "1\n").unwrap();
+
+    fs::write(
+        root.join("etc/config/network"),
+        "config device\n\toption name 'br-lan'\n\toption type 'bridge'\n\tlist ports 'lan1'\n\tlist ports 'lan2'\n\
+         config interface 'lan'\n\toption device 'br-lan'\n\toption ipaddr '192.168.1.1/24'\n\
+         config device 'zte_iptv_wan_dev'\n\toption name 'pon.45'\n\
+         config device 'zte_iptv_mcast_dev'\n\toption name 'pon.51'\n\
+         config interface 'zte_iptv_wan'\n\toption device 'pon.45'\n\toption ip4table '108'\n\
+         config interface 'zte_iptv_lan'\n\toption device 'br-iptv'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("etc/config/zte_iptv"),
+        "config iptv 'main'\n\
+         \toption enabled '1'\n\
+         \toption mode 'ipoe_bridge'\n\
+         \toption vlan_id '45'\n\
+         \toption mcast_vlan '51'\n\
+         \toption auth_type 'pppoe'\n\
+         \toption bridge_igmp_snooping '0'\n\
+         \toption bridge_router_ipoe '1'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("etc/config/zte_omcproxy"),
+        "config omcproxy 'main'\n\
+         \toption enabled '1'\n\
+         \toption uplink 'pon.51'\n\
+         \tlist downlink 'br-lan'\n\
+         \tlist downlink 'br-iptv'\n\
+         \toption snooping_guard '1'\n\
+         \toption igmp_version '2'\n",
+    )
+    .unwrap();
+
+    std::env::set_var("ZTE_SYSROOT", &root);
+    std::env::remove_var("ZTE_UCI_USE_CLI");
+
+    // A. rp_filter never touches default/rp_filter, clears all/rp_filter, covers pppoe + mcast_subif;
+    //    omcproxy snooping_guard=1 does NOT clobber ipoe_bridge bridge_igmp_snooping=0!
+    reconcile_iptv_sysctls(&SysctlReconcileOpts {
+        extra_rp_devs: &["pon.45", "pon.51", "br-lan"],
+        igmp_devs: &["pon.45", "pon.51"],
+        omc_down_bridges: &["br-lan", "br-iptv"],
+        omc_snooping_guard: true,
+        apply_bridge_flags: true,
+    });
+
+    assert_eq!(
+        fs::read_to_string(root.join("proc/sys/net/ipv4/conf/default/rp_filter")).unwrap().trim(),
+        "1",
+        "default/rp_filter must NEVER be overwritten!"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("proc/sys/net/ipv4/conf/all/rp_filter")).unwrap().trim(),
+        "0",
+        "all/rp_filter must be cleared when IPTV active"
+    );
+    for d in ["pon.45", "pon.51", "br-iptv", "pppoe-zte_iptv_wan"] {
+        assert_eq!(
+            fs::read_to_string(root.join(format!("proc/sys/net/ipv4/conf/{d}/rp_filter")))
+                .unwrap()
+                .trim(),
+            "0",
+            "{d}/rp_filter must be 0"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("sys/class/net/br-iptv/bridge/multicast_snooping"))
+            .unwrap()
+            .trim(),
+        "0",
+        "ipoe_bridge bridge_igmp_snooping=0 must NEVER be overridden by omcproxy!"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("sys/class/net/br-lan/bridge/multicast_snooping"))
+            .unwrap()
+            .trim(),
+        "1",
+        "br-lan snooping_guard=1 must still apply"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("sys/class/net/br-iptv/bridge/multicast_querier"))
+            .unwrap()
+            .trim(),
+        "0"
+    );
+
+    // B. hook-net restores flags on BOTH br-iptv add AND subif add (plus msd igmp_version=0 reset!)
+    fs::write(root.join("sys/class/net/br-iptv/brif/pon.51/learning"), "1\n").unwrap();
+    fs::write(root.join("sys/class/net/br-iptv/brif/pon.51/unicast_flood"), "1\n").unwrap();
+    fs::write(root.join("proc/sys/net/ipv4/conf/pon.51/rp_filter"), "1\n").unwrap();
+    assert_eq!(
+        hook_net_with(&NetHookEnv {
+            action: "add".into(),
+            dev: "pon.51".into(),
+        }),
+        0
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("sys/class/net/br-iptv/brif/pon.51/learning")).unwrap().trim(),
+        "0"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("sys/class/net/br-iptv/brif/pon.51/unicast_flood"))
+            .unwrap()
+            .trim(),
+        "0"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("proc/sys/net/ipv4/conf/pon.51/rp_filter")).unwrap().trim(),
+        "0"
+    );
+
+    // br-iptv recreate in ipoe_route mode with omcproxy on zte_iptv_lan -> multicast_querier=0 (no UCI fight!)
+    fs::write(
+        root.join("etc/config/zte_iptv"),
+        "config iptv 'main'\n\
+         \toption enabled '1'\n\
+         \toption mode 'ipoe_route'\n\
+         \toption vlan_id '45'\n\
+         \toption ip4table '109'\n\
+         \toption lan_ipaddr '192.168.88.1'\n\
+         \toption lan_netmask '255.255.255.0'\n\
+         \tlist lan_ports 'lan2'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("etc/config/zte_omcproxy"),
+        "config omcproxy 'main'\n\toption enabled '1'\n\tlist downlink 'zte_iptv_lan'\n",
+    )
+    .unwrap();
+    let mut mock_apply = MockRouteBackend::default();
+    let res = apply_config_with(false, &mut mock_apply).expect("apply ipoe_route via UciPackage");
+    assert_eq!(res.action, "applied");
+    // Verify old table 108 was flushed when ip4table changed 108 -> 109!
+    assert!(
+        mock_apply.joined_ops().iter().any(|s| s == "flush table 108"),
+        "changing ip4table 108->109 must flush old table 108: {:?}",
+        mock_apply.joined_ops()
+    );
+    // Verify UCI network.zte_iptv_br.multicast_querier == '0' when omcproxy manages br-iptv!
+    let net_after = ferro_common::uci::UciPackage::load(&root, "network").unwrap();
+    assert_eq!(
+        net_after.get("zte_iptv_br", "multicast_querier"),
+        Some("0"),
+        "apply must set UCI multicast_querier=0 when omcproxy active on br-iptv"
+    );
+    // And hook-net on br-iptv add keeps multicast_querier=0!
+    fs::write(root.join("sys/class/net/br-iptv/bridge/multicast_querier"), "1\n").unwrap();
+    assert_eq!(
+        hook_net_with(&NetHookEnv {
+            action: "add".into(),
+            dev: "br-iptv".into(),
+        }),
+        0
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("sys/class/net/br-iptv/bridge/multicast_querier"))
+            .unwrap()
+            .trim(),
+        "0"
+    );
+
+    std::env::remove_var("ZTE_SYSROOT");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/* ---- Group 6: Daemon Regression Tests ---- */
+
+#[test]
+fn test_w2_g6_daemon_regressions_http_crlf_mfcs6_bind_cpu_and_bind_scope() {
+    // 1. set_http_error emits strict CRLF status line (NO bare \n before \r\n!)
+    let resp = format_http_error_response(403, "Forbidden (Invalid Token)\n");
+    let (status_line, rest) = resp.split_once("\r\n").expect("CRLF status line");
+    assert_eq!(status_line, "HTTP/1.1 403 Forbidden (Invalid Token)");
+    assert!(!status_line.contains('\n'), "status line must contain zero bare LF");
+    assert!(rest.contains("Content-Length: 26\r\n"));
+    assert!(rest.ends_with("\r\n\r\nForbidden (Invalid Token)\n"));
+
+    let resp_404 = format_http_error_response(404, "Not Found\n");
+    assert!(resp_404.starts_with("HTTP/1.1 404 Not Found\r\n"));
+    #[cfg(target_os = "linux")]
+    {
+        let mut cli = crate::msd::http::HttpClient::new(0, -1, Ipv4Addr::new(192, 168, 1, 50), 0, 1);
+        cli.set_http_error(-1, 404, "Not Found\n");
+        let cli_resp = String::from_utf8(cli.hdr_buf.clone()).unwrap();
+        assert!(cli_resp.starts_with("HTTP/1.1 404 Not Found\r\n"));
+    }
+
+    // 2. IPv6 mfcs6 300s idle expiry
+    let mut ocfg = OmcConfig::default();
+    ocfg.up_name = "pon.45".into();
+    ocfg.down_names = vec!["br-lan".into()];
+    ocfg.status_path.clear();
+    let downs = vec![DownlinkIface {
+        name: "br-lan".into(),
+        ifindex: 5,
+        vif4: 1,
+        mif6: 1,
+        addr4: Ipv4Addr::new(192, 168, 1, 1),
+        addr6_ll: Some("fe80::1".parse().unwrap()),
+    }];
+    let mut ort = OmcRuntime::new(ocfg, 3, downs);
+    ort.mfcs6[0].used = true;
+    ort.mfcs6[0].src = "2001:db8::1".parse().unwrap();
+    ort.mfcs6[0].grp = "ff0e::101".parse().unwrap();
+    ort.mfcs6[0].last_active_sec = 100;
+    ort.expire_idle_mfcs_v6(400);
+    assert!(ort.mfcs6[0].used, "entry at exact 300s boundary remains active");
+    ort.expire_idle_mfcs_v6(401);
+    assert!(!ort.mfcs6[0].used, "entry idle >300s must be expired");
+
+    // 3. bind_cpu parses cpu0/cpu1/1 properly; CLI `-C cpu1` sets bind_cpu=1
+    assert_eq!(parse_bind_cpu_cli("cpu0"), 0);
+    assert_eq!(parse_bind_cpu_cli("cpu1"), 1);
+    assert_eq!(parse_bind_cpu_cli("1"), 1);
+    assert_eq!(parse_bind_cpu_cli("0"), 0);
+    assert_eq!(parse_bind_cpu_cli("-1"), -1);
+    assert_eq!(parse_bind_cpu_cli("bogus"), -1);
+    assert_eq!(parse_bind_cpu_uci("0"), -1);
+    assert_eq!(parse_bind_cpu_uci(""), -1);
+    assert_eq!(parse_bind_cpu_uci("cpu0"), 0);
+    assert_eq!(parse_bind_cpu_uci("cpu1"), 1);
+    assert_eq!(parse_bind_cpu_uci("1"), 1);
+
+    let mcfg_cpu = parse_msd_args(&["-C".into(), "cpu1".into()]).unwrap();
+    assert_eq!(mcfg_cpu.bind_cpu, 1);
+
+    // 4. bind_scope=lan & -b invalid fail closed instead of 0.0.0.0 fallback!
+    assert!(parse_msd_args(&["-b".into(), "192.168.1.1 10.0.0.1".into()]).is_err());
+    assert!(parse_msd_args(&["-b".into(), "not-an-ip".into()]).is_err());
+
+    let _guard = ENV_LOCK.lock().unwrap();
+    let root = new_test_sysroot("g6_bind");
+    fs::write(
+        root.join("etc/config/network"),
+        "config interface 'lan'\n\toption ipaddr '192.168.1.1/24 10.0.0.1/24'\n",
+    )
+    .unwrap();
+    std::env::set_var("ZTE_SYSROOT", &root);
+    std::env::remove_var("ZTE_UCI_USE_CLI");
+    assert!(
+        resolve_msd_bind_ip("lan").is_err(),
+        "multi-IP lan_ip must fail closed under bind_scope=lan"
+    );
+    fs::write(
+        root.join("etc/config/network"),
+        "config interface 'lan'\n\toption ipaddr 'invalid-ip'\n",
+    )
+    .unwrap();
+    assert!(
+        resolve_msd_bind_ip("lan").is_err(),
+        "invalid lan_ip must fail closed under bind_scope=lan"
+    );
+    std::env::remove_var("ZTE_SYSROOT");
+    let _ = fs::remove_dir_all(&root);
+
+    // 5. New CtlCommand subcommands + state format round-trips
+    assert_eq!(
+        parse_ctl_command(&["zte-iptv-ctl".into(), "hook-iface".into()]).unwrap(),
+        CtlCommand::HookIface
+    );
+    assert_eq!(
+        parse_ctl_command(&["zte-iptv-ctl".into(), "hook-net".into()]).unwrap(),
+        CtlCommand::HookNet
+    );
+    assert_eq!(
+        parse_ctl_command(&["zte-iptv-ctl".into(), "hook-udhcpc".into(), "bound".into()]).unwrap(),
+        CtlCommand::HookUdhcpc("bound".into())
+    );
+    assert_eq!(
+        parse_ctl_command(&["zte-iptv-ctl".into(), "omc-init".into(), "prepare".into()]).unwrap(),
+        CtlCommand::OmcInit(DaemonInitAction::Prepare)
+    );
+    assert_eq!(
+        parse_ctl_command(&["zte-iptv-ctl".into(), "msd-init".into(), "triggers".into()]).unwrap(),
+        CtlCommand::MsdInit(DaemonInitAction::Triggers)
+    );
+    let state_txt = format_msd_state(&MsdConfig::default());
+    assert!(state_txt.contains("bind_ip=0.0.0.0\n"));
+    let omc_txt = format_omc_state(&OmcConfig {
+        up_name: "pon.45".into(),
+        down_names: vec!["br-lan".into()],
+        ..Default::default()
+    });
+    assert!(omc_txt.contains("up=pon.45\n"));
+}
+
+/* ---- Group 7: Carbon Hostile-Audit Regression Tests (#1307 P1 Fixes) ---- */
+
+#[test]
+fn test_w2_g7_utf8_truncation_safety_and_runtime_cfg_crlf_injection() {
+    use crate::msd::proto::parse_msd_state_str;
+
+    // 1. Multi-byte UTF-8 straddling exact byte limits (15, 95, 127, 511) must NEVER panic!
+    let utf8_95 = format!("{}中", "a".repeat(94)); // '中' spans bytes 94..97 (straddles 95!)
+    let trunc_95 = sanitize_and_truncate_utf8(&utf8_95, 95);
+    assert_eq!(trunc_95.len(), 94);
+    assert_eq!(trunc_95, "a".repeat(94));
+
+    let utf8_511 = format!("rtsp://10.0.0.1:554/{}汉", "p".repeat(490)); // spans byte 511!
+    assert!(utf8_511.len() > 511);
+    let parsed_url = parse_rtsp_url(&utf8_511).expect("parse_rtsp_url must not panic on UTF-8");
+    assert!(parsed_url.uri.len() <= 511);
+    assert!(!parsed_url.uri.contains('\r') && !parsed_url.uri.contains('\n'));
+
+    // Upstream RTSP server sending UTF-8 Location (>511B) & Session (>127B) headers
+    let loc_hdr = format!("rtsp://10.1.2.3:554/{}字", "x".repeat(490));
+    let sess_hdr = format!("{}秒", "s".repeat(126)); // straddles byte 127!
+    let rtsp_raw = format!(
+        "RTSP/1.0 302 Moved\r\nLocation: {loc_hdr}\r\nSession: {sess_hdr};timeout=60\r\nContent-Length: 0\r\n\r\n"
+    );
+    let rtsp_resp = parse_rtsp_response(rtsp_raw.as_bytes()).expect("UTF-8 RTSP headers");
+    assert!(rtsp_resp.location.as_ref().unwrap().len() <= 511);
+    assert!(rtsp_resp.session_id.as_ref().unwrap().len() <= 127);
+
+    // CLI args with multi-byte UTF-8 straddling byte 15 & byte 95 must never panic
+    let utf8_15 = format!("{}网", "e".repeat(14)); // straddles 15!
+    let ocfg = parse_omc_args(&["-u".into(), utf8_15.clone(), "-d".into(), utf8_15.clone()])
+        .expect("omcproxy CLI UTF-8 must not panic");
+    assert_eq!(ocfg.up_name.len(), 14);
+
+    let mcfg_cli = parse_msd_args(&[
+        "-m".into(),
+        utf8_15,
+        "-U".into(),
+        utf8_95.clone(),
+        "-k".into(),
+        utf8_95,
+    ])
+    .expect("msd CLI UTF-8 must not panic");
+    assert_eq!(mcfg_cli.mcast_ifname.len(), 14);
+    assert_eq!(mcfg_cli.rtsp_ua.len(), 94);
+    assert_eq!(mcfg_cli.token.len(), 94);
+
+    // 2. CRLF / newline injection in rtsp_ua & token MUST be stripped before writing runtime.cfg
+    //    so attacker cannot inject `bind_ip=0.0.0.0` or extra RTSP headers!
+    let mut injected = MsdConfig::default();
+    injected.bind_ip = "192.168.1.1".into();
+    injected.rtsp_ua = "Lavf/60\r\nX-Injected: 1\nbind_ip=0.0.0.0".into();
+    injected.token = "tok\nbind_ip=0.0.0.0\r\nport=1".into();
+    let state_text = format_msd_state(&injected);
+    assert!(!state_text.contains("\nbind_ip=0.0.0.0"), "newline must not inject runtime.cfg keys: {state_text}");
+    assert!(!state_text.contains("X-Injected: 1\n"));
+    let roundtrip = parse_msd_state_str(&state_text).expect("sanitized state must parse");
+    assert_eq!(roundtrip.bind_ip, "192.168.1.1");
+    assert!(!roundtrip.rtsp_ua.contains('\r') && !roundtrip.rtsp_ua.contains('\n'));
+    assert!(!roundtrip.token.contains('\r') && !roundtrip.token.contains('\n'));
+
+    // Also test UTF-8 straddling byte 95 directly in parse_msd_state_str
+    let utf8_state = format!("bind_ip=192.168.1.1\nrtsp_ua={}中\ntoken={}中\n", "a".repeat(94), "b".repeat(94));
+    let parsed_utf8 = parse_msd_state_str(&utf8_state).expect("parse_msd_state_str UTF-8");
+    assert_eq!(parsed_utf8.rtsp_ua.len(), 94);
+    assert_eq!(parsed_utf8.token.len(), 94);
+}
+
+#[test]
+fn test_w2_g7_udhcpc_renew_onlink_to_gatewayed_no_wildcard_del_clobber() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let root = new_test_sysroot("g7_renew_onlink");
+    fs::create_dir_all(root.join("sys/class/net/br-iptv")).unwrap();
+    fs::create_dir_all(root.join("sys/class/net/pon.45")).unwrap();
+    fs::write(
+        root.join("etc/config/zte_iptv"),
+        "config iptv 'main'\n\
+         \toption enabled '1'\n\
+         \toption mode 'ipoe_route'\n\
+         \toption vlan_id '45'\n\
+         \toption ip4table '108'\n\
+         \toption lan_ipaddr '192.168.88.1'\n\
+         \toption lan_netmask '255.255.255.0'\n\
+         \toption sync_opt121_main '1'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("etc/config/network"),
+        "config interface 'lan'\n\toption device 'br-lan'\n\toption ipaddr '192.168.1.1/24'\n",
+    )
+    .unwrap();
+
+    std::env::set_var("ZTE_SYSROOT", &root);
+    std::env::remove_var("ZTE_UCI_USE_CLI");
+
+    // 1. Initial bound: 10.10.0.0/16 is ON-LINK (0.0.0.0), plus 172.16.0.0/12 via 10.20.0.1
+    let mut mock = MockRouteBackend::default();
+    let env_bound = UdhcpcHookEnv {
+        uci_interface: "zte_iptv_wan".into(),
+        dev: "pon.45".into(),
+        ip: "10.10.20.30".into(),
+        subnet: "255.255.255.0".into(),
+        mask: "24".into(),
+        router: String::new(),
+        staticroutes: "10.10.0.0/16 0.0.0.0 172.16.0.0/12 10.20.0.1".into(),
+        msstaticroutes: String::new(),
+        dns: String::new(),
+        serverid: "10.10.20.1".into(),
+        lease: "3600".into(),
+        extra_forbidden_subnets: vec![],
+    };
+    assert_eq!(hook_udhcpc_with("bound", &env_bound, &mut mock), 0);
+
+    // 2. Renew: 10.10.0.0/16 transitions ON-LINK (0.0.0.0) -> GATEWAYED (via 10.20.0.1),
+    //    and 172.16.0.0/12 is dropped.
+    mock.ops.clear();
+    let mut env_renew = env_bound.clone();
+    env_renew.staticroutes = "10.10.0.0/16 10.20.0.1".into();
+    assert_eq!(hook_udhcpc_with("renew", &env_renew, &mut mock), 0);
+
+    let ops = mock.joined_ops();
+    // Newly replaced route MUST be installed in both Table 108 and main
+    assert!(
+        ops.iter().any(|s| s == "replace 10.10.0.0/16 via 10.20.0.1 dev pon.45 src 10.10.20.30 table 108"),
+        "expected Table 108 replace: {ops:?}"
+    );
+    assert!(
+        ops.iter().any(|s| s == "replace 10.10.0.0/16 via 10.20.0.1 dev pon.45 src 10.10.20.30 metric 208"),
+        "expected main replace: {ops:?}"
+    );
+    // CRITICAL: ZERO post-replace `del 10.10.0.0/16` commands (wildcard del would clobber it!)
+    assert!(
+        !ops.iter().any(|s| s.starts_with("del 10.10.0.0/16 ")),
+        "MUST NOT emit post-replace del for transitioned 10.10.0.0/16: {ops:?}"
+    );
+    // Meanwhile, genuinely dropped 172.16.0.0/12 MUST still be pruned in both Table 108 & main!
+    assert!(
+        ops.iter().any(|s| s == "del 172.16.0.0/12 via 10.20.0.1 dev pon.45 table 108"),
+        "dropped 172.16.0.0/12 must be pruned from Table 108: {ops:?}"
+    );
+    assert!(
+        ops.iter().any(|s| s == "del 172.16.0.0/12 via 10.20.0.1 dev pon.45 metric 208"),
+        "dropped 172.16.0.0/12 must be pruned from main: {ops:?}"
+    );
+
+    // 3. Also verify 0.0.0.0/0 -> Option 3 `default` transition (canonicalized dst, metric 0)
+    //    emits zero post-replace `del 0.0.0.0/0` clobber!
+    let mut env_def_opt121 = env_bound.clone();
+    env_def_opt121.staticroutes = "0.0.0.0/0 10.20.0.1".into();
+    assert_eq!(hook_udhcpc_with("renew", &env_def_opt121, &mut mock), 0);
+
+    mock.ops.clear();
+    let mut env_def_opt3 = env_bound.clone();
+    env_def_opt3.staticroutes.clear();
+    env_def_opt3.router = "10.20.0.2".into();
+    assert_eq!(hook_udhcpc_with("renew", &env_def_opt3, &mut mock), 0);
+    let ops_def = mock.joined_ops();
+    assert!(
+        ops_def.iter().any(|s| s == "replace default via 10.20.0.2 dev pon.45 src 10.10.20.30 table 108"),
+        "expected default replace: {ops_def:?}"
+    );
+    assert!(
+        !ops_def.iter().any(|s| s.starts_with("del 0.0.0.0/0 ") || s.starts_with("del default ")),
+        "0.0.0.0/0 -> default at metric 0 must not clobber newly replaced default: {ops_def:?}"
+    );
+
+    std::env::remove_var("ZTE_SYSROOT");
+    let _ = fs::remove_dir_all(&root);
+}

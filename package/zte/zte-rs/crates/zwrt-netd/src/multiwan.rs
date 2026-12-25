@@ -6,18 +6,25 @@
 
 use crate::config::{MultiWanCfg, MultiWanMode, WanCfg, WanProto};
 use crate::netlink::{EcmpNextHop, IpAddrKind, RtNetlinkSocket, RT_TABLE_MAIN};
+#[cfg(target_os = "linux")]
 use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::os::raw::c_void;
+use std::os::raw::{c_int, c_void};
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::time::Duration;
 use zte_sys::json::JsonWriter;
+#[cfg(target_os = "linux")]
+use zte_sys::libc_ffi::{
+    connect, getsockopt, poll, pollfd, AF_INET6, EINPROGRESS, POLLOUT, SOCK_NONBLOCK, SOCK_STREAM,
+    SO_BINDTODEVICE,
+};
 use zte_sys::libc_ffi::{
     close, copy_str_to_buf, ioctl_ptr, monotonic_ms, monotonic_ns, open_path, realtime_sec,
     recvfrom, sendto, setsockopt, socket, sockaddr_in, socklen_t, timeval, AF_INET, IPPROTO_ICMP,
-    O_RDWR, SOCK_CLOEXEC, SOCK_DGRAM, SOL_SOCKET, SO_BINDTODEVICE, SO_RCVTIMEO, SO_SNDTIMEO,
+    O_RDWR, SOCK_CLOEXEC, SOCK_DGRAM, SOL_SOCKET, SO_RCVTIMEO, SO_SNDTIMEO,
 };
 use zte_sys::sysfs::{read_trimmed, resolve_path};
 use zte_sys::uapi_npu::{
@@ -1291,6 +1298,159 @@ pub fn parse_icmp_echo_reply(pkt: &[u8], expected_id: u16, expected_seq: u16) ->
     id == expected_id && seq == expected_seq && internet_checksum(icmp) == 0
 }
 
+/// Strictly bind `fd` to `dev` via `SO_BINDTODEVICE` (fail-closed: never silently
+/// falls back to the host default route if binding fails or is unsupported).
+fn bind_socket_to_device(fd: c_int, dev: &str) -> Result<(), String> {
+    if dev.is_empty() || dev.len() >= 16 || dev.contains('\0') {
+        return Err(format!("invalid SO_BINDTODEVICE interface '{dev}'"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let c = CString::new(dev)
+            .map_err(|_| format!("invalid SO_BINDTODEVICE interface '{dev}'"))?;
+        let rc = unsafe {
+            setsockopt(
+                fd,
+                SOL_SOCKET,
+                SO_BINDTODEVICE,
+                c.as_ptr() as *const c_void,
+                (dev.len() + 1) as socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(format!(
+                "SO_BINDTODEVICE({dev}) failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = fd;
+        Err(format!("SO_BINDTODEVICE({dev}) unsupported on this OS"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+const SO_ERROR_OPT: c_int = 4;
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct SockAddrIn6 {
+    sin6_family: u16,
+    sin6_port: u16,
+    sin6_flowinfo: u32,
+    sin6_addr: [u8; 16],
+    sin6_scope_id: u32,
+}
+
+fn connect_tcp_bound(sa: SocketAddr, timeout: Duration, dev: &str) -> Result<(), String> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (sa, timeout);
+        return bind_socket_to_device(-1, dev);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let family = match sa {
+            SocketAddr::V4(_) => AF_INET,
+            SocketAddr::V6(_) => AF_INET6,
+        };
+        let fd = unsafe { socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        if let Err(e) = bind_socket_to_device(fd, dev) {
+            unsafe { close(fd) };
+            return Err(e);
+        }
+
+        let rc = match sa {
+            SocketAddr::V4(v4) => {
+                let dst = sockaddr_in {
+                    sin_family: AF_INET as u16,
+                    sin_port: v4.port().to_be(),
+                    sin_addr: zte_sys::libc_ffi::in_addr {
+                        s_addr: u32::from_ne_bytes(v4.ip().octets()),
+                    },
+                    sin_zero: [0; 8],
+                };
+                unsafe {
+                    connect(
+                        fd,
+                        &dst as *const _ as *const c_void,
+                        std::mem::size_of::<sockaddr_in>() as socklen_t,
+                    )
+                }
+            }
+            SocketAddr::V6(v6) => {
+                let dst = SockAddrIn6 {
+                    sin6_family: AF_INET6 as u16,
+                    sin6_port: v6.port().to_be(),
+                    sin6_flowinfo: v6.flowinfo(),
+                    sin6_addr: v6.ip().octets(),
+                    sin6_scope_id: v6.scope_id(),
+                };
+                unsafe {
+                    connect(
+                        fd,
+                        &dst as *const _ as *const c_void,
+                        std::mem::size_of::<SockAddrIn6>() as socklen_t,
+                    )
+                }
+            }
+        };
+
+        if rc == 0 {
+            unsafe { close(fd) };
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(EINPROGRESS) {
+            unsafe { close(fd) };
+            return Err(err.to_string());
+        }
+
+        let mut pfd = pollfd {
+            fd,
+            events: POLLOUT,
+            revents: 0,
+        };
+        let timeout_ms = timeout.as_millis().clamp(1, i32::MAX as u128) as c_int;
+        let prc = unsafe { poll(&mut pfd, 1, timeout_ms) };
+        if prc == 0 {
+            unsafe { close(fd) };
+            return Err("tcp connect timed out".to_string());
+        }
+        if prc < 0 {
+            let pe = io::Error::last_os_error();
+            unsafe { close(fd) };
+            return Err(pe.to_string());
+        }
+
+        let mut so_err: c_int = 0;
+        let mut len = std::mem::size_of::<c_int>() as socklen_t;
+        let gsrc = unsafe {
+            getsockopt(
+                fd,
+                SOL_SOCKET,
+                SO_ERROR_OPT,
+                &mut so_err as *mut c_int as *mut c_void,
+                &mut len,
+            )
+        };
+        unsafe { close(fd) };
+        if gsrc != 0 {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        if so_err != 0 {
+            return Err(io::Error::from_raw_os_error(so_err).to_string());
+        }
+        Ok(())
+    }
+}
+
 /// Send an unprivileged Linux `SOCK_DGRAM` `IPPROTO_ICMP` ping probe.
 pub fn probe_icmp_dgram(
     dst_ip: Ipv4Addr,
@@ -1330,16 +1490,15 @@ pub fn probe_icmp_dgram(
         );
     }
     if let Some(dev) = bind_dev {
-        if let Ok(c) = CString::new(dev) {
-            unsafe {
-                setsockopt(
-                    fd,
-                    SOL_SOCKET,
-                    SO_BINDTODEVICE,
-                    c.as_ptr() as *const c_void,
-                    (dev.len() + 1) as socklen_t,
-                );
-            }
+        if let Err(err) = bind_socket_to_device(fd, dev) {
+            unsafe { close(fd) };
+            return ProbeOutcome {
+                reachable: false,
+                rtt_us: 0,
+                method: ProbeMethod::Icmp,
+                target: dst_ip.to_string(),
+                error: Some(err),
+            };
         }
     }
 
@@ -1418,8 +1577,8 @@ pub fn probe_icmp_dgram(
     }
 }
 
-/// Fast non-blocking TCP connect probe (works unprivileged on any Linux host/router).
-pub fn probe_tcp(target: &str, timeout: Duration) -> ProbeOutcome {
+/// Fast non-blocking TCP connect probe strictly honoring `SO_BINDTODEVICE` when `bind_dev` is set.
+pub fn probe_tcp(target: &str, timeout: Duration, bind_dev: Option<&str>) -> ProbeOutcome {
     let start_ns = monotonic_ns();
     let addr: Option<SocketAddr> = target
         .parse::<SocketAddr>()
@@ -1434,8 +1593,15 @@ pub fn probe_tcp(target: &str, timeout: Duration) -> ProbeOutcome {
             error: Some("invalid target address".to_string()),
         };
     };
-    match TcpStream::connect_timeout(&sa, timeout) {
-        Ok(_) => ProbeOutcome {
+    let res = if let Some(dev) = bind_dev {
+        connect_tcp_bound(sa, timeout, dev)
+    } else {
+        TcpStream::connect_timeout(&sa, timeout)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    match res {
+        Ok(()) => ProbeOutcome {
             reachable: true,
             rtt_us: monotonic_ns().saturating_sub(start_ns) / 1000,
             method: ProbeMethod::Tcp,
@@ -1447,13 +1613,13 @@ pub fn probe_tcp(target: &str, timeout: Duration) -> ProbeOutcome {
             rtt_us: monotonic_ns().saturating_sub(start_ns) / 1000,
             method: ProbeMethod::Tcp,
             target: target.to_string(),
-            error: Some(e.to_string()),
+            error: Some(e),
         },
     }
 }
 
-/// Fast UDP probe (sends a minimal 12-byte DNS query header or echo probe and awaits reply).
-pub fn probe_udp(target: &str, timeout: Duration) -> ProbeOutcome {
+/// Fast UDP probe strictly honoring `SO_BINDTODEVICE` when `bind_dev` is set.
+pub fn probe_udp(target: &str, timeout: Duration, bind_dev: Option<&str>) -> ProbeOutcome {
     let start_ns = monotonic_ns();
     let Ok(sa) = target.parse::<SocketAddr>() else {
         return ProbeOutcome {
@@ -1477,6 +1643,17 @@ pub fn probe_udp(target: &str, timeout: Duration) -> ProbeOutcome {
             error: Some("udp bind failed".to_string()),
         };
     };
+    if let Some(dev) = bind_dev {
+        if let Err(err) = bind_socket_to_device(sock.as_raw_fd(), dev) {
+            return ProbeOutcome {
+                reachable: false,
+                rtt_us: 0,
+                method: ProbeMethod::Udp,
+                target: target.to_string(),
+                error: Some(err),
+            };
+        }
+    }
     let _ = sock.set_read_timeout(Some(timeout));
     let _ = sock.set_write_timeout(Some(timeout));
     // Minimal RFC 1035 DNS root NS query (safe for any port-53 or echo responder)
@@ -1522,10 +1699,10 @@ pub fn probe_udp(target: &str, timeout: Duration) -> ProbeOutcome {
 /// Dispatch probe target: supports `tcp://host:port`, `udp://host:port`, `icmp://ip`, or bare `ip:port` / `ip`.
 pub fn probe_target(spec: &str, timeout: Duration, bind_dev: Option<&str>) -> ProbeOutcome {
     if let Some(rest) = spec.strip_prefix("tcp://") {
-        return probe_tcp(rest, timeout);
+        return probe_tcp(rest, timeout, bind_dev);
     }
     if let Some(rest) = spec.strip_prefix("udp://") {
-        return probe_udp(rest, timeout);
+        return probe_udp(rest, timeout, bind_dev);
     }
     if let Some(rest) = spec.strip_prefix("icmp://") {
         if let Ok(ip) = rest.parse::<Ipv4Addr>() {
@@ -1533,11 +1710,11 @@ pub fn probe_target(spec: &str, timeout: Duration, bind_dev: Option<&str>) -> Pr
         }
     }
     if spec.contains(':') {
-        let tcp = probe_tcp(spec, timeout);
+        let tcp = probe_tcp(spec, timeout, bind_dev);
         if tcp.reachable {
             return tcp;
         }
-        return probe_udp(spec, timeout);
+        return probe_udp(spec, timeout, bind_dev);
     }
     if let Ok(ip) = spec.parse::<Ipv4Addr>() {
         let icmp = probe_icmp_dgram(ip, timeout, bind_dev);
@@ -1546,15 +1723,73 @@ pub fn probe_target(spec: &str, timeout: Duration, bind_dev: Option<&str>) -> Pr
         }
         // Fallback to DNS port 53 TCP/UDP if unprivileged ICMP socket or ISP drops ICMP
         let fallback_addr = format!("{ip}:53");
-        let tcp = probe_tcp(&fallback_addr, timeout);
+        let tcp = probe_tcp(&fallback_addr, timeout, bind_dev);
         if tcp.reachable {
             return tcp;
         }
-        let udp = probe_udp(&fallback_addr, timeout);
+        let udp = probe_udp(&fallback_addr, timeout, bind_dev);
         if udp.reachable {
             return udp;
         }
         return icmp;
     }
-    probe_tcp(spec, timeout)
+    probe_tcp(spec, timeout, bind_dev)
+}
+
+#[cfg(test)]
+mod bind_probe_tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn so_bindtodevice_failure_returns_unreachable_on_tcp_udp_icmp_never_falls_back_to_default_route() {
+        // Start a real local TCP listener and UDP echo socket on loopback: if any probe
+        // ignored SO_BINDTODEVICE failure and fell back to unbound routing, it would connect!
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local tcp");
+        let tcp_addr = listener.local_addr().unwrap().to_string();
+
+        let udp_srv = UdpSocket::bind("127.0.0.1:0").expect("bind local udp");
+        let udp_addr = udp_srv.local_addr().unwrap().to_string();
+        let udp_clone = udp_srv.try_clone().unwrap();
+        let _ = udp_clone.set_read_timeout(Some(Duration::from_millis(200)));
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            if let Ok((n, peer)) = udp_clone.recv_from(&mut buf) {
+                let _ = udp_clone.send_to(&buf[..n], peer);
+            }
+        });
+
+        let timeout = Duration::from_millis(200);
+        // Unbound TCP probe to loopback succeeds (sanity check).
+        assert!(probe_tcp(&tcp_addr, timeout, None).reachable);
+
+        // Bound to nonexistent/invalid WAN interface MUST fail closed on ALL 3 protocols!
+        for bad_dev in ["nonexistent_w0", "", "ifname_longer_than_15_chars"] {
+            let tcp = probe_tcp(&tcp_addr, timeout, Some(bad_dev));
+            assert!(
+                !tcp.reachable,
+                "probe_tcp must fail closed when SO_BINDTODEVICE({bad_dev}) fails"
+            );
+            assert!(tcp.error.as_deref().unwrap_or("").contains("SO_BINDTODEVICE"));
+
+            let udp = probe_udp(&udp_addr, timeout, Some(bad_dev));
+            assert!(
+                !udp.reachable,
+                "probe_udp must fail closed when SO_BINDTODEVICE({bad_dev}) fails"
+            );
+            assert!(udp.error.as_deref().unwrap_or("").contains("SO_BINDTODEVICE"));
+
+            let icmp = probe_icmp_dgram(Ipv4Addr::LOCALHOST, timeout, Some(bad_dev));
+            assert!(
+                !icmp.reachable,
+                "probe_icmp_dgram must fail closed when SO_BINDTODEVICE({bad_dev}) fails"
+            );
+
+            // probe_target dispatch must propagate bind_dev strictly on ip:port and ip!
+            let tgt_tcp = probe_target(&tcp_addr, timeout, Some(bad_dev));
+            assert!(!tgt_tcp.reachable);
+            let tgt_ip = probe_target("127.0.0.1", timeout, Some(bad_dev));
+            assert!(!tgt_ip.reachable);
+        }
+    }
 }

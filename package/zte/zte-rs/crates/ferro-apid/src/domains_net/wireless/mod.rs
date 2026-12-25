@@ -16,8 +16,9 @@ use std::path::Path;
 use zte_sys::json::JsonWriter;
 
 use crate::http::{extract_json_bool, extract_json_string, HttpRequest, HttpResponse};
+use crate::infra::tx::TxCommitResult;
 use crate::receipt::HwProgrammed;
-use crate::snapshot::BoardCapabilities;
+use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 
 use super::shared::{
     build_write_receipt, extract_json_i64_flex, extract_json_str_flex, is_live_openwrt_host,
@@ -25,13 +26,13 @@ use super::shared::{
     write_board_header,
 };
 
-use self::mlo::{handle_live_set_mlo_response, parse_set_mlo_params};
+use self::mlo::{handle_live_set_mlo_response, handle_sysroot_set_mlo_tx, parse_set_mlo_params};
 use self::radios::{
-    apply_live_wireless_mru, apply_live_wireless_radios, check_mlo_radio_patch_conflicts,
+    apply_wireless_mru_sync, apply_wireless_radios_tx, check_mlo_radio_patch_conflicts,
     parse_and_validate_radio_patches, validate_mlo_unified_constraints, ParsedRadioPatch,
 };
-use self::roaming::apply_live_wireless_roaming;
-use self::ssids::apply_live_wireless_ssids;
+use self::roaming::apply_wireless_roaming_tx;
+use self::ssids::apply_wireless_ssids_tx;
 
 // ---- Public route/probe exports ----
 pub use radios::{handle_wireless_radios_get, probe_hostapd_ap_enabled};
@@ -64,13 +65,30 @@ pub fn handle_wireless_state_post(
     board: &BoardCapabilities,
     request_id: &str,
 ) -> HttpResponse {
+    handle_wireless_state_post_with_sysroot(domain, req, None, tx_state_dir, board, request_id)
+}
+
+pub(crate) fn handle_wireless_state_post_with_sysroot(
+    domain: &str,
+    req: &HttpRequest,
+    sysroot: Option<&Path>,
+    tx_state_dir: &Path,
+    board: &BoardCapabilities,
+    request_id: &str,
+) -> HttpResponse {
     if domain == "mesh" {
-        return crate::zmesh::handle_wireless_mesh_post(req, None, tx_state_dir, board, request_id);
+        return crate::zmesh::handle_wireless_mesh_post(req, sysroot, tx_state_dir, board, request_id);
     }
     let body = std::str::from_utf8(&req.body).unwrap_or("");
     let action = extract_json_string(body, "action").unwrap_or_else(|| "save".to_string());
+    let live = sysroot.is_none() && is_live_openwrt_host(tx_state_dir);
+    let has_sysroot_wireless =
+        sysroot.is_some_and(|sr| sr.join("etc/config/wireless").exists());
+    let has_sysroot_roam = sysroot.is_some_and(|sr| {
+        sr.join("etc/config/zte_roam").exists() || sr.join("etc/config/wireless").exists()
+    });
 
-    // Unified synchronous `set_mlo` entry: strict validation, zero UCI pre-mutation, delegates solely to `zte-wifi7`.
+    // Unified synchronous `set_mlo` entry: strict validation, zero UCI pre-mutation, delegates to `zte-wifi7` under Class A tx.
     if matches!(domain, "radios" | "ssids") && action == "set_mlo" {
         let (en, stdin_json) = match parse_set_mlo_params(body) {
             Ok(v) => v,
@@ -78,8 +96,13 @@ pub fn handle_wireless_state_post(
                 return HttpResponse::error_json(400, "VALIDATION_ERROR", &msg, request_id);
             }
         };
-        if is_live_openwrt_host(tx_state_dir) {
+        if live {
             return handle_live_set_mlo_response(domain, en, &stdin_json, board, request_id);
+        }
+        if let Some(sr) = sysroot {
+            if sr.join("etc/config/wireless").exists() {
+                return handle_sysroot_set_mlo_tx(domain, en, body, sr, board, request_id);
+            }
         }
         let receipt = build_write_receipt(
             board,
@@ -102,7 +125,7 @@ pub fn handle_wireless_state_post(
         return HttpResponse::json(200, w.into_string());
     }
 
-    // Strict validation per wireless domain
+    // Strict validation per wireless domain — `set_mru` uses Class B sync bundle (zero 90s banner).
     if matches!(domain, "radios" | "ssids") && action == "set_mru" {
         let Some(en) = extract_json_bool(body, "enabled")
             .or_else(|| extract_json_bool(body, "mru"))
@@ -114,29 +137,25 @@ pub fn handle_wireless_state_post(
                 request_id,
             );
         };
+        let mut applied_live = false;
+        let mut mru_live_json: Option<String> = None;
+        if live || sysroot.is_some_and(|sr| sr.join("etc/modules.d/mt7996e").exists()) {
+            match apply_wireless_mru_sync(en, sysroot, live) {
+                Ok((applied, mru_json)) => {
+                    applied_live = applied;
+                    mru_live_json = mru_json;
+                }
+                Err((status, code, e)) => {
+                    return HttpResponse::error_json(status, code, &e, request_id);
+                }
+            }
+        }
         let path = tx_state_dir.join(format!("wireless_{domain}.tsv"));
         let mut map = load_tsv_map(&path);
         map.insert("action".to_string(), "set_mru".to_string());
         map.insert("mru".to_string(), if en { "true" } else { "false" }.to_string());
         if let Err(e) = save_tsv_map(&path, &map) {
             return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
-        }
-        let mut applied_live = false;
-        let mut mru_live_json: Option<String> = None;
-        if is_live_openwrt_host(tx_state_dir) {
-            let _wifi_lock = match try_lock_wifi_write(Path::new(WIFI7_LOCK_PATH), 250) {
-                Ok(g) => g,
-                Err(e) => return HttpResponse::error_json(409, "WIFI_BUSY", &e, request_id),
-            };
-            match apply_live_wireless_mru(en) {
-                Ok(mru_json) => {
-                    applied_live = true;
-                    mru_live_json = mru_json;
-                }
-                Err(e) => {
-                    return HttpResponse::error_json(500, "MRU_APPLY_ERROR", &e, request_id);
-                }
-            }
         }
         let receipt = build_write_receipt(
             board,
@@ -171,8 +190,8 @@ pub fn handle_wireless_state_post(
     // Validate radio channels & atomic MLO unified payloads BEFORE staging TSV/UCI
     let mut validated_radio_patches: Vec<ParsedRadioPatch> = Vec::new();
     if domain == "radios" && !matches!(action.as_str(), "set_mlo" | "reload") {
-        let existing_uci = is_live_openwrt_host(tx_state_dir)
-            .then(|| parse_uci_file(Path::new("/etc/config/wireless")));
+        let existing_uci = (live || has_sysroot_wireless)
+            .then(|| parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/wireless")));
         match parse_and_validate_radio_patches(body, existing_uci.as_deref()) {
             Ok(patches) => validated_radio_patches = patches,
             Err((status, code, msg)) => {
@@ -286,6 +305,34 @@ pub fn handle_wireless_state_post(
                 );
             }
         }
+    }
+
+    // Execute atomic UCI / infra::tx mutation BEFORE persisting any TSV ledger so pre-commit
+    // schema/conflict rejections leave 0 files modified on disk.
+    let mut applied_live = false;
+    let mut tx_commit: Option<TxCommitResult> = None;
+    let run_tx = match domain {
+        "radios" | "ssids" => live || has_sysroot_wireless,
+        "roaming" => live || has_sysroot_roam,
+        _ => false,
+    };
+    if run_tx {
+        let res = match domain {
+            "radios" => apply_wireless_radios_tx(body, sysroot, live),
+            "ssids" => apply_wireless_ssids_tx(body, &action, sysroot, live),
+            "roaming" => apply_wireless_roaming_tx(body, sysroot, live),
+            _ => Ok((false, None)),
+        };
+        match res {
+            Ok((applied, tx_res)) => {
+                applied_live = applied;
+                tx_commit = tx_res;
+            }
+            Err((status, code, e)) => return HttpResponse::error_json(status, code, &e, request_id),
+        }
+    }
+
+    if domain == "ssids" {
         // Maintain structured non-secret SSID ledger in tx_state_dir for deterministic tests
         let ssid_rows_path = tx_state_dir.join("wireless_ssids_crud.tsv");
         let mut rows = load_tsv_rows(&ssid_rows_path);
@@ -392,56 +439,35 @@ pub fn handle_wireless_state_post(
             map.insert("roam_rssi_2g".to_string(), clamped);
         }
     }
-    let mut applied_live = false;
-    if is_live_openwrt_host(tx_state_dir) && domain == "roaming" {
-        match apply_live_wireless_roaming(body) {
-            Ok(applied) => {
-                applied_live = applied;
-                if applied {
-                    crate::live_hw::invalidate_live_caches_for_pkg("wireless");
-                }
-            }
-            Err((status, code, e)) => return HttpResponse::error_json(status, code, &e, request_id),
-        }
-    }
 
     if let Err(e) = save_tsv_map(&path, &map) {
         return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
     }
 
-    if is_live_openwrt_host(tx_state_dir) && domain != "roaming" {
-        let res = match domain {
-            "radios" => apply_live_wireless_radios(body),
-            "ssids" => apply_live_wireless_ssids(body, &action),
-            _ => Ok(false),
-        };
-        match res {
-            Ok(applied) => {
-                applied_live = applied;
-                if applied {
-                    crate::live_hw::invalidate_live_caches_for_pkg("wireless");
-                }
-            }
-            Err((status, code, e)) => return HttpResponse::error_json(status, code, &e, request_id),
-        }
-    }
-
-    let receipt = build_write_receipt(
+    let mut receipt = build_write_receipt(
         board,
         HwProgrammed::Unknown,
-        if applied_live {
+        if tx_commit.is_some() {
+            format!("wireless {domain} ({action}) committed under 90s auto-rollback transaction")
+        } else if applied_live {
             format!("wireless {domain} ({action}) committed to UCI and reload triggered")
         } else {
             format!("wireless {domain} change staged; verify hostapd AP-ENABLED after apply")
         },
     );
-    let mut w = JsonWriter::with_capacity(512);
+    if tx_commit.is_some() {
+        receipt.runtime_applied = false;
+    }
+    let mut w = JsonWriter::with_capacity(640);
     w.begin_obj();
     write_board_header(&mut w, board);
     w.kv_str("domain", domain);
     w.kv_str("action", &action);
     w.kv_bool("saved", true);
     w.kv_bool("applied_live", applied_live);
+    if let Some(ref tx) = tx_commit {
+        tx.to_json_fields(&mut w);
+    }
     if !validated_radio_patches.is_empty() {
         if let Some(first_ch) = validated_radio_patches[0].channel.as_deref() {
             w.kv_str("resolved_channel", first_ch);

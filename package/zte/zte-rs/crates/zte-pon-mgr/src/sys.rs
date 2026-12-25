@@ -572,6 +572,17 @@ impl Drop for MgrLock {
     }
 }
 
+/// Acquire canonical cross-process `/tmp/ferro-net-tx.lock` (`FERRO_NET_TX_LOCK`)
+/// to serialize `/etc/config/network` transactions against `ferro-apid` and
+/// `zte-ponctl apply-mac --sync-board`.
+///
+/// Canonical lock ordering: ALWAYS acquire `MgrLock` BEFORE `acquire_net_tx_lock`.
+pub fn acquire_net_tx_lock(ctx: &SysCtx) -> Result<ferro_common::flock::FileLock, String> {
+    let root = ctx.sysroot.as_deref().unwrap_or_else(|| Path::new("/"));
+    ferro_common::locks::acquire_under(root, ferro_common::locks::FERRO_NET_TX_LOCK)
+        .map_err(|e| format!("failed to acquire network transaction lock: {e}"))
+}
+
 /// RAII cleanup guard for `/tmp/.zte-pon-bind.req` so credentials never linger on error.
 pub struct BindReqCleanup<'a> {
     ctx: &'a SysCtx,

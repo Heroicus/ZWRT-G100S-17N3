@@ -3,7 +3,6 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -18,16 +17,20 @@ use crate::domains_net::{
     save_tsv_map, save_tsv_rows, write_board_header, UciSection,
 };
 use crate::http::{extract_json_string, extract_json_u64, HttpRequest, HttpResponse};
-use crate::infra::sys::write_file_atomic;
+use crate::infra::tx::{
+    apply_sync_bundle, commit_timed_tx, ReloadHook, TxBundle, TxCommitResult, TxError,
+    TxFileChange,
+};
+use crate::infra::tx_schema::{validate_firewall_uci, validate_system_access_bundle};
+use crate::infra::uci::{UciDoc, UciDocSection};
 use crate::receipt::HwProgrammed;
 use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 use crate::sse::SseBus;
 
 use super::shared::{
-    extract_json_bool_flex, extract_json_u64_flex, find_live_uci_section_ref,
-    is_live_openwrt_for_tx, is_live_openwrt_sysroot, is_safe_uci_value, is_valid_uci_ident,
-    is_valid_zone_policy, next_task_id, run_uci_cmd, spawn_detached_shell_cmd, uci_add_section,
-    uci_commit_and_reload, uci_delete_quiet, uci_revert_quiet, uci_set,
+    apply_uci_sync, extract_json_bool_flex, extract_json_u64_flex, extract_redirect_host,
+    is_live_openwrt_sysroot, is_safe_uci_value, is_valid_uci_ident, is_valid_zone_policy,
+    next_task_id, resolve_tx_target, run_reload_cmds_live, spawn_detached_shell_cmd,
 };
 
 // Excluded router safety ports matching zwrt-fw (TCP 22, 80, 443) plus DHCPv4 client (UDP 68).
@@ -44,36 +47,86 @@ fn is_dmz_section_name(name: &str) -> bool {
     name == "ferro_dmz" || name.starts_with("ferro_dmz_")
 }
 
-fn delete_dmz_sections() {
-    let existing: Vec<String> = parse_uci_file(Path::new("/etc/config/firewall"))
-        .into_iter()
-        .filter(|s| s.stype == "redirect" && is_dmz_section_name(&s.name))
-        .map(|s| s.name)
-        .collect();
-    for name in existing {
-        uci_delete_quiet(&format!("firewall.{name}"));
+fn reorder_dmz_sections_last(doc: &mut UciDoc) {
+    let mut non_dmz = Vec::with_capacity(doc.sections.len());
+    let mut dmz = Vec::new();
+    for sec in doc.sections.drain(..) {
+        if sec.stype == "redirect"
+            && sec.name.as_deref().is_some_and(is_dmz_section_name)
+        {
+            dmz.push(sec);
+        } else {
+            non_dmz.push(sec);
+        }
     }
-    for (name, _, _) in DMZ_SECTIONS {
-        uci_delete_quiet(&format!("firewall.{name}"));
-    }
+    non_dmz.extend(dmz);
+    doc.sections = non_dmz;
 }
 
-fn ensure_dmz_sections_last() -> Result<(), String> {
-    let sections = parse_uci_file(Path::new("/etc/config/firewall"));
-    let total = sections.len();
-    let dmz_names: Vec<String> = sections
-        .iter()
-        .filter(|s| s.stype == "redirect" && is_dmz_section_name(&s.name))
-        .map(|s| s.name.clone())
-        .collect();
-    if dmz_names.is_empty() {
-        return Ok(());
+fn port_spec_overlaps_mgmt(spec: &str) -> bool {
+    for tok in spec.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = t.split_once('-').or_else(|| t.split_once(':')) {
+            if let (Ok(lo), Ok(hi)) = (a.parse::<u16>(), b.parse::<u16>()) {
+                if [22u16, 80, 443].iter().any(|&p| p >= lo && p <= hi) {
+                    return true;
+                }
+            }
+        } else if let Ok(p) = t.parse::<u16>() {
+            if matches!(p, 22 | 80 | 443) {
+                return true;
+            }
+        }
     }
-    let last_pos = total.saturating_sub(1);
-    for name in dmz_names {
-        run_uci_cmd(&["reorder", &format!("firewall.{name}={last_pos}")])?;
+    false
+}
+
+fn commit_firewall_uci(
+    sysroot_opt: Option<&Path>,
+    live: bool,
+    rendered: String,
+    is_class_a: bool,
+) -> Result<Option<TxCommitResult>, TxError> {
+    let bundle = TxBundle::new("firewall_core")
+        .with_file(TxFileChange::uci(
+            "firewall",
+            "/etc/config/firewall",
+            rendered,
+            0o644,
+        ))
+        .with_hook(ReloadHook::Firewall);
+    if is_class_a {
+        commit_timed_tx(
+            sysroot_opt,
+            &bundle,
+            |f| validate_firewall_uci(f, sysroot_opt),
+            || {
+                if live {
+                    run_reload_cmds_live(&[("/etc/init.d/firewall", &["reload"])])
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .map(Some)
+    } else {
+        apply_sync_bundle(
+            sysroot_opt,
+            &bundle,
+            |f| validate_firewall_uci(f, sysroot_opt),
+            || {
+                if live {
+                    run_reload_cmds_live(&[("/etc/init.d/firewall", &["reload"])])
+                } else {
+                    Ok(())
+                }
+            },
+        )?;
+        Ok(None)
     }
-    Ok(())
 }
 
 fn parse_fullcone_enabled(sec: &UciSection) -> bool {
@@ -314,7 +367,10 @@ pub fn handle_security_firewall_post(
 ) -> HttpResponse {
     let body = std::str::from_utf8(&req.body).unwrap_or("");
     let action = extract_json_string(body, "action").unwrap_or_default();
-    let live = is_live_openwrt_for_tx(tx_state_dir);
+    let target_env = resolve_tx_target(tx_state_dir);
+    let live = target_env.is_live();
+    let sysroot_opt = target_env.sysroot_opt();
+    let use_uci = target_env.is_uci_backed();
 
     // SNAT CRUD (`add_snat` | `del_snat` | `delete_snat`) on `/etc/config/firewall` `config nat`
     if matches!(action.as_str(), "add_snat" | "edit_snat" | "del_snat" | "delete_snat") {
@@ -406,25 +462,37 @@ pub fn handle_security_firewall_post(
         });
         let matched_existing = rows.len() < before_len;
 
-        if live {
-            let find_snat = || {
+        if use_uci {
+            let fw_path = resolve_in_sysroot(sysroot_opt, "/etc/config/firewall");
+            let raw = fs::read_to_string(&fw_path).unwrap_or_default();
+            let mut doc = UciDoc::parse(&raw);
+            let find_snat_idx = |doc: &UciDoc| -> Option<usize> {
                 if !id.is_empty() {
-                    if let Some(r) = find_live_uci_section_ref("firewall", "nat", |s| s.name == id) {
-                        return Some(r);
+                    if let Some(i) = doc
+                        .sections
+                        .iter()
+                        .position(|s| s.stype == "nat" && s.name.as_deref() == Some(id.as_str()))
+                    {
+                        return Some(i);
                     }
-                    return find_live_uci_section_ref("firewall", "nat", |s| {
-                        s.opt("name") == Some(id.as_str())
+                    return doc.sections.iter().position(|s| {
+                        s.stype == "nat" && s.get_option("name") == Some(id.as_str())
                     });
                 }
-                if let Some(r) = find_live_uci_section_ref("firewall", "nat", |s| s.name == name) {
-                    return Some(r);
+                if let Some(i) = doc
+                    .sections
+                    .iter()
+                    .position(|s| s.stype == "nat" && s.name.as_deref() == Some(name.as_str()))
+                {
+                    return Some(i);
                 }
-                find_live_uci_section_ref("firewall", "nat", |s| {
-                    s.opt("name") == Some(name.as_str())
+                doc.sections.iter().position(|s| {
+                    s.stype == "nat" && s.get_option("name") == Some(name.as_str())
                 })
             };
+
             if is_del {
-                let Some(sec_ref) = find_snat() else {
+                let Some(idx) = find_snat_idx(&doc) else {
                     return HttpResponse::error_json(
                         404,
                         "NOT_FOUND",
@@ -432,17 +500,10 @@ pub fn handle_security_firewall_post(
                         request_id,
                     );
                 };
-                let apply = (|| -> Result<(), String> {
-                    run_uci_cmd(&["delete", &sec_ref])?;
-                    uci_commit_and_reload("firewall", &[("/etc/init.d/firewall", &["reload"])])
-                })();
-                if let Err(e) = apply {
-                    uci_revert_quiet("firewall");
-                    return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
-                }
+                doc.sections.remove(idx);
             } else {
-                let sec_ref = if action == "edit_snat" {
-                    let Some(r) = find_snat() else {
+                let idx = if action == "edit_snat" {
+                    let Some(i) = find_snat_idx(&doc) else {
                         return HttpResponse::error_json(
                             404,
                             "NOT_FOUND",
@@ -450,59 +511,50 @@ pub fn handle_security_firewall_post(
                             request_id,
                         );
                     };
-                    r
+                    i
                 } else {
-                    match uci_add_section("firewall", "nat") {
-                        Ok(r) => r,
-                        Err(e) => {
-                            uci_revert_quiet("firewall");
-                            return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
-                        }
-                    }
+                    doc.sections.push(UciDocSection::new_unnamed("nat"));
+                    doc.sections.len() - 1
                 };
-                let apply = (|| -> Result<(), String> {
-                    uci_set(&format!("{sec_ref}.name"), &name)?;
-                    uci_set(&format!("{sec_ref}.src"), &src)?;
-                    uci_delete_quiet(&format!("{sec_ref}.proto"));
-                    uci_set(&format!("{sec_ref}.proto"), &proto)?;
-                    if let Some(ref fam) = family {
-                        if !fam.is_empty() && fam != "any" {
-                            uci_set(&format!("{sec_ref}.family"), fam)?;
-                        } else {
-                            uci_delete_quiet(&format!("{sec_ref}.family"));
-                        }
-                    }
-                    uci_set(&format!("{sec_ref}.target"), &target)?;
-                    if !src_ip.trim().is_empty() {
-                        uci_set(&format!("{sec_ref}.src_ip"), src_ip.trim())?;
+                let sec = &mut doc.sections[idx];
+                sec.set_option("name", &name);
+                sec.set_option("src", &src);
+                sec.set_list("proto", &[]);
+                sec.set_option("proto", &proto);
+                if let Some(ref fam) = family {
+                    if !fam.is_empty() && fam != "any" {
+                        sec.set_option("family", fam);
                     } else {
-                        uci_delete_quiet(&format!("{sec_ref}.src_ip"));
+                        sec.delete_option("family");
                     }
-                    if !dest_ip.trim().is_empty() {
-                        uci_set(&format!("{sec_ref}.dest_ip"), dest_ip.trim())?;
-                    } else {
-                        uci_delete_quiet(&format!("{sec_ref}.dest_ip"));
-                    }
-                    if !snat_ip.trim().is_empty() {
-                        uci_set(&format!("{sec_ref}.snat_ip"), snat_ip.trim())?;
-                    } else {
-                        uci_delete_quiet(&format!("{sec_ref}.snat_ip"));
-                    }
-                    if !snat_port.trim().is_empty() {
-                        uci_set(&format!("{sec_ref}.snat_port"), snat_port.trim())?;
-                    } else {
-                        uci_delete_quiet(&format!("{sec_ref}.snat_port"));
-                    }
-                    uci_set(
-                        &format!("{sec_ref}.enabled"),
-                        if enabled { "1" } else { "0" },
-                    )?;
-                    uci_commit_and_reload("firewall", &[("/etc/init.d/firewall", &["reload"])])
-                })();
-                if let Err(e) = apply {
-                    uci_revert_quiet("firewall");
-                    return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
                 }
+                sec.set_option("target", &target);
+                if !src_ip.trim().is_empty() {
+                    sec.set_option("src_ip", src_ip.trim());
+                } else {
+                    sec.delete_option("src_ip");
+                }
+                if !dest_ip.trim().is_empty() {
+                    sec.set_option("dest_ip", dest_ip.trim());
+                } else {
+                    sec.delete_option("dest_ip");
+                }
+                if !snat_ip.trim().is_empty() {
+                    sec.set_option("snat_ip", snat_ip.trim());
+                } else {
+                    sec.delete_option("snat_ip");
+                }
+                if !snat_port.trim().is_empty() {
+                    sec.set_option("snat_port", snat_port.trim());
+                } else {
+                    sec.delete_option("snat_port");
+                }
+                sec.set_option("enabled", if enabled { "1" } else { "0" });
+            }
+
+            // SNAT rules are Class B (non-lockout sync bundle, zero 90s banner).
+            if let Err(e) = commit_firewall_uci(sysroot_opt, live, doc.render(), false) {
+                return e.to_http_response(request_id);
             }
             let _ = save_tsv_rows(&path, &rows);
         } else {
@@ -614,11 +666,16 @@ pub fn handle_security_firewall_post(
                 );
             }
         }
-        if live {
-            let sec_ref = find_live_uci_section_ref("firewall", "zone", |s| {
-                s.opt("name") == Some(zone_name.as_str()) || s.name == zone_name
-            });
-            let Some(sec_ref) = sec_ref else {
+        let mut tx_commit: Option<TxCommitResult> = None;
+        if use_uci {
+            let fw_path = resolve_in_sysroot(sysroot_opt, "/etc/config/firewall");
+            let raw = fs::read_to_string(&fw_path).unwrap_or_default();
+            let mut doc = UciDoc::parse(&raw);
+            let Some(sec_idx) = doc.sections.iter().position(|s| {
+                s.stype == "zone"
+                    && (s.get_option("name") == Some(zone_name.as_str())
+                        || s.name.as_deref() == Some(zone_name.as_str()))
+            }) else {
                 return HttpResponse::error_json(
                     404,
                     "NOT_FOUND",
@@ -626,23 +683,24 @@ pub fn handle_security_firewall_post(
                     request_id,
                 );
             };
-            let apply = (|| -> Result<(), String> {
-                for (idx, key) in ["input", "output", "forward"].iter().enumerate() {
-                    if let Some(ref v) = normalized_policies[idx] {
-                        uci_set(&format!("{sec_ref}.{key}"), v)?;
-                    }
+            let sec = &mut doc.sections[sec_idx];
+            for (idx, key) in ["input", "output", "forward"].iter().enumerate() {
+                if let Some(ref v) = normalized_policies[idx] {
+                    sec.set_option(key, v);
                 }
-                for key in ["masq", "mtu_fix"] {
-                    if let Some(v) = extract_json_bool_flex(body, key) {
-                        uci_set(&format!("{sec_ref}.{key}"), if v { "1" } else { "0" })?;
-                    }
-                }
-                uci_commit_and_reload("firewall", &[("/etc/init.d/firewall", &["reload"])])
-            })();
-            if let Err(e) = apply {
-                uci_revert_quiet("firewall");
-                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
             }
+            for key in ["masq", "mtu_fix"] {
+                if let Some(v) = extract_json_bool_flex(body, key) {
+                    sec.set_option(key, if v { "1" } else { "0" });
+                }
+            }
+            let is_class_a =
+                zone_name.eq_ignore_ascii_case("lan") || zone_name.eq_ignore_ascii_case("wan");
+            match commit_firewall_uci(sysroot_opt, live, doc.render(), is_class_a) {
+                Ok(tx) => tx_commit = tx,
+                Err(e) => return e.to_http_response(request_id),
+            }
+            let _ = fs::remove_file(tx_state_dir.join("firewall_zones.tsv"));
         } else {
             let path = tx_state_dir.join("firewall_zones.tsv");
             let mut map = load_tsv_map(&path);
@@ -668,41 +726,58 @@ pub fn handle_security_firewall_post(
             HwProgrammed::NotApplicable,
             format!("firewall zone '{zone_name}' updated"),
         );
-        let mut w = JsonWriter::with_capacity(512);
+        let mut w = JsonWriter::with_capacity(640);
         w.begin_obj();
         write_board_header(&mut w, board);
         w.kv_bool("saved", true);
         w.kv_str("zone", &zone_name);
         w.kv_bool("applied_live", live);
+        if let Some(ref tx) = tx_commit {
+            tx.to_json_fields(&mut w);
+        }
         w.key("receipt");
         receipt.write_json(&mut w);
         w.end_obj();
         return HttpResponse::json(200, w.into_string());
     }
 
-    if live {
-        let sec_ref = find_live_uci_section_ref("firewall", "defaults", |_| true)
-            .unwrap_or_else(|| "firewall.@defaults[0]".to_string());
-        let apply = (|| -> Result<(), String> {
-            for (idx, key) in ["input", "output", "forward"].iter().enumerate() {
-                if let Some(ref v) = normalized_policies[idx] {
-                    uci_set(&format!("{sec_ref}.{key}"), v)?;
-                }
+    let mut tx_commit: Option<TxCommitResult> = None;
+    if use_uci {
+        let fw_path = resolve_in_sysroot(sysroot_opt, "/etc/config/firewall");
+        let raw = fs::read_to_string(&fw_path).unwrap_or_default();
+        let mut doc = UciDoc::parse(&raw);
+        let def_idx = match doc.sections.iter().position(|s| s.stype == "defaults") {
+            Some(i) => i,
+            None => {
+                doc.sections.insert(0, UciDocSection::new_unnamed("defaults"));
+                0
             }
-            for key in ["synflood_protect", "flow_offloading", "flow_offloading_hw"] {
-                if let Some(v) = extract_json_bool_flex(body, key) {
-                    uci_set(&format!("{sec_ref}.{key}"), if v { "1" } else { "0" })?;
-                }
+        };
+        let mut touches_core_default = false;
+        let sec = &mut doc.sections[def_idx];
+        for (idx, key) in ["input", "output", "forward"].iter().enumerate() {
+            if let Some(ref v) = normalized_policies[idx] {
+                sec.set_option(key, v);
+                touches_core_default = true;
             }
-            if let Some(v) = extract_json_bool_flex(body, "fullcone") {
-                uci_set(&format!("{sec_ref}.fullcone"), if v { "2" } else { "0" })?;
-            }
-            uci_commit_and_reload("firewall", &[("/etc/init.d/firewall", &["reload"])])
-        })();
-        if let Err(e) = apply {
-            uci_revert_quiet("firewall");
-            return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
         }
+        for key in ["synflood_protect", "flow_offloading", "flow_offloading_hw"] {
+            if let Some(v) = extract_json_bool_flex(body, key) {
+                sec.set_option(key, if v { "1" } else { "0" });
+                if key.starts_with("flow_offloading") {
+                    touches_core_default = true;
+                }
+            }
+        }
+        if let Some(v) = extract_json_bool_flex(body, "fullcone") {
+            sec.set_option("fullcone", if v { "2" } else { "0" });
+            touches_core_default = true;
+        }
+        match commit_firewall_uci(sysroot_opt, live, doc.render(), touches_core_default) {
+            Ok(tx) => tx_commit = tx,
+            Err(e) => return e.to_http_response(request_id),
+        }
+        let _ = fs::remove_file(tx_state_dir.join("firewall_defaults.tsv"));
     } else {
         let path = tx_state_dir.join("firewall_defaults.tsv");
         let mut map = load_tsv_map(&path);
@@ -734,11 +809,14 @@ pub fn handle_security_firewall_post(
         HwProgrammed::True,
         "firewall defaults updated with flowtable admission guard",
     );
-    let mut w = JsonWriter::with_capacity(512);
+    let mut w = JsonWriter::with_capacity(640);
     w.begin_obj();
     write_board_header(&mut w, board);
     w.kv_bool("saved", true);
     w.kv_bool("applied_live", live);
+    if let Some(ref tx) = tx_commit {
+        tx.to_json_fields(&mut w);
+    }
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -845,7 +923,10 @@ pub fn handle_security_nat_post(
 ) -> HttpResponse {
     let body = std::str::from_utf8(&req.body).unwrap_or("");
     let action = extract_json_string(body, "action").unwrap_or_else(|| "add".to_string());
-    let live = is_live_openwrt_for_tx(tx_state_dir);
+    let target_env = resolve_tx_target(tx_state_dir);
+    let live = target_env.is_live();
+    let sysroot_opt = target_env.sysroot_opt();
+    let use_uci = target_env.is_uci_backed();
 
     // DMZ host configuration (`firewall.ferro_dmz` named `redirect` section)
     if action == "set_dmz" {
@@ -879,31 +960,36 @@ pub fn handle_security_nat_post(
         }
 
         let dmz_path = tx_state_dir.join("dmz.tsv");
-        if live {
-            let apply = (|| -> Result<(), String> {
-                // Delete first so enabled DMZ sections are always appended after user redirects.
-                delete_dmz_sections();
-                if enabled {
-                    for (sec_name, proto, src_dport) in DMZ_SECTIONS {
-                        let sec_ref = format!("firewall.{sec_name}");
-                        uci_set(&sec_ref, "redirect")?;
-                        uci_set(&format!("{sec_ref}.name"), "FerroOS DMZ")?;
-                        uci_set(&format!("{sec_ref}.src"), &src_zone)?;
-                        uci_set(&format!("{sec_ref}.dest"), "lan")?;
-                        uci_set(&format!("{sec_ref}.family"), "ipv4")?;
-                        uci_set(&format!("{sec_ref}.proto"), proto)?;
-                        uci_set(&format!("{sec_ref}.src_dport"), src_dport)?;
-                        uci_set(&format!("{sec_ref}.target"), "DNAT")?;
-                        uci_set(&format!("{sec_ref}.dest_ip"), &dest_ip)?;
-                        uci_set(&format!("{sec_ref}.reflection"), "0")?;
-                        uci_set(&format!("{sec_ref}.enabled"), "1")?;
-                    }
+        let mut tx_commit: Option<TxCommitResult> = None;
+        if use_uci {
+            let fw_path = resolve_in_sysroot(sysroot_opt, "/etc/config/firewall");
+            let raw = fs::read_to_string(&fw_path).unwrap_or_default();
+            let mut doc = UciDoc::parse(&raw);
+            // Delete existing DMZ sections first so enabled DMZ entries always sit after user redirects.
+            doc.sections.retain(|s| {
+                !(s.stype == "redirect"
+                    && s.name.as_deref().is_some_and(is_dmz_section_name))
+            });
+            if enabled {
+                for (sec_name, proto, src_dport) in DMZ_SECTIONS {
+                    let mut sec = UciDocSection::new_named("redirect", sec_name);
+                    sec.set_option("name", "FerroOS DMZ");
+                    sec.set_option("src", &src_zone);
+                    sec.set_option("dest", "lan");
+                    sec.set_option("family", "ipv4");
+                    sec.set_option("proto", proto);
+                    sec.set_option("src_dport", src_dport);
+                    sec.set_option("target", "DNAT");
+                    sec.set_option("dest_ip", &dest_ip);
+                    sec.set_option("reflection", "0");
+                    sec.set_option("enabled", "1");
+                    doc.sections.push(sec);
                 }
-                uci_commit_and_reload("firewall", &[("/etc/init.d/firewall", &["reload"])])
-            })();
-            if let Err(e) = apply {
-                uci_revert_quiet("firewall");
-                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+            }
+            let is_class_a = enabled && src_zone.eq_ignore_ascii_case("lan");
+            match commit_firewall_uci(sysroot_opt, live, doc.render(), is_class_a) {
+                Ok(tx) => tx_commit = tx,
+                Err(e) => return e.to_http_response(request_id),
             }
             let _ = fs::remove_file(&dmz_path);
         } else {
@@ -921,13 +1007,16 @@ pub fn handle_security_nat_post(
             HwProgrammed::NotApplicable,
             format!("DMZ host updated (enabled={enabled}, dest_ip={dest_ip})"),
         );
-        let mut w = JsonWriter::with_capacity(512);
+        let mut w = JsonWriter::with_capacity(640);
         w.begin_obj();
         write_board_header(&mut w, board);
         w.kv_bool("ok", true);
         w.kv_bool("saved", true);
         w.kv_str("action", "set_dmz");
         w.kv_bool("applied_live", live);
+        if let Some(ref tx) = tx_commit {
+            tx.to_json_fields(&mut w);
+        }
         w.key_obj("dmz");
         w.kv_bool("enabled", enabled && !dest_ip.is_empty());
         w.kv_str("dest_ip", &dest_ip);
@@ -1050,47 +1139,55 @@ pub fn handle_security_nat_post(
     });
     let matched_existing = rows.len() < before_len;
 
-    if live {
-        // Strictly exclude DMZ sections and SNAT redirects; match exact id before falling back to name.
-        let is_dnat_redirect = |s: &UciSection| {
-            !is_dmz_section_name(&s.name)
+    let mut tx_commit: Option<TxCommitResult> = None;
+    if use_uci {
+        let fw_path = resolve_in_sysroot(sysroot_opt, "/etc/config/firewall");
+        let raw = fs::read_to_string(&fw_path).unwrap_or_default();
+        let mut doc = UciDoc::parse(&raw);
+        let is_dnat_redirect = |s: &UciDocSection| {
+            s.stype == "redirect"
+                && !s.name.as_deref().is_some_and(is_dmz_section_name)
                 && !s
-                    .opt("target")
-                    .map(|t| t.eq_ignore_ascii_case("SNAT"))
-                    .unwrap_or(false)
+                    .get_option("target")
+                    .is_some_and(|t| t.eq_ignore_ascii_case("SNAT"))
         };
-        let find_redirect = || {
+        let find_redirect_idx = |doc: &UciDoc| -> Option<usize> {
             if !id.is_empty() {
-                if let Some(r) = find_live_uci_section_ref("firewall", "redirect", |s| {
-                    is_dnat_redirect(s) && s.name == id
-                }) {
-                    return Some(r);
+                if let Some(i) = doc
+                    .sections
+                    .iter()
+                    .position(|s| is_dnat_redirect(s) && s.name.as_deref() == Some(id.as_str()))
+                {
+                    return Some(i);
                 }
-                return find_live_uci_section_ref("firewall", "redirect", |s| {
-                    is_dnat_redirect(s) && s.opt("name") == Some(id.as_str())
+                return doc.sections.iter().position(|s| {
+                    is_dnat_redirect(s) && s.get_option("name") == Some(id.as_str())
                 });
             }
             if !old_name.is_empty() {
-                if let Some(r) = find_live_uci_section_ref("firewall", "redirect", |s| {
-                    is_dnat_redirect(s) && s.name == old_name
+                if let Some(i) = doc.sections.iter().position(|s| {
+                    is_dnat_redirect(s) && s.name.as_deref() == Some(old_name.as_str())
                 }) {
-                    return Some(r);
+                    return Some(i);
                 }
-                return find_live_uci_section_ref("firewall", "redirect", |s| {
-                    is_dnat_redirect(s) && s.opt("name") == Some(old_name.as_str())
+                return doc.sections.iter().position(|s| {
+                    is_dnat_redirect(s) && s.get_option("name") == Some(old_name.as_str())
                 });
             }
-            if let Some(r) = find_live_uci_section_ref("firewall", "redirect", |s| {
-                is_dnat_redirect(s) && s.name == name
-            }) {
-                return Some(r);
+            if let Some(i) = doc
+                .sections
+                .iter()
+                .position(|s| is_dnat_redirect(s) && s.name.as_deref() == Some(name.as_str()))
+            {
+                return Some(i);
             }
-            find_live_uci_section_ref("firewall", "redirect", |s| {
-                is_dnat_redirect(s) && s.opt("name") == Some(name.as_str())
+            doc.sections.iter().position(|s| {
+                is_dnat_redirect(s) && s.get_option("name") == Some(name.as_str())
             })
         };
-        if action == "delete" {
-            let Some(sec_ref) = find_redirect() else {
+
+        let is_class_a = if action == "delete" {
+            let Some(idx) = find_redirect_idx(&doc) else {
                 return HttpResponse::error_json(
                     404,
                     "NOT_FOUND",
@@ -1098,17 +1195,11 @@ pub fn handle_security_nat_post(
                     request_id,
                 );
             };
-            let apply = (|| -> Result<(), String> {
-                run_uci_cmd(&["delete", &sec_ref])?;
-                uci_commit_and_reload("firewall", &[("/etc/init.d/firewall", &["reload"])])
-            })();
-            if let Err(e) = apply {
-                uci_revert_quiet("firewall");
-                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
-            }
+            doc.sections.remove(idx);
+            false
         } else {
-            let sec_ref = if action == "edit" {
-                let Some(r) = find_redirect() else {
+            let idx = if action == "edit" {
+                let Some(i) = find_redirect_idx(&doc) else {
                     return HttpResponse::error_json(
                         404,
                         "NOT_FOUND",
@@ -1116,42 +1207,33 @@ pub fn handle_security_nat_post(
                         request_id,
                     );
                 };
-                r
+                i
             } else {
-                match uci_add_section("firewall", "redirect") {
-                    Ok(r) => r,
-                    Err(e) => {
-                        uci_revert_quiet("firewall");
-                        return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
-                    }
-                }
+                doc.sections.push(UciDocSection::new_unnamed("redirect"));
+                doc.sections.len() - 1
             };
-            let apply = (|| -> Result<(), String> {
-                uci_set(&format!("{sec_ref}.name"), &name)?;
-                uci_set(&format!("{sec_ref}.target"), "DNAT")?;
-                uci_set(&format!("{sec_ref}.src"), &src)?;
-                uci_set(&format!("{sec_ref}.dest"), &dest)?;
-                uci_delete_quiet(&format!("{sec_ref}.proto"));
-                uci_set(&format!("{sec_ref}.proto"), &proto)?;
-                uci_set(&format!("{sec_ref}.src_dport"), &src_dport)?;
-                uci_set(&format!("{sec_ref}.dest_ip"), &dest_ip)?;
-                uci_set(&format!("{sec_ref}.dest_port"), &dest_port)?;
-                uci_set(
-                    &format!("{sec_ref}.enabled"),
-                    if enabled { "1" } else { "0" },
-                )?;
-                run_uci_cmd(&["commit", "firewall"])?;
-                if action != "edit" {
-                    ensure_dmz_sections_last()?;
-                }
-                uci_commit_and_reload("firewall", &[("/etc/init.d/firewall", &["reload"])])
-            })();
-            if let Err(e) = apply {
-                uci_revert_quiet("firewall");
-                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+            let sec = &mut doc.sections[idx];
+            sec.set_option("name", &name);
+            sec.set_option("target", "DNAT");
+            sec.set_option("src", &src);
+            sec.set_option("dest", &dest);
+            sec.set_list("proto", &[]);
+            sec.set_option("proto", &proto);
+            sec.set_option("src_dport", &src_dport);
+            sec.set_option("dest_ip", &dest_ip);
+            sec.set_option("dest_port", &dest_port);
+            sec.set_option("enabled", if enabled { "1" } else { "0" });
+            if action != "edit" {
+                reorder_dmz_sections_last(&mut doc);
             }
+            enabled && (src.eq_ignore_ascii_case("lan") || port_spec_overlaps_mgmt(&src_dport))
+        };
+
+        match commit_firewall_uci(sysroot_opt, live, doc.render(), is_class_a) {
+            Ok(tx) => tx_commit = tx,
+            Err(e) => return e.to_http_response(request_id),
         }
-        // Keep TSV clean on live router so `GET /api/security/nat` never duplicates UCI entries.
+        // Keep TSV clean when UCI-backed so `GET /api/security/nat` never duplicates entries.
         let _ = save_tsv_rows(&path, &rows);
     } else {
         if (action == "delete" || action == "edit") && !matched_existing {
@@ -1182,13 +1264,16 @@ pub fn handle_security_nat_post(
         HwProgrammed::NotApplicable,
         format!("NAT redirect '{name}' ({action}) updated"),
     );
-    let mut w = JsonWriter::with_capacity(512);
+    let mut w = JsonWriter::with_capacity(640);
     w.begin_obj();
     write_board_header(&mut w, board);
     w.kv_str("id", &name);
     w.kv_str("action", &action);
     w.kv_bool("applied_live", live);
     w.kv_u64("staged_count", rows.len() as u64);
+    if let Some(ref tx) = tx_commit {
+        tx.to_json_fields(&mut w);
+    }
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -1361,7 +1446,10 @@ pub fn handle_security_rules_mut(
         }
     }
 
-    let live = is_live_openwrt_for_tx(tx_state_dir);
+    let target_env = resolve_tx_target(tx_state_dir);
+    let live = target_env.is_live();
+    let sysroot_opt = target_env.sysroot_opt();
+    let use_uci = target_env.is_uci_backed();
     let path = tx_state_dir.join("fw_rules.tsv");
     let mut rows = load_tsv_rows(&path);
     let before_len = rows.len();
@@ -1375,26 +1463,38 @@ pub fn handle_security_rules_mut(
     });
     let matched_existing = rows.len() < before_len;
 
-    if live {
-        let find_rule = || {
+    let mut tx_commit: Option<TxCommitResult> = None;
+    if use_uci {
+        let fw_path = resolve_in_sysroot(sysroot_opt, "/etc/config/firewall");
+        let raw = fs::read_to_string(&fw_path).unwrap_or_default();
+        let mut doc = UciDoc::parse(&raw);
+        let find_rule_idx = |doc: &UciDoc| -> Option<usize> {
             if !raw_id.is_empty() {
-                if let Some(r) = find_live_uci_section_ref("firewall", "rule", |s| s.name == raw_id)
+                if let Some(i) = doc
+                    .sections
+                    .iter()
+                    .position(|s| s.stype == "rule" && s.name.as_deref() == Some(raw_id.as_str()))
                 {
-                    return Some(r);
+                    return Some(i);
                 }
-                return find_live_uci_section_ref("firewall", "rule", |s| {
-                    s.opt("name") == Some(raw_id.as_str())
+                return doc.sections.iter().position(|s| {
+                    s.stype == "rule" && s.get_option("name") == Some(raw_id.as_str())
                 });
             }
-            if let Some(r) = find_live_uci_section_ref("firewall", "rule", |s| s.name == name) {
-                return Some(r);
+            if let Some(i) = doc
+                .sections
+                .iter()
+                .position(|s| s.stype == "rule" && s.name.as_deref() == Some(name.as_str()))
+            {
+                return Some(i);
             }
-            find_live_uci_section_ref("firewall", "rule", |s| {
-                s.opt("name") == Some(name.as_str())
+            doc.sections.iter().position(|s| {
+                s.stype == "rule" && s.get_option("name") == Some(name.as_str())
             })
         };
-        if action == "delete" {
-            let Some(sec_ref) = find_rule() else {
+
+        let is_class_a = if action == "delete" {
+            let Some(idx) = find_rule_idx(&doc) else {
                 return HttpResponse::error_json(
                     404,
                     "NOT_FOUND",
@@ -1402,17 +1502,18 @@ pub fn handle_security_rules_mut(
                     request_id,
                 );
             };
-            let apply = (|| -> Result<(), String> {
-                run_uci_cmd(&["delete", &sec_ref])?;
-                uci_commit_and_reload("firewall", &[("/etc/init.d/firewall", &["reload"])])
-            })();
-            if let Err(e) = apply {
-                uci_revert_quiet("firewall");
-                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
-            }
+            let removed = doc.sections.remove(idx);
+            let rem_tgt = removed
+                .get_option("target")
+                .unwrap_or("ACCEPT")
+                .to_ascii_uppercase();
+            let rem_src = removed.get_option("src").unwrap_or("").trim();
+            let rem_dest = removed.get_option("dest").unwrap_or("").trim();
+            matches!(rem_tgt.as_str(), "DROP" | "REJECT")
+                && (rem_dest.is_empty() || matches!(rem_src, "" | "lan" | "*"))
         } else {
-            let sec_ref = if action == "edit" {
-                let Some(r) = find_rule() else {
+            let idx = if action == "edit" {
+                let Some(i) = find_rule_idx(&doc) else {
                     return HttpResponse::error_json(
                         404,
                         "NOT_FOUND",
@@ -1420,59 +1521,54 @@ pub fn handle_security_rules_mut(
                         request_id,
                     );
                 };
-                r
+                i
             } else {
-                match uci_add_section("firewall", "rule") {
-                    Ok(r) => r,
-                    Err(e) => {
-                        uci_revert_quiet("firewall");
-                        return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
-                    }
-                }
+                doc.sections.push(UciDocSection::new_unnamed("rule"));
+                doc.sections.len() - 1
             };
-            let apply = (|| -> Result<(), String> {
-                uci_set(&format!("{sec_ref}.name"), &name)?;
-                // Preserve distinction: "" deletes option (router INPUT/OUTPUT), "*" sets wildcard (FORWARD any).
-                if !src.is_empty() {
-                    uci_set(&format!("{sec_ref}.src"), &src)?;
-                } else {
-                    uci_delete_quiet(&format!("{sec_ref}.src"));
-                }
-                if !dest.is_empty() {
-                    uci_set(&format!("{sec_ref}.dest"), &dest)?;
-                } else {
-                    uci_delete_quiet(&format!("{sec_ref}.dest"));
-                }
-                uci_delete_quiet(&format!("{sec_ref}.proto"));
-                if proto.is_empty() || matches!(proto.as_str(), "all" | "any") {
-                    // Explicit `proto 'all'`: fw4 defaults an omitted proto option to `tcpudp`.
-                    uci_set(&format!("{sec_ref}.proto"), "all")?;
-                } else {
-                    uci_set(&format!("{sec_ref}.proto"), &proto)?;
-                }
-                if let Some(ref fam) = family {
-                    if !fam.is_empty() && fam != "any" {
-                        uci_set(&format!("{sec_ref}.family"), fam)?;
-                    } else {
-                        uci_delete_quiet(&format!("{sec_ref}.family"));
-                    }
-                }
-                if !dport.is_empty() {
-                    uci_set(&format!("{sec_ref}.dest_port"), &dport)?;
-                } else {
-                    uci_delete_quiet(&format!("{sec_ref}.dest_port"));
-                }
-                uci_set(&format!("{sec_ref}.target"), &target)?;
-                uci_set(
-                    &format!("{sec_ref}.enabled"),
-                    if enabled { "1" } else { "0" },
-                )?;
-                uci_commit_and_reload("firewall", &[("/etc/init.d/firewall", &["reload"])])
-            })();
-            if let Err(e) = apply {
-                uci_revert_quiet("firewall");
-                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+            let sec = &mut doc.sections[idx];
+            sec.set_option("name", &name);
+            // Preserve distinction: "" deletes option (router INPUT/OUTPUT), "*" sets wildcard (FORWARD any).
+            if !src.is_empty() {
+                sec.set_option("src", &src);
+            } else {
+                sec.delete_option("src");
             }
+            if !dest.is_empty() {
+                sec.set_option("dest", &dest);
+            } else {
+                sec.delete_option("dest");
+            }
+            sec.set_list("proto", &[]);
+            if proto.is_empty() || matches!(proto.as_str(), "all" | "any") {
+                // Explicit `proto 'all'`: fw4 defaults an omitted proto option to `tcpudp`.
+                sec.set_option("proto", "all");
+            } else {
+                sec.set_option("proto", &proto);
+            }
+            if let Some(ref fam) = family {
+                if !fam.is_empty() && fam != "any" {
+                    sec.set_option("family", fam);
+                } else {
+                    sec.delete_option("family");
+                }
+            }
+            if !dport.is_empty() {
+                sec.set_option("dest_port", &dport);
+            } else {
+                sec.delete_option("dest_port");
+            }
+            sec.set_option("target", &target);
+            sec.set_option("enabled", if enabled { "1" } else { "0" });
+
+            enabled
+                && matches!(target.as_str(), "DROP" | "REJECT")
+                && (dest.is_empty() || matches!(src.as_str(), "" | "lan" | "*"))
+        };
+
+        match commit_firewall_uci(sysroot_opt, live, doc.render(), is_class_a) {
+            Ok(tx) => tx_commit = tx,
+            Err(e) => return e.to_http_response(request_id),
         }
         let _ = save_tsv_rows(&path, &rows);
     } else {
@@ -1506,12 +1602,15 @@ pub fn handle_security_rules_mut(
         HwProgrammed::NotApplicable,
         format!("firewall rule '{name}' ({action}) updated"),
     );
-    let mut w = JsonWriter::with_capacity(512);
+    let mut w = JsonWriter::with_capacity(640);
     w.begin_obj();
     write_board_header(&mut w, board);
     w.kv_str("id", &id);
     w.kv_str("action", &action);
     w.kv_bool("applied_live", live);
+    if let Some(ref tx) = tx_commit {
+        tx.to_json_fields(&mut w);
+    }
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -1930,74 +2029,127 @@ pub fn handle_security_access_post(
         }
 
         let live = is_live_openwrt_sysroot(sysroot);
-        let mut schedule_https_reload = false;
-        if live {
-            let uh_secs = parse_uci_file(Path::new("/etc/config/uhttpd"));
-            let prev_rh = uh_secs
-                .iter()
-                .find(|s| s.stype == "uhttpd" && s.name == "main")
-                .or_else(|| uh_secs.iter().find(|s| s.stype == "uhttpd"))
-                .map(|s| s.opt_bool("redirect_https", false))
-                .unwrap_or(false);
-            let apply = (|| -> Result<(), String> {
-                if port.is_some() || pw_auth.is_some() || root_pw_auth.is_some() || iface.is_some()
-                {
-                    let db_ref = find_live_uci_section_ref("dropbear", "dropbear", |_| true)
-                        .unwrap_or_else(|| "dropbear.@dropbear[0]".to_string());
-                    if let Some(p) = port {
-                        uci_set(&format!("{db_ref}.Port"), &p.to_string())?;
+        let db_path = resolve_in_sysroot(sysroot, "/etc/config/dropbear");
+        let uh_path = resolve_in_sysroot(sysroot, "/etc/config/uhttpd");
+        let dropbear_touched =
+            port.is_some() || pw_auth.is_some() || root_pw_auth.is_some() || iface.is_some();
+        let uhttpd_touched = redirect_https.is_some();
+
+        let uh_raw = fs::read_to_string(&uh_path).unwrap_or_default();
+        let uh_secs = parse_uci_file(&uh_path);
+        let prev_rh = uh_secs
+            .iter()
+            .find(|s| s.stype == "uhttpd" && s.name == "main")
+            .or_else(|| uh_secs.iter().find(|s| s.stype == "uhttpd"))
+            .map(|s| s.opt_bool("redirect_https", false))
+            .unwrap_or(false);
+        let rh_changed = redirect_https.is_some_and(|rh| rh != prev_rh);
+        let schedule_https_reload = live && rh_changed;
+
+        let mut tx_commit: Option<TxCommitResult> = None;
+        if dropbear_touched || uhttpd_touched {
+            let mut bundle = TxBundle::new("system_access");
+            if dropbear_touched {
+                let db_raw = fs::read_to_string(&db_path).unwrap_or_default();
+                let mut db_doc = UciDoc::parse(&db_raw);
+                let db_idx = match db_doc.sections.iter().position(|s| s.stype == "dropbear") {
+                    Some(i) => i,
+                    None => {
+                        db_doc.sections.push(UciDocSection::new_unnamed("dropbear"));
+                        db_doc.sections.len() - 1
                     }
-                    if let Some(b) = pw_auth {
-                        uci_set(&format!("{db_ref}.PasswordAuth"), if b { "on" } else { "off" })?;
-                    }
-                    if let Some(b) = root_pw_auth {
-                        uci_set(
-                            &format!("{db_ref}.RootPasswordAuth"),
-                            if b { "on" } else { "off" },
-                        )?;
-                    }
-                    if let Some(ref ifn) = iface {
-                        let trimmed = ifn.trim();
-                        if trimmed.is_empty() {
-                            uci_delete_quiet(&format!("{db_ref}.Interface"));
-                        } else {
-                            uci_set(&format!("{db_ref}.Interface"), trimmed)?;
-                        }
-                    }
-                    uci_commit_and_reload("dropbear", &[("/etc/init.d/dropbear", &["reload"])])?;
+                };
+                let sec = &mut db_doc.sections[db_idx];
+                if let Some(p) = port {
+                    sec.set_option("Port", &p.to_string());
                 }
-                if let Some(rh) = redirect_https {
-                    let uh_ref = find_live_uci_section_ref("uhttpd", "uhttpd", |s| {
-                        s.name == "main"
-                    })
-                    .or_else(|| find_live_uci_section_ref("uhttpd", "uhttpd", |_| true))
-                    .unwrap_or_else(|| "uhttpd.main".to_string());
-                    uci_set(&format!("{uh_ref}.redirect_https"), if rh { "1" } else { "0" })?;
-                    run_uci_cmd(&["commit", "uhttpd"])?;
-                    if rh != prev_rh {
-                        schedule_https_reload = true;
-                    } else if rh && Path::new("/etc/init.d/uhttpd").exists() {
-                        let (code, _, stderr) = crate::live_hw::run_cmd_capture_timeout(
-                            "/etc/init.d/uhttpd",
-                            &["reload"],
-                            10_000,
-                        )?;
-                        if code != 0 {
-                            return Err(format!("uhttpd reload exited {code}: {}", stderr.trim()));
-                        }
+                if let Some(b) = pw_auth {
+                    sec.set_option("PasswordAuth", if b { "on" } else { "off" });
+                }
+                if let Some(b) = root_pw_auth {
+                    sec.set_option("RootPasswordAuth", if b { "on" } else { "off" });
+                }
+                if let Some(ref ifn) = iface {
+                    let trimmed = ifn.trim();
+                    if trimmed.is_empty() {
+                        sec.delete_option("Interface");
+                    } else {
+                        sec.set_option("Interface", trimmed);
                     }
+                }
+                bundle = bundle
+                    .with_file(TxFileChange::uci(
+                        "dropbear",
+                        "/etc/config/dropbear",
+                        db_doc.render(),
+                        0o644,
+                    ))
+                    .with_hook(ReloadHook::Dropbear);
+            }
+            if let Some(rh) = redirect_https {
+                let mut uh_doc = UciDoc::parse(&uh_raw);
+                let uh_idx = uh_doc
+                    .sections
+                    .iter()
+                    .position(|s| s.stype == "uhttpd" && s.name.as_deref() == Some("main"))
+                    .or_else(|| uh_doc.sections.iter().position(|s| s.stype == "uhttpd"))
+                    .unwrap_or_else(|| {
+                        uh_doc
+                            .sections
+                            .push(UciDocSection::new_named("uhttpd", "main"));
+                        uh_doc.sections.len() - 1
+                    });
+                uh_doc.sections[uh_idx].set_option("redirect_https", if rh { "1" } else { "0" });
+                bundle = bundle.with_file(TxFileChange::uci(
+                    "uhttpd",
+                    "/etc/config/uhttpd",
+                    uh_doc.render(),
+                    0o644,
+                ));
+                if rh_changed {
+                    let host = extract_redirect_host(req, sysroot);
+                    let scheme = if rh { "https" } else { "http" };
+                    bundle = bundle
+                        .with_hook(ReloadHook::UhttpdHttps)
+                        .with_redirect_url(Some(format!("{scheme}://{host}/")));
+                }
+            }
+
+            let is_class_a = dropbear_touched || rh_changed;
+            let reload_closure = || -> Result<(), String> {
+                if !live {
+                    return Ok(());
+                }
+                if dropbear_touched {
+                    run_reload_cmds_live(&[("/etc/init.d/dropbear", &["reload"])])?;
+                }
+                if rh_changed {
+                    // Delay 1s so HTTP 200 (carrying tx_id + redirect_url) completes before port 80/443 handoff.
+                    let cmd = https_transition_shell_cmd(redirect_https.unwrap_or(false));
+                    let _ = spawn_detached_shell_cmd(cmd);
+                } else if redirect_https == Some(true) {
+                    run_reload_cmds_live(&[("/etc/init.d/uhttpd", &["reload"])])?;
                 }
                 Ok(())
-            })();
-            if let Err(e) = apply {
-                uci_revert_quiet("dropbear");
-                uci_revert_quiet("uhttpd");
-                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
-            }
-            if schedule_https_reload {
-                // Delay 1s so HTTP 200 completes before ferro-apid + uhttpd hand off port 80/443.
-                let cmd = https_transition_shell_cmd(redirect_https.unwrap_or(false));
-                let _ = spawn_detached_shell_cmd(cmd);
+            };
+
+            if is_class_a {
+                match commit_timed_tx(
+                    sysroot,
+                    &bundle,
+                    |f| validate_system_access_bundle(f, sysroot),
+                    reload_closure,
+                ) {
+                    Ok(tx) => tx_commit = Some(tx),
+                    Err(e) => return e.to_http_response(request_id),
+                }
+            } else if let Err(e) = apply_sync_bundle(
+                sysroot,
+                &bundle,
+                |f| validate_system_access_bundle(f, sysroot),
+                reload_closure,
+            ) {
+                return e.to_http_response(request_id);
             }
         }
         let receipt = build_write_receipt(
@@ -2005,13 +2157,16 @@ pub fn handle_security_access_post(
             HwProgrammed::NotApplicable,
             "SSH Dropbear & uHTTPd HTTPS access settings updated",
         );
-        let mut w = JsonWriter::with_capacity(512);
+        let mut w = JsonWriter::with_capacity(640);
         w.begin_obj();
         write_board_header(&mut w, board);
         w.kv_str("action", &action);
         w.kv_bool("saved", true);
         w.kv_bool("applied_live", live);
         w.kv_bool("reloading_http_plane", schedule_https_reload);
+        if let Some(ref tx) = tx_commit {
+            tx.to_json_fields(&mut w);
+        }
         w.key("receipt");
         receipt.write_json(&mut w);
         w.end_obj();
@@ -2104,10 +2259,14 @@ pub fn handle_security_access_post(
     if !content.is_empty() {
         content.push('\n');
     }
-    if let Err(e) = write_file_atomic(&ak_path, &content) {
-        return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+    let ak_bundle = TxBundle::new("system_access").with_file(TxFileChange::file(
+        "/etc/dropbear/authorized_keys",
+        content.into_bytes(),
+        0o600,
+    ));
+    if let Err(e) = apply_sync_bundle(sysroot, &ak_bundle, |_| Ok(()), || Ok(())) {
+        return e.to_http_response(request_id);
     }
-    let _ = fs::set_permissions(&ak_path, fs::Permissions::from_mode(0o600));
     let receipt = build_write_receipt(
         board,
         HwProgrammed::NotApplicable,
@@ -2275,33 +2434,43 @@ pub fn handle_upnp_post(
             request_id,
         );
     };
-    let live = is_live_openwrt_for_tx(tx_state_dir);
-    if live {
-        let sec_ref = find_live_uci_section_ref("upnpd", "upnpd", |_| true)
-            .unwrap_or_else(|| "upnpd.config".to_string());
-        let apply = (|| -> Result<(), String> {
-            uci_set(&format!("{sec_ref}.enabled"), if en { "1" } else { "0" })?;
-            if en {
-                uci_commit_and_reload(
-                    "upnpd",
-                    &[
-                        ("/etc/init.d/miniupnpd", &["enable"]),
-                        ("/etc/init.d/miniupnpd", &["restart"]),
-                    ],
-                )
-            } else {
-                uci_commit_and_reload(
-                    "upnpd",
-                    &[
-                        ("/etc/init.d/miniupnpd", &["stop"]),
-                        ("/etc/init.d/miniupnpd", &["disable"]),
-                    ],
-                )
+    let target_env = resolve_tx_target(tx_state_dir);
+    let live = target_env.is_live();
+    let sysroot_opt = target_env.sysroot_opt();
+    if target_env.is_uci_backed() {
+        let upnp_path = resolve_in_sysroot(sysroot_opt, "/etc/config/upnpd");
+        let raw = fs::read_to_string(&upnp_path).unwrap_or_default();
+        let mut doc = UciDoc::parse(&raw);
+        let idx = match doc.sections.iter().position(|s| s.stype == "upnpd") {
+            Some(i) => i,
+            None => {
+                doc.sections.push(UciDocSection::new_named("upnpd", "config"));
+                doc.sections.len() - 1
             }
-        })();
-        if let Err(e) = apply {
-            uci_revert_quiet("upnpd");
-            return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+        };
+        doc.sections[idx].set_option("enabled", if en { "1" } else { "0" });
+        let reloads: &[(&str, &[&str])] = if en {
+            &[
+                ("/etc/init.d/miniupnpd", &["enable"]),
+                ("/etc/init.d/miniupnpd", &["restart"]),
+            ]
+        } else {
+            &[
+                ("/etc/init.d/miniupnpd", &["stop"]),
+                ("/etc/init.d/miniupnpd", &["disable"]),
+            ]
+        };
+        if let Err(e) = apply_uci_sync(
+            sysroot_opt,
+            "upnp",
+            "upnpd",
+            doc.render(),
+            0o644,
+            Vec::new(),
+            reloads,
+            |_| Ok(()),
+        ) {
+            return e.to_http_response(request_id);
         }
         let _ = fs::remove_file(tx_state_dir.join("upnp_state.tsv"));
     } else {
@@ -2436,6 +2605,21 @@ mod tests {
             "req-12d",
         );
         assert_eq!(key_add.status, 200);
+        // Without TLS cert & key files on disk, enabling redirect_https=1 must be rejected pre-commit (0 writes).
+        let acc_no_cert = handle_security_access_post(
+            &make_post(
+                "/api/security/access",
+                r#"{"action":"save_settings","port":2222,"password_auth":false,"root_password_auth":false,"redirect_https":true}"#,
+            ),
+            Some(&sysroot),
+            &board,
+            "req-12e",
+        );
+        assert_eq!(acc_no_cert.status, 400);
+        assert!(!sysroot.join("tmp/ferro-net-tx").exists());
+        // Provide valid TLS cert & key -> Class A commit succeeds and emits tx_id + redirect_url.
+        fs::write(sysroot.join("etc/uhttpd.crt"), "-----BEGIN CERTIFICATE-----\nMOCK\n").unwrap();
+        fs::write(sysroot.join("etc/uhttpd.key"), "-----BEGIN PRIVATE KEY-----\nMOCK\n").unwrap();
         let acc_ok = handle_security_access_post(
             &make_post(
                 "/api/security/access",
@@ -2445,7 +2629,12 @@ mod tests {
             &board,
             "req-13",
         );
-        assert_eq!(acc_ok.status, 200);
+        assert_eq!(acc_ok.status, 200, "{}", resp_body(&acc_ok));
+        let acc_ok_body = resp_body(&acc_ok);
+        assert!(acc_ok_body.contains("\"tx_id\":\"tx-"), "{acc_ok_body}");
+        assert!(acc_ok_body.contains("\"tx\":{"), "{acc_ok_body}");
+        assert!(acc_ok_body.contains("\"redirect_url\":\"https://"), "{acc_ok_body}");
+        let _ = crate::infra::tx::confirm_tx(Some(&sysroot), None, None);
 
 
         let _ = fs::remove_dir_all(&dir);
@@ -2956,6 +3145,263 @@ config redirect 'ferro_dmz_tcp_2'
             handle_upnp_post(&make_post("/api/services/upnp", r#"{"enabled":true}"#), &state, &board, "upnp-ok").status,
             200
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave3_security_firewall_nat_rules_access_upnp_tx_and_schema_reject() {
+        let dir = tmp_dir("w3_security_tx");
+        let sysroot = dir.join("sys");
+        let tx_state = sysroot.join("run/zwrt/tx");
+        fs::create_dir_all(sysroot.join("etc/config")).unwrap();
+        fs::create_dir_all(sysroot.join("etc/dropbear")).unwrap();
+        fs::create_dir_all(&tx_state).unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+
+        let base_fw = "\
+config defaults
+\toption input 'REJECT'
+\toption output 'ACCEPT'
+\toption forward 'REJECT'
+\toption synflood_protect '1'
+
+config zone 'lan'
+\toption name 'lan'
+\tlist network 'lan'
+\toption input 'ACCEPT'
+\toption output 'ACCEPT'
+\toption forward 'ACCEPT'
+
+config zone 'wan'
+\toption name 'wan'
+\tlist network 'wan'
+\toption input 'REJECT'
+\toption output 'ACCEPT'
+\toption forward 'REJECT'
+\toption masq '1'
+";
+        fs::write(sysroot.join("etc/config/firewall"), base_fw).unwrap();
+        fs::write(
+            sysroot.join("etc/config/dropbear"),
+            "config dropbear\n\toption PasswordAuth 'on'\n\toption RootPasswordAuth 'on'\n\toption Port '22'\n",
+        )
+        .unwrap();
+        fs::write(
+            sysroot.join("etc/config/uhttpd"),
+            "config uhttpd 'main'\n\toption redirect_https '0'\n\toption cert '/etc/uhttpd.crt'\n\toption key '/etc/uhttpd.key'\n",
+        )
+        .unwrap();
+
+        let tx_manifest = sysroot.join("tmp/ferro-net-tx/manifest.json");
+
+        // 1. Firewall defaults (flow_offloading) & wan zone edit -> Class A (firewall_core)
+        let fw_def = handle_security_firewall_post(
+            &make_post("/api/security/firewall", r#"{"flow_offloading":true}"#),
+            &tx_state,
+            &board,
+            "w3-fw-def",
+        );
+        assert_eq!(fw_def.status, 200, "{}", resp_body(&fw_def));
+        let def_body = resp_body(&fw_def);
+        assert!(def_body.contains(r#""tx_id":"tx-"#), "{def_body}");
+        assert!(def_body.contains(r#""tx":{"#), "{def_body}");
+        assert!(def_body.contains(r#""firewall_core""#), "{def_body}");
+        assert!(tx_manifest.exists());
+        crate::infra::tx::rollback_tx(Some(&sysroot), None, None).unwrap();
+
+        let fw_zone = handle_security_firewall_post(
+            &make_post(
+                "/api/security/firewall",
+                r#"{"action":"edit_zone","zone":"wan","input":"DROP","masq":true}"#,
+            ),
+            &tx_state,
+            &board,
+            "w3-fw-zone",
+        );
+        assert_eq!(fw_zone.status, 200, "{}", resp_body(&fw_zone));
+        assert!(resp_body(&fw_zone).contains(r#""tx_id":"tx-"#));
+        crate::infra::tx::rollback_tx(Some(&sysroot), None, None).unwrap();
+
+        // 2. SNAT on wan -> Class B (zero /tmp/ferro-net-tx)
+        let snat = handle_security_firewall_post(
+            &make_post(
+                "/api/security/firewall",
+                r#"{"action":"add_snat","name":"wan_snat","src":"wan","target":"MASQUERADE"}"#,
+            ),
+            &tx_state,
+            &board,
+            "w3-snat",
+        );
+        assert_eq!(snat.status, 200, "{}", resp_body(&snat));
+        assert!(!resp_body(&snat).contains(r#""tx_id""#));
+        assert!(!tx_manifest.exists());
+
+        // 3. Firewall rules: ACCEPT FORWARD -> Class B; DROP INPUT (dest="") -> Class A
+        let rule_b = handle_security_rules_mut(
+            &make_post(
+                "/api/security/rules",
+                r#"{"action":"add","name":"allow_fwd","src":"lan","dest":"wan","proto":"tcp","dest_port":"443","target":"ACCEPT"}"#,
+            ),
+            &tx_state,
+            &board,
+            false,
+            "w3-rule-b",
+        );
+        assert_eq!(rule_b.status, 200, "{}", resp_body(&rule_b));
+        assert!(!resp_body(&rule_b).contains(r#""tx_id""#));
+        assert!(!tx_manifest.exists());
+
+        let rule_a = handle_security_rules_mut(
+            &make_post(
+                "/api/security/rules",
+                r#"{"action":"add","name":"drop_lan_in","src":"lan","dest":"","proto":"tcp","dest_port":"8080","target":"DROP"}"#,
+            ),
+            &tx_state,
+            &board,
+            false,
+            "w3-rule-a",
+        );
+        assert_eq!(rule_a.status, 200, "{}", resp_body(&rule_a));
+        assert!(resp_body(&rule_a).contains(r#""tx_id":"tx-"#));
+        assert!(tx_manifest.exists());
+        crate::infra::tx::rollback_tx(Some(&sysroot), None, None).unwrap();
+
+        // 4. NAT/DMZ: normal wan port forward & wan DMZ -> Class B; port-443 or src=lan -> Class A
+        let nat_b = handle_security_nat_post(
+            &make_post(
+                "/api/security/nat",
+                r#"{"action":"add","name":"app_8443","src":"wan","proto":"tcp","src_dport":"8443","dest_ip":"192.168.10.20","dest_port":"8443"}"#,
+            ),
+            &tx_state,
+            &board,
+            "w3-nat-b",
+        );
+        assert_eq!(nat_b.status, 200, "{}", resp_body(&nat_b));
+        assert!(!resp_body(&nat_b).contains(r#""tx_id""#));
+        assert!(!tx_manifest.exists());
+
+        let dmz_b = handle_security_nat_post(
+            &make_post(
+                "/api/security/nat",
+                r#"{"action":"set_dmz","enabled":true,"dest_ip":"192.168.10.50","src_zone":"wan"}"#,
+            ),
+            &tx_state,
+            &board,
+            "w3-dmz-b",
+        );
+        assert_eq!(dmz_b.status, 200, "{}", resp_body(&dmz_b));
+        assert!(!resp_body(&dmz_b).contains(r#""tx_id""#));
+        assert!(!tx_manifest.exists());
+
+        let nat_a = handle_security_nat_post(
+            &make_post(
+                "/api/security/nat",
+                r#"{"action":"add","name":"mgmt_443","src":"wan","proto":"tcp","src_dport":"443","dest_ip":"192.168.10.20","dest_port":"443"}"#,
+            ),
+            &tx_state,
+            &board,
+            "w3-nat-a",
+        );
+        assert_eq!(nat_a.status, 200, "{}", resp_body(&nat_a));
+        assert!(resp_body(&nat_a).contains(r#""tx_id":"tx-"#));
+        crate::infra::tx::rollback_tx(Some(&sysroot), None, None).unwrap();
+
+        let dmz_a = handle_security_nat_post(
+            &make_post(
+                "/api/security/nat",
+                r#"{"action":"set_dmz","enabled":true,"dest_ip":"192.168.10.50","src_zone":"lan"}"#,
+            ),
+            &tx_state,
+            &board,
+            "w3-dmz-a",
+        );
+        assert_eq!(dmz_a.status, 200, "{}", resp_body(&dmz_a));
+        assert!(resp_body(&dmz_a).contains(r#""tx_id":"tx-"#));
+        crate::infra::tx::rollback_tx(Some(&sysroot), None, None).unwrap();
+
+        // 5. Pre-commit schema rejection: firewall without `lan` zone -> 0 disk writes
+        let no_lan_fw = "config zone 'wan'\n\toption name 'wan'\n\toption input 'REJECT'\n";
+        fs::write(sysroot.join("etc/config/firewall"), no_lan_fw).unwrap();
+        let fw_bad = handle_security_firewall_post(
+            &make_post(
+                "/api/security/firewall",
+                r#"{"action":"edit_zone","zone":"wan","input":"DROP"}"#,
+            ),
+            &tx_state,
+            &board,
+            "w3-fw-bad",
+        );
+        assert_eq!(fw_bad.status, 400, "{}", resp_body(&fw_bad));
+        assert_eq!(
+            fs::read_to_string(sysroot.join("etc/config/firewall")).unwrap(),
+            no_lan_fw
+        );
+        assert!(!tx_manifest.exists());
+
+        // 6. System Access: missing TLS cert rejected pre-commit (0 disk writes); valid cert -> Class A + redirect_url
+        let uhttpd_before = fs::read_to_string(sysroot.join("etc/config/uhttpd")).unwrap();
+        let https_bad = handle_security_access_post(
+            &make_post(
+                "/api/security/access",
+                r#"{"action":"save_settings","redirect_https":true}"#,
+            ),
+            Some(&sysroot),
+            &board,
+            "w3-https-bad",
+        );
+        assert_eq!(https_bad.status, 400, "{}", resp_body(&https_bad));
+        assert_eq!(
+            fs::read_to_string(sysroot.join("etc/config/uhttpd")).unwrap(),
+            uhttpd_before
+        );
+        assert!(!tx_manifest.exists());
+
+        fs::write(sysroot.join("etc/uhttpd.crt"), "-----BEGIN CERTIFICATE-----\n").unwrap();
+        fs::write(sysroot.join("etc/uhttpd.key"), "-----BEGIN PRIVATE KEY-----\n").unwrap();
+        let mut https_req = make_post(
+            "/api/security/access",
+            r#"{"action":"save_settings","redirect_https":true}"#,
+        );
+        https_req
+            .headers
+            .insert("host".to_string(), "192.168.10.1".to_string());
+        let https_ok =
+            handle_security_access_post(&https_req, Some(&sysroot), &board, "w3-https-ok");
+        assert_eq!(https_ok.status, 200, "{}", resp_body(&https_ok));
+        let https_body = resp_body(&https_ok);
+        assert!(https_body.contains(r#""tx_id":"tx-"#), "{https_body}");
+        assert!(https_body.contains(r#""system_access""#), "{https_body}");
+        assert!(
+            https_body.contains(r#""redirect_url":"https://192.168.10.1/""#),
+            "{https_body}"
+        );
+        assert!(tx_manifest.exists());
+        crate::infra::tx::rollback_tx(Some(&sysroot), None, None).unwrap();
+
+        // 7. SSH key add & UPnP toggle -> Class B (zero /tmp/ferro-net-tx)
+        let key_b = handle_security_access_post(
+            &make_post(
+                "/api/security/access",
+                r#"{"action":"add_ssh_key","key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey user@host"}"#,
+            ),
+            Some(&sysroot),
+            &board,
+            "w3-key-b",
+        );
+        assert_eq!(key_b.status, 200, "{}", resp_body(&key_b));
+        assert!(!resp_body(&key_b).contains(r#""tx_id""#));
+        assert!(!tx_manifest.exists());
+
+        let upnp_b = handle_upnp_post(
+            &make_post("/api/services/upnp", r#"{"enabled":true}"#),
+            &tx_state,
+            &board,
+            "w3-upnp-b",
+        );
+        assert_eq!(upnp_b.status, 200, "{}", resp_body(&upnp_b));
+        assert!(!resp_body(&upnp_b).contains(r#""tx_id""#));
+        assert!(!tx_manifest.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

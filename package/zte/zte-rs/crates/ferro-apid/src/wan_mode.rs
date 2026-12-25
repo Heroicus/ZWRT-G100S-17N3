@@ -16,20 +16,27 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
+use ferro_common::tx::{
+    cleanup_active_manifest_and_backups, kill_verified_pid, monotonic_ms, read_manifest,
+    realtime_sec, tx_dir_path,
+};
 use zte_npu_ctl::npu_ctl::LinuxNpuCtl;
 use zte_npu_ctl::wan_ports::{
     flush_wan_binding, resolve_wan_binding_with_sid, FlushConvergenceState, RealTopologyFs,
     WanBindingResolveError, WanLineIdentity,
 };
 use zte_sys::json::JsonWriter;
-use zte_sys::libc_ffi::realtime_sec;
 
-use crate::crypto::random_hex_token;
 use crate::http::{extract_json_string, HttpRequest, HttpResponse};
+use crate::infra::sys::is_live_openwrt_sysroot;
+use crate::infra::tx::{
+    commit_timed_tx, confirm_tx, lock_tx, rollback_tx, ReloadHook, SysfsBaseline, TxBundle,
+    TxCommitResult, TxFileChange, TxLockGuard, DEFAULT_MIN_CONFIRM_MS,
+};
+use crate::infra::tx_schema::validate_network_uci;
 use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 
 pub const ALLOWED_BRIDGE_PORTS: [&str; 5] = ["lan1", "lan2", "lan3", "lan4", "lan5"];
@@ -39,52 +46,16 @@ pub const DEFAULT_LAN_IP: &str = "192.168.10.1";
 const BRIDGE_DEV_SECTION: &str = "wan_bridge_dev";
 const BRIDGE_DEV_NAME: &str = "br-wan-bridge";
 const BRIDGE_IFACE_SECTION: &str = "wan_bridge";
-pub(crate) const NET_TX_DIR: &str = "/tmp/ferro-net-tx";
-const NET_TX_LOCK_PATH: &str = "/tmp/ferro-net-tx.lock";
-pub(crate) const NET_TX_TIMEOUT_SECS: u64 = 90;
+#[allow(dead_code)]
+pub(crate) const NET_TX_DIR: &str = ferro_common::tx::TX_DIR_REL;
+pub(crate) const NET_TX_TIMEOUT_SECS: u64 = ferro_common::tx::DEFAULT_TX_TIMEOUT_SECS;
 
-static NETWORK_WRITE_LOCK: Mutex<()> = Mutex::new(());
-
-struct FileLockFd(std::os::raw::c_int);
-
-impl Drop for FileLockFd {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = zte_sys::libc_ffi::flock(self.0, zte_sys::libc_ffi::LOCK_UN);
-            zte_sys::libc_ffi::close(self.0);
-        }
-    }
-}
-
-pub(crate) struct NetworkWriteGuard {
-    // Drop file lock before releasing the in-process mutex.
-    _file_lock: FileLockFd,
-    _mutex: std::sync::MutexGuard<'static, ()>,
-}
+pub(crate) struct NetworkWriteGuard(#[allow(dead_code)] TxLockGuard);
 
 pub(crate) fn lock_network_write(sysroot: Option<&Path>) -> Result<NetworkWriteGuard, String> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    use zte_sys::libc_ffi::{close, flock, open, LOCK_EX, O_CLOEXEC, O_CREAT, O_RDWR};
-
-    let mutex = NETWORK_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let lock_path = resolve_in_sysroot(sysroot, NET_TX_LOCK_PATH);
-    if let Some(parent) = lock_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create lock dir: {e}"))?;
-    }
-    let c_path = CString::new(lock_path.as_os_str().as_bytes()).map_err(|_| "invalid lock path")?;
-    let fd = unsafe { open(c_path.as_ptr(), O_CREAT | O_RDWR | O_CLOEXEC, 0o600) };
-    if fd < 0 {
-        return Err(format!("open {} failed", lock_path.display()));
-    }
-    while unsafe { flock(fd, LOCK_EX) } != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.kind() != std::io::ErrorKind::Interrupted {
-            unsafe { close(fd) };
-            return Err(format!("flock {} failed: {err}", lock_path.display()));
-        }
-    }
-    Ok(NetworkWriteGuard { _file_lock: FileLockFd(fd), _mutex: mutex })
+    lock_tx(sysroot)
+        .map(NetworkWriteGuard)
+        .map_err(|e| e.message)
 }
 
 #[derive(Clone, Debug)]
@@ -811,38 +782,17 @@ fn normalize_l2br_param(raw: &str) -> Option<&'static str> {
     }
 }
 
-fn capture_l2br_baseline_if_missing(sysroot: Option<&Path>) {
-    let tx_dir = net_tx_dir(sysroot);
-    let baseline_p = tx_dir.join("baseline.l2br");
-    if baseline_p.exists() {
-        return;
-    }
-    let mut body = String::new();
-    for (key, abs) in [("epon", L2BR_EPON_PARAM), ("gpon", L2BR_GPON_PARAM)] {
+fn collect_l2br_sysfs_baselines(sysroot: Option<&Path>) -> Vec<SysfsBaseline> {
+    let mut out = Vec::new();
+    for abs in [L2BR_EPON_PARAM, L2BR_GPON_PARAM] {
         let p = resolve_in_sysroot(sysroot, abs);
         if let Ok(raw) = fs::read_to_string(&p) {
             if let Some(norm) = normalize_l2br_param(&raw) {
-                body.push_str(&format!("{key}={norm}\n"));
+                out.push(SysfsBaseline::new(abs, norm));
             }
         }
     }
-    if !body.is_empty() {
-        let _ = crate::infra::sys::write_atomic_0600(&baseline_p, &body);
-    }
-}
-
-fn restore_l2br_baseline(sysroot: Option<&Path>, tx_dir: &Path) {
-    let Ok(text) = fs::read_to_string(tx_dir.join("baseline.l2br")) else {
-        return;
-    };
-    for (key, abs) in [("epon", L2BR_EPON_PARAM), ("gpon", L2BR_GPON_PARAM)] {
-        if let Some(val) = parse_kv_line(&text, key).and_then(|v| normalize_l2br_param(&v)) {
-            let p = resolve_in_sysroot(sysroot, abs);
-            if p.exists() {
-                let _ = fs::write(&p, format!("{val}\n"));
-            }
-        }
-    }
+    out
 }
 
 fn reset_l2br_untagged_params(sysroot: Option<&Path>) -> (bool, bool) {
@@ -1085,6 +1035,7 @@ pub(crate) fn read_network_uci_strict(net_path: &Path) -> Result<(String, UciDoc
     Ok((raw, doc))
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NetTxHandle {
     pub tx_id: String,
@@ -1101,269 +1052,100 @@ pub(crate) struct NetTxStatus {
     pub detail: Option<String>,
 }
 
-fn net_tx_dir(sysroot: Option<&Path>) -> PathBuf {
-    resolve_in_sysroot(sysroot, NET_TX_DIR)
-}
-
-fn parse_kv_line(text: &str, key: &str) -> Option<String> {
-    let prefix = format!("{key}=");
-    text.lines()
-        .find_map(|l| l.strip_prefix(&prefix).map(|v| v.trim().to_string()))
-        .filter(|v| !v.is_empty())
-}
-
-fn read_active_tx(tx_dir: &Path) -> Option<(String, u64, Option<PathBuf>)> {
-    let text = fs::read_to_string(tx_dir.join("active.tx")).ok()?;
-    let tx_id = parse_kv_line(&text, "tx_id")?;
-    let deadline_sec = parse_kv_line(&text, "deadline_sec")
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
-    let target = parse_kv_line(&text, "target").map(PathBuf::from);
-    Some((tx_id, deadline_sec, target))
-}
-
-fn kill_watchdog(tx_dir: &Path) {
-    let pid_path = tx_dir.join("watchdog.pid");
-    if let Ok(text) = fs::read_to_string(&pid_path) {
-        if let Ok(pid) = text.trim().parse::<i32>() {
-            if pid > 1 {
-                unsafe {
-                    let _ = zte_sys::libc_ffi::kill(pid, zte_sys::libc_ffi::SIGTERM);
-                }
-            }
-        }
-    }
-    let _ = fs::remove_file(&pid_path);
-}
-
-const NET_TX_WATCHDOG_SCRIPT: &str = r#"umask 077
-tx_dir="$1"; tx_id="$2"; net_path="$3"; secs="$4"; lock_path="$5"
-rollback_body() {
-  cur="$(sed -n 's/^tx_id=//p' "$tx_dir/active.tx" 2>/dev/null | head -n 1)"
-  [ "$cur" = "$tx_id" ] || exit 0
-  [ -s "$tx_dir/baseline.network" ] || exit 1
-  tmp="${net_path}.txrb.$$"
-  cp -f "$tx_dir/baseline.network" "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$net_path" || { rm -f "$tmp"; exit 1; }
-  if [ -f "$tx_dir/baseline.l2br" ]; then
-    epon_val="$(sed -n 's/^epon=//p' "$tx_dir/baseline.l2br" 2>/dev/null | head -n 1)"
-    gpon_val="$(sed -n 's/^gpon=//p' "$tx_dir/baseline.l2br" 2>/dev/null | head -n 1)"
-    case "$epon_val" in Y|y|1) epon_val=Y ;; N|n|0) epon_val=N ;; *) epon_val="" ;; esac
-    case "$gpon_val" in Y|y|1) gpon_val=Y ;; N|n|0) gpon_val=N ;; *) gpon_val="" ;; esac
-    [ -n "$epon_val" ] && [ -w /sys/module/npu_pon/parameters/l2br_epon_untagged ] && printf '%s\n' "$epon_val" > /sys/module/npu_pon/parameters/l2br_epon_untagged 2>/dev/null || true
-    [ -n "$gpon_val" ] && [ -w /sys/module/npu_pon/parameters/l2br_gpon_untagged ] && printf '%s\n' "$gpon_val" > /sys/module/npu_pon/parameters/l2br_gpon_untagged 2>/dev/null || true
-  fi
-  rm -rf "$tx_dir"
-  uci revert network >/dev/null 2>&1 || true
-  /etc/init.d/network reload >/dev/null 2>&1 || true
-}
-(
-  umask 077
-  sleep "$secs"
-  if command -v flock >/dev/null 2>&1; then
-    ( flock -x 9 || exit 1; rollback_body ) 9>"$lock_path"
-  else
-    rollback_body
-  fi
-) </dev/null >/dev/null 2>&1 &
-printf '%s\n' "$!" > "$tx_dir/watchdog.pid"
-"#;
-
+/// Thin compatibility delegation onto `crate::infra::tx::commit_timed_tx`.
+#[allow(dead_code)]
 pub(crate) fn begin_net_tx(
     sysroot: Option<&Path>,
     net_path: &Path,
     baseline_raw: &str,
     live: bool,
 ) -> Result<NetTxHandle, String> {
-    let tx_dir = net_tx_dir(sysroot);
-    fs::create_dir_all(&tx_dir)
-        .map_err(|e| format!("failed to create {}: {e}", tx_dir.display()))?;
-
-    let now = realtime_sec();
-    let baseline_p = tx_dir.join("baseline.network");
-    let has_pending = read_active_tx(&tx_dir).is_some_and(|(_, dl, _)| dl > now)
-        && baseline_p.exists();
-    if !has_pending {
-        if baseline_raw.trim().is_empty() {
-            return Err("network baseline is empty".to_string());
-        }
-        crate::infra::sys::write_atomic_0600(&baseline_p, baseline_raw)?;
+    if baseline_raw.trim().is_empty() {
+        return Err("network baseline is empty".to_string());
     }
-
-    kill_watchdog(&tx_dir);
-    let tx_id = format!("net-{now}-{}", &random_hex_token()[..12]);
-    let deadline_sec = now.saturating_add(NET_TX_TIMEOUT_SECS);
-    let min_confirm_line = if live {
-        format!("min_confirm_at={}\n", now.saturating_add(2))
-    } else {
-        String::new()
-    };
-    let active_body = format!(
-        "tx_id={tx_id}\ndeadline_sec={deadline_sec}\ntarget={}\n{min_confirm_line}",
-        net_path.display()
-    );
-    crate::infra::sys::write_atomic_0600(&tx_dir.join("active.tx"), &active_body)?;
-
+    let bundle = TxBundle::new("network_core")
+        .with_file(TxFileChange::uci("network", net_path, baseline_raw, 0))
+        .with_hook(ReloadHook::Network)
+        .with_min_confirm_ms(if live { DEFAULT_MIN_CONFIRM_MS } else { 0 });
+    let res = commit_timed_tx(sysroot, &bundle, |_| Ok(()), || Ok(())).map_err(|e| e.message)?;
     Ok(NetTxHandle {
-        tx_id,
-        deadline_sec,
-        remaining_sec: NET_TX_TIMEOUT_SECS,
+        tx_id: res.tx_id,
+        deadline_sec: res.deadline_sec,
+        remaining_sec: res.deadline_remaining_s,
     })
 }
 
+/// Thin compatibility delegation: detached Rust `ferro-ops tx-watchdog` is spawned directly by
+/// `crate::infra::tx::commit_timed_tx`.
+#[allow(dead_code)]
 pub(crate) fn spawn_net_tx_watchdog(
-    sysroot: Option<&Path>,
-    tx: &NetTxHandle,
-    live: bool,
+    _sysroot: Option<&Path>,
+    _tx: &NetTxHandle,
+    _live: bool,
 ) -> Result<(), String> {
-    if !live {
-        return Ok(());
-    }
-    let tx_dir = net_tx_dir(sysroot);
-    let net_path = read_active_tx(&tx_dir)
-        .and_then(|(_, _, t)| t)
-        .unwrap_or_else(|| network_uci_path(sysroot));
-    let lock_path = resolve_in_sysroot(sysroot, NET_TX_LOCK_PATH);
-    kill_watchdog(&tx_dir);
-    let secs = tx.remaining_sec.max(1).to_string();
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args([
-        "-c",
-        NET_TX_WATCHDOG_SCRIPT,
-        "ferro-net-wd",
-        &tx_dir.to_string_lossy(),
-        &tx.tx_id,
-        &net_path.to_string_lossy(),
-        &secs,
-        &lock_path.to_string_lossy(),
-    ])
-    .env_remove("LD_PRELOAD")
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        unsafe {
-            cmd.pre_exec(|| {
-                crate::infra::sys::setsid_current();
-                Ok(())
-            });
+    Ok(())
+}
+
+/// Disarm and clear the active v2 transaction manifest if its `tx_id` matches.
+pub(crate) fn abort_net_tx(sysroot: Option<&Path>, tx_id: &str) {
+    let Ok(_guard) = lock_tx(sysroot) else {
+        return;
+    };
+    let tx_dir = tx_dir_path(sysroot);
+    if let Ok(Some(m)) = read_manifest(&tx_dir) {
+        if m.tx_id == tx_id {
+            let _ = kill_verified_pid(m.watchdog_pid, m.watchdog_start_ticks);
+            cleanup_active_manifest_and_backups(&tx_dir);
         }
     }
-    let status = cmd
-        .status()
-        .map_err(|e| format!("failed to spawn net rollback watchdog: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("net rollback watchdog launcher exited {status}"))
-    }
 }
 
-pub(crate) fn abort_net_tx(sysroot: Option<&Path>, tx_id: &str) {
-    let tx_dir = net_tx_dir(sysroot);
-    if read_active_tx(&tx_dir).is_some_and(|(id, _, _)| id == tx_id) {
-        kill_watchdog(&tx_dir);
-        let _ = fs::remove_dir_all(&tx_dir);
-    }
-}
-
+/// Read active unexpired v2 transaction status directly from `manifest.json` using monotonic time.
 pub(crate) fn net_tx_status(sysroot: Option<&Path>) -> Option<NetTxStatus> {
-    let (tx_id, deadline_sec, _) = read_active_tx(&net_tx_dir(sysroot))?;
-    let now = realtime_sec();
-    if deadline_sec == 0 || now >= deadline_sec {
+    let tx_dir = tx_dir_path(sysroot);
+    let m = read_manifest(&tx_dir).ok()??;
+    let now_mono = monotonic_ms();
+    if m.deadline_mono_ms == 0 || now_mono >= m.deadline_mono_ms {
         return None;
     }
+    let rem_ms = m.deadline_mono_ms - now_mono;
+    let rem_s = (rem_ms.saturating_add(999) / 1_000).max(1);
     Some(NetTxStatus {
-        tx_id,
-        deadline_sec,
-        remaining_sec: deadline_sec - now,
+        tx_id: m.tx_id,
+        deadline_sec: realtime_sec().saturating_add(rem_s),
+        remaining_sec: rem_s,
         phase: "applied".to_string(),
         detail: None,
     })
 }
 
+/// Thin delegation onto `crate::infra::tx::confirm_tx`.
 pub(crate) fn confirm_net_tx(
     sysroot: Option<&Path>,
     req_tx_id: Option<&str>,
 ) -> Result<String, (u16, &'static str, String)> {
-    let tx_dir = net_tx_dir(sysroot);
-    let Some((active_id, deadline_sec, _)) = read_active_tx(&tx_dir) else {
-        return Err((404, "NET_TX_NOT_FOUND", "当前没有待确认的网络事务".to_string()));
-    };
-    let now = realtime_sec();
-    if deadline_sec == 0 || now >= deadline_sec {
-        return Err((
-            409,
-            "NET_TX_EXPIRED",
-            format!("网络事务 '{active_id}' 已超过确认期限，拒绝确认"),
-        ));
-    }
-    if let Some(want) = req_tx_id.map(str::trim).filter(|s| !s.is_empty()) {
-        if want != active_id {
-            return Err((
-                409,
-                "NET_TX_MISMATCH",
-                format!("待确认事务为 '{active_id}'，与请求 '{want}' 不一致"),
-            ));
-        }
-    }
-    let min_confirm_at = fs::read_to_string(tx_dir.join("active.tx"))
-        .ok()
-        .and_then(|t| parse_kv_line(&t, "min_confirm_at"))
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
-    if min_confirm_at > 0 && now < min_confirm_at {
-        return Err((
-            409,
-            "TX_RELOADING",
-            "网络正在重载生效中，请等待 2 秒后再确认".to_string(),
-        ));
-    }
-    kill_watchdog(&tx_dir);
-    let _ = fs::remove_dir_all(&tx_dir);
-    Ok(active_id)
+    confirm_tx(sysroot, req_tx_id, Some("net_tx"))
+        .map(|res| res.tx_id)
+        .map_err(Into::into)
 }
 
+/// Thin delegation onto `crate::infra::tx::rollback_tx`.
 pub(crate) fn rollback_net_tx(
     sysroot: Option<&Path>,
     req_tx_id: Option<&str>,
-    live: bool,
+    _live: bool,
 ) -> Result<String, (u16, &'static str, String)> {
-    let tx_dir = net_tx_dir(sysroot);
-    let Some((active_id, _, saved_target)) = read_active_tx(&tx_dir) else {
-        return Err((404, "NET_TX_NOT_FOUND", "当前没有可回滚的网络事务".to_string()));
-    };
-    if let Some(want) = req_tx_id.map(str::trim).filter(|s| !s.is_empty()) {
-        if want != active_id {
-            return Err((
-                409,
-                "NET_TX_MISMATCH",
-                format!("待回滚事务为 '{active_id}'，与请求 '{want}' 不一致"),
-            ));
-        }
-    }
-    let baseline_raw = fs::read_to_string(tx_dir.join("baseline.network"))
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| (500, "NET_TX_BACKUP_MISSING", "回滚基线缺失".to_string()))?;
-    let target = saved_target.unwrap_or_else(|| network_uci_path(sysroot));
-    write_atomic_preserve_mode(&target, &baseline_raw)
-        .map_err(|e| (500, "UCI_APPLY_ERROR", format!("网络回滚写盘失败: {e}")))?;
-    restore_l2br_baseline(sysroot, &tx_dir);
-    kill_watchdog(&tx_dir);
-    let _ = fs::remove_dir_all(&tx_dir);
-    if live {
-        let _ = run_uci_revert_network();
-        schedule_live_network_reload(true);
-    }
-    Ok(active_id)
+    rollback_tx(sysroot, req_tx_id, Some("net_tx"))
+        .map(|res| res.tx_id)
+        .map_err(Into::into)
 }
 
+#[allow(dead_code)]
 pub(crate) fn run_uci_revert_network() -> Result<(), String> {
     run_uci_network_cmd("revert")
 }
 
+#[allow(dead_code)]
 pub(crate) fn restore_network_with_errors(
     net_path: &Path,
     orig_raw: &str,
@@ -1383,6 +1165,7 @@ pub(crate) fn restore_network_with_errors(
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn write_atomic_preserve_mode(path: &Path, content: &str) -> Result<(), String> {
     let mode = fs::metadata(path)
         .map(|m| m.permissions().mode() & 0o777)
@@ -1392,10 +1175,12 @@ pub(crate) fn write_atomic_preserve_mode(path: &Path, content: &str) -> Result<(
 
 /// Preserves existing file mode (defaults to `0o600` when creating anew) so network configs
 /// carrying PPPoE credentials are never widened to world-readable permissions.
+#[allow(dead_code)]
 pub(crate) fn write_atomic_0644(path: &Path, content: &str) -> Result<(), String> {
     write_atomic_preserve_mode(path, content)
 }
 
+#[allow(dead_code)]
 fn run_uci_network_cmd(sub: &str) -> Result<(), String> {
     let out = Command::new("uci")
         .args([sub, "network"])
@@ -1412,6 +1197,7 @@ fn run_uci_network_cmd(sub: &str) -> Result<(), String> {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn run_uci_commit_network() -> Result<(), String> {
     run_uci_network_cmd("commit")
 }
@@ -1477,6 +1263,7 @@ pub(crate) fn schedule_live_network_reload(live: bool) {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
+            crate::live_hw::invalidate_live_caches_for_pkg("network");
         });
 }
 
@@ -1486,10 +1273,10 @@ fn render_wan_mode_json(
     applied_live: Option<bool>,
     npu_flush: Option<&str>,
     message: Option<&str>,
-    tx_handle: Option<&NetTxHandle>,
+    tx_commit: Option<&TxCommitResult>,
     pending_tx: Option<&NetTxStatus>,
 ) -> String {
-    let mut w = JsonWriter::with_capacity(640);
+    let mut w = JsonWriter::with_capacity(768);
     w.begin_obj();
     w.kv_bool("ok", true);
     w.kv_str("board_id", &board.board_id);
@@ -1527,11 +1314,8 @@ fn render_wan_mode_json(
     if let Some(msg) = message {
         w.kv_str("message", msg);
     }
-    if let Some(t) = tx_handle {
-        w.kv_str("tx_id", &t.tx_id);
-        w.kv_bool("confirm_required", true);
-        w.kv_u64("rollback_timeout_s", t.remaining_sec);
-        w.kv_str("state", "pending_confirm");
+    if let Some(t) = tx_commit {
+        t.to_json_fields(&mut w);
     }
     if let Some(pt) = pending_tx {
         w.key_obj("pending_tx");
@@ -1571,31 +1355,67 @@ pub fn handle_wan_mode_post(
         .trim()
         .to_ascii_lowercase();
     if matches!(action.as_str(), "confirm_tx" | "rollback_tx") {
-        let _guard = match lock_network_write(sysroot) {
-            Ok(g) => g,
-            Err(e) => return HttpResponse::error_json(500, "IO_ERROR", &e, request_id),
-        };
         let req_tx = extract_json_string(&body, "tx_id");
+        let req_kind = extract_json_string(&body, "tx_kind");
         let res = if action == "confirm_tx" {
-            confirm_net_tx(sysroot, req_tx.as_deref())
+            confirm_tx(sysroot, req_tx.as_deref(), req_kind.as_deref())
         } else {
-            rollback_net_tx(sysroot, req_tx.as_deref(), sysroot.is_none())
+            rollback_tx(sysroot, req_tx.as_deref(), req_kind.as_deref())
         };
         return match res {
-            Ok(tx_id) => {
-                let mut w = JsonWriter::with_capacity(192);
+            Ok(act) => {
+                let mut w = JsonWriter::with_capacity(512);
                 w.begin_obj();
                 w.kv_bool("ok", true);
                 w.kv_str("board_id", &board.board_id);
                 w.kv_str("compatible", &board.compatible);
                 w.kv_str("action", &action);
-                w.kv_str("tx_id", &tx_id);
+                w.kv_str("tx_kind", &act.tx_kind);
+                w.kv_str("tx_id", &act.tx_id);
+                w.kv_str("net_tx_id", &act.tx_id);
+                w.kv_str("status", &act.phase);
+                w.kv_str("phase", &act.phase);
+                w.kv_str("state", &act.phase);
+                w.kv_bool("pending", false);
+                w.kv_bool("confirm_required", false);
+                w.kv_bool("confirmation_required", false);
                 w.kv_bool("confirmed", action == "confirm_tx");
                 w.kv_bool("rolled_back", action == "rollback_tx");
+                w.key_arr("domains");
+                for d in &act.domains {
+                    w.val_str(d);
+                }
+                w.end_arr();
+                if let Some(ref detail) = act.detail {
+                    w.kv_str("detail", detail);
+                }
+                w.key_obj("tx");
+                w.kv_str("id", &act.tx_id);
+                w.kv_str("tx_id", &act.tx_id);
+                w.kv_str("kind", &act.tx_kind);
+                w.kv_str("tx_kind", &act.tx_kind);
+                if let Some(first) = act.domains.first() {
+                    w.kv_str("domain", first);
+                } else {
+                    w.kv_null("domain");
+                }
+                w.key_arr("domains");
+                for d in &act.domains {
+                    w.val_str(d);
+                }
+                w.end_arr();
+                w.kv_str("status", &act.phase);
+                w.kv_str("phase", &act.phase);
+                w.kv_str("state", &act.phase);
+                w.kv_bool("pending", false);
+                w.kv_u64("deadline_remaining_s", 0);
+                w.kv_u64("remaining_secs", 0);
+                w.kv_u64("rollback_timeout_s", NET_TX_TIMEOUT_SECS);
+                w.end_obj();
                 w.end_obj();
                 HttpResponse::json(200, w.into_string())
             }
-            Err((status, code, msg)) => HttpResponse::error_json(status, code, &msg, request_id),
+            Err(err) => err.to_http_response(request_id),
         };
     }
 
@@ -1621,12 +1441,8 @@ pub fn handle_wan_mode_post(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_BRIDGE_VLAN_MODE.to_string());
 
-    let _guard = match lock_network_write(sysroot) {
-        Ok(g) => g,
-        Err(e) => return HttpResponse::error_json(500, "IO_ERROR", &e, request_id),
-    };
     let net_path = network_uci_path(sysroot);
-    let (raw, mut doc) = match read_network_uci_strict(&net_path) {
+    let (_raw, mut doc) = match read_network_uci_strict(&net_path) {
         Ok(v) => v,
         Err(e) => {
             return HttpResponse::error_json(500, "UCI_READ_ERROR", &e, request_id);
@@ -1654,65 +1470,67 @@ pub fn handle_wan_mode_post(
     if let Err(e) = validate_rendered_network_uci(&rendered) {
         return HttpResponse::error_json(500, "UCI_VALIDATION_ERROR", &e, request_id);
     }
-    let live = sysroot.is_none();
-    let tx = match begin_net_tx(sysroot, &net_path, &raw, live) {
-        Ok(t) => t,
-        Err(e) => return HttpResponse::error_json(500, "NET_TX_ERROR", &e, request_id),
-    };
-    if let Err(e) = write_atomic_preserve_mode(&net_path, &rendered) {
-        abort_net_tx(sysroot, &tx.tx_id);
-        return HttpResponse::error_json(500, "UCI_WRITE_ERROR", &e, request_id);
-    }
 
     let new_state = inspect_wan_mode(&doc, sysroot);
+    let live = is_live_openwrt_sysroot(sysroot);
+    let touches_l2br = (new_state.mode == "bridge" && new_state.bridge_upstream == "pon")
+        || new_state.mode == "router";
+
+    let mut bundle = TxBundle::new("network_core")
+        .with_file(TxFileChange::uci("network", "/etc/config/network", rendered, 0))
+        .with_hook(ReloadHook::Network)
+        .with_min_confirm_ms(if live { DEFAULT_MIN_CONFIRM_MS } else { 0 });
+    if touches_l2br {
+        for sb in collect_l2br_sysfs_baselines(sysroot) {
+            bundle = bundle.with_sysfs(sb);
+        }
+    }
+
     let mut l2br_warn: Option<&'static str> = None;
-    let (applied_live, npu_flush) = if live {
-        if let Err(e) = run_uci_commit_network() {
-            let _ = restore_network_with_errors(&net_path, &raw, true);
-            abort_net_tx(sysroot, &tx.tx_id);
-            return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
-        }
-        if new_state.mode == "bridge" && new_state.bridge_upstream == "pon" {
-            capture_l2br_baseline_if_missing(None);
-            let (epon_ok, gpon_ok) = crate::live_hw::enable_l2br_untagged_params(None);
-            if !epon_ok && !gpon_ok {
-                l2br_warn = Some("；警告：未能开启 l2br_epon_untagged/l2br_gpon_untagged，硬件桥接可能回退软桥接");
-            }
-        } else if new_state.mode == "router" {
-            capture_l2br_baseline_if_missing(None);
-            let _ = reset_l2br_untagged_params(None);
-        }
-        let fl = flush_wan_npu_flows_live(board, &paused_secondary);
-        if let Err(e) = spawn_net_tx_watchdog(sysroot, &tx, true) {
-            restore_l2br_baseline(sysroot, &net_tx_dir(sysroot));
-            let _ = restore_network_with_errors(&net_path, &raw, true);
-            abort_net_tx(sysroot, &tx.tx_id);
-            return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
-        }
-        schedule_live_network_reload(true);
-        (false, fl)
+    let mut npu_flush = if live {
+        "no_active_flows".to_string()
     } else {
-        if new_state.mode == "bridge" && new_state.bridge_upstream == "pon" {
-            capture_l2br_baseline_if_missing(sysroot);
-            let _ = crate::live_hw::enable_l2br_untagged_params(sysroot);
-        } else if new_state.mode == "router" {
-            capture_l2br_baseline_if_missing(sysroot);
-            let _ = reset_l2br_untagged_params(sysroot);
-        }
-        (false, "skipped_sysroot".to_string())
+        "skipped_sysroot".to_string()
     };
 
+    let tx_commit = match commit_timed_tx(
+        sysroot,
+        &bundle,
+        |files| validate_network_uci(files, sysroot),
+        || {
+            if new_state.mode == "bridge" && new_state.bridge_upstream == "pon" {
+                let (epon_ok, gpon_ok) = crate::live_hw::enable_l2br_untagged_params(sysroot);
+                if live && !epon_ok && !gpon_ok {
+                    l2br_warn = Some(
+                        "；警告：未能开启 l2br_epon_untagged/l2br_gpon_untagged，硬件桥接可能回退软桥接",
+                    );
+                }
+            } else if new_state.mode == "router" {
+                let _ = reset_l2br_untagged_params(sysroot);
+            }
+            if live {
+                npu_flush = flush_wan_npu_flows_live(board, &paused_secondary);
+                schedule_live_network_reload(true);
+            }
+            Ok(())
+        },
+    ) {
+        Ok(res) => res,
+        Err(err) => return err.to_http_response(request_id),
+    };
+
+    let applied_live = false;
     let mut msg = if new_state.mode == "bridge" {
         format!(
             "已切换至光猫桥接模式（{} ↔ {}），请在 {} 秒内确认连通性，超时自动回滚",
             new_state.bridge_upstream,
             new_state.bridge_port.to_ascii_uppercase(),
-            tx.remaining_sec
+            tx_commit.deadline_remaining_s
         )
     } else {
         format!(
             "已切换回路由拨号模式（{}），请在 {} 秒内确认连通性，超时自动回滚",
-            new_state.wan_device, tx.remaining_sec
+            new_state.wan_device, tx_commit.deadline_remaining_s
         )
     };
     if let Some(w) = l2br_warn {
@@ -1727,7 +1545,7 @@ pub fn handle_wan_mode_post(
             Some(applied_live),
             Some(&npu_flush),
             Some(&msg),
-            Some(&tx),
+            Some(&tx_commit),
             None,
         ),
     )
@@ -2020,53 +1838,72 @@ config device
         assert_eq!(r_err.status, 500);
         assert!(String::from_utf8_lossy(&r_err.body).contains("UCI_READ_ERROR"));
 
-        // Switch -> pending tx -> rollback restores baseline verbatim.
+        // Switch -> pending v2 tx with nested `tx` object -> rollback restores baseline verbatim.
         let p = handle_wan_mode_post(&make_req(r#"{"mode":"bridge","bridge_port":"lan1"}"#), Some(&dir), &board, "sw");
         assert_eq!(p.status, 200);
         let pb = String::from_utf8_lossy(&p.body).to_string();
         let tx_id = extract_json_string(&pb, "tx_id").expect("tx_id");
-        assert!(pb.contains(r#""rollback_timeout_s":90"#));
+        assert!(pb.contains(r#""rollback_timeout_s":90"#), "{pb}");
+        assert!(pb.contains(r#""tx":{"id":""#), "missing nested tx object: {pb}");
+        assert!(pb.contains(r#""domains":["network_core"]"#), "{pb}");
         assert!(String::from_utf8_lossy(&handle_wan_mode_get(Some(&dir), &board).body).contains(&tx_id));
         let rb = handle_wan_mode_post(&make_req(&format!(r#"{{"action":"rollback_tx","tx_id":"{tx_id}"}}"#)), Some(&dir), &board, "rb");
         assert_eq!(rb.status, 200);
         assert_eq!(fs::read_to_string(&net_path).unwrap(), orig);
         assert!(net_tx_status(Some(&dir)).is_none());
 
-        // Second edit preserves baseline; abort matches tx_id; confirm clears tx.
+        // Second edit preserves tx1 original backup; abort matches tx_id; confirm clears tx.
+        let tx_dir = tx_dir_path(Some(&dir));
         let t1 = begin_net_tx(Some(&dir), &net_path, &orig, false).unwrap();
         let edited = orig.replace("192.168.10.1", "192.168.11.1");
         fs::write(&net_path, &edited).unwrap();
         let t2 = begin_net_tx(Some(&dir), &net_path, &edited, false).unwrap();
-        assert_eq!(fs::read_to_string(net_tx_dir(Some(&dir)).join("baseline.network")).unwrap(), orig);
+        let m2 = read_manifest(&tx_dir).unwrap().expect("v2 manifest");
+        let b0 = fs::read_to_string(tx_dir.join("backups").join(&m2.files[0].backup_name)).unwrap();
+        assert_eq!(b0, orig, "chained tx2 must preserve tx1 pre-edit backup");
         abort_net_tx(Some(&dir), &t1.tx_id);
         assert_eq!(net_tx_status(Some(&dir)).unwrap().tx_id, t2.tx_id);
         assert_eq!(confirm_net_tx(Some(&dir), Some(&t2.tx_id)).unwrap(), t2.tx_id);
         assert!(net_tx_status(Some(&dir)).is_none());
 
-        // Expired deadline hides status and rejects confirm.
+        // Expired monotonic deadline hides status and rejects confirm; dir=0700, manifest=0600.
         let t3 = begin_net_tx(Some(&dir), &net_path, &orig, false).unwrap();
-        assert_eq!(fs::metadata(net_tx_dir(Some(&dir)).join("baseline.network")).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(fs::metadata(net_tx_dir(Some(&dir)).join("active.tx")).unwrap().permissions().mode() & 0o777, 0o600);
-        fs::write(net_tx_dir(Some(&dir)).join("active.tx"), format!("tx_id={}\ndeadline_sec=1\n", t3.tx_id)).unwrap();
+        assert_eq!(fs::metadata(&tx_dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(tx_dir.join("manifest.json")).unwrap().permissions().mode() & 0o777, 0o600);
+        let mut m3 = read_manifest(&tx_dir).unwrap().expect("manifest t3");
+        m3.deadline_mono_ms = 1;
+        ferro_common::tx::write_manifest(&tx_dir, &m3).unwrap();
         assert!(net_tx_status(Some(&dir)).is_none());
         assert_eq!(confirm_net_tx(Some(&dir), Some(&t3.tx_id)).unwrap_err().1, "NET_TX_EXPIRED");
         abort_net_tx(Some(&dir), &t3.tx_id);
 
-        // Polish-1 P1-07/P1-08: preserve mode (default 0600), private watchdog restore, live min_confirm_at guard.
+        // Preserve existing mode (default 0600) and live min_confirm guard (`TX_RELOADING`).
         let new_cfg = dir.join("etc/config/network.new");
         write_atomic_preserve_mode(&new_cfg, &orig).unwrap();
         assert_eq!(fs::metadata(&new_cfg).unwrap().permissions().mode() & 0o777, 0o600);
         fs::set_permissions(&new_cfg, fs::Permissions::from_mode(0o640)).unwrap();
         write_atomic_preserve_mode(&new_cfg, &orig).unwrap();
         assert_eq!(fs::metadata(&new_cfg).unwrap().permissions().mode() & 0o777, 0o640);
-        assert!(NET_TX_WATCHDOG_SCRIPT.contains("umask 077"));
-        assert!(NET_TX_WATCHDOG_SCRIPT.contains("chmod 600"));
-        assert!(!NET_TX_WATCHDOG_SCRIPT.contains("chmod 644"));
-        assert!(NET_TX_WATCHDOG_SCRIPT.contains("flock -x"));
         let t_live = begin_net_tx(Some(&dir), &net_path, &orig, true).unwrap();
         assert_eq!(confirm_net_tx(Some(&dir), Some(&t_live.tx_id)).unwrap_err().1, "TX_RELOADING");
-        assert!(net_tx_dir(Some(&dir)).join("baseline.network").exists());
+        assert!(tx_dir.join("manifest.json").exists());
         abort_net_tx(Some(&dir), &t_live.tx_id);
+
+        // Pre-commit schema rejection on invalid LAN IP in network UCI leaves 0 disk writes and no tx dir.
+        let bad_dir = setup_dir("bad_schema");
+        let bad_net = bad_dir.join("etc/config/network");
+        let broken_lan = SAMPLE_NETWORK_UCI.replace("192.168.10.1", "0.0.0.0");
+        fs::write(&bad_net, &broken_lan).unwrap();
+        let bad_resp = handle_wan_mode_post(
+            &make_req(r#"{"mode":"bridge","bridge_port":"lan1"}"#),
+            Some(&bad_dir),
+            &board,
+            "bad-lan-ip",
+        );
+        assert_eq!(bad_resp.status, 400, "{}", String::from_utf8_lossy(&bad_resp.body));
+        assert_eq!(fs::read_to_string(&bad_net).unwrap(), broken_lan);
+        assert!(!tx_dir_path(Some(&bad_dir)).exists());
+        let _ = fs::remove_dir_all(&bad_dir);
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&missing);
@@ -2222,55 +2059,47 @@ config device
     }
 
     #[test]
-    fn net_tx_watchdog_script_restores_l2br_baseline_before_cleanup() {
-        let restore_pos = NET_TX_WATCHDOG_SCRIPT
-            .find("baseline.l2br")
-            .expect("watchdog must inspect baseline.l2br");
-        let rm_pos = NET_TX_WATCHDOG_SCRIPT
-            .find("rm -rf \"$tx_dir\"")
-            .expect("watchdog must clean tx_dir");
-        assert!(restore_pos < rm_pos, "baseline.l2br must be restored before rm -rf \"$tx_dir\"");
-
-        let dir = setup_dir("wd_l2br");
-        let tx_dir = dir.join("tx");
-        let param_dir = dir.join("npu_params");
-        fs::create_dir_all(&tx_dir).unwrap();
-        fs::create_dir_all(&param_dir).unwrap();
+    fn wan_mode_v2_watchdog_auto_restores_network_and_l2br_sysfs_baselines() {
+        let dir = setup_dir("wd_l2br_v2");
         let net_path = dir.join("etc/config/network");
-        fs::write(&net_path, "config interface 'lan'\n\toption proto 'static'\n").unwrap();
-        fs::write(tx_dir.join("baseline.network"), SAMPLE_NETWORK_UCI).unwrap();
-        fs::write(tx_dir.join("baseline.l2br"), "epon=N\ngpon=Y\n").unwrap();
-        fs::write(tx_dir.join("active.tx"), "tx_id=tx-wd-1\n").unwrap();
-        fs::write(param_dir.join("l2br_epon_untagged"), "Y\n").unwrap();
+        let param_dir = dir.join("sys/module/npu_pon/parameters");
+        fs::create_dir_all(&param_dir).unwrap();
+        fs::write(param_dir.join("l2br_epon_untagged"), "N\n").unwrap();
         fs::write(param_dir.join("l2br_gpon_untagged"), "N\n").unwrap();
+        let board = BoardCapabilities::g100s_17n3();
 
-        let patched = NET_TX_WATCHDOG_SCRIPT
-            .replace(
-                "/sys/module/npu_pon/parameters",
-                &param_dir.to_string_lossy(),
-            )
-            .replace(
-                "/etc/init.d/network reload",
-                "true",
-            );
-        let status = Command::new("/bin/sh")
-            .args([
-                "-c",
-                &format!("{patched}\nwait"),
-                "ferro-net-wd",
-                &tx_dir.to_string_lossy(),
-                "tx-wd-1",
-                &net_path.to_string_lossy(),
-                "0",
-                &dir.join("wd.lock").to_string_lossy(),
-            ])
-            .status()
-            .unwrap();
-        assert!(status.success());
+        let p1 = handle_wan_mode_post(
+            &make_req(r#"{"mode":"bridge","bridge_port":"lan1","bridge_vlan_mode":"passthrough"}"#),
+            Some(&dir),
+            &board,
+            "wd-l2br-1",
+        );
+        assert_eq!(p1.status, 200);
+        let body = String::from_utf8_lossy(&p1.body).to_string();
+        let tx_id = extract_json_string(&body, "tx_id").expect("tx_id");
+        assert_eq!(fs::read_to_string(param_dir.join("l2br_epon_untagged")).unwrap().trim(), "Y");
+        assert_eq!(fs::read_to_string(param_dir.join("l2br_gpon_untagged")).unwrap().trim(), "Y");
+
+        // Run pure-Rust `ferro_common::tx::run_watchdog` with short timeout & hook log
+        let tx_dir = tx_dir_path(Some(&dir));
+        let hook_log = dir.join("hooks.log");
+        let cfg = ferro_common::tx::WatchdogConfig {
+            tx_dir: tx_dir.clone(),
+            tx_id,
+            lock_path: ferro_common::tx::tx_lock_path(Some(&dir)),
+            sysroot: Some(dir.clone()),
+            timeout_ms: Some(50),
+            deadline_mono_ms: None,
+            hook_log: Some(hook_log.clone()),
+        };
+        let exit = ferro_common::tx::run_watchdog(&cfg).unwrap();
+        assert!(matches!(exit, ferro_common::tx::WatchdogExit::RolledBack { .. }), "{exit:?}");
         assert_eq!(fs::read_to_string(&net_path).unwrap(), SAMPLE_NETWORK_UCI);
         assert_eq!(fs::read_to_string(param_dir.join("l2br_epon_untagged")).unwrap().trim(), "N");
-        assert_eq!(fs::read_to_string(param_dir.join("l2br_gpon_untagged")).unwrap().trim(), "Y");
-        assert!(!tx_dir.exists());
+        assert_eq!(fs::read_to_string(param_dir.join("l2br_gpon_untagged")).unwrap().trim(), "N");
+        assert!(!tx_dir.join("manifest.json").exists());
+        assert_eq!(fs::read_to_string(&hook_log).unwrap().trim(), "network");
+        assert_eq!(crate::infra::tx::tx_status(Some(&dir)).phase, "rolled_back");
 
         let _ = fs::remove_dir_all(&dir);
     }

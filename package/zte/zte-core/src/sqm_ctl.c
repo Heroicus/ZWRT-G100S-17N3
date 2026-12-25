@@ -2987,12 +2987,12 @@ static bool is_private_lan_addr(bool is_v6, const uint8_t a[16])
 
 static void decode_sqm_ct_mark(uint32_t mark, uint8_t *q_out, const char **orig_out)
 {
-	if ((mark & 0xfffffff8U) == 0x53514d00U) {
+	if ((mark & 0xfffffff8U) == 0x53004d00U) {
 		*q_out = (uint8_t)(mark & 7U);
 		*orig_out = "pinned";
 		return;
 	}
-	if ((mark & 0xffff0000U) != 0x53510000U) {
+	if ((mark & 0xffff0000U) != 0x53000000U) {
 		*q_out = 4U;
 		*orig_out = "default";
 		return;
@@ -3652,22 +3652,22 @@ static void append_nft_addr_match(struct zc_buf *nb, bool is_v6,
 static uint32_t rule_target_ctmark(const char *tgt)
 {
 	if (!tgt || !*tgt)
-		return 0x535100d1U;
+		return 0x530000d1U;
 	if (!strcasecmp(tgt, "exempt"))
-		return 0x535100c8U;
+		return 0x530000c8U;
 	if (!strcasecmp(tgt, "game"))
-		return 0x535128d1U;
+		return 0x530028d1U;
 	if (!strcasecmp(tgt, "bt"))
-		return 0x535138e7U;
+		return 0x530038e7U;
 	if (!strcasecmp(tgt, "bulk"))
-		return 0x53513ce6U;
+		return 0x53003ce6U;
 	if ((tgt[0] == 'q' || tgt[0] == 'Q') && tgt[1] >= '0' &&
 	    tgt[1] <= '7' && tgt[2] == '\0') {
 		uint32_t q = (uint32_t)(tgt[1] - '0');
 		uint32_t meta = (q == 6U) ? 0x0400U : 0U;
-		return 0x535100d0U | meta | q;
+		return 0x530000d0U | meta | q;
 	}
-	return 0x535100d1U;
+	return 0x530000d1U;
 }
 
 static void build_nft_table(const struct zc_uci_doc *doc,
@@ -3684,9 +3684,9 @@ static void build_nft_table(const struct zc_uci_doc *doc,
 		"zte_game", "zte_bulk", "zte_bt"
 	};
 	static const uint32_t stem_marks[] = {
-		0x535118c0U, 0x535118c1U, 0x535118c2U,
-		0x535118c3U, 0x535118c4U, 0x535118c5U,
-		0x53511ac1U, 0x53511cc6U, 0x535118e7U
+		0x530018c0U, 0x530018c1U, 0x530018c2U,
+		0x530018c3U, 0x530018c4U, 0x530018c5U,
+		0x53001ac1U, 0x53001cc6U, 0x530018e7U
 	};
 
 	zc_buf_puts(nb, "table inet zte_sqm\ndelete table inet zte_sqm\n");
@@ -3711,8 +3711,8 @@ static void build_nft_table(const struct zc_uci_doc *doc,
 	zc_buf_puts(nb,
 		    "\tchain mac_guard {\n"
 		    "\t\ttype filter hook forward priority filter - 10; policy accept;\n"
-		    "\t\tct mark 0x5351fffe meta l4proto tcp counter reject with tcp reset comment \"SQM_RULE:L7_App_Policy_Drop\"\n"
-		    "\t\tct mark 0x5351fffe counter drop comment \"SQM_RULE:L7_App_Policy_Drop\"\n"
+		    "\t\tct mark 0x5300fffe meta l4proto tcp counter reject with tcp reset comment \"SQM_RULE:L7_App_Policy_Drop\"\n"
+		    "\t\tct mark 0x5300fffe counter drop comment \"SQM_RULE:L7_App_Policy_Drop\"\n"
 		    "\t\tether saddr @zte_mac_block counter drop comment \"SQM_RULE:MAC_Time_Block\"\n"
 		    "\t\tip saddr @zte_block_ip4 counter drop comment \"SQM_RULE:MAC_Time_Block\"\n"
 		    "\t\tip daddr @zte_block_ip4 counter drop comment \"SQM_RULE:MAC_Time_Block\"\n"
@@ -3731,16 +3731,16 @@ static void build_nft_table(const struct zc_uci_doc *doc,
 
 	zc_buf_puts(nb, "\tchain classify {\n"
 			"\t\ttype filter hook forward priority mangle - 5; policy accept;\n"
-			"\t\tether saddr @zte_mac_vip counter ct mark set 0x535138d9 comment \"SQM_RULE:MAC_VIP_Priority\"\n");
+			"\t\tether saddr @zte_mac_vip counter ct mark set 0x530038d9 comment \"SQM_RULE:MAC_VIP_Priority\"\n");
 
 	if (zc_uci_get_bool(wan_sec, "preset_wifi_calling", true)) {
 		zc_buf_puts(nb,
-			    "\t\tudp dport { 500, 4500 } ct mark == 0 counter ct mark set 0x535108d0 comment \"SQM_RULE:WiFi_Calling\"\n");
+			    "\t\tudp dport { 500, 4500 } ct mark == 0 counter ct mark set 0x530008d0 comment \"SQM_RULE:WiFi_Calling\"\n");
 	}
 	if (zc_uci_get_bool(wan_sec, "preset_cloud_gaming", true)) {
 		zc_buf_puts(nb,
-			    "\t\tudp dport { 8000-8010, 47998-48010, 49003-49006 } ct mark == 0 counter ct mark set 0x535128d1 comment \"SQM_RULE:Cloud_Gaming\"\n"
-			    "\t\ttcp dport { 47984, 47989, 48010 } ct mark == 0 counter ct mark set 0x535128d1 comment \"SQM_RULE:Cloud_Gaming\"\n");
+			    "\t\tudp dport { 8000-8010, 47998-48010, 49003-49006 } ct mark == 0 counter ct mark set 0x530028d1 comment \"SQM_RULE:Cloud_Gaming\"\n"
+			    "\t\ttcp dport { 47984, 47989, 48010 } ct mark == 0 counter ct mark set 0x530028d1 comment \"SQM_RULE:Cloud_Gaming\"\n");
 	}
 
 	for (const struct zc_uci_sec *r = doc ? doc->secs : NULL; r; r = r->next) {

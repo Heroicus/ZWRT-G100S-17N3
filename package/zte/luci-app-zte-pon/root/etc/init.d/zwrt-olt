@@ -23,6 +23,7 @@ ZWRT_OLT_PERIPHERAL_DEV="${ZWRT_OLT_PERIPHERAL_DEV:-/dev/peripheral}"
 ZWRT_OLT_BRIDGE="${ZWRT_OLT_BRIDGE:-br-lan}"
 ZTE_MINIOLT_INIT="${ZTE_MINIOLT_INIT:-/etc/init.d/zte-miniolt}"
 ZWRT_OLT_LOCK_DIR="${ZWRT_OLT_LOCK_DIR:-/var/lock/zwrt-olt.lock}"
+OLT_OWNER_LOCK="${OLT_OWNER_LOCK:-/var/lock/ferro-olt-owner.lock}"
 ZWRT_OLT_IP_BIN="${ZWRT_OLT_IP_BIN:-ip}"
 UCI_BIN="${UCI_BIN:-uci}"
 
@@ -233,6 +234,33 @@ oem_olt_running() {
 	[ -x "$ZTE_MINIOLT_INIT" ] && "$ZTE_MINIOLT_INIT" running >/dev/null 2>&1
 }
 
+# Shared single-OLT-owner gate via `zwrt-olt owner-lock check --stack zwrt-olt`
+# (under FERRO_OLT_OWNER_FLOCK). Protects BOTH start_service() provisioning and
+# stop_service() teardown from touching hardware/laser while zte-fttrd or
+# zte-miniolt owns /dev/peripheral.
+olt_owner_lock_check() {
+	local rc=0 cur_owner="" cur_pid="" line
+	if [ -x "$ZWRT_OLT_BIN" ]; then
+		"$ZWRT_OLT_BIN" owner-lock check --stack zwrt-olt --lock-path "$OLT_OWNER_LOCK" >/dev/null 2>&1 || rc=$?
+		[ "$rc" -eq 0 ] && return 0
+		[ "$rc" -eq 1 ] && return 1
+	fi
+	[ -f "$OLT_OWNER_LOCK" ] || return 0
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in
+			owner=*) cur_owner="${line#owner=}" ;;
+			pid=*) cur_pid="${line#pid=}" ;;
+		esac
+	done < "$OLT_OWNER_LOCK"
+	case "$cur_pid" in ''|*[!0-9]*) return 1 ;; esac
+	[ -n "$cur_owner" ] || return 1
+	[ "$cur_owner" = "zwrt-olt" ] && return 0
+	if [ "$cur_pid" -gt 0 ] 2>/dev/null && kill -0 "$cur_pid" 2>/dev/null; then
+		return 1
+	fi
+	return 0
+}
+
 clear_olt_gem_list() {
 	local gem_sysfs
 	gem_sysfs="$(fttr_attr_sysfs fttr_gem_list)"
@@ -348,6 +376,12 @@ start_service() {
 		release_olt_lock
 		write_olt_fault "下联光口正由原厂服务使用，无法启动"
 		olt_log_err "zte-miniolt owns the downstream port"
+		return 1
+	fi
+	if ! olt_owner_lock_check; then
+		release_olt_lock
+		write_olt_fault "下联光口正由其他 OLT 服务独占持有，拒绝并发启动"
+		olt_log_err "OLT owner lock held by competing stack; refusing zwrt-olt start"
 		return 1
 	fi
 
@@ -525,6 +559,7 @@ supervise_olt() {
 	unset LD_PRELOAD
 	# Recheck ownership at the procd handoff, before spawning a hardware owner.
 	oem_olt_running && { rm -f "$ZWRT_OLT_AUTH_FILE"; return 1; }
+	olt_owner_lock_check || { rm -f "$ZWRT_OLT_AUTH_FILE"; return 1; }
 	[ "$("$UCI_BIN" -q get zwrt-olt.main.enabled)" = 1 ] || { rm -f "$ZWRT_OLT_AUTH_FILE"; return 0; }
 	trap 'stopping=1; [ -z "$child" ] || kill -TERM "$child" 2>/dev/null || :' TERM INT
 	# Publish the parent PID and exact launch configuration before the child can arm.
@@ -571,7 +606,7 @@ stop_service() {
 	local rc=0
 	unset LD_PRELOAD
 	acquire_olt_lock || return 1
-	if oem_olt_running; then
+	if oem_olt_running || ! olt_owner_lock_check; then
 		rm -f "$ZWRT_OLT_AUTH_FILE"
 		release_olt_lock
 		return 0

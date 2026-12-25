@@ -5,22 +5,36 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::net::Ipv4Addr;
 use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 
+use ferro_common::tx::ReloadHook;
+use ferro_common::uci::UciPackage;
+use zte_iptv::ctl::domain::{
+    derive_iptv_pppoe_mac_from, extract_base_port, is_candidate_lan_port, is_valid_netdev_name,
+    normalize_hex_str, validate_unicast_mac,
+};
 use zte_sqm_ctl::parse::{format_mac_str, parse_mac_str};
 use zte_sys::json::JsonWriter;
 
+use crate::domains_ops::shared::resolve_tx_target;
 use crate::http::{extract_json_bool, extract_json_string, extract_json_u64, HttpRequest, HttpResponse};
 use crate::infra::json::extract_json_value_raw;
+use crate::infra::tx::{
+    apply_sync_bundle, commit_timed_tx, rollback_tx, TxBundle, TxCommitResult, TxFileChange,
+};
+use crate::infra::tx_schema::validate_network_uci;
 use crate::receipt::HwProgrammed;
 use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 
 use super::super::devices::{device_section_ports, lock_net_write, read_brif_ports};
 use super::super::shared::{
     build_read_receipt, build_write_receipt, extract_json_string_array, extract_json_u64_flex,
-    is_live_openwrt_host, is_valid_netdev_name, is_valid_uci_value, load_tsv_map, parse_uci_file,
-    read_sys_str, run_uci, run_uci_quiet, run_uci_set_kv, save_tsv_map, write_board_header,
-    UciSection,
+    is_live_openwrt_host, is_valid_uci_value, load_tsv_map, parse_uci_file, read_sys_str,
+    save_tsv_map, write_board_header, UciSection,
 };
+#[cfg(test)]
+use super::super::shared::run_uci_quiet;
 
 const SENDOPTS_TSV_SEP: char = '\x1f';
 
@@ -53,49 +67,6 @@ fn is_valid_ipv4_netmask(s: &str) -> bool {
     }
     let expected = u32::MAX.checked_shl(32 - ones).unwrap_or(0);
     m == expected
-}
-
-/// Mirror `zte-iptv::ctl::domain::normalize_hex_str` so `opt60_hex` validation matches verbatim.
-fn normalize_hex_str(raw: &str) -> Option<String> {
-    let mut s = raw.trim();
-    for prefix in [
-        "0x3c:", "0X3c:", "0x3C:", "0X3C:", "0x3d:", "0X3d:", "0x3D:", "0X3D:",
-    ] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            s = rest;
-            break;
-        }
-    }
-    for prefix in ["3c:", "3C:", "3d:", "3D:"] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            s = rest;
-            break;
-        }
-    }
-    if let Some(rest) = s.strip_prefix("60:") {
-        s = rest;
-    }
-    if let Some(rest) = s.strip_prefix("61:") {
-        s = rest;
-    }
-    if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        s = rest;
-    }
-
-    let mut cleaned = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if ch == ':' || ch == ' ' || ch == '-' {
-            continue;
-        }
-        if !ch.is_ascii_hexdigit() {
-            return None;
-        }
-        cleaned.push(ch.to_ascii_lowercase());
-    }
-    if cleaned.is_empty() || (cleaned.len() % 2) != 0 {
-        return None;
-    }
-    Some(cleaned)
 }
 
 fn is_valid_opt60_hex_value(s: &str) -> bool {
@@ -185,17 +156,72 @@ fn read_sendopts_field(
     }
 }
 
-fn set_or_delete_uci_opt(pkg: &str, key: &str, val: Option<&str>) -> Result<(), String> {
+fn set_or_delete_pkg_opt(pkg: &mut UciPackage, key: &str, val: Option<&str>) {
     if let Some(raw) = val {
         let t = raw.trim();
-        let spec = format!("{pkg}.main.{key}");
         if t.is_empty() {
-            let _ = run_uci_quiet(&["delete", &spec]);
+            pkg.delete_option("main", key);
         } else {
-            run_uci_set_kv(&spec, t)?;
+            pkg.set("main", key, t);
         }
     }
-    Ok(())
+}
+
+fn collect_br_lan_base_ports(
+    sysroot: Option<&Path>,
+    net_doc: &crate::wan_mode::UciDocument,
+) -> Vec<String> {
+    let mut ports = Vec::new();
+    for sec in &net_doc.sections {
+        if sec.stype == "device" && sec.get_option("name") == Some("br-lan") {
+            for p in sec.get_list("ports") {
+                for tok in p.split_ascii_whitespace() {
+                    let base = extract_base_port(tok).trim();
+                    if !base.is_empty() && !ports.iter().any(|x| x == base) {
+                        ports.push(base.to_string());
+                    }
+                }
+            }
+            if let Some(opt_p) = sec.get_option("ports") {
+                for tok in opt_p.split_ascii_whitespace() {
+                    let base = extract_base_port(tok).trim();
+                    if !base.is_empty() && !ports.iter().any(|x| x == base) {
+                        ports.push(base.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for p in read_brif_ports(sysroot, "br-lan") {
+        let base = extract_base_port(&p).trim();
+        if !base.is_empty() && !ports.iter().any(|x| x == base) {
+            ports.push(base.to_string());
+        }
+    }
+    ports
+}
+
+fn read_uci_lan_ports(sec: Option<&UciSection>) -> Vec<String> {
+    let mut list = Vec::new();
+    if let Some(s) = sec {
+        if let Some(ls) = s.lists.get("lan_ports") {
+            for p in ls {
+                for tok in p.split_ascii_whitespace() {
+                    if !tok.is_empty() && !list.iter().any(|x| x == tok) {
+                        list.push(tok.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(opt_p) = s.opt("lan_ports") {
+            for tok in opt_p.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+                if !tok.is_empty() && !list.iter().any(|x| x == tok) {
+                    list.push(tok.to_string());
+                }
+            }
+        }
+    }
+    list
 }
 
 fn store_tsv_str(map: &mut BTreeMap<String, String>, key: &str, val: &str) {
@@ -210,34 +236,10 @@ fn store_tsv_str(map: &mut BTreeMap<String, String>, key: &str, val: &str) {
     );
 }
 
-fn derive_iptv_laa_mac(sysroot: Option<&Path>, board: &BoardCapabilities, vlan_id: u64) -> String {
+fn derive_iptv_laa_mac(sysroot: Option<&Path>, _board: &BoardCapabilities, vlan_id: u64) -> String {
     let base_mac = read_sys_str(&resolve_in_sysroot(sysroot, "/sys/class/net/pon/address"))
-        .or_else(|| read_sys_str(&resolve_in_sysroot(sysroot, "/sys/class/net/br-lan/address")))
-        .and_then(|s| parse_mac_str(&s));
-    let mut b = base_mac.unwrap_or_else(|| {
-        let mut h: u64 = 0xcbf29ce484222325;
-        for byte in board.board_id.as_bytes() {
-            h ^= *byte as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        [
-            0x02,
-            ((h >> 8) & 0xff) as u8,
-            ((h >> 16) & 0xff) as u8,
-            ((h >> 24) & 0xff) as u8,
-            ((h >> 32) & 0xff) as u8,
-            ((h >> 40) & 0xff) as u8,
-        ]
-    });
-    // Set locally administered unicast bits (bit 1 = 1, bit 0 = 0) and perturb tail so IPTV
-    // never collides with WAN PPPoE MAC on the same PON port / BRAS.
-    b[0] = (b[0] | 0x02) & 0xfe;
-    b[4] ^= ((vlan_id >> 8) as u8).wrapping_add(0x19);
-    b[5] ^= ((vlan_id & 0xff) as u8).wrapping_add(0x4d);
-    format!(
-        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-        b[0], b[1], b[2], b[3], b[4], b[5]
-    )
+        .or_else(|| read_sys_str(&resolve_in_sysroot(sysroot, "/sys/class/net/br-lan/address")));
+    derive_iptv_pppoe_mac_from(base_mac.as_deref(), vlan_id as u16)
 }
 
 pub(super) fn resolve_non_pppoe_auth_type(existing_auth_type: Option<&str>) -> &'static str {
@@ -319,7 +321,12 @@ pub(super) fn resolve_iptv_laa_mac(
                 Ok(Some(String::new()))
             }
         } else if let Some(bytes) = parse_mac_str(trimmed) {
-            Ok(Some(format_mac_str(&bytes)))
+            let formatted = format_mac_str(&bytes);
+            if validate_unicast_mac(&formatted) {
+                Ok(Some(formatted))
+            } else {
+                Err("invalid laa_mac address (must be non-zero unicast MAC)")
+            }
         } else {
             Err("invalid laa_mac address")
         }
@@ -356,6 +363,74 @@ pub(super) fn select_migrated_pppoe_pass<'a>(
         .or_else(|| legacy_net_iptv_pass.filter(|s| !s.is_empty()))
 }
 
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(super) struct IptvPkgSnapshot {
+    pub(super) path: PathBuf,
+    pub(super) pkg: String,
+    pub(super) orig_raw: Option<String>,
+    pub(super) existed: bool,
+}
+
+#[cfg(test)]
+pub(super) fn snapshot_iptv_pkg(path: &Path, pkg: &str) -> Result<IptvPkgSnapshot, String> {
+    let existed = path.exists();
+    let orig_raw = if existed {
+        Some(
+            fs::read_to_string(path)
+                .map_err(|e| format!("failed reading {}: {e}", path.display()))?,
+        )
+    } else {
+        None
+    };
+    Ok(IptvPkgSnapshot {
+        path: path.to_path_buf(),
+        pkg: pkg.to_string(),
+        orig_raw,
+        existed,
+    })
+}
+
+#[cfg(test)]
+pub(super) fn commit_iptv_companion_pkg(
+    root: &Path,
+    pkg: &str,
+    stype: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    let mut uci = UciPackage::load_or_empty(root, pkg)
+        .map_err(|e| format!("failed loading {pkg} UCI: {e}"))?;
+    uci.ensure_named_section(stype, "main");
+    uci.set("main", "enabled", if enabled { "1" } else { "0" });
+    uci.save_if_dirty()
+        .map_err(|e| format!("failed saving {pkg} UCI: {e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn rollback_iptv_packages(
+    snaps: &[IptvPkgSnapshot],
+    tsv_path: &Path,
+    run_revert: bool,
+) {
+    for snap in snaps {
+        match snap.orig_raw.as_deref() {
+            Some(raw) => {
+                let _ = crate::wan_mode::write_atomic_preserve_mode(&snap.path, raw);
+            }
+            None if !snap.existed => {
+                let _ = fs::remove_file(&snap.path);
+            }
+            None => {}
+        }
+        if run_revert {
+            let _ = run_uci_quiet(&["revert", &snap.pkg]);
+        }
+    }
+    let _ = fs::remove_file(tsv_path);
+}
+
+#[cfg(test)]
 pub(super) fn rollback_iptv_cfg_checked(
     iptv_uci_path: &Path,
     orig_raw: Option<&str>,
@@ -364,19 +439,13 @@ pub(super) fn rollback_iptv_cfg_checked(
     tsv_path: &Path,
     run_revert: bool,
 ) {
-    match orig_raw {
-        Some(raw) => {
-            let _ = crate::wan_mode::write_atomic_preserve_mode(iptv_uci_path, raw);
-        }
-        None if !existed => {
-            let _ = fs::remove_file(iptv_uci_path);
-        }
-        None => {}
-    }
-    if run_revert {
-        let _ = run_uci_quiet(&["revert", pkg]);
-    }
-    let _ = fs::remove_file(tsv_path);
+    let snap = IptvPkgSnapshot {
+        path: iptv_uci_path.to_path_buf(),
+        pkg: pkg.to_string(),
+        orig_raw: orig_raw.map(str::to_string),
+        existed,
+    };
+    rollback_iptv_packages(&[snap], tsv_path, run_revert);
 }
 
 #[cfg(test)]
@@ -391,15 +460,9 @@ pub(super) fn rollback_iptv_cfg(
 }
 
 fn push_wired_lan_port(ports: &mut Vec<String>, raw: &str) {
-    let base = raw.split(':').next().unwrap_or("").trim();
-    let is_wired_lan = !base.is_empty()
-        && base != "lo"
-        && base != "pon"
-        && !base.starts_with("pon.")
-        && !base.starts_with("br-")
-        && !base.starts_with("phy")
+    let base = extract_base_port(raw).trim();
+    let is_wired_lan = is_candidate_lan_port(base)
         && !base.starts_with("wl")
-        && !base.starts_with("ra")
         && !base.starts_with("zte-mld")
         && !base.starts_with("fttr");
     if is_wired_lan && !ports.iter().any(|x| x == base) {
@@ -524,7 +587,7 @@ pub fn handle_wan_iptv_get(
         .get("mcast_vlan")
         .and_then(|v| v.parse::<u64>().ok())
         .or_else(|| sec.map(|s| s.opt("mcast_vlan").and_then(|v| v.parse().ok()).unwrap_or(0)))
-        .unwrap_or(51);
+        .unwrap_or(0);
     let igmp_snooping = persisted
         .get("igmp_snooping")
         .map(|v| v == "true" || v == "1")
@@ -875,8 +938,11 @@ pub fn handle_wan_iptv_set(
     }
 
     let path = tx_state_dir.join("iptv_preset.tsv");
-    let live_host = is_live_openwrt_host(tx_state_dir);
-    let mut map = if live_host {
+    let tx_target = resolve_tx_target(tx_state_dir);
+    let live_host = tx_target.is_live();
+    let sysroot_opt = tx_target.sysroot_opt();
+    let uci_backed = tx_target.is_uci_backed();
+    let mut map = if uci_backed {
         BTreeMap::new()
     } else {
         load_tsv_map(&path)
@@ -1147,7 +1213,7 @@ pub fn handle_wan_iptv_set(
                 request_id,
             );
         }
-        if !live_host {
+        if !uci_backed {
             map.insert("preset".to_string(), preset.clone());
         }
     }
@@ -1183,13 +1249,18 @@ pub fn handle_wan_iptv_set(
     }
     if let Some(ref mac) = laa_mac_opt {
         let trimmed = mac.trim();
-        if !trimmed.is_empty() && parse_mac_str(trimmed).is_none() {
-            return HttpResponse::error_json(
-                400,
-                "VALIDATION_ERROR",
-                "invalid laa_mac address",
-                request_id,
-            );
+        if !trimmed.is_empty() {
+            let valid = parse_mac_str(trimmed)
+                .map(|b| format_mac_str(&b))
+                .is_some_and(|m| validate_unicast_mac(&m));
+            if !valid {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "invalid laa_mac address (must be non-zero unicast MAC)",
+                    request_id,
+                );
+            }
         }
     }
 
@@ -1197,6 +1268,7 @@ pub fn handle_wan_iptv_set(
         auth_type_opt.is_some() || pppoe_en_raw_opt.is_some() || preset_opt.is_some();
 
     let mut applied_live = false;
+    let mut tx_commit: Option<TxCommitResult> = None;
     let out_preset: String;
     let out_auth_type: String;
     let out_enabled: bool;
@@ -1207,7 +1279,7 @@ pub fn handle_wan_iptv_set(
     let out_laa: String;
     let out_lan_ports: Vec<String>;
 
-    if !live_host {
+    if !uci_backed {
         let effective_enabled = enabled_opt
             .unwrap_or_else(|| map.get("enabled").is_some_and(|v| v == "true" || v == "1"));
         let effective_preset = preset_opt
@@ -1215,8 +1287,48 @@ pub fn handle_wan_iptv_set(
             .or_else(|| map.get("preset").map(String::as_str))
             .unwrap_or("ipoe_bridge")
             .to_string();
+        let existing_tsv_auth = map.get("auth_type").map(String::as_str);
+        let target_auth_offline: String = if let Some(ref at) = auth_type_opt {
+            at.clone()
+        } else if let Some(pe) = pppoe_en_raw_opt {
+            if pe {
+                "pppoe".to_string()
+            } else {
+                resolve_non_pppoe_auth_type(existing_tsv_auth).to_string()
+            }
+        } else if let Some(ref p) = preset_opt {
+            if p == "pppoe_auth" {
+                "pppoe".to_string()
+            } else {
+                resolve_non_pppoe_auth_type(existing_tsv_auth).to_string()
+            }
+        } else if let Some(ea) = existing_tsv_auth {
+            let low = ea.trim().to_ascii_lowercase();
+            if low == "pppoe" {
+                "pppoe".to_string()
+            } else {
+                resolve_non_pppoe_auth_type(Some(&low)).to_string()
+            }
+        } else if map
+            .get("pppoe_enabled")
+            .is_some_and(|v| v == "true" || v == "1")
+        {
+            "pppoe".to_string()
+        } else {
+            "none".to_string()
+        };
+        let effective_pppoe = target_auth_offline == "pppoe";
+        let effective_bridge_ipoe = if let Some(b) = bridge_router_ipoe_opt {
+            b
+        } else if effective_preset == "ipoe_bridge" && effective_pppoe {
+            true
+        } else {
+            map.get("bridge_router_ipoe")
+                .is_some_and(|v| v == "true" || v == "1")
+        };
         if effective_enabled
             && effective_preset == "ipoe_bridge"
+            && !effective_bridge_ipoe
             && lan_ports_opt.as_ref().is_some_and(|p| p.is_empty())
         {
             return HttpResponse::error_json(
@@ -1257,45 +1369,6 @@ pub fn handle_wan_iptv_set(
         let effective_vlan = vlan_opt
             .or_else(|| map.get("vlan_id").and_then(|v| v.parse::<u64>().ok()))
             .unwrap_or(45);
-        let existing_tsv_auth = map.get("auth_type").map(String::as_str);
-        let target_auth_offline: String = if let Some(ref at) = auth_type_opt {
-            at.clone()
-        } else if let Some(pe) = pppoe_en_raw_opt {
-            if pe {
-                "pppoe".to_string()
-            } else {
-                resolve_non_pppoe_auth_type(existing_tsv_auth).to_string()
-            }
-        } else if let Some(ref p) = preset_opt {
-            if p == "pppoe_auth" {
-                "pppoe".to_string()
-            } else {
-                resolve_non_pppoe_auth_type(existing_tsv_auth).to_string()
-            }
-        } else if let Some(ea) = existing_tsv_auth {
-            let low = ea.trim().to_ascii_lowercase();
-            if low == "pppoe" {
-                "pppoe".to_string()
-            } else {
-                resolve_non_pppoe_auth_type(Some(&low)).to_string()
-            }
-        } else if map
-            .get("pppoe_enabled")
-            .is_some_and(|v| v == "true" || v == "1")
-        {
-            "pppoe".to_string()
-        } else {
-            "none".to_string()
-        };
-        let effective_pppoe = target_auth_offline == "pppoe";
-        let effective_bridge_ipoe = if let Some(b) = bridge_router_ipoe_opt {
-            b
-        } else if effective_preset == "ipoe_bridge" && effective_pppoe {
-            true
-        } else {
-            map.get("bridge_router_ipoe")
-                .is_some_and(|v| v == "true" || v == "1")
-        };
 
         if effective_enabled && (effective_preset != "ipoe_bridge" || effective_bridge_ipoe) {
             if target_auth_offline == "hex" {
@@ -1517,37 +1590,43 @@ pub fn handle_wan_iptv_set(
             })
             .unwrap_or_default();
     } else {
-        // Hold the shared network write lock across the entire IPTV UCI write + legacy network.iptv
-        // disable + msd/omcproxy commit + synchronous `zte-iptv-ctl apply`.
-        // NEVER write iptv_preset.tsv on live host so a failed write can never poison GET.
-        let _net_guard = match lock_net_write(None, request_id) {
-            Ok(g) => g,
-            Err(resp) => return resp,
-        };
+        // UCI-backed transactional path (live OpenWrt OR isolated sysroot via `infra::tx`).
+        // `commit_timed_tx` / `apply_sync_bundle` acquire `TX_MUTEX` + `FERRO_NET_TX_LOCK`
+        // internally and release the lock before executing live reloads.
+        let root_path: &Path = sysroot_opt.unwrap_or_else(|| Path::new("/"));
         let pkg = "zte_iptv";
-        let iptv_uci_path = Path::new("/etc/config/zte_iptv");
-        let iptv_existed = iptv_uci_path.exists();
-        let orig_iptv_raw = if iptv_existed {
-            match fs::read_to_string(iptv_uci_path) {
-                Ok(raw) => Some(raw),
-                Err(e) => {
-                    return HttpResponse::error_json(
-                        500,
-                        "UCI_READ_ERROR",
-                        &format!("failed reading {}: {e}", iptv_uci_path.display()),
-                        request_id,
-                    );
-                }
+        let iptv_uci_path = resolve_in_sysroot(sysroot_opt, "/etc/config/zte_iptv");
+        let msd_pkg = if resolve_in_sysroot(sysroot_opt, "/etc/config/zte_msd").exists()
+            || !resolve_in_sysroot(sysroot_opt, "/etc/config/zte-iptv-msd").exists()
+        {
+            "zte_msd"
+        } else {
+            "zte-iptv-msd"
+        };
+        let omc_pkg = if resolve_in_sysroot(sysroot_opt, "/etc/config/zte_omcproxy").exists()
+            || !resolve_in_sysroot(sysroot_opt, "/etc/config/zte-iptv-omcproxy").exists()
+        {
+            "zte_omcproxy"
+        } else {
+            "zte-iptv-omcproxy"
+        };
+
+        let net_path = resolve_in_sysroot(sysroot_opt, "/etc/config/network");
+        let net_exists = net_path.exists();
+        let mut net_doc = if net_exists || live_host {
+            match crate::wan_mode::read_network_uci_strict(&net_path) {
+                Ok((_, doc)) => doc,
+                Err(e) => return HttpResponse::error_json(500, "UCI_READ_ERROR", &e, request_id),
             }
         } else {
-            None
+            crate::wan_mode::UciDocument::parse_strict("").unwrap()
         };
-        let net_path = crate::wan_mode::network_uci_path(None);
-        let (orig_raw, mut net_doc) = match crate::wan_mode::read_network_uci_strict(&net_path) {
-            Ok(v) => v,
-            Err(e) => return HttpResponse::error_json(500, "UCI_READ_ERROR", &e, request_id),
-        };
-        let existing_iptv_uci = parse_uci_file(iptv_uci_path);
+        let net_has_br_lan = net_doc
+            .sections
+            .iter()
+            .any(|s| s.stype == "device" && s.get_option("name") == Some("br-lan"));
+
+        let existing_iptv_uci = parse_uci_file(&iptv_uci_path);
         let existing_iptv_sec = existing_iptv_uci
             .iter()
             .find(|s| s.name == "main")
@@ -1576,19 +1655,8 @@ pub fn handle_wan_iptv_set(
             .map(str::to_string);
         let effective_vlan = vlan_opt.or(existing_vlan_id).unwrap_or(45);
         let effective_uci_mode = resolve_iptv_uci_mode(preset_opt.as_deref(), existing_mode);
-        let live_effective_enabled =
-            enabled_opt.unwrap_or_else(|| existing_iptv_sec.map(|s| s.opt_bool("enabled", false)).unwrap_or(false));
-        if live_effective_enabled
-            && effective_uci_mode == "ipoe_bridge"
-            && lan_ports_opt.as_ref().is_some_and(|p| p.is_empty())
-        {
-            return HttpResponse::error_json(
-                400,
-                "VALIDATION_ERROR",
-                "IPoE 桥接模式至少需要选择一个 IPTV 专口 (lan_ports)，否则 zte-iptv-ctl 将自动禁用",
-                request_id,
-            );
-        }
+        let live_effective_enabled = enabled_opt
+            .unwrap_or_else(|| existing_iptv_sec.map(|s| s.opt_bool("enabled", false)).unwrap_or(false));
         let live_target_auth: &str = if let Some(ref at) = auth_type_opt {
             at.as_str()
         } else if let Some(pe) = pppoe_en_raw_opt {
@@ -1628,6 +1696,18 @@ pub fn handle_wan_iptv_set(
         let live_effective_bridge_ipoe = live_bridge_ipoe_val
             .map(|v| v == "1")
             .unwrap_or(existing_bridge_router_ipoe == Some("1"));
+        if live_effective_enabled
+            && effective_uci_mode == "ipoe_bridge"
+            && !live_effective_bridge_ipoe
+            && lan_ports_opt.as_ref().is_some_and(|p| p.is_empty())
+        {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "IPoE 桥接模式至少需要选择一个 IPTV 专口 (lan_ports)，否则 zte-iptv-ctl 将自动禁用",
+                request_id,
+            );
+        }
         if live_effective_enabled
             && (effective_uci_mode != "ipoe_bridge" || live_effective_bridge_ipoe)
         {
@@ -1682,145 +1762,121 @@ pub fn handle_wan_iptv_set(
             legacy_uci_pppoe_pass,
             legacy_net_iptv_pass.as_deref(),
         );
-        let iptv_uci_res = (|| -> Result<(), String> {
-            run_uci_set_kv(&format!("{pkg}.main"), "iptv")?;
-            if let Some(en) = enabled_opt {
-                run_uci_set_kv(&format!("{pkg}.main.enabled"), if en { "1" } else { "0" })?;
+
+        let mut iptv_pkg = match UciPackage::load_or_empty(root_path, pkg) {
+            Ok(p) => p,
+            Err(e) => {
+                return HttpResponse::error_json(
+                    500,
+                    "UCI_READ_ERROR",
+                    &format!("failed loading {pkg} UCI: {e}"),
+                    request_id,
+                );
             }
-            if preset_opt.is_some() {
-                // zte-iptv-ctl accepts mode in {ipoe_wan_only, ipoe_route, ipoe_bridge};
-                // preserve actual existing mode when auth_type='pppoe'.
-                run_uci_set_kv(&format!("{pkg}.main.mode"), effective_uci_mode)?;
+        };
+        iptv_pkg.ensure_named_section("iptv", "main");
+        if let Some(en) = enabled_opt {
+            iptv_pkg.set("main", "enabled", if en { "1" } else { "0" });
+        }
+        if preset_opt.is_some() {
+            // zte-iptv-ctl accepts mode in {ipoe_wan_only, ipoe_route, ipoe_bridge};
+            // preserve actual existing mode when auth_type='pppoe'.
+            iptv_pkg.set("main", "mode", effective_uci_mode);
+        }
+        if let Some(v) = vlan_opt {
+            iptv_pkg.set("main", "vlan_id", &v.to_string());
+        }
+        if let Some(v) = mcast_opt {
+            if v == 0 {
+                iptv_pkg.delete_option("main", "mcast_vlan");
+            } else {
+                iptv_pkg.set("main", "mcast_vlan", &v.to_string());
             }
-            if let Some(v) = vlan_opt {
-                run_uci_set_kv(&format!("{pkg}.main.vlan_id"), &v.to_string())?;
+        }
+        if let Some(v) = igmp_opt {
+            iptv_pkg.set("main", "bridge_igmp_snooping", if v { "1" } else { "0" });
+        }
+        if let Some(ref ports) = lan_ports_opt {
+            let port_refs: Vec<&str> = ports.iter().map(String::as_str).collect();
+            iptv_pkg.set_list("main", "lan_ports", &port_refs);
+        }
+        if auth_change_requested {
+            iptv_pkg.set("main", "auth_type", live_target_auth);
+        }
+        if let Some(bri) = live_bridge_ipoe_val {
+            iptv_pkg.set("main", "bridge_router_ipoe", bri);
+        }
+        if let Some(b) = sync_opt121_main_opt {
+            iptv_pkg.set("main", "sync_opt121_main", if b { "1" } else { "0" });
+        }
+        set_or_delete_pkg_opt(&mut iptv_pkg, "vendorid", vendorid_opt.as_deref());
+        set_or_delete_pkg_opt(&mut iptv_pkg, "opt60_hex", opt60_hex_opt.as_deref());
+        if let Some(ref algo) = auth_algo_opt {
+            iptv_pkg.set("main", "auth_algo", algo);
+        }
+        set_or_delete_pkg_opt(&mut iptv_pkg, "auth_vendor", auth_vendor_opt.as_deref());
+        set_or_delete_pkg_opt(&mut iptv_pkg, "auth_user", auth_user_opt.as_deref());
+        if clear_auth_pass {
+            iptv_pkg.delete_option("main", "auth_pass");
+        } else if let Some(ref pw) = auth_pass_opt {
+            if !pw.is_empty() {
+                iptv_pkg.set("main", "auth_pass", pw);
             }
-            if let Some(v) = mcast_opt {
-                if v == 0 {
-                    let _ = run_uci_quiet(&["delete", &format!("{pkg}.main.mcast_vlan")]);
-                } else {
-                    run_uci_set_kv(&format!("{pkg}.main.mcast_vlan"), &v.to_string())?;
-                }
+        }
+        set_or_delete_pkg_opt(&mut iptv_pkg, "auth_template", auth_template_opt.as_deref());
+        set_or_delete_pkg_opt(&mut iptv_pkg, "hostname", hostname_opt.as_deref());
+        set_or_delete_pkg_opt(&mut iptv_pkg, "clientid", clientid_opt.as_deref());
+        if let Some(b) = clientid_clone_mac_opt {
+            iptv_pkg.set("main", "clientid_clone_mac", if b { "1" } else { "0" });
+        }
+        set_or_delete_pkg_opt(&mut iptv_pkg, "reqopts", normalized_reqopts_opt.as_deref());
+        if let Some(b) = strict_reqopts_opt {
+            iptv_pkg.set("main", "strict_reqopts", if b { "1" } else { "0" });
+        }
+        if let Some(ref list) = sendopts_opt {
+            let entry_refs: Vec<&str> = list.iter().map(String::as_str).collect();
+            iptv_pkg.set_list("main", "sendopts", &entry_refs);
+        }
+        set_or_delete_pkg_opt(&mut iptv_pkg, "static_ipaddr", static_ipaddr_opt.as_deref());
+        set_or_delete_pkg_opt(&mut iptv_pkg, "static_netmask", static_netmask_opt.as_deref());
+        set_or_delete_pkg_opt(&mut iptv_pkg, "static_gateway", static_gateway_opt.as_deref());
+        set_or_delete_pkg_opt(&mut iptv_pkg, "pppoe_service", pppoe_service_opt.as_deref());
+        set_or_delete_pkg_opt(&mut iptv_pkg, "pppoe_mtu", pppoe_mtu_opt.as_deref());
+        if let Some(ref mm) = pppoe_mcast_mode_opt {
+            iptv_pkg.set("main", "pppoe_mcast_mode", mm);
+        }
+        set_or_delete_pkg_opt(&mut iptv_pkg, "vlan_prio", vlan_prio_opt.as_deref());
+        set_or_delete_pkg_opt(&mut iptv_pkg, "mcast_prio", mcast_prio_opt.as_deref());
+        if let Some(ref u) = pppoe_user_opt {
+            let t = u.trim();
+            if t.is_empty() {
+                iptv_pkg.delete_option("main", "pppoe_user");
+                iptv_pkg.delete_option("main", "pppoe_username");
+            } else {
+                iptv_pkg.set("main", "pppoe_user", t);
             }
-            if let Some(v) = igmp_opt {
-                run_uci_set_kv(
-                    &format!("{pkg}.main.bridge_igmp_snooping"),
-                    if v { "1" } else { "0" },
-                )?;
+        }
+        if clear_pppoe_pass {
+            iptv_pkg.delete_option("main", "pppoe_pass");
+            iptv_pkg.delete_option("main", "pppoe_password");
+        } else if let Some(pw) = pppoe_pass_opt.as_deref().filter(|s| !s.is_empty()) {
+            iptv_pkg.set("main", "pppoe_pass", pw);
+        } else if let Some(migrated) = migrated_pppoe_pass {
+            iptv_pkg.set("main", "pppoe_pass", migrated);
+        }
+        if let Some(ref m) = resolved_laa_mac {
+            if m.is_empty() {
+                iptv_pkg.delete_option("main", "macaddr");
+                iptv_pkg.delete_option("main", "laa_mac");
+                iptv_pkg.set("main", "pppoe_auto_mac", "0");
+            } else {
+                iptv_pkg.set("main", "macaddr", m);
+                iptv_pkg.set("main", "pppoe_auto_mac", if auto_laa_mac { "1" } else { "0" });
             }
-            if let Some(ref ports) = lan_ports_opt {
-                let _ = run_uci_quiet(&["delete", &format!("{pkg}.main.lan_ports")]);
-                for p in ports {
-                    run_uci(&["add_list", &format!("{pkg}.main.lan_ports={p}")])?;
-                }
-            }
-            // Route authenticated IPTV IPoE/PPPoE through real `zte_iptv` options managed by
-            // `zte-iptv-ctl` — NEVER write conflicting `network.iptv`!
-            if auth_change_requested {
-                run_uci_set_kv(&format!("{pkg}.main.auth_type"), live_target_auth)?;
-            }
-            if let Some(bri) = live_bridge_ipoe_val {
-                run_uci_set_kv(&format!("{pkg}.main.bridge_router_ipoe"), bri)?;
-            }
-            if let Some(b) = sync_opt121_main_opt {
-                run_uci_set_kv(
-                    &format!("{pkg}.main.sync_opt121_main"),
-                    if b { "1" } else { "0" },
-                )?;
-            }
-            set_or_delete_uci_opt(pkg, "vendorid", vendorid_opt.as_deref())?;
-            set_or_delete_uci_opt(pkg, "opt60_hex", opt60_hex_opt.as_deref())?;
-            if let Some(ref algo) = auth_algo_opt {
-                run_uci_set_kv(&format!("{pkg}.main.auth_algo"), algo)?;
-            }
-            set_or_delete_uci_opt(pkg, "auth_vendor", auth_vendor_opt.as_deref())?;
-            set_or_delete_uci_opt(pkg, "auth_user", auth_user_opt.as_deref())?;
-            if clear_auth_pass {
-                let _ = run_uci_quiet(&["delete", &format!("{pkg}.main.auth_pass")]);
-            } else if let Some(ref pw) = auth_pass_opt {
-                if !pw.is_empty() {
-                    run_uci_set_kv(&format!("{pkg}.main.auth_pass"), pw)?;
-                }
-            }
-            set_or_delete_uci_opt(pkg, "auth_template", auth_template_opt.as_deref())?;
-            set_or_delete_uci_opt(pkg, "hostname", hostname_opt.as_deref())?;
-            set_or_delete_uci_opt(pkg, "clientid", clientid_opt.as_deref())?;
-            if let Some(b) = clientid_clone_mac_opt {
-                run_uci_set_kv(
-                    &format!("{pkg}.main.clientid_clone_mac"),
-                    if b { "1" } else { "0" },
-                )?;
-            }
-            set_or_delete_uci_opt(pkg, "reqopts", normalized_reqopts_opt.as_deref())?;
-            if let Some(b) = strict_reqopts_opt {
-                run_uci_set_kv(
-                    &format!("{pkg}.main.strict_reqopts"),
-                    if b { "1" } else { "0" },
-                )?;
-            }
-            if let Some(ref list) = sendopts_opt {
-                let _ = run_uci_quiet(&["delete", &format!("{pkg}.main.sendopts")]);
-                for entry in list {
-                    run_uci(&["add_list", &format!("{pkg}.main.sendopts={entry}")])?;
-                }
-            }
-            set_or_delete_uci_opt(pkg, "static_ipaddr", static_ipaddr_opt.as_deref())?;
-            set_or_delete_uci_opt(pkg, "static_netmask", static_netmask_opt.as_deref())?;
-            set_or_delete_uci_opt(pkg, "static_gateway", static_gateway_opt.as_deref())?;
-            set_or_delete_uci_opt(pkg, "pppoe_service", pppoe_service_opt.as_deref())?;
-            set_or_delete_uci_opt(pkg, "pppoe_mtu", pppoe_mtu_opt.as_deref())?;
-            if let Some(ref mm) = pppoe_mcast_mode_opt {
-                run_uci_set_kv(&format!("{pkg}.main.pppoe_mcast_mode"), mm)?;
-            }
-            set_or_delete_uci_opt(pkg, "vlan_prio", vlan_prio_opt.as_deref())?;
-            set_or_delete_uci_opt(pkg, "mcast_prio", mcast_prio_opt.as_deref())?;
-            if let Some(ref u) = pppoe_user_opt {
-                let t = u.trim();
-                if t.is_empty() {
-                    let _ = run_uci_quiet(&["delete", &format!("{pkg}.main.pppoe_user")]);
-                    let _ = run_uci_quiet(&["delete", &format!("{pkg}.main.pppoe_username")]);
-                } else {
-                    run_uci_set_kv(&format!("{pkg}.main.pppoe_user"), t)?;
-                }
-            }
-            if clear_pppoe_pass {
-                let _ = run_uci_quiet(&["delete", &format!("{pkg}.main.pppoe_pass")]);
-                let _ = run_uci_quiet(&["delete", &format!("{pkg}.main.pppoe_password")]);
-            } else if let Some(pw) = pppoe_pass_opt.as_deref().filter(|s| !s.is_empty()) {
-                run_uci_set_kv(&format!("{pkg}.main.pppoe_pass"), pw)?;
-            } else if let Some(migrated) = migrated_pppoe_pass {
-                run_uci_set_kv(&format!("{pkg}.main.pppoe_pass"), migrated)?;
-            }
-            if let Some(ref m) = resolved_laa_mac {
-                if m.is_empty() {
-                    let _ = run_uci_quiet(&["delete", &format!("{pkg}.main.macaddr")]);
-                    let _ = run_uci_quiet(&["delete", &format!("{pkg}.main.laa_mac")]);
-                    run_uci_set_kv(&format!("{pkg}.main.pppoe_auto_mac"), "0")?;
-                } else {
-                    run_uci_set_kv(&format!("{pkg}.main.macaddr"), m)?;
-                    run_uci_set_kv(
-                        &format!("{pkg}.main.pppoe_auto_mac"),
-                        if auto_laa_mac { "1" } else { "0" },
-                    )?;
-                }
-            }
-            run_uci(&["commit", pkg])?;
-            Ok(())
-        })();
-        if let Err(e) = iptv_uci_res {
-            rollback_iptv_cfg_checked(
-                iptv_uci_path,
-                orig_iptv_raw.as_deref(),
-                iptv_existed,
-                pkg,
-                &path,
-                true,
-            );
-            return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
         }
 
-        // Disable legacy conflicting `network.iptv` section under the same network write lock
-        // so `zte-iptv-ctl` owns IPTV cleanly without racing device/WAN edits.
+        // Disable legacy conflicting `network.iptv` section atomically inside the same bundle.
+        let mut net_modified = false;
         if let Some(iptv_sec) = net_doc
             .sections
             .iter_mut()
@@ -1828,165 +1884,150 @@ pub fn handle_wan_iptv_set(
         {
             iptv_sec.set_option("auto", "0");
             iptv_sec.set_option("disabled", "1");
-            let new_raw = net_doc.render();
-            if let Err(msg) = crate::wan_mode::validate_rendered_network_uci(&new_raw) {
-                return HttpResponse::error_json(500, "UCI_VALIDATION_ERROR", &msg, request_id);
-            }
-            if let Err(e) = crate::wan_mode::write_atomic_0644(&net_path, &new_raw) {
-                return HttpResponse::error_json(500, "UCI_WRITE_ERROR", &e, request_id);
-            }
-            if let Err(e) = crate::wan_mode::run_uci_commit_network() {
-                let _ = crate::wan_mode::write_atomic_0644(&net_path, &orig_raw);
-                return HttpResponse::error_json(
-                    500,
-                    "UCI_APPLY_ERROR",
-                    &format!("failed disabling legacy network.iptv: {e}"),
-                    request_id,
-                );
-            }
-            crate::live_hw::invalidate_live_caches_for_pkg("network");
+            net_modified = true;
         }
 
-        // Real UCI configs: `zte_msd` and `zte_omcproxy` (init scripts: `zte-iptv-msd`, `zte-iptv-omcproxy`)
+        let effective_lan_ports = lan_ports_opt
+            .clone()
+            .unwrap_or_else(|| read_uci_lan_ports(existing_iptv_sec));
+        let br_lan_ports = collect_br_lan_base_ports(sysroot_opt, &net_doc);
+        let pulls_br_lan_port = live_effective_enabled
+            && effective_uci_mode == "ipoe_bridge"
+            && !effective_lan_ports.is_empty()
+            && effective_lan_ports.iter().any(|p| {
+                let base = extract_base_port(p).trim();
+                br_lan_ports.iter().any(|bp| bp == base)
+            });
+
+        let mut bundle = TxBundle::new("network_core")
+            .with_file(TxFileChange::uci(
+                pkg,
+                format!("/etc/config/{pkg}"),
+                iptv_pkg.render(),
+                0,
+            ))
+            .with_hook(ReloadHook::Network);
+
+        let include_network = (pulls_br_lan_port && (net_exists || live_host)) || net_modified;
+        if include_network {
+            bundle = bundle.with_file(TxFileChange::uci(
+                "network",
+                "/etc/config/network",
+                net_doc.render(),
+                0,
+            ));
+        }
+
         if let Some(msd) = msd_opt {
-            let msd_pkg = if Path::new("/etc/config/zte_msd").exists()
-                || !Path::new("/etc/config/zte-iptv-msd").exists()
-            {
-                "zte_msd"
-            } else {
-                "zte-iptv-msd"
-            };
-            let msd_res = (|| -> Result<(), String> {
-                run_uci_set_kv(&format!("{msd_pkg}.main"), "msd")?;
-                run_uci_set_kv(&format!("{msd_pkg}.main.enabled"), if msd { "1" } else { "0" })?;
-                run_uci(&["commit", msd_pkg])?;
-                Ok(())
-            })();
-            if let Err(e) = msd_res {
-                let _ = run_uci(&["revert", msd_pkg]);
-                return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
-            }
-            if Path::new("/etc/init.d/zte-iptv-msd").exists() {
-                match crate::live_hw::run_cmd_capture_timeout(
-                    "/etc/init.d/zte-iptv-msd",
-                    &["reload"],
-                    10_000,
-                ) {
-                    Ok((0, _, _)) => {}
-                    Ok((code, _, stderr)) => {
-                        return HttpResponse::error_json(
-                            500,
-                            "UCI_APPLY_ERROR",
-                            &format!("zte-iptv-msd reload failed (exit {code}): {}", stderr.trim()),
-                            request_id,
-                        );
-                    }
-                    Err(e) => {
-                        return HttpResponse::error_json(
-                            500,
-                            "UCI_APPLY_ERROR",
-                            &format!("zte-iptv-msd reload failed: {e}"),
-                            request_id,
-                        );
-                    }
+            let mut uci = match UciPackage::load_or_empty(root_path, msd_pkg) {
+                Ok(u) => u,
+                Err(e) => {
+                    return HttpResponse::error_json(
+                        500,
+                        "UCI_READ_ERROR",
+                        &format!("failed loading {msd_pkg} UCI: {e}"),
+                        request_id,
+                    );
                 }
-            }
+            };
+            uci.ensure_named_section("msd", "main");
+            uci.set("main", "enabled", if msd { "1" } else { "0" });
+            bundle = bundle.with_file(TxFileChange::uci(
+                msd_pkg,
+                format!("/etc/config/{msd_pkg}"),
+                uci.render(),
+                0,
+            ));
         }
         if let Some(omc) = omc_opt {
-            let omc_pkg = if Path::new("/etc/config/zte_omcproxy").exists()
-                || !Path::new("/etc/config/zte-iptv-omcproxy").exists()
-            {
-                "zte_omcproxy"
-            } else {
-                "zte-iptv-omcproxy"
-            };
-            let omc_res = (|| -> Result<(), String> {
-                run_uci_set_kv(&format!("{omc_pkg}.main"), "proxy")?;
-                run_uci_set_kv(&format!("{omc_pkg}.main.enabled"), if omc { "1" } else { "0" })?;
-                run_uci(&["commit", omc_pkg])?;
-                Ok(())
-            })();
-            if let Err(e) = omc_res {
-                let _ = run_uci(&["revert", omc_pkg]);
-                return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
-            }
-            if Path::new("/etc/init.d/zte-iptv-omcproxy").exists() {
-                match crate::live_hw::run_cmd_capture_timeout(
-                    "/etc/init.d/zte-iptv-omcproxy",
-                    &["reload"],
-                    10_000,
-                ) {
-                    Ok((0, _, _)) => {}
-                    Ok((code, _, stderr)) => {
-                        return HttpResponse::error_json(
-                            500,
-                            "UCI_APPLY_ERROR",
-                            &format!(
-                                "zte-iptv-omcproxy reload failed (exit {code}): {}",
-                                stderr.trim()
-                            ),
-                            request_id,
-                        );
-                    }
-                    Err(e) => {
-                        return HttpResponse::error_json(
-                            500,
-                            "UCI_APPLY_ERROR",
-                            &format!("zte-iptv-omcproxy reload failed: {e}"),
-                            request_id,
-                        );
-                    }
+            let mut uci = match UciPackage::load_or_empty(root_path, omc_pkg) {
+                Ok(u) => u,
+                Err(e) => {
+                    return HttpResponse::error_json(
+                        500,
+                        "UCI_READ_ERROR",
+                        &format!("failed loading {omc_pkg} UCI: {e}"),
+                        request_id,
+                    );
                 }
-            }
+            };
+            uci.ensure_named_section("omcproxy", "main");
+            uci.set("main", "enabled", if omc { "1" } else { "0" });
+            bundle = bundle.with_file(TxFileChange::uci(
+                omc_pkg,
+                format!("/etc/config/{omc_pkg}"),
+                uci.render(),
+                0,
+            ));
         }
 
-        let (apply_bin, apply_arg) = if Path::new("/usr/sbin/zte-iptv-ctl").exists() {
-            ("/usr/sbin/zte-iptv-ctl", "apply")
-        } else {
-            ("/etc/init.d/zte-iptv", "reload")
-        };
-        match crate::live_hw::run_cmd_capture_timeout(apply_bin, &[apply_arg], 15_000) {
-            Ok((0, _, _)) => {}
-            Ok((code, _, stderr)) => {
-                rollback_iptv_cfg_checked(
-                    iptv_uci_path,
-                    orig_iptv_raw.as_deref(),
-                    iptv_existed,
-                    pkg,
-                    &path,
-                    true,
-                );
-                let err = stderr.trim();
-                return HttpResponse::error_json(
-                    500,
-                    "UCI_APPLY_ERROR",
-                    &if err.is_empty() {
+        let check_net_schema = include_network && (live_host || net_has_br_lan);
+        let run_live_apply = || -> Result<(), String> {
+            if !live_host {
+                return Ok(());
+            }
+            let (apply_bin, apply_arg) = if Path::new("/usr/sbin/zte-iptv-ctl").exists() {
+                ("/usr/sbin/zte-iptv-ctl", "apply")
+            } else {
+                ("/etc/init.d/zte-iptv", "reload")
+            };
+            match crate::live_hw::run_cmd_capture_timeout(apply_bin, &[apply_arg], 15_000) {
+                Ok((0, _, _)) => Ok(()),
+                Ok((code, _, stderr)) => {
+                    let err = stderr.trim();
+                    Err(if err.is_empty() {
                         format!("{apply_bin} {apply_arg} exited {code}")
                     } else {
                         format!("{apply_bin} {apply_arg} failed (exit {code}): {err}")
-                    },
-                    request_id,
-                );
+                    })
+                }
+                Err(e) => Err(format!("{apply_bin} {apply_arg} failed: {e}")),
             }
-            Err(e) => {
-                rollback_iptv_cfg_checked(
-                    iptv_uci_path,
-                    orig_iptv_raw.as_deref(),
-                    iptv_existed,
-                    pkg,
-                    &path,
-                    true,
-                );
+        };
+
+        if pulls_br_lan_port {
+            let tx = match commit_timed_tx(
+                sysroot_opt,
+                &bundle,
+                |files| {
+                    if check_net_schema {
+                        validate_network_uci(files, sysroot_opt)?;
+                    }
+                    Ok(())
+                },
+                run_live_apply,
+            ) {
+                Ok(tx) => tx,
+                Err(err) => {
+                    return HttpResponse::error_json(err.status, err.code, &err.message, request_id);
+                }
+            };
+            if let Some(ref reload_err) = tx.reload_error {
+                let _ = rollback_tx(sysroot_opt, Some(&tx.tx_id), None);
                 return HttpResponse::error_json(
                     500,
                     "UCI_APPLY_ERROR",
-                    &format!("{apply_bin} {apply_arg} failed: {e}"),
+                    &format!("IPTV 端口迁移应用失败，已自动回滚: {reload_err}"),
                     request_id,
                 );
             }
+            tx_commit = Some(tx);
+        } else if let Err(err) = apply_sync_bundle(
+            sysroot_opt,
+            &bundle,
+            |files| {
+                if check_net_schema {
+                    validate_network_uci(files, sysroot_opt)?;
+                }
+                Ok(())
+            },
+            run_live_apply,
+        ) {
+            return HttpResponse::error_json(err.status, err.code, &err.message, request_id);
         }
+
         let _ = fs::remove_file(&path);
-        applied_live = true;
+        applied_live = live_host;
 
         out_preset = effective_uci_mode.to_string();
         out_auth_type = live_target_auth.to_string();
@@ -2004,31 +2045,7 @@ pub fn handle_wan_iptv_set(
                     .is_some_and(|s| !s.is_empty()));
         out_laa = resolved_laa_mac
             .unwrap_or_else(|| existing_macaddr.unwrap_or("").to_string());
-        out_lan_ports = match lan_ports_opt {
-            Some(ports) => ports,
-            None => existing_iptv_sec
-                .map(|s| {
-                    let mut list = Vec::new();
-                    if let Some(ls) = s.lists.get("lan_ports") {
-                        for p in ls {
-                            for tok in p.split_ascii_whitespace() {
-                                if !tok.is_empty() && !list.iter().any(|x| x == tok) {
-                                    list.push(tok.to_string());
-                                }
-                            }
-                        }
-                    }
-                    if let Some(opt_p) = s.opt("lan_ports") {
-                        for tok in opt_p.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
-                            if !tok.is_empty() && !list.iter().any(|x| x == tok) {
-                                list.push(tok.to_string());
-                            }
-                        }
-                    }
-                    list
-                })
-                .unwrap_or_default(),
-        };
+        out_lan_ports = effective_lan_ports;
     }
 
     let receipt = build_write_receipt(
@@ -2062,6 +2079,9 @@ pub fn handle_wan_iptv_set(
     w.kv_bool("has_pppoe_password", out_has_pw);
     w.kv_bool("has_auth_pass", out_has_auth_pw);
     w.kv_str("laa_mac", &out_laa);
+    if let Some(ref tx) = tx_commit {
+        tx.to_json_fields(&mut w);
+    }
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -2107,6 +2127,166 @@ mod tests {
         assert!(!tsv.exists());
         rollback_iptv_cfg_checked(&cfg, None, false, "zte_iptv", &tsv, false);
         assert!(!cfg.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn iptv_omcproxy_section_type_three_pkg_rollback_shared_domain_and_bridge_router_ipoe() {
+        let dir = PathBuf::from(format!("/tmp/ferro_iptv_w2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let etc = dir.join("etc/config");
+        fs::create_dir_all(&etc).unwrap();
+
+        // 1. commit_iptv_companion_pkg writes `config omcproxy 'main'` (NEVER `proxy`!) and repairs legacy `proxy`.
+        let omc_path = etc.join("zte_omcproxy");
+        fs::write(&omc_path, "config proxy 'main'\n\toption enabled '0'\n").unwrap();
+        commit_iptv_companion_pkg(&dir, "zte_omcproxy", "omcproxy", true).unwrap();
+        let omc_rendered = fs::read_to_string(&omc_path).unwrap();
+        assert!(omc_rendered.contains("config omcproxy 'main'"), "{omc_rendered}");
+        assert!(!omc_rendered.contains("config proxy 'main'"), "{omc_rendered}");
+        assert!(omc_rendered.contains("option enabled '1'"), "{omc_rendered}");
+
+        // 2. Transactional rollback across ALL 3 UCI packages (zte_iptv, zte_msd, zte_omcproxy).
+        let iptv_path = etc.join("zte_iptv");
+        let msd_path = etc.join("zte_msd");
+        let orig_iptv = "config iptv 'main'\n\toption enabled '0'\n\toption vlan_id '45'\n";
+        let orig_msd = "config msd 'main'\n\toption enabled '0'\n";
+        let orig_omc = "config omcproxy 'main'\n\toption enabled '0'\n";
+        fs::write(&iptv_path, orig_iptv).unwrap();
+        fs::write(&msd_path, orig_msd).unwrap();
+        fs::write(&omc_path, orig_omc).unwrap();
+        let snaps = vec![
+            snapshot_iptv_pkg(&iptv_path, "zte_iptv").unwrap(),
+            snapshot_iptv_pkg(&msd_path, "zte_msd").unwrap(),
+            snapshot_iptv_pkg(&omc_path, "zte_omcproxy").unwrap(),
+        ];
+        // Simulate partial commit of all 3 packages before `zte-iptv-ctl apply` fails
+        fs::write(&iptv_path, "config iptv 'main'\n\toption enabled '1'\n").unwrap();
+        commit_iptv_companion_pkg(&dir, "zte_msd", "msd", true).unwrap();
+        commit_iptv_companion_pkg(&dir, "zte_omcproxy", "omcproxy", true).unwrap();
+        let tsv = dir.join("iptv_preset.tsv");
+        fs::write(&tsv, "enabled\ttrue\n").unwrap();
+
+        rollback_iptv_packages(&snaps, &tsv, false);
+        assert_eq!(fs::read_to_string(&iptv_path).unwrap(), orig_iptv);
+        assert_eq!(fs::read_to_string(&msd_path).unwrap(), orig_msd);
+        assert_eq!(fs::read_to_string(&omc_path).unwrap(), orig_omc);
+        assert!(!tsv.exists());
+
+        // 3. LAN port filter excludes tun/wg/veth/vlan-dotted ports while keeping wired lan ports.
+        let mut ports = Vec::new();
+        for cand in ["lan1", "lan2:t", "tun0", "wg0", "veth1a", "eth0.41", "pon.45", "usb0", "wwan0"] {
+            push_wired_lan_port(&mut ports, cand);
+        }
+        assert_eq!(ports, vec!["lan1".to_string(), "lan2".to_string()]);
+
+        // 4. Shared domain MAC derivation matches zte_iptv::ctl::domain verbatim & rejects multicast/zero MACs.
+        let board = BoardCapabilities::g100s_17n3();
+        assert_eq!(
+            derive_iptv_laa_mac(Some(&dir), &board, 45),
+            derive_iptv_pppoe_mac_from(None, 45)
+        );
+        assert!(resolve_iptv_laa_mac(false, Some("01:00:5e:00:00:01"), false, None, &board, 45).is_err());
+        assert!(resolve_iptv_laa_mac(false, Some("00:00:00:00:00:00"), false, None, &board, 45).is_err());
+        assert!(resolve_iptv_laa_mac(false, Some("ff:ff:ff:ff:ff:ff"), false, None, &board, 45).is_err());
+
+        // 5. Default mcast_vlan is 0 (empty) when UCI file is absent, and ipoe_bridge + bridge_router_ipoe=1
+        //    allows empty lan_ports.
+        let _ = fs::remove_file(&iptv_path);
+        let tx = dir.join("tx");
+        fs::create_dir_all(&tx).unwrap();
+        let get_default = handle_wan_iptv_get(Some(&dir), &tx, &board);
+        let get_body = String::from_utf8(get_default.body).unwrap();
+        assert!(get_body.contains("\"mcast_vlan\":0"), "{get_body}");
+
+        let req_bridge_router = HttpRequest {
+            method: "POST".to_string(),
+            target: "/api/wan/iptv".to_string(),
+            path: "/api/wan/iptv".to_string(),
+            query: String::new(),
+            headers: BTreeMap::new(),
+            body: br#"{"enabled":true,"preset":"ipoe_bridge","bridge_router_ipoe":true,"lan_ports":[]}"#.to_vec(),
+        };
+        let resp = handle_wan_iptv_set(&req_bridge_router, &tx, &board, "iptv-bri-empty");
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave3_iptv_br_lan_port_pull_class_a_vs_normal_class_b() {
+        let dir = PathBuf::from(format!("/tmp/ferro_iptv_w3_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let etc = dir.join("etc/config");
+        let tx_state = dir.join("run/zwrt/tx");
+        fs::create_dir_all(&etc).unwrap();
+        fs::create_dir_all(&tx_state).unwrap();
+        fs::write(
+            etc.join("network"),
+            "\
+config device
+\toption name 'br-lan'
+\toption type 'bridge'
+\tlist ports 'lan1'
+\tlist ports 'lan2'
+\tlist ports 'lan3'
+\tlist ports 'lan4'
+
+config interface 'lan'
+\toption device 'br-lan'
+\toption proto 'static'
+\toption ipaddr '192.168.10.1'
+\toption netmask '255.255.255.0'
+",
+        )
+        .unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+        let tx_manifest = dir.join("tmp/ferro-net-tx/manifest.json");
+        let make_req = |body: &str| HttpRequest {
+            method: "POST".to_string(),
+            target: "/api/wan/iptv".to_string(),
+            path: "/api/wan/iptv".to_string(),
+            query: String::new(),
+            headers: BTreeMap::new(),
+            body: body.as_bytes().to_vec(),
+        };
+
+        // 1. Non-port-pull IPTV write (ipoe_wan_only + msd_enabled) -> Class B (no /tmp/ferro-net-tx)
+        let r_b = handle_wan_iptv_set(
+            &make_req(r#"{"enabled":true,"preset":"ipoe_wan_only","vlan_id":45,"msd_enabled":true}"#),
+            &tx_state,
+            &board,
+            "w3-iptv-b",
+        );
+        assert_eq!(r_b.status, 200, "{}", String::from_utf8_lossy(&r_b.body));
+        let b_body = String::from_utf8_lossy(&r_b.body);
+        assert!(!b_body.contains(r#""tx_id""#), "{b_body}");
+        assert!(!tx_manifest.exists());
+        assert!(fs::read_to_string(etc.join("zte_iptv"))
+            .unwrap()
+            .contains("option vlan_id '45'"));
+        assert!(fs::read_to_string(etc.join("zte_msd"))
+            .unwrap()
+            .contains("option enabled '1'"));
+
+        // 2. ipoe_bridge pulling a br-lan port (lan4) -> Class A bundling zte_iptv + network
+        let r_a = handle_wan_iptv_set(
+            &make_req(r#"{"enabled":true,"preset":"ipoe_bridge","vlan_id":45,"lan_ports":["lan4"]}"#),
+            &tx_state,
+            &board,
+            "w3-iptv-a",
+        );
+        assert_eq!(r_a.status, 200, "{}", String::from_utf8_lossy(&r_a.body));
+        let a_body = String::from_utf8_lossy(&r_a.body);
+        assert!(a_body.contains(r#""tx_id":"tx-"#), "{a_body}");
+        assert!(a_body.contains(r#""tx":{"#), "{a_body}");
+        assert!(a_body.contains(r#""network_core""#), "{a_body}");
+        assert!(tx_manifest.exists());
+        let manifest_raw = fs::read_to_string(&tx_manifest).unwrap();
+        assert!(manifest_raw.contains("/etc/config/zte_iptv"), "{manifest_raw}");
+        assert!(manifest_raw.contains("/etc/config/network"), "{manifest_raw}");
+        crate::infra::tx::rollback_tx(Some(&dir), None, None).unwrap();
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

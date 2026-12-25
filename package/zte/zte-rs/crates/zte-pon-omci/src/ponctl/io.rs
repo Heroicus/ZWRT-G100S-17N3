@@ -8,11 +8,14 @@ use zte_pon_core::crypto::secure_zero;
 use zte_pon_core::uci_cfg::{find_mtd_dev, find_pon_i2c_bus, is_calib_lock_active, parse_mac_str};
 use crate::os_ffi::{
     close, connect, copy_str_to_buf, i2c_reg_read, ioctl_ptr, open_path, read, setsockopt,
-    sockaddr_un, socket, socklen_t, timeval, write, AF_INET, AF_UNIX, EINTR, EIO, ENODEV,
-    O_CLOEXEC, O_RDONLY, O_RDWR, SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, SO_RCVTIMEO, SO_SNDTIMEO,
+    sockaddr_un, socket, socklen_t, timeval, write, AF_INET, AF_UNIX, EBUSY, EINTR, EIO, ENODEV,
+    IFF_UP, O_CLOEXEC, O_RDONLY, O_RDWR, SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, SO_RCVTIMEO,
+    SO_SNDTIMEO,
 };
 #[cfg(target_os = "linux")]
-use crate::os_ffi::{ifreq_buf, ARPHRD_ETHER, SIOCGIFHWADDR, SIOCSIFHWADDR};
+use crate::os_ffi::{
+    ifreq_buf, ARPHRD_ETHER, SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCSIFFLAGS, SIOCSIFHWADDR,
+};
 use crate::ponctl::format::{
     format_kernel_datapath_json, parse_lan_index, NetdevStat, OpticalTelemetry, SysfsExtra,
 };
@@ -506,22 +509,116 @@ pub fn collect_lan_and_extra_netdevs(pon_name: Option<&str>) -> ([Option<String>
     (lan_names, extra_names, max_lan_idx)
 }
 
-#[cfg(target_os = "linux")]
-pub fn set_iface_mac(sock: c_int, ifname: &str, mac: &[u8; 6]) -> Result<bool, i32> {
-    let mut ifr = ifreq_buf::with_name(ifname);
-    if ioctl_ptr(sock, SIOCGIFHWADDR, &mut ifr).is_ok() && &ifr.hwaddr() == mac {
+pub(crate) trait NetdevMacOps {
+    fn get_hwaddr(&mut self, ifname: &str) -> Result<[u8; 6], i32>;
+    fn set_hwaddr(&mut self, ifname: &str, mac: &[u8; 6]) -> Result<(), i32>;
+    fn get_flags(&mut self, ifname: &str) -> Result<i16, i32>;
+    fn set_flags(&mut self, ifname: &str, flags: i16) -> Result<(), i32>;
+}
+
+/// Set interface MAC address; if the kernel rejects `SIOCSIFHWADDR` with `-EBUSY`
+/// because the netdev is currently `IFF_UP` (e.g. `zx279133_pon_set_mac_address` ->
+/// `eth_mac_addr()`), temporarily bring it down, set MAC, and always restore `IFF_UP`.
+pub(crate) fn set_iface_mac_with<O: NetdevMacOps>(
+    ops: &mut O,
+    ifname: &str,
+    mac: &[u8; 6],
+) -> Result<bool, i32> {
+    if ops.get_hwaddr(ifname) == Ok(*mac) {
         return Ok(false);
     }
-    let mut req = ifreq_buf::with_name(ifname);
-    req.set_hwaddr(ARPHRD_ETHER, mac);
-    ioctl_ptr(sock, SIOCSIFHWADDR, &mut req)
-        .map(|_| true)
-        .map_err(|e| -e.raw_os_error().unwrap_or(EIO))
+    match ops.set_hwaddr(ifname, mac) {
+        Ok(()) => Ok(true),
+        Err(e) if e == -EBUSY => {
+            let orig_flags = ops.get_flags(ifname)?;
+            if (orig_flags & IFF_UP) == 0 {
+                return Err(-EBUSY);
+            }
+            ops.set_flags(ifname, orig_flags & !IFF_UP)?;
+            let set_res = ops.set_hwaddr(ifname, mac);
+            let up_res = ops.set_flags(ifname, orig_flags);
+            set_res?;
+            up_res?;
+            Ok(true)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxNetdevMacOps {
+    sock: c_int,
+}
+
+#[cfg(target_os = "linux")]
+impl NetdevMacOps for LinuxNetdevMacOps {
+    fn get_hwaddr(&mut self, ifname: &str) -> Result<[u8; 6], i32> {
+        let mut ifr = ifreq_buf::with_name(ifname);
+        ioctl_ptr(self.sock, SIOCGIFHWADDR, &mut ifr)
+            .map(|_| ifr.hwaddr())
+            .map_err(|e| -e.raw_os_error().unwrap_or(EIO))
+    }
+
+    fn set_hwaddr(&mut self, ifname: &str, mac: &[u8; 6]) -> Result<(), i32> {
+        let mut req = ifreq_buf::with_name(ifname);
+        req.set_hwaddr(ARPHRD_ETHER, mac);
+        ioctl_ptr(self.sock, SIOCSIFHWADDR, &mut req)
+            .map(|_| ())
+            .map_err(|e| -e.raw_os_error().unwrap_or(EIO))
+    }
+
+    fn get_flags(&mut self, ifname: &str) -> Result<i16, i32> {
+        let mut ifr = ifreq_buf::with_name(ifname);
+        ioctl_ptr(self.sock, SIOCGIFFLAGS, &mut ifr)
+            .map(|_| ifr.flags())
+            .map_err(|e| -e.raw_os_error().unwrap_or(EIO))
+    }
+
+    fn set_flags(&mut self, ifname: &str, flags: i16) -> Result<(), i32> {
+        let mut req = ifreq_buf::with_name(ifname);
+        req.set_flags(flags);
+        ioctl_ptr(self.sock, SIOCSIFFLAGS, &mut req)
+            .map(|_| ())
+            .map_err(|e| -e.raw_os_error().unwrap_or(EIO))
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_iface_mac(sock: c_int, ifname: &str, mac: &[u8; 6]) -> Result<bool, i32> {
+    let mut ops = LinuxNetdevMacOps { sock };
+    set_iface_mac_with(&mut ops, ifname, mac)
 }
 
 #[cfg(not(target_os = "linux"))]
 pub fn set_iface_mac(_sock: c_int, _ifname: &str, _mac: &[u8; 6]) -> Result<bool, i32> {
     Err(-crate::os_ffi::EOPNOTSUPP)
+}
+
+/// Probe `npu-pon` module if `/sys/class/net/pon` is not yet registered at early boot.
+pub(crate) fn modprobe_npu_pon_if_missing() {
+    if resolve_path("/sys/class/net/pon").exists() || find_pon_netdev_name().is_some() {
+        return;
+    }
+    if let Ok(root) = std::env::var("ZTE_SYSROOT") {
+        if !root.is_empty() {
+            let cand = Path::new(&root).join("sbin/modprobe");
+            if cand.is_file() {
+                let _ = Command::new(cand)
+                    .arg("npu-pon")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            return;
+        }
+    }
+    let _ = Command::new("modprobe")
+        .arg("npu-pon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 pub fn apply_pon_netdev_mac(

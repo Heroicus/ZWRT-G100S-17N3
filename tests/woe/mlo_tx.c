@@ -344,7 +344,8 @@ int main(void)
         packet.data[24]=WLAN_CATEGORY_PROTECTED_EHT;
         packet.data[25]=action;
         mt7996_mac_write_txwi(&chip,desc.dw,&packet,&hi->wcid,&key,1,MT_TXQ_BE,0,1);
-        assert((FIELD_GET(MT_TXD0_Q_IDX,desc.dw[0])==MT_LMAC_ALTX0)==(action<=2));
+        /* PKB #90 + 253: MLD unicast mgmt pins link via MT_TXD5_FL without ALTX0 override. */
+        assert((desc.dw[5] & MT_TXD5_FL) && FIELD_GET(MT_TXD0_Q_IDX,desc.dw[0])!=MT_LMAC_ALTX0);
     }
     struct ieee80211_hw hw={&phy[1]};
     struct ieee80211_tx_control control={&sta};

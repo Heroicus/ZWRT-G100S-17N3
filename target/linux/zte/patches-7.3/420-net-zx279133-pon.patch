@@ -331,7 +331,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +#endif /* _UAPI_LINUX_ZTE_PON_H */
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-pon.c
-@@ -0,0 +1,9089 @@
+@@ -0,0 +1,9257 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 Native Optical PON Driver (npu-pon.ko, ABI v2.0)
@@ -2141,6 +2141,38 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +	return sf_progressed || (fifo_stat & BIT(0));
 +}
 +
++/*
++ * XG-PON and XGS-PON flows can hold a T-CONT that PLOAM did not assign. Like
++ * the stock fi_Configure_Gem_Create_Raw_Tcont, reuse that T-CONT when PLOAM
++ * names its Alloc-ID and never give it to another one. Returns the T-CONT
++ * that holds alloc_id, or 0. *free_slot is the first unused T-CONT, or 0.
++ */
++static unsigned int zx279133_pon_xg_find_tcont(const struct zx279133_pon *pon,
++					       u16 alloc_id, unsigned int *free_slot)
++{
++	unsigned int max_slots = zx279133_pon_max_data_tconts(pon->pon_mode);
++	unsigned int slot, i;
++
++	*free_slot = 0;
++	for (slot = 1; slot <= max_slots; slot++) {
++		u16 cur = pon->ploam_alloc_ids[slot - 1];
++
++		for (i = 0; !cur && i < pon->flow_count; i++) {
++			if (!pon->flows[i].multicast &&
++			    pon->flows[i].tcont_idx == slot)
++				cur = pon->flows[i].alloc_id;
++		}
++		if (cur && cur == alloc_id)
++			return slot;
++		if (!cur && !*free_slot)
++			*free_slot = slot;
++	}
++	return 0;
++}
++
++static void zx279133_pon_xg_bind_flows(struct zx279133_pon *pon, u16 alloc_id,
++				       u8 slot);
++
 +static void zx279133_pon_poll_xgmac(struct zx279133_pon *pon)
 +{
 +	u32 sync_reg = 0, fifo_stat, val, rx_stat, irq_stat;
@@ -2325,18 +2357,10 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +				u8 alloc_flag = msg[6];
 +				unsigned int max_slots =
 +					zx279133_pon_max_data_tconts(pon->pon_mode);
-+				unsigned int slot, free_slot = 0, match_slot = 0;
++				unsigned int slot, free_slot, match_slot;
 +
-+				for (slot = 1; slot <= max_slots; slot++) {
-+					u16 cur = pon->ploam_alloc_ids[slot - 1];
-+
-+					if (cur == alloc_id && alloc_id != 0) {
-+						match_slot = slot;
-+						break;
-+					}
-+					if (!free_slot && !cur)
-+						free_slot = slot;
-+				}
++				match_slot = zx279133_pon_xg_find_tcont(pon, alloc_id,
++									&free_slot);
 +
 +				if (alloc_flag == 1 || alloc_flag == 0) {
 +					slot = match_slot ? match_slot : free_slot;
@@ -2344,6 +2368,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +						pon->ploam_alloc_ids[slot - 1] = alloc_id;
 +						zx279133_pon_write_tcont(pon, slot,
 +									 alloc_id, true);
++						zx279133_pon_xg_bind_flows(pon, alloc_id, slot);
 +						pon->last_assigned_alloc_id = alloc_id;
 +						dev_info_ratelimited(pon->dev,
 +							"SG351 PON: PLOAM Assign_Alloc-ID alloc=%u slot=%u flag=%#x\n",
@@ -2356,6 +2381,7 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +				} else if (alloc_flag == 0xff) {
 +					if (match_slot) {
 +						pon->ploam_alloc_ids[match_slot - 1] = 0;
++						zx279133_pon_xg_bind_flows(pon, alloc_id, 0);
 +						zx279133_pon_write_tcont(pon, match_slot,
 +									 0, false);
 +					}
@@ -5599,26 +5625,46 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +	}
 +}
 +
-+static int zx279133_pon_apply_flows_locked(struct zx279133_pon *pon,
-+					   const struct zte_pon_flow *uflows,
-+					   unsigned int count)
++/* Offloaded connections can still use GEM ports and T-CONTs of the old flows */
++static void zx279133_pon_flush_flows(struct zx279133_pon *pon)
 +{
-+	struct zx279133_pon_flow_entry resolved[ZTE_PON_MAX_FLOWS];
-+	u16 slot_allocs[15];
-+	u16 primary_gem = 0, mc_gem = 0;
-+	u8 primary_tcont = 1;
-+	bool have_primary = false, need_rewrite = false;
-+	unsigned int i, j;
++	if (!pon->eth)
++		return;
++	if (pon->eth->hardware_prepared)
++		zx279133_flow_offload_flush(pon->eth);
++	zx279133_wan_port_schedule_sync(pon->eth);
++}
 +
-+	if (count > ZTE_PON_MAX_FLOWS)
-+		return -EINVAL;
++/* Returns the T-CONT of an Alloc-ID, or 0 if there is none */
++static unsigned int zx279133_pon_reserve_tcont(u16 *allocs, unsigned int count,
++					       u16 id, bool create)
++{
++	unsigned int i, free_slot = count;
 +
 +	for (i = 0; i < count; i++) {
-+		if (uflows[i].vlan_act > ZTE_PON_VLAN_PUSH_ANI)
-+			return -EINVAL;
-+		if (!uflows[i].multicast && uflows[i].alloc_id > 0x3fffU)
-+			return -EINVAL;
++		if (allocs[i] == id)
++			return i + 1;
++		if (!allocs[i] && free_slot == count)
++			free_slot = i;
 +	}
++	/*
++	 * GPON binds a T-CONT only to an Alloc-ID that belongs to this ONU: one
++	 * that PLOAM assigned, or the default one, which equals the ONU-ID.
++	 * Enabling any other would let this ONU transmit in grants meant for
++	 * another ONU.
++	 */
++	if (!create)
++		return 0;
++	if (free_slot == count)
++		return 0;
++	allocs[free_slot] = id;
++	return free_slot + 1;
++}
++
++static void zx279133_pon_retire_gems(struct zx279133_pon *pon,
++				     const struct zte_pon_flow *uflows, unsigned int count)
++{
++	unsigned int i, j;
 +
 +	if (zx279133_pon_mmio_ready(pon)) {
 +		for (i = 0; i < pon->flow_count; i++) {
@@ -5640,77 +5686,72 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +			}
 +		}
 +	}
++}
++
++static int zx279133_pon_commit_flows_locked(struct zx279133_pon *pon,
++					    const struct zte_pon_flow *uflows,
++					    unsigned int count)
++{
++	struct zx279133_pon_flow_entry resolved[ZTE_PON_MAX_FLOWS] = {};
++	unsigned int slots = zx279133_pon_max_data_tconts(pon->pon_mode);
++	u16 slot_allocs[ARRAY_SIZE(pon->ploam_alloc_ids)];
++	u16 primary_gem = 0, mc_gem = 0;
++	u8 primary_tcont = 1;
++	bool have_primary = false, need_rewrite = false;
++	bool gpon = pon->pon_mode == ZTE_PON_MODE_GPON;
++	unsigned int i, j;
++
++	if (count > ZTE_PON_MAX_FLOWS)
++		return -EINVAL;
 +
 +	memcpy(slot_allocs, pon->ploam_alloc_ids, sizeof(slot_allocs));
-+
-+	if (count == 0) {
-+		spin_lock_bh(&pon->path_lock);
-+		pon->flow_count = 0;
-+		WRITE_ONCE(pon->has_vlan_rewrite, false);
-+		WRITE_ONCE(zx279133_pon_rx_fixup_hook, NULL);
-+		spin_unlock_bh(&pon->path_lock);
-+		if (zx279133_pon_mode_is_epon(pon->pon_mode) &&
-+		    pon->pon_onu_state == 5 && pon->pon_onu_id < 8)
-+			WRITE_ONCE(zx279133_tx_pon_control,
-+				   0x08000000U |
-+				   ((((u32)pon->pon_onu_id << 4) & 0x1ffU) << 16) |
-+				   pon->pon_onu_id);
-+		else
-+			WRITE_ONCE(zx279133_tx_pon_control, ZX279133_PON_TX_IDLE);
-+		if (zx279133_pon_mmio_ready(pon) &&
-+		    !zx279133_pon_mode_is_epon(pon->pon_mode)) {
-+			for (i = 0; i < 15; i++)
-+				zx279133_pon_write_tcont(pon, i + 1,
-+							 slot_allocs[i],
-+							 slot_allocs[i] != 0);
-+		}
-+		return 0;
-+	}
-+
-+	memset(resolved, 0, sizeof(resolved));
 +	for (i = 0; i < count; i++) {
-+		resolved[i].alloc_id = uflows[i].alloc_id;
-+		resolved[i].gem_id = uflows[i].gem_id;
-+		resolved[i].uni_vid = uflows[i].uni_vid;
-+		resolved[i].ani_vid = uflows[i].ani_vid;
-+		resolved[i].pbit_mask = uflows[i].pbit_mask ? uflows[i].pbit_mask : 0xffU;
-+		resolved[i].vlan_act = uflows[i].vlan_act;
-+		resolved[i].multicast = !!uflows[i].multicast;
-+		resolved[i].aes_enable = !!uflows[i].aes_enable;
-+		resolved[i].tcont_idx = 0;
++		const struct zte_pon_flow *flow = &uflows[i];
++		struct zx279133_pon_flow_entry *entry = &resolved[i];
++		unsigned int slot;
 +
-+		if ((resolved[i].vlan_act == ZTE_PON_VLAN_TRANSLATE &&
-+		     resolved[i].uni_vid != resolved[i].ani_vid) ||
-+		    resolved[i].vlan_act == ZTE_PON_VLAN_PUSH_ANI)
++		if (flow->vlan_act > ZTE_PON_VLAN_PUSH_ANI ||
++		    (gpon && flow->gem_id > 0xfff))
++			return -EINVAL;
++
++		entry->alloc_id = flow->alloc_id;
++		entry->gem_id = flow->gem_id;
++		entry->uni_vid = flow->uni_vid;
++		entry->ani_vid = flow->ani_vid;
++		entry->pbit_mask = flow->pbit_mask ?: 0xff;
++		entry->vlan_act = flow->vlan_act;
++		entry->multicast = !!flow->multicast;
++		entry->aes_enable = !!flow->aes_enable;
++
++		if ((entry->vlan_act == ZTE_PON_VLAN_TRANSLATE &&
++		     entry->uni_vid != entry->ani_vid) ||
++		    entry->vlan_act == ZTE_PON_VLAN_PUSH_ANI)
 +			need_rewrite = true;
 +
-+		if (!resolved[i].multicast && resolved[i].alloc_id != 0) {
-+			unsigned int max_slots =
-+				zx279133_pon_max_data_tconts(pon->pon_mode);
-+			unsigned int slot_idx = max_slots, free_idx = max_slots;
++		if (entry->multicast || !entry->alloc_id)
++			continue;
++		if (entry->alloc_id > (gpon ? 0xfff : 0x3fff))
++			return -EINVAL;
++		if (zx279133_pon_mode_is_epon(pon->pon_mode))
++			continue;
 +
-+			for (j = 0; j < max_slots; j++) {
-+				if (slot_allocs[j] == resolved[i].alloc_id) {
-+					slot_idx = j;
-+					break;
-+				}
-+				if (free_idx == max_slots && slot_allocs[j] == 0)
-+					free_idx = j;
-+			}
-+			if (slot_idx == max_slots) {
-+				if (free_idx == max_slots)
-+					continue;
-+				slot_idx = free_idx;
-+				slot_allocs[slot_idx] = resolved[i].alloc_id;
-+			}
-+			resolved[i].tcont_idx = slot_idx + 1;
-+			if (!have_primary) {
-+				primary_gem = resolved[i].gem_id;
-+				primary_tcont = resolved[i].tcont_idx;
-+				have_primary = true;
-+			}
++		slot = zx279133_pon_reserve_tcont(slot_allocs, slots, entry->alloc_id,
++						  !gpon || entry->alloc_id == pon->pon_onu_id);
++		if (!slot) {
++			dev_warn_ratelimited(pon->dev,
++					     "ZTE PON: No T-CONT for Alloc-ID %u, GEM %u is not used upstream\n",
++					     entry->alloc_id, entry->gem_id);
++			continue;
++		}
++		entry->tcont_idx = slot;
++		if (!have_primary) {
++			primary_gem = entry->gem_id;
++			primary_tcont = slot;
++			have_primary = true;
 +		}
 +	}
++
++	zx279133_pon_retire_gems(pon, uflows, count);
 +
 +	spin_lock_bh(&pon->path_lock);
 +	memcpy(pon->flows, resolved, count * sizeof(*resolved));
@@ -5732,6 +5773,16 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +			   pon->pon_onu_id);
 +	else
 +		WRITE_ONCE(zx279133_tx_pon_control, ZX279133_PON_TX_IDLE);
++
++	if (!count) {
++		if (zx279133_pon_mmio_ready(pon) && !zx279133_pon_mode_is_epon(pon->pon_mode)) {
++			for (i = 0; i < ARRAY_SIZE(slot_allocs); i++)
++				zx279133_pon_write_tcont(pon, i + 1,
++							 slot_allocs[i],
++							 slot_allocs[i] != 0);
++		}
++		return 0;
++	}
 +
 +	if (zx279133_pon_mmio_ready(pon) &&
 +	    !zx279133_pon_mode_is_epon(pon->pon_mode)) {
@@ -5812,6 +5863,123 @@ Subject: [PATCH] net: zte: add native ZX279133 optical PON driver and /dev/zte-p
 +		 count, primary_gem, mc_gem, READ_ONCE(zx279133_tx_pon_control),
 +		 need_rewrite ? 1 : 0);
 +	return 0;
++}
++
++static struct zte_pon_flow
++zx279133_pon_entry_to_flow(const struct zx279133_pon_flow_entry *f)
++{
++	return (struct zte_pon_flow) {
++		.alloc_id = f->alloc_id,
++		.gem_id = f->gem_id,
++		.uni_vid = f->uni_vid,
++		.ani_vid = f->ani_vid,
++		.pbit_mask = f->pbit_mask,
++		.vlan_act = f->vlan_act,
++		.multicast = f->multicast,
++		.aes_enable = f->aes_enable,
++	};
++}
++
++/*
++ * A rejected table must not leave the previous GEM ports live. The OLT may
++ * already have given a removed GEM port to another ONU. Keep only the old
++ * flows whose GEM ports are still requested, or no flows at all.
++ */
++static int zx279133_pon_apply_flows_locked(struct zx279133_pon *pon,
++					   const struct zte_pon_flow *uflows,
++					   unsigned int count)
++{
++	struct zte_pon_flow kept[ZTE_PON_MAX_FLOWS];
++	unsigned int i, j, n = 0;
++	int ret;
++
++	ret = zx279133_pon_commit_flows_locked(pon, uflows, count);
++	if (ret != -EINVAL)
++		return ret;
++
++	if (uflows && count <= ZTE_PON_MAX_FLOWS) {
++		for (i = 0; i < pon->flow_count; i++) {
++			const struct zx279133_pon_flow_entry *f = &pon->flows[i];
++
++			for (j = 0; j < count; j++) {
++				if (uflows[j].gem_id == f->gem_id)
++					break;
++			}
++			if (j == count)
++				continue;
++			kept[n++] = zx279133_pon_entry_to_flow(f);
++		}
++	}
++	if (zx279133_pon_commit_flows_locked(pon, kept, n))
++		zx279133_pon_commit_flows_locked(pon, NULL, 0);
++	zx279133_pon_flush_flows(pon);
++	dev_warn(pon->dev,
++		 "ZTE PON: Rejected %u flow(s) (%d), kept %u flow(s) on requested GEM ports\n",
++		 count, ret, pon->flow_count);
++	return ret;
++}
++
++/*
++ * GPON PLOAM can assign or remove an Alloc-ID after OMCI configured its GEM
++ * ports. Resolve the current table again so that no flow stays unbound or
++ * keeps a T-CONT that now belongs to another Alloc-ID.
++ */
++static void zx279133_pon_rebind_flows_locked(struct zx279133_pon *pon)
++{
++	struct zte_pon_flow flows[ZTE_PON_MAX_FLOWS];
++	unsigned int i, count = pon->flow_count;
++
++	if (!count)
++		return;
++	for (i = 0; i < count; i++)
++		flows[i] = zx279133_pon_entry_to_flow(&pon->flows[i]);
++	if (!zx279133_pon_commit_flows_locked(pon, flows, count))
++		zx279133_pon_flush_flows(pon);
++}
++
++/*
++ * XG-PON and XGS-PON: PLOAM put alloc_id into T-CONT slot, or took it away
++ * (slot 0). Resolving the whole table again would give a removed Alloc-ID a
++ * free T-CONT, so change only the flows that use this one.
++ */
++static void zx279133_pon_xg_bind_flows(struct zx279133_pon *pon, u16 alloc_id,
++				       u8 slot)
++{
++	bool has_primary = false;
++	bool changed = false;
++	u32 primary_tcont = 0, primary_gem = 0;
++	unsigned int i;
++
++	spin_lock_bh(&pon->path_lock);
++	for (i = 0; i < pon->flow_count; i++) {
++		struct zx279133_pon_flow_entry *f = &pon->flows[i];
++
++		if (f->multicast || !f->alloc_id)
++			continue;
++		if (f->alloc_id == alloc_id && f->tcont_idx != slot) {
++			f->tcont_idx = slot;
++			changed = true;
++		}
++		if (f->tcont_idx && !has_primary) {
++			primary_tcont = f->tcont_idx;
++			primary_gem = f->gem_id;
++			has_primary = true;
++		}
++	}
++	spin_unlock_bh(&pon->path_lock);
++	if (!changed)
++		return;
++
++	if (has_primary) {
++		WRITE_ONCE(zx279133_tx_pon_control,
++			   0x08000000U | ((primary_tcont << 3) << 16) |
++			   primary_gem);
++		if (zx279133_pon_mmio_ready(pon))
++			writel(primary_gem, pon->pon_base + 0x140004);
++	} else {
++		WRITE_ONCE(zx279133_tx_pon_control, ZX279133_PON_TX_IDLE);
++	}
++	zx279133_pon_flush_flows(pon);
 +}
 +
 +/*

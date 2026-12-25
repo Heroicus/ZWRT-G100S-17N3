@@ -13,7 +13,7 @@ pub use backup::{handle_system_backup_archive, handle_system_backup_restore};
 pub use general::{
     handle_system_backup_status, handle_system_cron_get, handle_system_cron_post,
     handle_system_general_get, handle_system_general_post, handle_system_logs,
-    handle_system_packages, handle_system_power_action, handle_system_processes, handle_tx_ledger,
+    handle_system_power_action, handle_system_processes, handle_tx_ledger,
 };
 pub use ota::{
     handle_system_ota_flash, handle_system_ota_upload, handle_system_ota_upload_clear,

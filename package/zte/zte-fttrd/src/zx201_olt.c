@@ -1368,6 +1368,31 @@ static bool zx201_tune_onu(struct fttr_ctx *ctx, struct fttr_onu *o)
 
 static void zx201_onu_offline(struct fttr_ctx *ctx, struct fttr_onu *o);
 
+void zx201_olt_relock_reset(struct fttr_ctx *ctx)
+{
+	ctx->relocks = 0;
+	ctx->relock_mono = 0;
+	ctx->relock_wait = 0;
+	ctx->tune_mono = 0;
+	ctx->tune_wait = 0;
+	for (int i = 0; i < FTTR_MAX_ONUS; i++)
+		ctx->onus[i].omci_relocks = 0;
+}
+
+/* Another slave carries traffic (ONU_STATE_OMCI_SYNCED): laser must stay on. */
+static bool zx201_other_onu_in_service(const struct fttr_ctx *ctx,
+				       const struct fttr_onu *o)
+{
+	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
+		const struct fttr_onu *n = &ctx->onus[i];
+
+		if (n != o && n->present && n->online &&
+		    n->state == ONU_STATE_OMCI_SYNCED)
+			return true;
+	}
+	return false;
+}
+
 /*
  * No setting is clean. Losing the downstream makes the ONU lock again, most
  * likely with a better phase. Only done when no other ONU would be cut off.
@@ -1422,6 +1447,7 @@ void zx201_olt_laser_lease_lost(struct fttr_ctx *ctx)
 	(void)zx201_olt_set_laser(ctx, false);
 	if (!relight || !ctx->hw_ready || !ctx->cfg.enabled || !ctx->bosa.calibrated)
 		return;
+	zx201_olt_relock_reset(ctx);
 	fttr_log_info("switching the 1490nm laser on again\n");
 	ctx->relight_pending = true;
 	fttr_schedule_relight(ctx, (int)FTTR_RELOCK_MS);
@@ -1851,6 +1877,7 @@ static bool zx201_drain_ploamu(struct fttr_ctx *ctx, bool *mask_changed,
 			ctx->bip_watch_valid = false;
 			ctx->bip_clean_since_mono = mono_now;
 			o->prov_tries = 0;
+			o->omci_timeouts = 0;
 			(void)omci_olt_provision_onu(ctx, o);
 			zx201_boost_discovery(ctx, mono_now);
 			*mask_changed = true;
@@ -1879,6 +1906,8 @@ static void zx201_onu_offline(struct fttr_ctx *ctx, struct fttr_onu *o)
 	o->state = ONU_STATE_OFFLINE;
 	o->online_since_mono = 0;
 	o->prov_phase = 0;
+	o->omci_timeouts = 0;
+	o->mib_check = false;
 	o->ctrl_head = 0;
 	o->ctrl_count = 0;
 	o->ctrl_inflight = false;
@@ -2062,6 +2091,21 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 			continue;
 		}
 		active = true;
+		/* A lone slave whose OMCI runs keep timing out can be left
+		 * with its OMCI stack wedged in O5, even though its PON
+		 * ranging still answers. With no other slave in service,
+		 * bounce the laser as a daemon restart does so both sides
+		 * start OMCI from scratch; zx201_relock() backs off.
+		 */
+		if (o->state == ONU_STATE_O5_OPERATION && !o->prov_phase &&
+		    o->omci_timeouts >= FTTR_REREG_TIMEOUTS &&
+		    o->omci_relocks < FTTR_MAX_RELOCKS &&
+		    !zx201_other_onu_in_service(ctx, o) &&
+		    zx201_relock(ctx, o, mono_now, true)) {
+			o->omci_relocks++;
+			mask_changed = true;
+			continue;
+		}
 		{
 			double rssi_dbm = 0.0;
 			if (ux3326_sample_burst_rssi_dbm(ctx, &rssi_dbm)) {

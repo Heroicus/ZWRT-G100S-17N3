@@ -3,11 +3,18 @@
 //! `set_mlo` protocol codec/dispatch, and cross-domain MLO guards.
 
 use std::collections::BTreeSet;
+use std::fs;
 use std::path::Path;
 
+use ferro_common::uci::{validate_uci_strict, UciPackage};
 use zte_sys::json::JsonWriter;
 
 use crate::http::{extract_json_bool, extract_json_string, HttpResponse};
+use crate::infra::tx::{
+    commit_timed_tx, ReloadHook, TxBundle, TxCommitResult, TxError, TxFileChange,
+    DEFAULT_MIN_CONFIRM_MS,
+};
+use crate::infra::tx_schema::validate_wireless_uci;
 use crate::receipt::HwProgrammed;
 use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 
@@ -427,12 +434,24 @@ pub(crate) fn classify_set_mlo_reply(stdout: &str) -> Result<SetMloReplyOutcome,
     }
 }
 
+#[cfg(test)]
 pub(in crate::domains_net) fn render_set_mlo_accepted_response(
     domain: &str,
     en: bool,
     mlo_json: &str,
     raw_json: &str,
     board: &BoardCapabilities,
+) -> HttpResponse {
+    render_set_mlo_accepted_response_with_tx(domain, en, mlo_json, raw_json, board, None)
+}
+
+fn render_set_mlo_accepted_response_with_tx(
+    domain: &str,
+    en: bool,
+    mlo_json: &str,
+    raw_json: &str,
+    board: &BoardCapabilities,
+    tx_commit: Option<&TxCommitResult>,
 ) -> HttpResponse {
     let parsed_mlo = zte_ota::json::parse_json(mlo_json).ok();
     let op_id = parsed_mlo
@@ -455,12 +474,15 @@ pub(in crate::domains_net) fn render_set_mlo_accepted_response(
             "mlo-accepted",
         );
     };
-    let receipt = build_write_receipt(
+    let mut receipt = build_write_receipt(
         board,
         HwProgrammed::Unknown,
         format!("MLO 切换已受理（目标={}），后台执行中", if en { "开启" } else { "关闭" }),
     );
-    let mut w = JsonWriter::with_capacity(512 + raw_json.len());
+    if tx_commit.is_some() {
+        receipt.runtime_applied = false;
+    }
+    let mut w = JsonWriter::with_capacity(768 + raw_json.len());
     w.begin_obj();
     write_board_header(&mut w, board);
     w.kv_bool("ok", true);
@@ -468,7 +490,6 @@ pub(in crate::domains_net) fn render_set_mlo_accepted_response(
     w.kv_str("action", "set_mlo");
     w.kv_bool("enabled", en);
     w.kv_bool("accepted", true);
-    w.kv_bool("pending", true);
     w.kv_bool("saved", true);
     w.kv_bool("applied_live", false);
     w.kv_str("operation_id", &op_id);
@@ -480,6 +501,11 @@ pub(in crate::domains_net) fn render_set_mlo_accepted_response(
     {
         w.kv_u64("op_deadline_sec", deadline);
     }
+    if let Some(t) = tx_commit {
+        t.to_json_fields(&mut w);
+    } else {
+        w.kv_bool("pending", true);
+    }
     w.kv_raw("mlo", mlo_json);
     w.kv_raw("wifi7_live", raw_json);
     w.key("receipt");
@@ -488,8 +514,26 @@ pub(in crate::domains_net) fn render_set_mlo_accepted_response(
     HttpResponse::json(202, w.into_string())
 }
 
-/// Dispatch `set_mlo` strictly to `/usr/sbin/zte-wifi7 set-mlo <0|1>` with zero UCI pre-mutation.
-/// Normalization parameters travel over piped stdin (closed EOF), never argv.
+/// Validate pre-helper baseline UCI bundle using strict syntax validation ONLY so
+/// `/usr/sbin/zte-wifi7 set-mlo 1` is permitted to upgrade legacy `channel='auto'` /
+/// `htmode='HT40+'` configs into EHT fixed-channel MLO configs.
+fn validate_pre_mlo_uci_bundle(files: &[TxFileChange]) -> Result<(), TxError> {
+    for change in files {
+        if let (Some(ref pkg), Some(ref bytes)) = (&change.uci_pkg, &change.content) {
+            let text = std::str::from_utf8(bytes).map_err(|_| {
+                TxError::validation(format!("UCI 包 '{pkg}' 内容非有效 UTF-8"))
+            })?;
+            validate_uci_strict(text).map_err(|e| {
+                TxError::validation(format!("UCI 包 '{pkg}' 语法校验失败: {e}"))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Dispatch `set_mlo` under Class A (`commit_timed_tx`), snapshotting `/etc/config/wireless`
+/// (+ `zte_roam`/`zmesh`/`zte_mesh` if present) BEFORE invoking `/usr/sbin/zte-wifi7 set-mlo <0|1>`,
+/// so the detached `ferro-ops tx-watchdog` auto-restores all pre-MLO configs on disconnect.
 pub(super) fn handle_live_set_mlo_response(
     domain: &str,
     en: bool,
@@ -506,37 +550,133 @@ pub(super) fn handle_live_set_mlo_response(
             request_id,
         );
     }
-    let arg = if en { "1" } else { "0" };
-    let (_, stdout, stderr) = match crate::live_hw::run_cmd_capture_timeout_with_stdin(
-        bin,
-        &["set-mlo", arg],
-        Some(stdin_json.as_bytes()),
-        8000,
-    ) {
-        Ok(res) => res,
-        Err(e) if e.contains("timed out") => {
-            crate::live_hw::invalidate_live_caches_for_pkg("wireless");
-            return HttpResponse::error_json(
-                503,
-                "MLO_TIMEOUT",
-                "等待 MLO 控制器响应超时，请稍后查询状态，切勿重复提交",
-                request_id,
-            );
-        }
+
+    handle_live_set_mlo_with_runner(None, domain, en, board, request_id, |arg| {
+        crate::live_hw::run_cmd_capture_timeout_with_stdin(
+            bin,
+            &["set-mlo", arg],
+            Some(stdin_json.as_bytes()),
+            8000,
+        )
+    })
+}
+
+fn handle_live_set_mlo_with_runner<F>(
+    sysroot: Option<&Path>,
+    domain: &str,
+    en: bool,
+    board: &BoardCapabilities,
+    request_id: &str,
+    helper_runner: F,
+) -> HttpResponse
+where
+    F: FnOnce(&str) -> Result<(i32, String, String), String>,
+{
+    let wireless_raw = match fs::read_to_string(resolve_in_sysroot(sysroot, "/etc/config/wireless"))
+    {
+        Ok(s) => s,
         Err(e) => {
             return HttpResponse::error_json(
-                503,
-                "MLO_HELPER_UNAVAILABLE",
-                &format!("无法执行 MLO 控制器: {e}"),
+                500,
+                "UCI_READ_ERROR",
+                &format!("读取 /etc/config/wireless 失败: {e}"),
                 request_id,
             );
         }
     };
-    crate::live_hw::invalidate_live_caches_for_pkg("wireless");
+    let mut bundle = TxBundle::new("wireless_core")
+        .with_file(TxFileChange::uci(
+            "wireless",
+            "/etc/config/wireless",
+            wireless_raw,
+            0,
+        ))
+        .with_hook(ReloadHook::Wireless)
+        .with_min_confirm_ms(if sysroot.is_none() {
+            DEFAULT_MIN_CONFIRM_MS
+        } else {
+            0
+        });
+    if let Ok(roam_raw) = fs::read_to_string(resolve_in_sysroot(sysroot, "/etc/config/zte_roam")) {
+        if !roam_raw.trim().is_empty() {
+            bundle = bundle
+                .with_file(TxFileChange::uci(
+                    "zte_roam",
+                    "/etc/config/zte_roam",
+                    roam_raw,
+                    0,
+                ))
+                .with_hook(ReloadHook::Roaming);
+        }
+    }
+    if let Ok(zmesh_raw) = fs::read_to_string(resolve_in_sysroot(sysroot, "/etc/config/zmesh")) {
+        if !zmesh_raw.trim().is_empty() {
+            bundle = bundle
+                .with_file(TxFileChange::uci("zmesh", "/etc/config/zmesh", zmesh_raw, 0))
+                .with_hook(ReloadHook::Zmesh);
+        }
+    }
+    if let Ok(zte_mesh_raw) =
+        fs::read_to_string(resolve_in_sysroot(sysroot, "/etc/config/zte_mesh"))
+    {
+        if !zte_mesh_raw.trim().is_empty() {
+            bundle = bundle
+                .with_file(TxFileChange::uci(
+                    "zte_mesh",
+                    "/etc/config/zte_mesh",
+                    zte_mesh_raw,
+                    0,
+                ))
+                .with_hook(ReloadHook::Zmesh);
+        }
+    }
+
+    let arg = if en { "1" } else { "0" };
+    let mut helper_res: Option<Result<(i32, String, String), String>> = None;
+    let tx_commit = match commit_timed_tx(sysroot, &bundle, validate_pre_mlo_uci_bundle, || {
+        helper_res = Some(helper_runner(arg));
+        Ok(())
+    }) {
+        Ok(res) => res,
+        Err(err) => return err.to_http_response(request_id),
+    };
+
+    let (_, stdout, stderr) =
+        match helper_res.unwrap_or_else(|| Err("helper did not run".to_string())) {
+            Ok(res) => res,
+            Err(e) if e.contains("timed out") => {
+                if sysroot.is_none() {
+                    crate::live_hw::invalidate_live_caches_for_pkg("wireless");
+                }
+                return HttpResponse::error_json(
+                    503,
+                    "MLO_TIMEOUT",
+                    "等待 MLO 控制器响应超时，请稍后查询状态，切勿重复提交",
+                    request_id,
+                );
+            }
+            Err(e) => {
+                if !tx_commit.reused_chain {
+                    crate::wan_mode::abort_net_tx(sysroot, &tx_commit.tx_id);
+                }
+                return HttpResponse::error_json(
+                    503,
+                    "MLO_HELPER_UNAVAILABLE",
+                    &format!("无法执行 MLO 控制器: {e}"),
+                    request_id,
+                );
+            }
+        };
+    if sysroot.is_none() {
+        crate::live_hw::invalidate_live_caches_for_pkg("wireless");
+    }
 
     let outcome = match classify_set_mlo_reply(&stdout) {
         Ok(o) => o,
         Err(e) => {
+            if !tx_commit.reused_chain {
+                crate::wan_mode::abort_net_tx(sysroot, &tx_commit.tx_id);
+            }
             let extra = stderr.trim();
             let msg = if extra.is_empty() {
                 e
@@ -553,6 +693,9 @@ pub(super) fn handle_live_set_mlo_response(
             mlo_json,
             raw_json,
         } => {
+            if !tx_commit.reused_chain {
+                crate::wan_mode::abort_net_tx(sysroot, &tx_commit.tx_id);
+            }
             let mut w = JsonWriter::with_capacity(512 + raw_json.len());
             w.begin_obj();
             w.kv_bool("ok", false);
@@ -567,9 +710,19 @@ pub(super) fn handle_live_set_mlo_response(
             HttpResponse::json(409, w.into_string()).with_header("X-Request-Id", request_id)
         }
         SetMloReplyOutcome::AcceptedPending { mlo_json, raw_json } => {
-            render_set_mlo_accepted_response(domain, en, &mlo_json, &raw_json, board)
+            render_set_mlo_accepted_response_with_tx(
+                domain,
+                en,
+                &mlo_json,
+                &raw_json,
+                board,
+                Some(&tx_commit),
+            )
         }
         SetMloReplyOutcome::AlreadyTarget { mlo_json, raw_json } => {
+            if !tx_commit.reused_chain {
+                crate::wan_mode::abort_net_tx(sysroot, &tx_commit.tx_id);
+            }
             let receipt = build_write_receipt(
                 board,
                 HwProgrammed::Unknown,
@@ -593,6 +746,149 @@ pub(super) fn handle_live_set_mlo_response(
             HttpResponse::json(200, w.into_string())
         }
     }
+}
+
+/// Sysroot / offline-test Class A `set_mlo` transaction exercising full `UciPackage` staging,
+/// `validate_wireless_uci` (EHT + 802.11r mutual exclusion), and `commit_timed_tx`.
+pub(super) fn handle_sysroot_set_mlo_tx(
+    domain: &str,
+    en: bool,
+    body: &str,
+    sysroot: &Path,
+    board: &BoardCapabilities,
+    request_id: &str,
+) -> HttpResponse {
+    let mut pkg = match UciPackage::load(sysroot, "wireless") {
+        Ok(p) => p,
+        Err(e) => {
+            return HttpResponse::error_json(
+                500,
+                "UCI_READ_ERROR",
+                &format!("读取 /etc/config/wireless 失败: {e}"),
+                request_id,
+            );
+        }
+    };
+    let disable_11r = extract_json_bool(body, "disable_80211r")
+        .or_else(|| extract_json_bool(body, "force_disable_80211r"))
+        .unwrap_or(false);
+    let enc = extract_json_string(body, "encryption")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "sae".to_string());
+
+    let mut roam_raw_opt: Option<String> = None;
+    let mut zmesh_raw_opt: Option<String> = None;
+
+    if en {
+        if disable_11r {
+            let iface_refs: Vec<String> = pkg
+                .sections_of_type("wifi-iface")
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    s.name()
+                        .filter(|n| !n.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("@wifi-iface[{i}]"))
+                })
+                .collect();
+            for sref in iface_refs {
+                pkg.set(&sref, "ieee80211r", "0");
+            }
+            if sysroot.join("etc/config/zte_roam").exists() {
+                if let Ok(mut rp) = UciPackage::load(sysroot, "zte_roam") {
+                    rp.ensure_named_section("roam", "global");
+                    rp.set("global", "ieee80211r", "0");
+                    roam_raw_opt = Some(rp.render());
+                }
+            }
+            if sysroot.join("etc/config/zmesh").exists() {
+                if let Ok(mut zp) = UciPackage::load(sysroot, "zmesh") {
+                    zp.ensure_named_section("zmesh", "global");
+                    zp.set("global", "roam_11r", "0");
+                    zmesh_raw_opt = Some(zp.render());
+                }
+            }
+        }
+        let radios: Vec<String> = pkg
+            .sections_of_type("wifi-device")
+            .iter()
+            .filter_map(|s| s.name().map(str::to_string))
+            .collect();
+        let (fallback_ssid, fallback_key) = pkg
+            .sections_of_type("wifi-iface")
+            .iter()
+            .find(|s| s.get("mode").unwrap_or("ap") == "ap" && s.get("ssid").is_some())
+            .map(|s| {
+                (
+                    s.get("ssid").unwrap_or("FerroWiFi7").to_string(),
+                    s.get("key").unwrap_or("FerroMlo1234").to_string(),
+                )
+            })
+            .unwrap_or_else(|| ("FerroWiFi7".to_string(), "FerroMlo1234".to_string()));
+        pkg.ensure_named_section("wifi-iface", "zte_wifi7_mlo");
+        pkg.set("zte_wifi7_mlo", "zte_owner", "zte-wifi7-v2");
+        pkg.set("zte_wifi7_mlo", "ifname", "zte-mld0");
+        pkg.set("zte_wifi7_mlo", "mode", "ap");
+        pkg.set("zte_wifi7_mlo", "network", "lan");
+        pkg.set("zte_wifi7_mlo", "mlo", "1");
+        pkg.set("zte_wifi7_mlo", "disabled", "0");
+        if !radios.is_empty() {
+            let refs: Vec<&str> = radios.iter().map(String::as_str).collect();
+            pkg.set_list("zte_wifi7_mlo", "device", &refs);
+        }
+        pkg.set("zte_wifi7_mlo", "ssid", &fallback_ssid);
+        pkg.set("zte_wifi7_mlo", "encryption", &enc);
+        pkg.set("zte_wifi7_mlo", "key", &fallback_key);
+    } else if pkg.section_by_name("zte_wifi7_mlo").is_some() {
+        pkg.set("zte_wifi7_mlo", "disabled", "1");
+        pkg.set("zte_wifi7_mlo", "mlo", "0");
+    }
+
+    let mut bundle = TxBundle::new("wireless_core")
+        .with_file(TxFileChange::uci(
+            "wireless",
+            "/etc/config/wireless",
+            pkg.render(),
+            0,
+        ))
+        .with_hook(ReloadHook::Wireless)
+        .with_min_confirm_ms(0);
+    if let Some(raw) = roam_raw_opt {
+        bundle = bundle
+            .with_file(TxFileChange::uci("zte_roam", "/etc/config/zte_roam", raw, 0))
+            .with_hook(ReloadHook::Roaming);
+    }
+    if let Some(raw) = zmesh_raw_opt {
+        bundle = bundle.with_file(TxFileChange::uci("zmesh", "/etc/config/zmesh", raw, 0));
+    }
+
+    let tx_commit = match commit_timed_tx(Some(sysroot), &bundle, validate_wireless_uci, || Ok(())) {
+        Ok(res) => res,
+        Err(err) => return err.to_http_response(request_id),
+    };
+
+    let mut receipt = build_write_receipt(
+        board,
+        HwProgrammed::Unknown,
+        format!("MLO set_mlo({}) committed under 90s auto-rollback transaction", if en { 1 } else { 0 }),
+    );
+    receipt.runtime_applied = false;
+    let mut w = JsonWriter::with_capacity(640);
+    w.begin_obj();
+    write_board_header(&mut w, board);
+    w.kv_bool("ok", true);
+    w.kv_str("domain", domain);
+    w.kv_str("action", "set_mlo");
+    w.kv_bool("enabled", en);
+    w.kv_bool("saved", true);
+    w.kv_bool("applied_live", false);
+    tx_commit.to_json_fields(&mut w);
+    w.key("receipt");
+    receipt.write_json(&mut w);
+    w.end_obj();
+    HttpResponse::json(200, w.into_string())
 }
 
 pub(super) fn is_valid_eht_htmode(ht: &str) -> bool {
@@ -771,4 +1067,159 @@ pub(crate) fn resolve_primary_wifi_targets(
         radio_names,
         default_encryption: "sae-mixed",
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use ferro_common::tx::{read_manifest, tx_dir_path};
+
+    use crate::infra::tx::{confirm_tx, rollback_tx, tx_status};
+
+    static MLO_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_mlo_sysroot(tag: &str) -> PathBuf {
+        let id = MLO_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ferro-mlo-p1-2-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("etc/config")).unwrap();
+        dir
+    }
+
+    const LEGACY_WIRELESS: &str = "\
+config wifi-device 'radio0'
+\toption type 'mac80211'
+\toption band '2g'
+\toption country 'CN'
+\toption channel 'auto'
+\toption htmode 'HT40+'
+
+config wifi-iface 'default_radio0'
+\toption device 'radio0'
+\toption mode 'ap'
+\toption ssid 'LegacyAP'
+\toption encryption 'psk2'
+\toption key 'SuperSecretPass1'
+";
+
+    const SAMPLE_NET: &str = "\
+config interface 'lan'
+\toption device 'br-lan'
+\toption proto 'static'
+\toption ipaddr '192.168.10.1'
+";
+
+    #[test]
+    fn p1_2_chained_tx1_stays_intact_on_already_target_and_conflict409_and_bundles_zte_mesh() {
+        let root = temp_mlo_sysroot("chain");
+        let board = BoardCapabilities::g100s_17n3();
+        fs::write(root.join("etc/config/network"), SAMPLE_NET).unwrap();
+        fs::write(root.join("etc/config/wireless"), LEGACY_WIRELESS).unwrap();
+        fs::write(
+            root.join("etc/config/zte_mesh"),
+            "config zte_mesh 'global'\n\toption roam_11r '1'\n",
+        )
+        .unwrap();
+
+        // 1. Arm an active tx1 modifying /etc/config/network
+        let mutated_net = SAMPLE_NET.replace("192.168.10.1", "192.168.77.1");
+        let tx1_bundle = TxBundle::new("network_core")
+            .with_file(TxFileChange::uci(
+                "network",
+                "/etc/config/network",
+                &mutated_net,
+                0o600,
+            ))
+            .with_hook(ReloadHook::Network)
+            .with_min_confirm_ms(0)
+            .with_timeout_secs(Some(30));
+        let tx1 = commit_timed_tx(Some(&root), &tx1_bundle, |_| Ok(()), || Ok(())).unwrap();
+        assert!(!tx1.reused_chain);
+
+        // 2. Chained set_mlo returning AlreadyTarget MUST NOT abort tx1!
+        let already_json = r#"{"ok":true,"mlo":{"pending":false,"enabled":true}}"#;
+        let resp_already = handle_live_set_mlo_with_runner(
+            Some(&root),
+            "wireless",
+            true,
+            &board,
+            "req-already",
+            |_| Ok((0, already_json.to_string(), String::new())),
+        );
+        assert_eq!(resp_already.status, 200);
+        let st_after_already = tx_status(Some(&root));
+        assert!(
+            st_after_already.pending,
+            "tx1 must stay pending after chained AlreadyTarget: {st_after_already:?}"
+        );
+        // Verify `/etc/config/zte_mesh` was snapshotted into the manifest
+        let m = read_manifest(&tx_dir_path(Some(&root))).unwrap().unwrap();
+        assert!(
+            m.files.iter().any(|f| f.target_path == "/etc/config/zte_mesh"),
+            "zte_mesh must be snapshotted in manifest: {:?}",
+            m.files
+        );
+
+        // 3. Chained set_mlo returning Conflict409 (Rejected) MUST NOT abort tx1!
+        let conflict_json =
+            r#"{"ok":false,"error":"MLO_11R_CONFLICT","mlo":{"pending":false,"enabled":false}}"#;
+        let resp_409 = handle_live_set_mlo_with_runner(
+            Some(&root),
+            "wireless",
+            true,
+            &board,
+            "req-409",
+            |_| Ok((0, conflict_json.to_string(), String::new())),
+        );
+        assert_eq!(resp_409.status, 409);
+        let st_after_409 = tx_status(Some(&root));
+        assert!(
+            st_after_409.pending,
+            "tx1 must stay pending after chained Conflict409: {st_after_409:?}"
+        );
+
+        // 4. Rolling back the preserved chained transaction restores original pre-tx1 network!
+        let rb = rollback_tx(Some(&root), Some(&st_after_409.tx_id), None).unwrap();
+        assert_eq!(rb.phase, "rolled_back");
+        assert_eq!(
+            fs::read_to_string(root.join("etc/config/network")).unwrap(),
+            SAMPLE_NET
+        );
+
+        // 5. Without an active tx1, legacy channel='auto'/HT40+ pre-MLO config is accepted,
+        //    and AlreadyTarget cleanly aborts the standalone transaction back to idle!
+        let resp_solo = handle_live_set_mlo_with_runner(
+            Some(&root),
+            "wireless",
+            true,
+            &board,
+            "req-solo",
+            |_| Ok((0, already_json.to_string(), String::new())),
+        );
+        assert_eq!(resp_solo.status, 200);
+        assert!(!tx_status(Some(&root)).pending);
+
+        // 6. AcceptedPending on legacy channel='auto'/HT40+ arms tx cleanly (202)
+        let pending_json = r#"{"ok":true,"mlo":{"pending":true,"operation_id":"op-1","op_target":"enable","op_deadline_sec":60}}"#;
+        let resp_acc = handle_live_set_mlo_with_runner(
+            Some(&root),
+            "wireless",
+            true,
+            &board,
+            "req-acc",
+            |_| Ok((0, pending_json.to_string(), String::new())),
+        );
+        assert_eq!(resp_acc.status, 202);
+        let st_acc = tx_status(Some(&root));
+        assert!(st_acc.pending);
+        let _ = confirm_tx(Some(&root), Some(&st_acc.tx_id), None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

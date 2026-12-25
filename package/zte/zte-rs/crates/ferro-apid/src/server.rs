@@ -34,7 +34,7 @@ use crate::backend::{
     handle_traffic_limits_delete, handle_traffic_limits_get, handle_traffic_limits_set,
     handle_tx_confirm, handle_tx_rollback, handle_tx_status, handle_wan_flush,
     handle_wan_multiwan, handle_wan_multiwan_redial, init_hw_slot_manager,
-    publish_tx_state_event, read_tx_health,
+    publish_tx_state_event_full, read_tx_health,
 };
 use crate::domains_net::{
     build_clients_list_json, handle_client_action, handle_client_detail, handle_client_woe,
@@ -43,9 +43,9 @@ use crate::domains_net::{
     handle_traffic_lowlat, handle_traffic_qos_get, handle_traffic_qos_set,
     handle_traffic_routing_set, handle_wan_dial_log, handle_wan_interfaces_get,
     handle_wan_iptv_get, handle_wan_iptv_set, handle_wan_ipv6,
-    handle_wan_pon_get, handle_wan_pon_set, handle_wan_tunnels, handle_wireless_mesh_get,
+    handle_wan_pon_get, handle_wan_pon_set_with_sysroot, handle_wan_tunnels, handle_wireless_mesh_get,
     handle_wireless_radios_get, handle_wireless_roaming_get, handle_wireless_spectrum,
-    handle_wireless_ssids_get, handle_wireless_state_post, has_pon_hardware_node,
+    handle_wireless_ssids_get, handle_wireless_state_post_with_sysroot, has_pon_hardware_node,
 };
 use crate::domains_ops::{
     handle_flight_events, handle_lab_ab_get, handle_lab_ab_post,
@@ -408,14 +408,33 @@ struct SharedState {
 /// Running handle for a bound `ApidServer`.
 pub struct ApidHandle {
     socket_path: PathBuf,
+    socket_identity: Option<(u64, u64)>,
     tcp_local_addr: Option<SocketAddr>,
     ready_marker_path: PathBuf,
+    ready_marker_identity: Option<(u64, u64)>,
     shared: Arc<SharedState>,
     accept_thread: Option<JoinHandle<()>>,
     tcp_accept_thread: Option<JoinHandle<()>>,
     sampler_thread: Option<JoinHandle<()>>,
     sse_pub_thread: Option<JoinHandle<()>>,
     discovery_thread: Option<JoinHandle<()>>,
+    mwan_watcher_thread: Option<JoinHandle<()>>,
+}
+
+fn path_dev_ino(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+fn remove_file_if_same_inode(path: &Path, expected: Option<(u64, u64)>) -> bool {
+    let Some(want) = expected else {
+        return false;
+    };
+    if path_dev_ino(path) == Some(want) {
+        fs::remove_file(path).is_ok()
+    } else {
+        false
+    }
 }
 
 impl ApidHandle {
@@ -469,8 +488,12 @@ impl ApidHandle {
         if self.shared.stop.swap(true, Ordering::SeqCst) {
             return;
         }
-        // Remove readiness marker immediately so probes see shutdown cleanly
-        let _ = fs::remove_file(&self.ready_marker_path);
+        // Remove readiness marker ONLY if it still has our recorded `(st_dev, st_ino)` so a
+        // concurrently started replacement `ferro-apid` during `procd` `stop; start;` keeps
+        // its live readiness marker intact.
+        remove_file_if_same_inode(&self.ready_marker_path, self.ready_marker_identity);
+        // Wake event-driven Multi-WAN RTNETLINK/prober watcher immediately
+        crate::mwan_isp::wake_mwan_watcher();
         // Wake Condvar-paced 1 Hz blackbox loop immediately (zero polling delay)
         {
             let (lock, cvar) = &self.shared.stop_signal;
@@ -479,8 +502,14 @@ impl ApidHandle {
             cvar.notify_all();
         }
         self.shared.sse.shutdown_all();
-        // Wake blocking UnixListener::accept() immediately via self-connect
-        let _ = UnixStream::connect(&self.socket_path);
+        // Wake blocking UnixListener::accept() ONLY when the on-disk socket is still ours;
+        // if a replacement daemon already replaced the socket path, avoid connecting to it
+        // or hanging on join.
+        let socket_still_ours = self.socket_identity.is_some()
+            && path_dev_ino(&self.socket_path) == self.socket_identity;
+        if socket_still_ours {
+            let _ = UnixStream::connect(&self.socket_path);
+        }
         // Wake blocking TcpListener::accept() immediately via loopback connect
         if let Some(addr) = self.tcp_local_addr {
             let wake_addr = match addr.ip() {
@@ -500,7 +529,9 @@ impl ApidHandle {
             }
         }
         if let Some(h) = self.accept_thread.take() {
-            let _ = h.join();
+            if socket_still_ours {
+                let _ = h.join();
+            }
         }
         if let Some(h) = self.tcp_accept_thread.take() {
             let _ = h.join();
@@ -514,8 +545,13 @@ impl ApidHandle {
         if let Some(h) = self.discovery_thread.take() {
             let _ = h.join();
         }
+        if let Some(h) = self.mwan_watcher_thread.take() {
+            let _ = h.join();
+        }
         crate::traffic_stats::flush_on_shutdown(self.shared.snapshots.sysroot());
-        let _ = fs::remove_file(&self.socket_path);
+        // Remove UDS socket ONLY if `(st_dev, st_ino)` still matches our bound socket so
+        // an exiting old daemon NEVER unlinks a replacement `ferro-apid`'s live `/run/ferro/apid.sock`.
+        remove_file_if_same_inode(&self.socket_path, self.socket_identity);
     }
 }
 
@@ -559,6 +595,7 @@ impl ApidServer {
             bound?
         };
         let _ = fs::set_permissions(&cfg.socket_path, fs::Permissions::from_mode(0o660));
+        let socket_identity = path_dev_ino(&cfg.socket_path);
         // Strictly blocking accept() -> 0.00 Hz idle CPU wakeups!
         listener.set_nonblocking(false)?;
 
@@ -571,7 +608,7 @@ impl ApidServer {
                     Some((tl, local))
                 }
                 Err(err) => {
-                    let _ = fs::remove_file(&cfg.socket_path);
+                    remove_file_if_same_inode(&cfg.socket_path, socket_identity);
                     return Err(err);
                 }
             },
@@ -628,6 +665,23 @@ impl ApidServer {
             None
         };
 
+        // 1c. Live-only event-driven Multi-WAN RTNETLINK watcher + active L3 prober
+        //     (0.00 Hz idle wakeups when Multi-WAN disabled or <2 WANs!)
+        let mwan_watcher_thread = if shared.cfg.sysroot.is_none() {
+            let mwan_shared = Arc::clone(&shared);
+            thread::Builder::new()
+                .name("ferro-mwan-mon".to_string())
+                .stack_size(WORKER_STACK_BYTES)
+                .spawn(move || {
+                    crate::mwan_isp::run_mwan_watcher_loop(|| {
+                        mwan_shared.stop.load(Ordering::Acquire)
+                    });
+                })
+                .ok()
+        } else {
+            None
+        };
+
         // 2. Blocking HTTP/1.1-over-UDS accept loop (0 idle wakeups/sec)
         let accept_shared = Arc::clone(&shared);
         let accept_thread = thread::Builder::new()
@@ -665,20 +719,27 @@ impl ApidServer {
             0,
             monotonic_ms(),
         );
-        if write_file_atomic(&ready_marker_path, &marker_payload).is_ok() {
+        let ready_marker_identity = if write_file_atomic(&ready_marker_path, &marker_payload).is_ok()
+        {
             let _ = fs::set_permissions(&ready_marker_path, fs::Permissions::from_mode(0o644));
-        }
+            path_dev_ino(&ready_marker_path)
+        } else {
+            None
+        };
 
         Ok(ApidHandle {
             socket_path: cfg.socket_path,
+            socket_identity,
             tcp_local_addr,
             ready_marker_path,
+            ready_marker_identity,
             shared,
             accept_thread: Some(accept_thread),
             tcp_accept_thread,
             sampler_thread: Some(sampler_thread),
             sse_pub_thread: Some(sse_pub_thread),
             discovery_thread,
+            mwan_watcher_thread,
         })
     }
 }
@@ -728,7 +789,7 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
     }
 
     let (lock, cvar) = &shared.stop_signal;
-    let mut last_net_tx_id: Option<String> = None;
+    let mut last_tx_sig: Option<(String, String)> = None;
     let mut stopped = lock.lock().unwrap();
     while !*stopped && !shared.stop.load(Ordering::Acquire) {
         drop(stopped);
@@ -745,8 +806,9 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
             cap_rev_u16 as u32,
         );
         if sysroot.is_none() {
-            // O(1) tmpfs unlink check to reconcile newly restored APK apps (e.g. sing-box/xray/frpc)
-            // immediately after `restore-user-packages` (START=99) completes.
+            // O(1) tmpfs generation-counter check (`/run/ferro/reconcile-apps.gen`, plus legacy
+            // `.trigger` fallback) to reconcile newly restored APK apps, kmods, mwan3, connlimit,
+            // PPPoE server, tailscale, and proxy/NPU offload after `ferro-pkg-restore` completes.
             let _ = crate::app_store::spawn_reconcile_if_triggered(None);
             crate::app_store::expire_mihomo_upload();
             // Strictly O(1), zero-fork, zero-SHM-viewer-touch live enrichment so the 17-min
@@ -780,7 +842,7 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
         if active_viewers == 0 {
             // Unattended 0-viewer invariant: strictly ZERO SHM viewer heartbeat touch,
             // ZERO SSE publish.
-            last_net_tx_id = None;
+            last_tx_sig = None;
         } else {
             let mut frame_json = JsonWriter::with_capacity(256);
             frame.write_json(&mut frame_json);
@@ -803,31 +865,63 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
                 w.into_string()
             });
 
-            if let Some(net) = crate::wan_mode::net_tx_status(sysroot) {
-                publish_tx_state_event(
+            let ledger = crate::infra::tx::tx_ledger(sysroot);
+            let st = ledger.current;
+            if st.pending {
+                publish_tx_state_event_full(
                     &shared.sse,
-                    "net_tx",
-                    &net.tx_id,
-                    "pending_confirm",
+                    &st.tx_kind,
+                    &st.tx_id,
+                    &st.phase,
                     0,
                     None,
-                    net.remaining_sec,
+                    st.deadline_remaining_s,
+                    st.rollback_timeout_s,
                     false,
+                    &st.domains,
+                    st.redirect_url.as_deref(),
+                    st.detail.as_deref(),
                     &cap_rev_str,
                 );
-                last_net_tx_id = Some(net.tx_id);
-            } else if let Some(prev_id) = last_net_tx_id.take() {
-                publish_tx_state_event(
-                    &shared.sse,
-                    "net_tx",
-                    &prev_id,
-                    "idle",
-                    0,
-                    None,
-                    0,
-                    false,
-                    &cap_rev_str,
-                );
+                last_tx_sig = Some((st.tx_id, st.phase));
+            } else if let Some(outcome) = ledger.last_outcome {
+                let sig = (outcome.tx_id.clone(), outcome.phase.as_str().to_string());
+                if last_tx_sig.as_ref() != Some(&sig) {
+                    publish_tx_state_event_full(
+                        &shared.sse,
+                        "net_tx",
+                        &outcome.tx_id,
+                        outcome.phase.as_str(),
+                        0,
+                        None,
+                        0,
+                        st.rollback_timeout_s,
+                        false,
+                        &outcome.domains,
+                        None,
+                        (!outcome.detail.is_empty()).then_some(outcome.detail.as_str()),
+                        &cap_rev_str,
+                    );
+                    last_tx_sig = Some(sig);
+                }
+            } else if let Some((prev_id, prev_phase)) = last_tx_sig.take() {
+                if prev_phase == "pending_confirm" {
+                    publish_tx_state_event_full(
+                        &shared.sse,
+                        "net_tx",
+                        &prev_id,
+                        "idle",
+                        0,
+                        None,
+                        0,
+                        st.rollback_timeout_s,
+                        false,
+                        &[],
+                        None,
+                        None,
+                        &cap_rev_str,
+                    );
+                }
             }
         }
 
@@ -1281,20 +1375,16 @@ fn bind_dual_stack_v6_any(port: u16) -> io::Result<TcpListener> {
     TcpListener::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port))
 }
 
-fn bind_http_listener(addr: &str) -> io::Result<TcpListener> {
-    let sock_addr: SocketAddr = addr.parse().map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid --listen-http address '{addr}': {e}"),
-        )
-    })?;
-
+fn try_bind_http_listener_once(sock_addr: SocketAddr) -> io::Result<TcpListener> {
     if let SocketAddr::V6(v6) = sock_addr {
         if v6.ip().is_unspecified() {
             match bind_dual_stack_v6_any(v6.port()) {
                 Ok(l) => {
                     l.set_nonblocking(false)?;
                     return Ok(l);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                    return Err(e);
                 }
                 Err(_) => {
                     let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), v6.port());
@@ -1309,6 +1399,28 @@ fn bind_http_listener(addr: &str) -> io::Result<TcpListener> {
     let l = TcpListener::bind(sock_addr)?;
     l.set_nonblocking(false)?;
     Ok(l)
+}
+
+fn bind_http_listener(addr: &str) -> io::Result<TcpListener> {
+    let sock_addr: SocketAddr = addr.parse().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid --listen-http address '{addr}': {e}"),
+        )
+    })?;
+
+    // Bounded retry (20 x 100ms) while old `ferro-apid` or `uhttpd` finishes releasing `:80`.
+    const MAX_RETRIES: usize = 20;
+    for attempt in 0..=MAX_RETRIES {
+        match try_bind_http_listener_once(sock_addr) {
+            Ok(l) => return Ok(l),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && attempt < MAX_RETRIES => {
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
 }
 
 fn run_accept_loop(listener: UnixListener, shared: Arc<SharedState>) {
@@ -2576,12 +2688,14 @@ fn dispatch_rest(
             }
         }
 
-        // --- Native Network Transaction (`ferro-net-tx`) & OpenWrt Backup ---
-        ("GET", "/api/tx/status") => handle_tx_status(sysroot, req_id),
-        ("POST", "/api/tx/confirm") => {
+        // --- Unified Multi-Domain Transaction (`infra::tx` + `/api/network/tx/*` aliases) & OpenWrt Backup ---
+        ("GET", "/api/tx/status") | ("GET", "/api/network/tx/status") => {
+            handle_tx_status(sysroot, req_id)
+        }
+        ("POST", "/api/tx/confirm") | ("POST", "/api/network/tx/confirm") => {
             handle_tx_confirm(req, sysroot, &shared.sse, &board, req_id)
         }
-        ("POST", "/api/tx/rollback") => {
+        ("POST", "/api/tx/rollback") | ("POST", "/api/network/tx/rollback") => {
             handle_tx_rollback(req, sysroot, &shared.sse, &board, req_id)
         }
         ("GET", "/api/tx/ledger") => handle_tx_ledger(sysroot, &board),
@@ -2617,7 +2731,7 @@ fn dispatch_rest(
         }
         ("GET", "/api/wan/pon") => handle_wan_pon_get(sysroot, &shared.tx_state_dir, &board),
         ("POST", "/api/wan/pon") => {
-            handle_wan_pon_set(req, &shared.tx_state_dir, &board, req_id)
+            handle_wan_pon_set_with_sysroot(req, sysroot, &shared.tx_state_dir, &board, req_id)
         }
         ("GET", "/api/wan/interfaces") => handle_wan_interfaces_get(sysroot, &board),
         ("POST", "/api/wan/interfaces") => {
@@ -2702,11 +2816,25 @@ fn dispatch_rest(
             handle_wireless_radios_get(sysroot, &board)
         }
         ("POST", "/api/wireless/radios") | ("POST", "/api/wireless/radios/reload") => {
-            handle_wireless_state_post("radios", req, &shared.tx_state_dir, &board, req_id)
+            handle_wireless_state_post_with_sysroot(
+                "radios",
+                req,
+                sysroot,
+                &shared.tx_state_dir,
+                &board,
+                req_id,
+            )
         }
         ("GET", "/api/wireless/ssids") => handle_wireless_ssids_get(sysroot, &board),
         ("POST", "/api/wireless/ssids") => {
-            handle_wireless_state_post("ssids", req, &shared.tx_state_dir, &board, req_id)
+            handle_wireless_state_post_with_sysroot(
+                "ssids",
+                req,
+                sysroot,
+                &shared.tx_state_dir,
+                &board,
+                req_id,
+            )
         }
         ("GET", "/api/wireless/mesh") => handle_wireless_mesh_get(sysroot, &board),
         ("POST", "/api/wireless/mesh") => {
@@ -2716,7 +2844,14 @@ fn dispatch_rest(
             handle_wireless_roaming_get(sysroot, &board)
         }
         ("POST", "/api/wireless/roaming") => {
-            handle_wireless_state_post("roaming", req, &shared.tx_state_dir, &board, req_id)
+            handle_wireless_state_post_with_sysroot(
+                "roaming",
+                req,
+                sysroot,
+                &shared.tx_state_dir,
+                &board,
+                req_id,
+            )
         }
         ("GET", "/api/wireless/spectrum") => handle_wireless_spectrum(sysroot, &board),
         ("GET", "/api/wireless/fttr") => handle_fttr_status(sysroot, &board),
@@ -2859,6 +2994,12 @@ fn dispatch_rest(
         ("POST", "/api/services/storage") | ("POST", "/api/storage/tasks") => {
             crate::storage_ksmbd::handle_services_storage_post(req, sysroot, &board, req_id)
         }
+        ("GET", "/api/services/socat") => {
+            crate::socat::handle_services_socat_get(sysroot, &board)
+        }
+        ("POST", "/api/services/socat") => {
+            crate::socat::handle_services_socat_post(req, sysroot, &board, req_id)
+        }
         ("GET", "/api/services/filetransfer") => {
             crate::storage_ksmbd::handle_services_filetransfer_get(req, sysroot, &board, req_id)
         }
@@ -2916,6 +3057,9 @@ fn dispatch_rest(
             HttpResponse::error_json(405, "METHOD_NOT_ALLOWED", "use GET for /api/system/logs", req_id)
         }
         ("GET", "/api/system/dmesg") => handle_system_logs(sysroot, true, &board),
+        ("GET", "/api/system/packages/restore") => {
+            crate::pkg_mgr::handle_system_packages_restore_get(sysroot, &board)
+        }
         ("GET", "/api/system/packages")
         | ("GET", "/api/system/repos")
         | ("GET", "/api/system/compat")
@@ -3231,6 +3375,7 @@ mod tests {
 
         for ep in [
             "/api/services/storage",
+            "/api/services/socat",
             "/api/services/filetransfer",
             "/api/system/packages",
             "/api/system/extensions",
@@ -4073,6 +4218,54 @@ mod tests {
 
         drop(sse);
         handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_1_shutdown_inode_guard_preserves_replacement_socket_and_ready_marker() {
+        let dir = PathBuf::from(format!("/tmp/ferro-apid-inode-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let sock = dir.join("apid.sock");
+        let ready = dir.join("control-plane.ready");
+
+        let mut cfg1 = ApidConfig::default();
+        cfg1.socket_path = sock.clone();
+        cfg1.ready_marker_path = Some(ready.clone());
+        cfg1.sysroot = Some(dir.clone());
+        cfg1.blackbox_interval_ms = 200;
+        let old_handle = ApidServer::start(cfg1).expect("start old ApidServer");
+        let old_sock_id = path_dev_ino(&sock).expect("old sock dev/ino");
+        let old_ready_id = path_dev_ino(&ready).expect("old ready dev/ino");
+
+        // Simulate procd `stop; start;` spawning a replacement daemon BEFORE old exits:
+        let mut cfg2 = ApidConfig::default();
+        cfg2.socket_path = sock.clone();
+        cfg2.ready_marker_path = Some(ready.clone());
+        cfg2.sysroot = Some(dir.clone());
+        cfg2.blackbox_interval_ms = 200;
+        let new_handle = ApidServer::start(cfg2).expect("start replacement ApidServer");
+        let new_sock_id = path_dev_ino(&sock).expect("new sock dev/ino");
+        let new_ready_id = path_dev_ino(&ready).expect("new ready dev/ino");
+        assert_ne!(old_sock_id, new_sock_id);
+        assert_ne!(old_ready_id, new_ready_id);
+
+        // Old handle shuts down AFTER replacement is live -> MUST NOT unlink replacement files!
+        old_handle.stop();
+        assert!(sock.exists(), "old daemon unlinked replacement apid.sock!");
+        assert!(ready.exists(), "old daemon unlinked replacement control-plane.ready!");
+        assert_eq!(path_dev_ino(&sock), Some(new_sock_id));
+        assert_eq!(path_dev_ino(&ready), Some(new_ready_id));
+
+        // Replacement daemon's socket must still accept connections cleanly
+        assert!(UnixStream::connect(&sock).is_ok());
+
+        // When replacement itself shuts down, its own socket & ready marker ARE cleaned up!
+        new_handle.stop();
+        assert!(!sock.exists());
+        assert!(!ready.exists());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

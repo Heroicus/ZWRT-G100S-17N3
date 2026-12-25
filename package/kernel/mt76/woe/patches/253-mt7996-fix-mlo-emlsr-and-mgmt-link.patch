@@ -1,0 +1,102 @@
+Subject: [PATCH] wifi: mt7996: disable broken MT7990 eMLSR, pin unicast mgmt MLO link, sum link stats
+
+MT7996 advertises IEEE80211_EML_CAP_EMLSR_SUPP (with zero transition
+timeout) for AP MLD, while mt7996_mcu_sta_eht_mld_tlv() never populated
+eht_mld->eml_cap (leaving 0 us padding/transition delay and str_cap=0x7)
+and mt7996 lacks MT7990's eMLSR management-frame handling. Single-radio
+eMLSR clients (such as Wi-Fi 7 iPhones) enter eMLSR on 2.4G+5G MLD and
+suffer severe tx_failed, ping loss, and inactive-link TX stalls.
+
+1. Do not advertise eMLSR on MT7990/MT7993 AP MLD (and reject eMLSR mode
+   updates on MT7990 as defense-in-depth), while keeping 2-link STR MLO
+   and peer Neg-TTLM intact. Populate eht_mld->eml_cap on non-MT7990 chips.
+2. Backport upstream openwrt/mt76 46b67e5b7c: set MT_TXD5_FL on unicast
+   management frames to an MLD station so they stay on the link whose
+   addresses mt7996_tx() wrote (without changing WMM queue selection).
+3. Backport upstream openwrt/mt76 5d85015105 TX error aggregation: sum
+   tx_failed and tx_retries across all MLD links in mt7996_sta_statistics().
+
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -517,6 +517,11 @@
+ 	if (is_mt7990(&dev->mt76)) {
+ 		BUILD_BUG_ON(sizeof(dev->iftype_caps) != sizeof(iftypes_ext_capa));
+ 		memcpy(dev->iftype_caps, iftypes_ext_capa, sizeof(iftypes_ext_capa));
++		/* MT7990/MT7993 eMLSR lacks peer padding/transition delay and
++		 * mgmt-frame ICF handling; advertising it stalls single-radio
++		 * eMLSR peers (e.g. Wi-Fi 7 iPhones) without benefiting STR.
++		 */
++		dev->iftype_caps[0].eml_capabilities = 0;
+ 		dev->iftype_caps[0].mld_capa_and_ops |=
+ 			FIELD_PREP(IEEE80211_MLD_CAP_OP_TID_TO_LINK_MAP_NEG_SUPP,
+ 				   IEEE80211_MLD_CAP_OP_TID_TO_LINK_MAP_NEG_SUPP_SAME);
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -1737,6 +1737,9 @@
+ 	struct sk_buff *skb;
+ 	struct tlv *tlv;
+ 
++	if (is_mt7990(&dev->mt76))
++		return -EOPNOTSUPP;
++
+ 	msta_link = mt76_dereference(msta->link[eml_params->link_id],
+ 				     &dev->mt76);
+ 	if (!msta_link)
+@@ -3078,6 +3081,9 @@
+ 
+ 	for (i = 0; i < ARRAY_SIZE(eht_mld->str_cap); i++)
+ 		eht_mld->str_cap[i] = 0x7;
++
++	if (!is_mt7990(&dev->mt76))
++		eht_mld->eml_cap = cpu_to_le16(sta->eml_cap);
+ }
+ 
+ /* The generic parser also returns success for non-result replies.
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -1171,7 +1171,8 @@
+ 	}
+ 
+ 	if (vif && ieee80211_vif_is_mld(vif) &&
+-	    (multicast || unlikely(skb->protocol == cpu_to_be16(ETH_P_PAE))))
++	    (multicast || unlikely(skb->protocol == cpu_to_be16(ETH_P_PAE)) ||
++	     (ieee80211_is_mgmt(fc) && wcid->sta)))
+ 		txwi[5] |= cpu_to_le32(MT_TXD5_FL);
+ 
+ 	if (ieee80211_is_nullfunc(fc) && ieee80211_has_a4(fc) &&
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -2253,6 +2253,8 @@
+ 	struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
+ 	struct mt7996_sta_link *msta_link = &msta->deflink;
+ 	struct rate_info *txrate = &msta_link->wcid.rate;
++	u32 tx_failed = 0, tx_retries = 0;
++	unsigned int link_id;
+ 
+ 	if (txrate->legacy || txrate->flags) {
+ 		if (txrate->legacy) {
+@@ -2272,10 +2274,22 @@
+ 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
+ 	}
+ 
+-	sinfo->tx_failed = msta_link->wcid.stats.tx_failed;
++	rcu_read_lock();
++	for (link_id = 0; link_id < ARRAY_SIZE(msta->link); link_id++) {
++		struct mt7996_sta_link *iter = mt7996_sta_link(msta, link_id);
++
++		if (!iter)
++			continue;
++
++		tx_failed += iter->wcid.stats.tx_failed;
++		tx_retries += iter->wcid.stats.tx_retries;
++	}
++	rcu_read_unlock();
++
++	sinfo->tx_failed = tx_failed;
+ 	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_FAILED);
+ 
+-	sinfo->tx_retries = msta_link->wcid.stats.tx_retries;
++	sinfo->tx_retries = tx_retries;
+ 	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_RETRIES);
+ 
+ 	sinfo->ack_signal = (s8)msta_link->ack_signal;

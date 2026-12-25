@@ -457,7 +457,8 @@ class FerroRegistryIntegrityTest(unittest.TestCase):
         self.assertTrue(ct["exclusive"])
         self.assertEqual(ct["free_bits_for_multiwan"], 0)
         self.assertTrue(ct["multiwan_write_forbidden"])
-        self.assertEqual(int(ct["l7_app_drop_sentinel"], 16), 0x5351FFFE)
+        self.assertEqual(int(ct["l7_app_drop_sentinel"], 16), 0x5300FFFE)
+        self.assertEqual(int(ct["l7_app_drop_sentinel"], 16) & 0x00FF0000, 0)
 
         ct_masks = []
         ct_union = 0
@@ -913,12 +914,20 @@ class FerroRegistryIntegrityTest(unittest.TestCase):
             for owned in pkg["owns"]:
                 self.assertIn(f"$(1){owned}", m_inst.group(1), f"{name}/install missing {owned}")
 
-        # Verify zte-core/Makefile enables ferro-api (never cockpit/MCP/agentd)
+        # Verify zte-core/Makefile enables ferro-api (never cockpit/MCP/agentd) and installs Wave 1 hooks
         core_mk = (REPO_ROOT / "package" / "zte" / "zte-core" / "Makefile").read_text(encoding="utf-8")
         self.assertIn("--no-default-features --features production,ferro-api", core_mk)
         self.assertIn('$$1=="ferro-api"', core_mk)
-        self.assertIn("./files/etc/init.d/ferro-apid", core_mk)
-        self.assertIn("./files/etc/uci-defaults/96-ferro-apid", core_mk)
+        self.assertIn("/etc/config/ferroos", core_mk)
+        for required_file in (
+            "./files/etc/init.d/ferro-apid",
+            "./files/etc/config/ferroos",
+            "./files/etc/uci-defaults/13-ferro-migrate-early",
+            "./files/etc/uci-defaults/95-ferro-migrate",
+            "./files/etc/hotplug.d/iface/98-ferro-pkg-restore",
+            "./files/etc/hotplug.d/ntp/98-ferro-pkg-restore",
+        ):
+            self.assertIn(required_file, core_mk)
 
 
 if __name__ == "__main__":

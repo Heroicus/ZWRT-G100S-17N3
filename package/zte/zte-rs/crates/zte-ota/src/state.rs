@@ -183,6 +183,8 @@ pub struct CheckCache {
     pub ram_available_bytes: u64,
     pub ram_message: String,
     pub error: Option<String>,
+    pub error_count: u32,
+    pub next_retry_at: u64,
 }
 
 impl CheckCache {
@@ -223,6 +225,8 @@ impl CheckCache {
         jw.end_obj();
 
         jw.kv_opt_str("error", self.error.as_deref());
+        jw.kv_u64("error_count", self.error_count as u64);
+        jw.kv_u64("next_retry_at", self.next_retry_at);
         jw.end_obj();
     }
 
@@ -289,6 +293,14 @@ impl CheckCache {
                 .and_then(|r| opt_str(r.get("message")))
                 .unwrap_or_default(),
             error: opt_str(obj.get("error")),
+            error_count: obj
+                .get("error_count")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0) as u32,
+            next_retry_at: obj
+                .get("next_retry_at")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
         })
     }
 
@@ -572,6 +584,8 @@ mod tests {
             ram_available_bytes: 250_000_000,
             ram_message: "OK".to_string(),
             error: None,
+            error_count: 0,
+            next_retry_at: 0,
         };
         check.save(Some(&root)).unwrap();
         assert_eq!(CheckCache::load(Some(&root)), Some(check));

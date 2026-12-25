@@ -115,7 +115,7 @@ export const NAV_DOMAINS = [
       { id: 'tools', route: 'services/tools', title: '网络工具箱' },
       { id: 'terminal', route: 'services/terminal', title: '终端与文件' },
     ],
-    subAliases: { routes: 'routes', ddns: 'ddns', upnp: 'upnp', access: 'access', 'access-pppoe': 'access-pppoe' },
+    subAliases: { routes: 'routes', ddns: 'ddns', upnp: 'upnp', socat: 'socat', access: 'access', 'access-pppoe': 'access-pppoe' },
   },
   {
     id: 'F9',
@@ -196,7 +196,7 @@ export const SIDEBAR_SUBMENUS = {
     { route: 'services/dns', title: 'DNS 策略' },
     { route: 'services/lan', title: '局域网与路由' },
     { route: 'services/access', title: '接入认证' },
-    { route: 'services/ddns', title: 'DDNS 与 UPnP' },
+    { route: 'services/ddns', title: 'DDNS 与转发' },
     { route: 'services/storage', title: '存储与共享' },
     { route: 'services/tools', title: '网络工具箱' },
   ],
@@ -205,7 +205,7 @@ export const SIDEBAR_SUBMENUS = {
     { route: 'system/extensions', title: '软件商店' },
     { route: 'system/services', title: '服务与计划' },
     { route: 'system/logs', title: '日志与进程' },
-    { route: 'system/backup', title: '备份与维护' },
+    { route: 'system/backup', title: '备份与账本' },
   ],
   lab: [
     { route: 'lab/hwdiag', title: '硬件引擎' },
@@ -239,6 +239,7 @@ const SIDEBAR_SUB_ALIASES = {
   'services/access-pppoe': 'services/access',
   'services/apps': 'services/ddns',
   'services/upnp': 'services/ddns',
+  'services/socat': 'services/ddns',
   'services/terminal': 'services/tools',
   'system/setup': 'system/ota',
   'system/artifacts': 'system/backup',
@@ -247,7 +248,7 @@ const SIDEBAR_SUB_ALIASES = {
   'system/processes': 'system/logs',
   'system/cron': 'system/services',
   'system/general': 'system/ota',
-  'system/ledger': 'system/ota',
+  'system/ledger': 'system/backup',
   'system/packages': 'system/extensions',
   'lab/experiments': 'lab/hwdiag',
   'lab/probe': 'lab/hwdiag',
@@ -311,6 +312,7 @@ const EXTRA_SEARCH_ENTRIES = [
   { domain: 'services', domainTitle: '内网服务', route: 'services/lan', title: '局域网网段与静态路由', keywords: 'lan 局域网 静态路由 网关 路由表' },
   { domain: 'services', domainTitle: '内网服务', route: 'services/access', title: '接入认证 (访客 Portal / PPPoE 服务器)', keywords: 'portal 访客 认证 门户 授权码 pppoe 拨号 服务器 账号' },
   { domain: 'services', domainTitle: '内网服务', route: 'services/ddns', title: 'DDNS 动态域名与 UPnP 映射', keywords: 'ddns 动态域名 upnp natpmp 自动映射' },
+  { domain: 'services', domainTitle: '内网服务', route: 'services/socat', title: 'IPv4/IPv6 端口转发 (socat)', keywords: 'socat ipv6 ipv4 端口转发 转发 映射 穿透' },
   { domain: 'services', domainTitle: '内网服务', route: 'services/storage', title: '存储与共享 (USB / SMB / 远程 CIFS)', keywords: '存储 共享 usb 磁盘 挂载 smb ksmbd samba cifs 文件' },
   { domain: 'services', domainTitle: '内网服务', route: 'services/tools', title: '网络工具箱 (Ping / 路由追踪 / 终端)', keywords: 'ping traceroute nslookup 诊断 终端 ttyd' },
   { domain: 'system', domainTitle: '系统设置', route: 'system/ota', title: '常规设置与固件在线升级 (OTA)', keywords: '常规 主机名 时区 固件 升级 ota 刷机' },
@@ -318,6 +320,7 @@ const EXTRA_SEARCH_ENTRIES = [
   { domain: 'system', domainTitle: '系统设置', route: 'system/services', title: '系统服务与计划任务 (Cron)', keywords: '服务 启动项 计划任务 cron 定时重启' },
   { domain: 'system', domainTitle: '系统设置', route: 'system/logs', title: '系统日志与运行进程', keywords: '日志 内核 进程 内存 排查' },
   { domain: 'system', domainTitle: '系统设置', route: 'system/backup', title: '配置备份、恢复与重启维护', keywords: '备份 恢复 重启 恢复出厂 维护' },
+  { domain: 'system', domainTitle: '系统设置', route: 'system/ledger', title: '事务账本与配置回滚 (FerroOS 6.0)', keywords: '事务 账本 回滚 保护 8域 tx ledger rollback' },
   { domain: 'lab', domainTitle: '硬件诊断', route: 'lab/hwdiag', title: '硬件引擎与 SEC 硬解诊断', keywords: 'npu 硬件加速 zcam sec 加密 引擎 诊断 链路' },
   { domain: 'lab', domainTitle: '硬件诊断', route: 'lab/blackbox', title: '17 分钟运行黑匣子与回放', keywords: '黑匣子 回放 时间轴 冻结 故障 导出' },
 ];
@@ -345,7 +348,10 @@ export function parseHash(rawHash) {
   if (!clean) {
     return { domain: 'overview', subRoute: 'overview', hash: '#overview' };
   }
-  const [seg0, ...rest] = clean.split('/').filter(Boolean);
+  const qIdx = clean.indexOf('?');
+  const pathPart = qIdx >= 0 ? clean.slice(0, qIdx) : clean;
+  const query = qIdx >= 0 ? clean.slice(qIdx) : '';
+  const [seg0, ...rest] = pathPart.split('/').filter(Boolean);
   const dom = NAV_DOMAINS.find((d) => d.key === seg0);
   if (!dom) {
     return { domain: 'overview', subRoute: 'overview', hash: '#overview' };
@@ -353,10 +359,11 @@ export function parseHash(rawHash) {
   const sub = rest.join('/') || dom.defaultSub;
   const rawKey = sub && sub !== dom.key ? `${dom.key}/${sub}` : dom.key;
   if (CROSS_DOMAIN_REDIRECTS[rawKey]) {
-    return { ...CROSS_DOMAIN_REDIRECTS[rawKey] };
+    const redir = CROSS_DOMAIN_REDIRECTS[rawKey];
+    return query ? { ...redir, hash: `${redir.hash}${query}` } : { ...redir };
   }
   const canonicalHash = sub && sub !== dom.key ? `#${dom.key}/${sub}` : `#${dom.key}`;
-  return { domain: dom.key, subRoute: sub, hash: canonicalHash };
+  return { domain: dom.key, subRoute: sub, hash: query ? `${canonicalHash}${query}` : canonicalHash };
 }
 
 function renderFallbackView(domainMeta, subRoute, err) {

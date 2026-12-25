@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later OR MIT
-
-# Example usage:
 #
-# {
-#         tar_print_member "date.txt" "It's $(date +"%Y")"
-#         tar_print_trailer
-# } > test.tar
+# DEPRECATED (FerroOS 6.0):
+# Synthetic tar member emission in /sbin/sysupgrade has been superseded by
+# /usr/sbin/ferro-upgrade (pure-Rust USTAR/PAX streaming engine).
+# This minimal compatibility stub is retained solely for legacy external scripts
+# or regression harnesses that still source /lib/upgrade/tar.sh.
 
 __tar_print_padding() {
 	dd if=/dev/zero bs=1 count=$1 2>/dev/null
@@ -18,26 +17,32 @@ tar_print_member() {
 	local mode=644
 	local uid=0
 	local gid=0
-	local size=${#content}
+	local size name_len
 	local type=0
 	local link=""
 	local username="root"
 	local groupname="root"
 
 	# 100 byte of padding bytes, using 0x01 since the shell does not tolerate null bytes in strings
-	local pad=$'\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1'
+	local pad=$'\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1\1'
+
+	# Use byte length (LC_ALL=C) so UTF-8 content/names never corrupt 512B tar framing
+	size="$(LC_ALL=C printf '%s' "$content" | wc -c)"
+	size=$((size))
 
 	# validate name (strip leading slash if present)
 	name=${name#/}
 
-	# truncate string header values to their maximum length
-	name=${name:0:100}
+	# truncate string header values to their maximum byte length
+	name="$(LC_ALL=C printf '%s' "$name" | head -c 100)"
+	name_len="$(LC_ALL=C printf '%s' "$name" | wc -c)"
+	name_len=$((name_len))
 	link=${link:0:100}
 	username=${username:0:32}
 	groupname=${groupname:0:32}
 
 	# construct header part before checksum field
-	local header1="${name}${pad:0:$((100 - ${#name}))}"
+	local header1="${name}${pad:0:$((100 - name_len))}"
 	header1="${header1}$(printf '%07d\1' $mode)"
 	header1="${header1}$(printf '%07o\1' $uid)"
 	header1="${header1}$(printf '%07o\1' $gid)"

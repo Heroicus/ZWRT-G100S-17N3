@@ -29,7 +29,9 @@ sanitize = $(call tolower,$(subst _,-,$(subst $(space),-,$(1))))
 VERSION_NUMBER:=$(call qstrip,$(CONFIG_VERSION_NUMBER))
 VERSION_NUMBER:=$(if $(VERSION_NUMBER),$(VERSION_NUMBER),25.12.6)
 
-VERSION_CODE:=$(call qstrip,$(CONFIG_VERSION_CODE))
+ZWRT_VERSION_FILE:=$(if $(CONFIG_TARGET_zte_zx279133),$(TOPDIR)/target/linux/zte/zx279133/base-files/etc/zwrt_version)
+ZWRT_VERSION:=$(if $(wildcard $(ZWRT_VERSION_FILE)),$(strip $(shell cat $(ZWRT_VERSION_FILE) 2>/dev/null)))
+VERSION_CODE:=$(if $(ZWRT_VERSION),FerroOS-$(ZWRT_VERSION),$(call qstrip,$(CONFIG_VERSION_CODE)))
 VERSION_CODE:=$(if $(VERSION_CODE),$(VERSION_CODE),$(REVISION))
 
 VERSION_REPO:=$(call qstrip,$(CONFIG_VERSION_REPO))

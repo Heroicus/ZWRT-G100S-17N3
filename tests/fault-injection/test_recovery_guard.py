@@ -65,32 +65,45 @@ class RecoveryGuard(unittest.TestCase):
         check(False)
 
     def test_preinit_requires_actual_restore_success(self):
-        src = (BASE / "lib/preinit/80_mount_root").read_text()
-        src = re.sub(r"/(?:etc|dev|proc|tmp)(?=/|\s)|/sysupgrade\.tgz",
-                     lambda m: str(self.d) + m[0], src)
-        src = src.replace("cd /\n", 'cd "$D"\n')
-        for name in ("tmp/sysinfo", "etc", "dev", "proc"):
-            (self.d / name).mkdir(parents=True)
+        for name in ("tmp/sysinfo", "etc", "dev", "proc", "overlay/.zwrt", "usr/sbin"):
+            (self.d / name).mkdir(parents=True, exist_ok=True)
         for name in ("etc/passwd", "etc/group", "etc/shadow", "proc/cmdline", "tmp/sysupgrade.tar"):
             (self.d / name).touch()
-        # End-of-archive blocks: exercise the mocked tar exit, not the length guard.
         (self.d / "tmp/sysupgrade.tar").write_bytes(bytes(1024))
         marker = self.d / "tmp/zwrt-config-restored"
+        pmarker = self.d / "overlay/.zwrt/config-restored.json"
+        stub = self.d / "usr/sbin/ferro-upgrade"
+        stub.write_text(
+            "#!/bin/sh\n"
+            f'if [ "${{RC:-1}}" = "0" ]; then printf "ok\\n" > "{marker}"; exit 0; fi\n'
+            'echo "mock unpack failure" >&2\n'
+            'exit "${RC:-1}"\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        src = (BASE / "lib/preinit/80_mount_root").read_text()
+        src = src.replace("/usr/sbin/ferro-upgrade", str(stub))
+        src = src.replace("--target /", f'--target "{self.d}"')
+        src = re.sub(r"/(?:etc|dev|proc|tmp|overlay)(?=/|\s)|/sysupgrade\.tgz",
+                     lambda m: str(self.d) + m[0], src)
         harness = """
 mount_root() { :; }
 sync() { :; }
 boot_run_hook() { :; }
-tar() { return "$RC"; }
 do_mount_root
 """
         for board, status, expected in (("zte,g100s-17n3", 0, "ok"), ("zte,g100p-17n3-256m", 1, "failed"),
                                         ("zte,g100p-17n6", 0, "ok"), ("zte,g100p-17n6", 1, "failed"),
-                                        ("zte,g7615", 1, None)):
+                                        ("zte,g7615", 1, "failed")):
             marker.unlink(missing_ok=True)
+            pmarker.unlink(missing_ok=True)
             (self.d / "tmp/sysinfo/board_name").write_text(board + "\n")
-            cmd = f'INITRAMFS=1; D="{self.d}"; RC={status}\n' + src + "\n" + harness
+            cmd = f'INITRAMFS=1; D="{self.d}"; export RC={status}\n' + src + "\n" + harness
             subprocess.run(["sh", "-c", cmd], cwd=self.d, check=True, capture_output=True)
             self.assertEqual(marker.read_text().strip() if marker.exists() else None, expected)
+            if expected == "failed":
+                self.assertTrue(pmarker.is_file())
+                self.assertIn('"status":"failed"', pmarker.read_text())
 
 if __name__ == "__main__":
     unittest.main()

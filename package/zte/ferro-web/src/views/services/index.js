@@ -7,11 +7,12 @@ import {
   renderSwitchRow as sw, renderPasswordToggle as pwdEye, renderAlert as al,
   renderBadge as bg, renderCard as cd, renderDataTable as dt, renderStatTile as tile, renderTabs as tabs,
 } from '../../lib/ui-kit.js';
+import { normalizeTxPayload, isTxPending } from '../../lib/api.js';
 import { renderPortalTab, renderPppoeServerTab } from '../security/gateway.js';
 
 const SUBS = new Set(['dhcp', 'dns', 'lan', 'access', 'ddns', 'storage', 'tools']);
 const S = '/api/services/';
-const API = { dhcp: `${S}dhcp`, dns: `${S}dns`, lan: `${S}lan`, rt: `${S}routes`, np: `${S}netports`, ddns: `${S}ddns`, upnp: `${S}upnp`, st: `${S}storage`, ft: `${S}filetransfer`, tl: `${S}tools`, ifs: '/api/wan/interfaces' };
+const API = { dhcp: `${S}dhcp`, dns: `${S}dns`, lan: `${S}lan`, rt: `${S}routes`, np: `${S}netports`, ddns: `${S}ddns`, upnp: `${S}upnp`, sc: `${S}socat`, st: `${S}storage`, ft: `${S}filetransfer`, tl: `${S}tools`, ifs: '/api/wan/interfaces' };
 const DNS_PRE = [['阿里', '223.5.5.5'], ['腾讯', '119.29.29.29'], ['114DNS', '114.114.114.114'], ['Cloudflare', '1.1.1.1']];
 const DDNS_BUILT_IN = new Set(['duckdns.org', 'dynv6.com', '3322.org', 'oray.com']);
 const DDNS_SVCS = [
@@ -446,16 +447,16 @@ async function renderLan(c, rel, vs, openPorts = false) {
       return {
         u: API.rt, b: { action: 'edit_lan', ipaddr, netmask, ip6assign }, ok: chg ? null : `LAN 已保存 (${ipaddr})`, rel: chg ? null : rel,
         done: async (r) => {
-          if (r?.confirm_required === true || (r?.tx_id && r?.confirmed !== true && r?.confirm_required !== false)) {
-            const raw = r.deadline_remaining_s ?? r.rollback_timeout_s ?? 90;
-            const rem = Number.isFinite(Number(raw)) ? Math.max(0, Math.round(Number(raw))) : 90;
-            c.store.setState?.({ txStatus: { tx_id: String(r.tx_id || '').trim(), tx_kind: String(r.tx_kind || 'net_tx'), phase: 'pending_confirm', state: 'applied', deadline_remaining_s: rem } });
+          const tx = normalizeTxPayload(r);
+          const rem = isTxPending(tx) ? (tx.deadline_remaining_s || 90) : 90;
+          if (isTxPending(tx)) {
             msg(c, `LAN 配置已应用，请在 ${rem} 秒内确认保留，超时自动回滚`, 'warn');
           }
           if (!chg) return rel();
           if (r?.applied_live === false) { okMsg(c, r, `LAN 已暂存为 ${nIp}`); return rel(); }
-          const L = loc(), u = `${L.protocol === 'https:' ? 'https:' : 'http:'}//${nIp}${L.port ? `:${L.port}` : ''}/#services/lan`;
-          modal(c, '管理地址已变更', st(al('info', `已变更为 ${nIp}`, '网络重载后请访问新地址，并在顶部横幅确认保留（90 秒超时自动回滚）。'), mn(u, 1)), rw(bt('关闭', () => c.store.closeModal(), 'btn'), h('a', { class: 'btn btn-primary', href: u }, '前往新地址 ↗')));
+          const L = loc();
+          const u = tx?.redirect_url || `${L.protocol === 'https:' ? 'https:' : 'http:'}//${nIp}${L.port ? `:${L.port}` : ''}/#services/lan`;
+          modal(c, '管理地址已变更', st(al('info', `已变更为 ${nIp}`, `网络重载后请访问新地址，并在顶部横幅确认保留（${rem} 秒超时自动回滚）。`), mn(u, 1)), rw(bt('关闭', () => c.store.closeModal(), 'btn'), h('a', { class: 'btn btn-primary', href: u }, '前往新地址 ↗')));
         },
       };
     }, rel);
@@ -539,11 +540,25 @@ async function renderAccess(c, vs) {
 }
 
 // ============================================================================
-// 5. DDNS & UPnP
+// 5. DDNS, UPnP & Hardened Socat IPv4/IPv6 Port Forward
 // ============================================================================
-async function renderDdns(c, rel) {
-  const [[dOk, dd], [uOk, up]] = await getAll(c, API.ddns, API.upnp);
-  const list = dOk ? arr(dd.services || dd.entries) : [], ls = uOk ? arr(up.leases) : [], uOn = uOk && Boolean(up.enabled);
+const SOCAT_PROTOS = [
+  ['tcp6', 'TCP6 (IPv6 监听)'],
+  ['tcp', 'TCP (IPv4/IPv6 双栈)'],
+  ['tcp4', 'TCP4 (IPv4 监听)'],
+  ['udp6', 'UDP6 (IPv6 监听)'],
+  ['udp', 'UDP (IPv4/IPv6 双栈)'],
+  ['udp4', 'UDP4 (IPv4 监听)'],
+];
+const fmtEp = (addr, port, fb) => {
+  const a = tr(addr) || fb;
+  return a.includes(':') ? `[${a}]:${port}` : `${a}:${port}`;
+};
+
+async function renderDdns(c, rel, vs) {
+  if (!['ddns', 'socat'].includes(vs.ddTab)) vs.ddTab = 'ddns';
+  const [[dOk, dd], [uOk, upnp], [sOk, sc]] = await getAll(c, API.ddns, API.upnp, API.sc);
+  const list = dOk ? arr(dd.services || dd.entries) : [], ls = uOk ? arr(upnp.leases) : [], uOn = uOk && Boolean(upnp.enabled);
 
   function openDdns(ex = null) {
     if (!gW(c)) return;
@@ -588,26 +603,162 @@ async function renderDdns(c, rel) {
     ), mf(c, sv));
   }
 
-  let uBusy = false;
-  const togU = busy(c, async () => { if (uBusy) return; uBusy = true; try { await post(c, API.upnp, { enabled: !uOn }, { ok: uOn ? 'UPnP 已停用' : 'UPnP 已启用', rel }); } finally { uBusy = false; } }, () => up.installed === false);
+  function openSocat(ex = null) {
+    if (!gW(c)) return;
+    const ed = Boolean(ex);
+    const nI = inp(ex?.name || '', '如 NAS-IPv6-Web', 'input');
+    const prS = so(SOCAT_PROTOS, ex?.proto || 'tcp6');
+    const laI = inp(ex?.listen_addr || '', '留空自动（:: 或 0.0.0.0）');
+    const lpI = num(ex?.listen_port ?? '', 1, 65535);
+    const daI = inp(ex?.dest_addr || '', '192.168.10.50 / fd00::10 / nas.lan');
+    const dpI = num(ex?.dest_port ?? '', 1, 65535);
+    const owC = chk(asB(ex?.open_wan, false));
+    const enC = chk(ex ? asB(ex.enabled, true) : true);
 
-  return st(
-    dOk ? card('DDNS 动态域名', bg('muted', `${list.length} 项`), aBtn(c, '+ 新增 DDNS', () => openDdns(null), { cls: PRI }),
-      dd.installed === false ? al('warn', '未安装 ddns-scripts', '请先在软件商店安装。') : null,
+    const sv = mSave(c, ed ? '保存规则' : '添加转发规则', () => {
+      const name = tr(nI.value), proto = prS.value, la = tr(laI.value), da = tr(daI.value);
+      const lp = Number(lpI.value), dp = Number(dpI.value);
+      const nBytes = typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(name).length : name.length;
+      if (name && (nBytes > 64 || /[\x00-\x1f\x7f'"\\`$;|&<>]/.test(name))) { msg(c, '规则名称含非法字符或超 64 字节', 'warn'); return null; }
+      if (!Number.isInteger(lp) || lp < 1 || lp > 65535 || !Number.isInteger(dp) || dp < 1 || dp > 65535) { msg(c, '监听与目标端口须为 1–65535 的整数', 'warn'); return null; }
+      if (la) {
+        const v4 = isV4(la), v6 = isV6(la);
+        if (!v4 && !v6) { msg(c, '监听地址须留空或填有效 IPv4 / IPv6', 'warn'); return null; }
+        if (v4 && (proto === 'tcp6' || proto === 'udp6')) { msg(c, 'IPv4 监听地址与 tcp6/udp6 不兼容', 'warn'); return null; }
+        if (v6 && (proto === 'tcp4' || proto === 'udp4')) { msg(c, 'IPv6 监听地址与 tcp4/udp4 不兼容', 'warn'); return null; }
+      }
+      if (!da || /[\x00-\x1f\x7f,/;`$'\"=\s]/.test(da) || (!isV4(da) && !isV6(da) && !isDom(da))) {
+        msg(c, '目标地址须为有效 IPv4、IPv6 或域名（禁止含逗号、斜杠等特殊字符）', 'warn'); return null;
+      }
+      const b = {
+        action: ed ? 'edit' : 'add',
+        ...(ed && ex?.id ? { id: ex.id } : {}),
+        ...(name ? { name } : {}),
+        proto, listen_addr: la, listen_port: lp, dest_addr: da, dest_port: dp,
+        enabled: enC.checked, open_wan: owC.checked,
+      };
+      return { u: API.sc, b, ok: (r) => r?.message || `转发规则「${name || lp}」已保存` };
+    }, rel);
+    modal(c, ed ? `编辑端口转发 — ${ex.name || ex.id}` : '新增 IPv4/IPv6 端口转发', st(
+      gr(fi('规则名称', nI), fi('监听协议', prS), fi('监听地址（可选）', laI), fi('监听端口', lpI), fi('目标地址', daI), fi('目标端口', dpI)),
+      sw('自动放行 WAN 入站防火墙', '同步维护受管 ferro_socat_* 防火墙规则', owC),
+      sw('启用此规则', '保存后自动同步 socat-fwd 服务', enC)
+    ), mf(c, sv));
+  }
+
+  let uBusy = false;
+  const togU = busy(c, async () => { if (uBusy) return; uBusy = true; try { await post(c, API.upnp, { enabled: !uOn }, { ok: uOn ? 'UPnP 已停用' : 'UPnP 已启用', rel }); } finally { uBusy = false; } }, () => upnp.installed === false);
+
+  function buildDdnsUpnp() {
+    return st(
+      dOk ? card('DDNS 动态域名', bg('muted', `${list.length} 项`), aBtn(c, '+ 新增 DDNS', () => openDdns(null), { cls: PRI }),
+        dd.installed === false ? al('warn', '未安装 ddns-scripts', '请先在软件商店安装。') : null,
+        tbl([
+          ['name', '配置名', (r) => mn(r.name || '--', 1)],
+          ['service_name', '服务商', (r) => rw(mn(r.service_name || '--'), r.service_name ? bg(DDNS_BUILT_IN.has(r.service_name) ? 'ok' : 'warn', DDNS_BUILT_IN.has(r.service_name) ? '内置' : '扩展') : null)],
+          ['domain', '域名', (r) => { const v = asB(r.use_ipv6, r.interface === 'wan6' || r.interface === 'wan_6'); return st(rw(mn(r.domain || '--'), bg(v ? 'info' : 'muted', v ? 'IPv6' : 'IPv4')), r.last_log ? mt(r.last_log) : null); }],
+          ['has_password', '密钥', (r) => bg(r.has_password ? 'info' : 'muted', r.has_password ? '已配' : '未配')],
+          ['enabled', '状态', (r) => onBg(r.enabled)],
+          ['_ops', '操作', 2, (r) => re(aBtn(c, '更新', busy(c, () => post(c, API.ddns, { action: 'force_update', name: r.name }, { ok: `已触发 ${r.name} 更新`, rel }))), aBtn(c, '编辑', () => openDdns(r)), delB(c, r.name, API.ddns, { action: 'delete', name: r.name }, rel))],
+        ], list)
+      ) : errC('DDNS 动态域名', dd, rel),
+      uOk ? card('UPnP 自动映射', onBg(uOn, `已开 · ${ls.length}`, '已停用'), aBtn(c, uOn ? '停用 UPnP' : '启用 UPnP', togU, { cls: uOn ? SM : PRI, dis: upnp.installed === false }),
+        upnp.installed === false ? al('warn', '未安装 miniupnpd', '请先在软件商店安装。') : null,
+        tbl([['proto', '协议', 1], ['ext_port', '外网口', 1], ['int_ip', '内网目标', 1, (r) => `${r.int_ip || '--'}:${r.int_port || '--'}`], ['description', '描述', (r) => r.description || '--'], ...(ls.some((l) => l.expiry) ? [['expiry', '剩余', 1, (r) => fmtRem(r.expiry)]] : [])], ls, uOn ? '暂无 UPnP 映射' : 'UPnP 已停用')
+      ) : errC('UPnP 自动映射', upnp, rel)
+    );
+  }
+
+  function buildSocat() {
+    if (!sOk) return errC('IPv4/IPv6 端口转发 (socat)', sc, rel);
+    const scMeta = sc.socat || {};
+    const inst = sc.installed !== false && scMeta.installed !== false;
+    const gEn = asB(sc.enabled ?? scMeta.enabled, true);
+    const gRun = asB(sc.running ?? scMeta.running, false);
+    const rules = arr(sc.rules);
+    const enCount = rules.filter((r) => r.enabled !== false).length;
+    const actN = Number(sc.active_instances ?? scMeta.active_instances ?? 0);
+    const rep = isRep(c);
+    const stBdg = !inst
+      ? bg('warn', '未安装 socat')
+      : !gEn
+        ? bg('muted', '已停用')
+        : gRun
+          ? bg('ok', `运行中 · ${actN || enCount} 条规则`)
+          : bg('info', `已启用 · ${enCount} 条规则`);
+
+    const gSw = chk(gEn, { class: 'apple-switch', disabled: rep, 'data-mutates-hw': 'true' });
+    on(gSw, 'change', async () => {
+      if (!gW(c)) { gSw.checked = !gSw.checked; return; }
+      gSw.disabled = true;
+      try {
+        await post(c, API.sc, { action: 'set_global', enabled: gSw.checked }, { ok: (r) => r?.message || (gSw.checked ? 'Socat 端口转发已启用' : 'Socat 端口转发已停用'), rel });
+      } catch (e) {
+        gSw.checked = !gSw.checked;
+        msg(c, eTxt(e), 'danger');
+        gSw.disabled = isRep(c);
+      }
+    });
+
+    const jumpStore = () => {
+      if (typeof c.store?.navigate === 'function') c.store.navigate('system/extensions');
+      else goHash('#system/extensions')();
+    };
+
+    return card(
+      'IPv4/IPv6 端口转发 (socat)',
+      stBdg,
+      rw(
+        inst ? aBtn(c, '重启', busy(c, () => post(c, API.sc, { action: 'restart' }, { ok: (r) => r?.message || 'Socat 服务已重启', rel }))) : null,
+        aBtn(c, '+ 新增规则', () => openSocat(null), { cls: PRI })
+      ),
+      !inst ? el('div', 'soft-panel spread',
+        al('warn', '未安装 socat', '可先保存转发规则，前往软件商店一键安装 socat 后即自动生效。'),
+        bt('去软件商店安装 ↗', jumpStore, PRI)
+      ) : null,
+      sw('启用 Socat 端口转发服务', '支持 IPv6 公网端口转发至内网 IPv4 / IPv6 服务（结构化校验防注入）', gSw),
       tbl([
-        ['name', '配置名', (r) => mn(r.name || '--', 1)],
-        ['service_name', '服务商', (r) => rw(mn(r.service_name || '--'), r.service_name ? bg(DDNS_BUILT_IN.has(r.service_name) ? 'ok' : 'warn', DDNS_BUILT_IN.has(r.service_name) ? '内置' : '扩展') : null)],
-        ['domain', '域名', (r) => { const v = asB(r.use_ipv6, r.interface === 'wan6' || r.interface === 'wan_6'); return st(rw(mn(r.domain || '--'), bg(v ? 'info' : 'muted', v ? 'IPv6' : 'IPv4')), r.last_log ? mt(r.last_log) : null); }],
-        ['has_password', '密钥', (r) => bg(r.has_password ? 'info' : 'muted', r.has_password ? '已配' : '未配')],
-        ['enabled', '状态', (r) => onBg(r.enabled)],
-        ['_ops', '操作', 2, (r) => re(aBtn(c, '更新', busy(c, () => post(c, API.ddns, { action: 'force_update', name: r.name }, { ok: `已触发 ${r.name} 更新`, rel }))), aBtn(c, '编辑', () => openDdns(r)), delB(c, r.name, API.ddns, { action: 'delete', name: r.name }, rel))],
-      ], list)
-    ) : errC('DDNS 动态域名', dd, rel),
-    uOk ? card('UPnP 自动映射', onBg(uOn, `已开 · ${ls.length}`, '已停用'), aBtn(c, uOn ? '停用 UPnP' : '启用 UPnP', togU, { cls: uOn ? SM : PRI, dis: up.installed === false }),
-      up.installed === false ? al('warn', '未安装 miniupnpd', '请先在软件商店安装。') : null,
-      tbl([['proto', '协议', 1], ['ext_port', '外网口', 1], ['int_ip', '内网目标', 1, (r) => `${r.int_ip || '--'}:${r.int_port || '--'}`], ['description', '描述', (r) => r.description || '--'], ...(ls.some((l) => l.expiry) ? [['expiry', '剩余', 1, (r) => fmtRem(r.expiry)]] : [])], ls, uOn ? '暂无 UPnP 映射' : 'UPnP 已停用')
-    ) : errC('UPnP 自动映射', up, rel)
-  );
+        ['name', '名称', (r) => st(mn(r.name || r.id || '--', 1), r.id && r.name && r.id !== r.name ? mt(r.id) : null)],
+        ['proto', '协议', (r) => bg(lo(r.proto).includes('6') ? 'info' : 'muted', up(r.proto || 'tcp6'))],
+        ['listen_port', '监听', 1, (r) => fmtEp(r.listen_addr, r.listen_port, lo(r.proto).includes('6') ? '::' : '0.0.0.0')],
+        ['dest_addr', '目标', 1, (r) => fmtEp(r.dest_addr, r.dest_port, '--')],
+        ['open_wan', 'WAN 放行', (r) => bg(asB(r.open_wan) ? 'warn' : 'muted', asB(r.open_wan) ? '已放行' : '未放行')],
+        ['enabled', '状态', (r) => {
+          const en = r.enabled !== false;
+          const tSw = chk(en, { class: 'apple-switch', disabled: rep, 'data-mutates-hw': 'true' });
+          on(tSw, 'change', async () => {
+            if (!gW(c)) { tSw.checked = !tSw.checked; return; }
+            tSw.disabled = true;
+            try {
+              await post(c, API.sc, { action: 'toggle', id: r.id, enabled: tSw.checked }, { ok: (res) => res?.message || (tSw.checked ? '规则已启用' : '规则已停用'), rel });
+            } catch (e) {
+              tSw.checked = !tSw.checked;
+              msg(c, eTxt(e), 'danger');
+              tSw.disabled = isRep(c);
+            }
+          });
+          return rw(tSw, onBg(en));
+        }],
+        ['_ops', '操作', 2, (r) => re(
+          aBtn(c, '编辑', () => openSocat(r)),
+          delB(c, r.name || r.id, API.sc, { action: 'delete', id: r.id }, rel)
+        )],
+      ], rules, '暂无端口转发规则')
+    );
+  }
+
+  const tH = h('div'), pH = st();
+  function paint() {
+    clearEl(tH);
+    tH.appendChild(tabs([
+      { id: 'ddns', label: 'DDNS 与 UPnP' },
+      { id: 'socat', label: 'IPv4/IPv6 端口转发 (socat)' },
+    ], vs.ddTab, (id) => { vs.ddTab = id; paint(); }));
+    clearEl(pH);
+    pH.appendChild(vs.ddTab === 'socat' ? buildSocat() : buildDdnsUpnp());
+  }
+  paint();
+  return st(tH, pH);
 }
 
 // ============================================================================
@@ -685,16 +836,48 @@ async function renderStorage(c, rel, vs) {
 
   function openShare(ex = null) {
     if (!gW(c)) return;
-    const ed = Boolean(ex), nI = inp(ex?.name || '', 'Media', { disabled: ed }), pI = inp(ex?.path || mntL[0]?.[0] || '/mnt/sda1', '/mnt/sda1'), uI = inp(ex?.users || '', '留空不限');
+    const ed = Boolean(ex), nI = inp(ex?.name || '', 'Media', { disabled: ed }), pI = inp(ex?.path || mntL[0]?.[0] || '/mnt/sda1', '/mnt/sda1');
+    const uI = inp(ex?.users || '', '如 root 或 alice,bob', 'input');
+    const pwI = inp('', ex?.has_password ? '已设置，留空保持不变' : '留空不设密码（需先关闭访客免密）', { type: 'password', autocomplete: 'new-password' }, 'input');
+    const pwWrap = pwdR(pwI), pwEyeBtn = pwWrap.children?.[1];
     const roC = chk(ex ? asB(ex.read_only) : false), gC = chk(ex ? asB(ex.guest_ok, true) : true), bC = chk(ex ? asB(ex.browseable, true) : true);
+    const syncGuest = () => {
+      const g = gC.checked;
+      uI.disabled = g;
+      pwI.disabled = g;
+      if (pwEyeBtn) pwEyeBtn.disabled = g;
+      if (g) pwI.value = '';
+    };
+    on(gC, 'change', syncGuest);
+    syncGuest();
+    const pwdUsers = arr(k.pwddb_users);
     const sv = mSave(c, ed ? '保存共享' : '添加共享', () => {
-      const name = tr(nI.value), path = tr(pI.value);
+      const name = tr(nI.value), path = tr(pI.value), guest = gC.checked;
+      const users = guest ? '' : tr(uI.value), pw = guest ? '' : pwI.value;
       if (!name || /[\/\\\s]/.test(name) || (!ed && shares.some((s) => s.name === name)) || !path.startsWith('/') || path.includes('..')) { msg(c, '共享名或路径无效', 'warn'); return null; }
-      return { u: API.st, to: LTO, ok: `共享「${name}」已保存`, b: { action: 'add_share', name, path, read_only: roC.checked, guest_ok: gC.checked, browseable: bC.checked, users: gC.checked ? '' : tr(uI.value) } };
+      if (!guest && users) {
+        const uList = users.split(',').map((s) => s.trim()).filter(Boolean);
+        if (uList.length > 16 || uList.some((u) => !/^[A-Za-z0-9_.-]{1,32}$/.test(u) || u.startsWith('-') || u === '.' || u === '..')) {
+          msg(c, '用户名仅限字母、数字、._-（1–32 位，不能以 - 开头）', 'warn'); return null;
+        }
+      }
+      if (pw) {
+        const pwBytes = typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(pw).length : pw.length;
+        if (!users) { msg(c, '设置 SMB 密码须先填写允许用户', 'warn'); return null; }
+        if (pwBytes > 128 || /[\x00-\x1f\x7f]/.test(pw)) { msg(c, 'SMB 密码须 ≤ 128 字节且不含控制字符', 'warn'); return null; }
+      }
+      return {
+        u: API.st, to: LTO, ok: `共享「${name}」已保存`,
+        b: {
+          action: 'add_share', name, path, read_only: roC.checked, guest_ok: guest, browseable: bC.checked, users,
+          ...(pw && !guest ? { password: pw } : {}),
+        },
+      };
     }, rel);
     modal(c, ed ? `编辑共享 — ${ex.name}` : '添加 SMB 共享', st(
       pills(mntL.map(([mp, fs]) => [`${mp} (${fs})`, mp]), (mp) => { pI.value = mp; if (!ed && !tr(nI.value)) nI.value = mp.split('/').filter(Boolean).pop() || 'share'; }),
-      gr(fi('共享名', nI), fi('路径', pI), fi('允许用户', uI)), sw('只读', '禁止写入', roC), sw('访客免密', '关闭需凭据', gC), sw('网络可见', '网上邻居展示', bC)
+      gr(fi('共享名', nI), fi('路径', pI), fi('允许用户', uI, pwdUsers.length ? `已设密用户：${pwdUsers.join(', ')}` : '关闭访客免密后生效'), fi('访问密码', pwWrap)),
+      sw('只读', '禁止写入', roC), sw('访客免密', '关闭需凭据', gC), sw('网络可见', '网上邻居展示', bC)
     ), mf(c, sv));
   }
 
@@ -749,7 +932,16 @@ async function renderStorage(c, rel, vs) {
       ], disks, '未检测到 USB 磁盘')),
       card('SMB 共享目录', bg('muted', `${shares.length} 个`), aBtn(c, '+ 添加共享目录', () => openShare(null), { cls: PRI }), tbl([
         ['name', '共享名', (r) => bt(r.name || '--', () => copyText(c, `\\\\${host}\\${r.name}`, `已复制 \\\\${host}\\${r.name}`), `${GHO} mono`)],
-        ['path', '路径', 1], ['_p', '权限', (r) => `${asB(r.read_only) ? '只读' : '读写'} · ${asB(r.guest_ok, true) ? '免密' : '认证'}`],
+        ['path', '路径', 1], ['_p', '权限', (r) => {
+          const rwLbl = asB(r.read_only) ? '只读' : '读写';
+          const guest = asB(r.guest_ok, true);
+          const authBdg = guest
+            ? bg('muted', '免密')
+            : r.has_password
+              ? bg('ok', '认证 · 已设密')
+              : bg('warn', '认证 · 未设密');
+          return rw(h('span', null, rwLbl), authBdg, !guest && r.users ? mt(r.users) : null);
+        }],
         ['browseable', '可见', (r) => onBg(asB(r.browseable, true), '可见', '隐藏')],
         ['_ops', '操作', 2, (r) => re(aBtn(c, '编辑', () => openShare(r)), delB(c, r.name, API.st, { action: 'del_share', name: r.name, path: r.path }, rel, { to: LTO }))],
       ], shares)),
@@ -926,12 +1118,14 @@ export async function renderView(c, sub) {
   if (sub === 'access-pppoe' || sub === 'pppoe') { act = 'access'; acc = 'pppoe'; }
   else if (sub === 'portal') act = 'access';
   else if (sub === 'routes' || sub === 'devices') act = 'lan';
-  else if (sub === 'upnp' || sub === 'apps') act = 'ddns';
+  else if (sub === 'upnp' || sub === 'apps' || sub === 'socat') act = 'ddns';
   else if (sub === 'terminal') act = 'tools';
   if (!SUBS.has(act)) act = 'dhcp';
 
-  const defVs = { dTab: 'leases', dQ: '', nFam: 'all', rFam: 'ipv4', pGrp: 'phys', aTab: acc, sTab: 'local' };
+  const defVs = { dTab: 'leases', dQ: '', nFam: 'all', rFam: 'ipv4', pGrp: 'phys', aTab: acc, ddTab: sub === 'socat' ? 'socat' : 'ddns', sTab: 'local' };
   const vs = c?.viewState ? (c.viewState.svc ||= defVs) : defVs;
+  if (sub === 'socat') vs.ddTab = 'socat';
+  else if (sub === 'upnp') vs.ddTab = 'ddns';
   const host = st(), root = st(host);
   root._sseBusy = () => Boolean(host.firstChild?._sseBusy?.());
   let pG = 0;
@@ -939,7 +1133,7 @@ export async function renderView(c, sub) {
     const g = ++pG;
     try {
       const n = act === 'dhcp' ? await renderDhcp(c, paint, vs) : act === 'dns' ? await renderDns(c, paint) : act === 'lan' ? await renderLan(c, paint, vs, sub === 'devices')
-        : act === 'access' ? await renderAccess(c, vs) : act === 'ddns' ? await renderDdns(c, paint) : act === 'storage' ? await renderStorage(c, paint, vs) : await renderTools(c, paint);
+        : act === 'access' ? await renderAccess(c, vs) : act === 'ddns' ? await renderDdns(c, paint, vs) : act === 'storage' ? await renderStorage(c, paint, vs) : await renderTools(c, paint);
       if (g === pG) { clearEl(host); host.appendChild(n); }
     } catch (e) { if (g === pG) { clearEl(host); host.appendChild(errC('页面加载', e, paint)); } }
   }

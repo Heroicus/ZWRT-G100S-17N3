@@ -15,10 +15,18 @@ import { fileURLToPath } from 'node:url';
 import { build } from '../../package/zte/ferro-web/scripts/build.mjs';
 import { fmtHwOffloadRatio, renderReceiptBadge } from '../../package/zte/ferro-web/src/lib/ui-kit.js';
 import { createStore } from '../../package/zte/ferro-web/src/lib/store.js';
-import { createApiClient, ApiError } from '../../package/zte/ferro-web/src/lib/api.js';
+import {
+  createApiClient,
+  ApiError,
+  normalizeTxPayload,
+  isTxPending,
+  isTxFailed,
+  isTxTerminal,
+  formatTxDomains,
+} from '../../package/zte/ferro-web/src/lib/api.js';
 import { openMihomoUpload, uploadMihomo } from '../../package/zte/ferro-web/src/lib/mihomo-upload.js';
 import { createSseClient } from '../../package/zte/ferro-web/src/lib/sse.js';
-import { NAV_DOMAINS, SIDEBAR_SUBMENUS, getAllCanonicalRoutes, parseHash } from '../../package/zte/ferro-web/src/lib/router.js';
+import { NAV_DOMAINS, SIDEBAR_SUBMENUS, getAllCanonicalRoutes, getSearchableRoutes, parseHash } from '../../package/zte/ferro-web/src/lib/router.js';
 import { renderView as renderOverviewView } from '../../package/zte/ferro-web/src/views/overview/index.js';
 import { renderView as renderClientsView } from '../../package/zte/ferro-web/src/views/clients/index.js';
 import { renderView as renderTrafficView } from '../../package/zte/ferro-web/src/views/traffic/index.js';
@@ -42,9 +50,12 @@ import {
 import { mountAppShell, ROUTE_TOPIC_MAP, topicsForRoute } from '../../package/zte/ferro-web/src/shell/app-shell.js';
 import { renderMultiwanTab } from '../../package/zte/ferro-web/src/views/wan/multiwan.js';
 import { renderSetupWizardView, resolveSetupMlo } from '../../package/zte/ferro-web/src/views/system/setup.js';
-import { renderMeshTab } from '../../package/zte/ferro-web/src/views/wireless/mesh.js';
+import { renderMeshTab, summarizeRadio } from '../../package/zte/ferro-web/src/views/wireless/mesh.js';
+import { openSubOntConsole } from '../../package/zte/ferro-web/src/views/wireless/subont-drawer.js';
+import { renderView as renderServicesView } from '../../package/zte/ferro-web/src/views/services/index.js';
 import { renderView as renderSystemView } from '../../package/zte/ferro-web/src/views/system/index.js';
 import { renderGlobalProxyView } from '../../package/zte/ferro-web/src/views/security/gateway.js';
+import { renderView as renderSecurityView } from '../../package/zte/ferro-web/src/views/security/index.js';
 import { renderAppStoreTab } from '../../package/zte/ferro-web/src/views/system/app-store.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -69,6 +80,8 @@ function installMiniDom() {
       checked: false,
       disabled: false,
       get firstChild() { return this.children[0] || null; },
+      get childElementCount() { return this.children.length; },
+      get options() { return this.children.filter((c) => c.tagName === 'OPTION'); },
       setAttribute(k, v) {
         this.attrs[k] = String(v);
         if (k === 'value') this.value = String(v);
@@ -85,7 +98,7 @@ function installMiniDom() {
         (this.listeners[ev] ||= []).push(fn);
       },
       async dispatch(ev, eventObj = {}) {
-        const e = { preventDefault() {}, target: this, ...eventObj };
+        const e = { preventDefault() {}, stopPropagation() {}, target: this, ...eventObj };
         for (const fn of this.listeners[ev] || []) {
           await fn(e);
         }
@@ -556,19 +569,37 @@ test('device normalization, CRUD (8021ad/8021q/macvlan, txqueuelen=0, DEVICE_IN_
     const posts = [];
     let deleteConflict = false;
     let postResp = { ok: true, confirm_required: true, tx_id: 'tx-dev-99', tx_kind: 'net_tx', deadline_remaining_s: 90 };
+    let getIfacesResp = devicesPayload;
+    let getIpv6Resp = {};
+    const mkJsonRes = (status, body) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: new Map([['content-type', 'application/json']]),
+      text: async () => JSON.stringify(body),
+    });
     const ctx = {
       store,
-      api: {
-        isReplayMode: () => false,
-        get: async (url) => (url === '/api/wan/interfaces' ? devicesPayload : {}),
-        post: async (url, body) => {
-          posts.push({ url, body });
-          if (body?.action === 'delete_device' && deleteConflict) {
-            throw new ApiError(409, 'DEVICE_IN_USE', '设备仍被引用', 'req-in-use', { references: ['network.iot', 'firewall.zone_iot'] });
+      api: createApiClient({
+        store,
+        fetchImpl: async (url, init) => {
+          if ((init?.method || 'GET') === 'POST') {
+            const body = init.body ? JSON.parse(init.body) : {};
+            posts.push({ url, body });
+            if (body?.action === 'delete_device' && deleteConflict) {
+              return mkJsonRes(409, {
+                code: 'DEVICE_IN_USE',
+                message: '设备仍被引用',
+                request_id: 'req-in-use',
+                details: { references: ['network.iot', 'firewall.zone_iot'] },
+              });
+            }
+            return mkJsonRes(200, postResp);
           }
-          return postResp;
+          if (url === '/api/wan/interfaces') return mkJsonRes(200, getIfacesResp);
+          if (url === '/api/wan/ipv6') return mkJsonRes(200, getIpv6Resp);
+          return mkJsonRes(200, {});
         },
-      },
+      }),
     };
 
     const view = await renderInterfacesTab(ctx, 'devices');
@@ -624,8 +655,8 @@ test('device normalization, CRUD (8021ad/8021q/macvlan, txqueuelen=0, DEVICE_IN_
         { name: 'zte_pon_l2_66', proto: 'none' },
       ],
     };
-    const origGet = ctx.api.get;
-    ctx.api.get = async (url) => (url === '/api/wan/interfaces' ? ifacesPayload : url === '/api/wan/ipv6' ? ipv6Payload : origGet(url));
+    getIfacesResp = ifacesPayload;
+    getIpv6Resp = ipv6Payload;
     postResp = { ok: true, confirm_required: true, tx_id: 'net-lan-1', tx_kind: 'net_tx', deadline_remaining_s: 90 };
     const ifView = await renderInterfacesTab(ctx, 'interfaces');
     const cards = dom.findAll(ifView, (n) => String(n.className).includes('iface-card'));
@@ -720,6 +751,7 @@ function installFakeTimers() {
     pollPendingCount() { return [...timers.values()].filter((t) => !t.interval && t.ms <= 2000).length; },
     intervalCount() { return [...timers.values()].filter((t) => t.interval).length; },
     get now() { return now; },
+    jumpClock(ms) { now += Number(ms) || 0; },
     stepNext,
     advanceBy,
     flushMicrotasks,
@@ -749,19 +781,27 @@ test('app-shell and multiwan single confirmation banner sends tx_id/tx_kind, dis
   try {
     const mwStore = createStore();
     let mwModeGet = 0;
+    const mkMwJson = (body) => ({
+      ok: true,
+      status: 200,
+      headers: new Map([['content-type', 'application/json']]),
+      text: async () => JSON.stringify(body),
+    });
     const mwCtx = {
       store: mwStore,
-      api: {
-        isReplayMode: () => false,
-        get: async (url) => {
+      api: createApiClient({
+        store: mwStore,
+        fetchImpl: async (url, init) => {
+          if ((init?.method || 'GET') === 'POST') {
+            return mkMwJson({ ok: true, confirm_required: true, tx_id: 'net-mw-1', tx_kind: 'net_tx', deadline_remaining_s: 90 });
+          }
           if (url === '/api/wan/mode') {
             mwModeGet += 1;
-            return { mode: 'router', wan_proto: 'pppoe', bridge_port: 'lan1', bridge_port_candidates: ['lan2', 'lan3'], br_lan_ports: ['lan1', 'lan2', 'lan3', 'fttr0', 'pon'], available_ports: ['lan1', 'lan2', 'lan3', 'lan4'], lan_ip: '192.168.10.1' };
+            return mkMwJson({ mode: 'router', wan_proto: 'pppoe', bridge_port: 'lan1', bridge_port_candidates: ['lan2', 'lan3'], br_lan_ports: ['lan1', 'lan2', 'lan3', 'fttr0', 'pon'], available_ports: ['lan1', 'lan2', 'lan3', 'lan4'], lan_ip: '192.168.10.1' });
           }
-          return { lines: [] };
+          return mkMwJson({ lines: [] });
         },
-        post: async () => ({ ok: true, confirm_required: true, tx_id: 'net-mw-1', deadline_remaining_s: 90 }),
-      },
+      }),
     };
     const mwView = await renderMultiwanTab(mwCtx, 'dial');
     const mwGetsBefore = mwModeGet;
@@ -1430,6 +1470,9 @@ test('app-shell tx expiry uses single non-overlapping retry chain on pending+1s,
     await ft.advanceBy(2_000);
     assert.deepEqual(reqTimesSec, [90, 91, 94, 97, 100, 103]);
     assert.equal(revertedEvents, 1, 'must emit ferro:tx-reverted once network recovers after +12s');
+    assert.equal(ft.intervalCount(), 0);
+    await ft.advanceBy(2_000);
+    assert.deepEqual(reqTimesSec, [90, 91, 94, 97, 100, 103], 'no extra tx retries after recovery');
     assert.equal(ft.pendingCount, 0);
     shell1.destroy();
 
@@ -2254,6 +2297,1876 @@ test('Tailscale defaults router DNS control off, supports opt-in and renders sav
       assert.equal(saved.action, 'save');
     }
   } finally {
+    dom.restore();
+  }
+});
+
+// ============================================================================
+// Wave 3 Unified Global Transaction UX Tests
+// ============================================================================
+
+test('normalizeTxPayload supports Wave 3 nested tx, legacy flat, state:Pending, 90s default fallback, and domain labels', () => {
+  // 1. Wave 3 nested payload
+  const nested = normalizeTxPayload({
+    ok: true,
+    tx: {
+      id: 'tx-w3-wifi',
+      kind: 'ferro_tx',
+      domains: ['wireless_core', 'firewall_core'],
+      phase: 'pending',
+      remaining_secs: 75,
+      redirect_url: 'https://192.168.10.1/#wireless/radios',
+      detail: 'wifi apply',
+    },
+  });
+  assert.equal(isTxPending(nested), true);
+  assert.equal(nested.tx_id, 'tx-w3-wifi');
+  assert.equal(nested.tx_kind, 'ferro_tx');
+  assert.deepEqual(nested.domains, ['wireless_core', 'firewall_core']);
+  assert.equal(nested.domain, 'wireless_core');
+  assert.equal(nested.deadline_remaining_s, 75);
+  assert.equal(nested.remaining_secs, 75);
+  assert.equal(nested.redirect_url, 'https://192.168.10.1/#wireless/radios');
+  assert.equal(nested.detail, 'wifi apply');
+  assert.equal(formatTxDomains(nested), '无线配置、防火墙配置');
+
+  // 2. Legacy flat payload + confirmation_required + net_tx_id + rollback_timeout_s
+  const flatLegacy = normalizeTxPayload({
+    ok: true,
+    confirmation_required: true,
+    net_tx_id: 'net-legacy-7',
+    tx_kind: 'net_tx',
+    rollback_timeout_s: 80,
+  });
+  assert.equal(isTxPending(flatLegacy), true);
+  assert.equal(flatLegacy.tx_id, 'net-legacy-7');
+  assert.equal(flatLegacy.tx_kind, 'net_tx');
+  assert.equal(flatLegacy.deadline_remaining_s, 80);
+
+  // 3. Case-insensitive state: 'Pending' + 90s default fallback when remaining omitted
+  const pendingState = normalizeTxPayload({
+    state: 'Pending',
+    head_gen: 3,
+    pending_gen: 4,
+  });
+  assert.equal(isTxPending(pendingState), true);
+  assert.equal(pendingState.deadline_remaining_s, 90, 'missing remaining must default to 90s (not 60s)');
+  assert.equal(pendingState.pending_gen, 4, 'extra SSE gen fields must be preserved');
+
+  const nestedNoTimeout = normalizeTxPayload({
+    tx: { id: 'tx-no-rem', domain: 'pon_uplink', phase: 'pending' },
+  });
+  assert.equal(nestedNoTimeout.deadline_remaining_s, 90);
+  assert.equal(nestedNoTimeout.tx_kind, '');
+  assert.equal(formatTxDomains(nestedNoTimeout), '光口配置');
+
+  // 4. All domain labels + unsafe redirect_url rejection
+  const domainCases = [
+    ['network_core', '网络配置'],
+    ['wireless_core', '无线配置'],
+    ['firewall_core', '防火墙配置'],
+    ['dhcp_dns_core', 'DHCP/DNS 配置'],
+    ['pon_uplink', '光口配置'],
+    ['multiwan_routing', '多线路由配置'],
+    ['proxy', '透明代理配置'],
+    ['ipsec_gw', 'IPsec 网关配置'],
+    ['system_access', '管理访问配置'],
+    ['vpn', 'VPN 配置'],
+    ['portal', '认证门户配置'],
+  ];
+  for (const [key, label] of domainCases) {
+    assert.equal(formatTxDomains({ domain: key }), label);
+  }
+  const unsafeRedirect = normalizeTxPayload({
+    tx: { id: 'tx-xss', phase: 'pending', redirect_url: 'javascript:alert(1)' },
+  });
+  assert.equal(unsafeRedirect.redirect_url, null);
+
+  // 5. Terminal / failed payloads & non-tx async operations
+  const rolledBack = normalizeTxPayload({ ok: true, tx_id: 'tx-1', phase: 'rolled_back', rolled_back: true });
+  assert.equal(isTxPending(rolledBack), false);
+  assert.equal(isTxTerminal(rolledBack), true);
+  assert.equal(isTxFailed(rolledBack), false);
+
+  const failed = normalizeTxPayload({ tx: { id: 'tx-2', phase: 'rollback_failed', domains: ['ipsec_gw'], detail: 'corrupt backup' } });
+  assert.equal(isTxFailed(failed), true);
+  assert.equal(isTxTerminal(failed), true);
+  assert.equal(isTxPending(failed), false);
+
+  assert.equal(normalizeTxPayload({ ok: true }), null);
+  assert.equal(normalizeTxPayload({ ok: true, pending: true, operation_id: 'op-mlo-1' }), null);
+  assert.equal(normalizeTxPayload(null), null);
+});
+
+test('api.js global interceptor activates tx banner for any domain POST and clears banner on rollback despite refresh error', async () => {
+  const dom = installMiniDom();
+  const ft = installFakeTimers();
+  const prevWin = globalThis.window;
+  const winEt = new EventTarget();
+  globalThis.window = {
+    innerWidth: 1280,
+    addEventListener: winEt.addEventListener.bind(winEt),
+    removeEventListener: winEt.removeEventListener.bind(winEt),
+    dispatchEvent: winEt.dispatchEvent.bind(winEt),
+  };
+  let revertedCount = 0;
+  winEt.addEventListener('ferro:tx-reverted', () => { revertedCount += 1; });
+  try {
+    const store = createStore({
+      auth: { checked: true, authenticated: true, username: 'root', csrfToken: 'csrf-1', error: '' },
+    });
+    const mkRes = (body) => ({
+      ok: true,
+      status: 200,
+      headers: new Map([['content-type', 'application/json']]),
+      text: async () => JSON.stringify(body),
+    });
+    let dropStatusGet = false;
+    const api = createApiClient({
+      store,
+      fetchImpl: async (url, init) => {
+        if (url === '/api/tx/status' && dropStatusGet) {
+          throw new Error('ECONNRESET during network reload');
+        }
+        if (url === '/api/wireless/radios' && init.method === 'POST') {
+          return mkRes({ ok: true, tx: { id: 'tx-wifi-1', kind: 'ferro_tx', domains: ['wireless_core'], phase: 'pending', remaining_secs: 90 } });
+        }
+        if (url === '/api/security/firewall' && init.method === 'POST') {
+          return mkRes({ ok: true, tx: { id: 'tx-fw-2', kind: 'ferro_tx', domains: ['firewall_core'], phase: 'pending_confirm', remaining_secs: 85 } });
+        }
+        if (url === '/api/security/access' && init.method === 'POST') {
+          return mkRes({ ok: true, tx: { id: 'tx-acc-3', kind: 'ferro_tx', domains: ['system_access'], phase: 'pending', redirect_url: 'https://192.168.10.1/#security/access' } });
+        }
+        if (url === '/api/stream/topics' && init.method === 'POST') {
+          return mkRes({ ok: true, tx: { id: 'tx-ignored', phase: 'pending' } });
+        }
+        if (url === '/api/tx/rollback' && init.method === 'POST') {
+          return mkRes({ ok: true, tx_id: 'tx-acc-3', tx_kind: 'ferro_tx', phase: 'rolled_back', rolled_back: true });
+        }
+        if (url === '/api/tx/confirm' && init.method === 'POST') {
+          return mkRes({ ok: true, tx_id: 'tx-wifi-1', tx_kind: 'ferro_tx', phase: 'confirmed', confirmed: true });
+        }
+        return mkRes({ ok: true });
+      },
+    });
+    store.bindHooks({
+      refreshTxStatus: async () => {
+        const res = await api.get('/api/tx/status');
+        store.setState({ txStatus: res });
+        return res;
+      },
+      navigate: () => {},
+      refreshOverview: async () => ({}),
+    });
+
+    const root = document.createElement('div');
+    const shell = mountAppShell({ rootEl: root, store, api });
+    await ft.flushMicrotasks();
+
+    // /api/stream/topics must be excluded
+    await api.post('/api/stream/topics', { stream_id: 1, topics: ['overview'] });
+    assert.equal(store.getState().txStatus, null);
+
+    // Wireless POST automatically activates global banner with zero per-view wiring
+    await api.post('/api/wireless/radios', { action: 'save' });
+    await ft.flushMicrotasks();
+    assert.equal(store.getState().txStatus?.tx_id, 'tx-wifi-1');
+    let banner = dom.findAll(root, (n) => n.className === 'tx-banner')[0];
+    assert.ok(banner && dom.collectText(banner).includes('无线配置'));
+
+    // Confirm clears banner immediately even if follow-up GET /api/tx/status drops, without firing ferro:tx-reverted
+    dropStatusGet = true;
+    const [confirmBtn] = dom.findAll(banner, (n) => n.tagName === 'BUTTON');
+    await confirmBtn.click();
+    await ft.flushMicrotasks();
+    assert.equal(dom.findAll(root, (n) => n.className === 'tx-banner').length, 0, 'confirm must clear banner even if GET /api/tx/status fails');
+    assert.equal(revertedCount, 0, 'confirm must NOT fire ferro:tx-reverted');
+
+    // Firewall POST & Access POST activate domain-aware banner with redirect_url
+    await api.post('/api/security/firewall', { action: 'save' });
+    assert.equal(store.getState().txStatus?.domains?.[0], 'firewall_core');
+    assert.ok(dom.collectText(dom.findAll(root, (n) => n.className === 'tx-banner')[0]).includes('防火墙配置'));
+
+    await api.post('/api/security/access', { action: 'save_settings' });
+    await ft.flushMicrotasks();
+    banner = dom.findAll(root, (n) => n.className === 'tx-banner')[0];
+    assert.ok(dom.collectText(banner).includes('管理访问配置'));
+    assert.ok(dom.collectText(banner).includes('90 秒'));
+    const redirectA = dom.findAll(banner, (n) => n.tagName === 'A')[0];
+    assert.ok(redirectA && redirectA.attrs.href === 'https://192.168.10.1/#security/access');
+    assert.equal(dom.collectText(redirectA).trim(), '前往新管理地址 ↗');
+
+    // Rollback immediately clears pending banner even when follow-up GET /api/tx/status throws (Bug 2)
+    const [, rollbackBtn] = dom.findAll(banner, (n) => n.tagName === 'BUTTON');
+    await rollbackBtn.click();
+    await ft.flushMicrotasks();
+    assert.equal(dom.findAll(root, (n) => n.className === 'tx-banner').length, 0, 'rollback must clear banner even when GET /api/tx/status throws');
+    assert.equal(revertedCount, 1, 'rollback must emit ferro:tx-reverted exactly once');
+    shell.destroy();
+  } finally {
+    globalThis.window = prevWin;
+    ft.restore();
+    dom.restore();
+  }
+});
+
+test('wall-clock countdown tracks simulated tab-sleep jump, same-key server resync, and SSE visibilitychange refresh', async () => {
+  const dom = installMiniDom();
+  const ft = installFakeTimers();
+  const prevWin = globalThis.window;
+  const docEt = new EventTarget();
+  const winEt = new EventTarget();
+  globalThis.window = {
+    innerWidth: 1280,
+    addEventListener: winEt.addEventListener.bind(winEt),
+    removeEventListener: winEt.removeEventListener.bind(winEt),
+    dispatchEvent: winEt.dispatchEvent.bind(winEt),
+  };
+  globalThis.document.visibilityState = 'visible';
+  globalThis.document.addEventListener = docEt.addEventListener.bind(docEt);
+  globalThis.document.removeEventListener = docEt.removeEventListener.bind(docEt);
+  try {
+    let refreshCalls = 0;
+    const store = createStore({
+      auth: { checked: true, authenticated: true, username: 'root', csrfToken: 't', error: '' },
+      txStatus: { tx_id: 'tx-sleep-1', tx_kind: 'ferro_tx', domains: ['wireless_core'], phase: 'pending_confirm', deadline_remaining_s: 90 },
+    });
+    store.bindHooks({
+      refreshTxStatus: async () => {
+        refreshCalls += 1;
+        return store.getState().txStatus;
+      },
+      navigate: () => {},
+      refreshOverview: async () => ({}),
+    });
+
+    const sseListeners = new Map();
+    class FakeES {
+      constructor() { this.readyState = 1; }
+      addEventListener(name, fn) { sseListeners.set(name, fn); }
+      close() { this.readyState = 2; }
+    }
+    const sse = createSseClient({ store, EventSourceImpl: FakeES });
+    sse.connect(['overview']);
+
+    const root = document.createElement('div');
+    const shell = mountAppShell({
+      rootEl: root,
+      store,
+      sse,
+      api: { isReplayMode: () => false, get: async () => ({}), post: async () => ({ ok: true }), authStatus: async () => ({ password_empty: false }) },
+    });
+    await ft.flushMicrotasks();
+
+    // Simulate background tab throttling: clock jumps +55s with zero interval ticks
+    globalThis.document.visibilityState = 'hidden';
+    docEt.dispatchEvent(new Event('visibilitychange'));
+    ft.jumpClock(55_000);
+    globalThis.document.visibilityState = 'visible';
+    docEt.dispatchEvent(new Event('visibilitychange'));
+    await ft.flushMicrotasks();
+
+    const bannerTextAfterWake = dom.collectText(dom.findAll(root, (n) => n.className === 'tx-banner')[0]);
+    assert.ok(bannerTextAfterWake.includes('剩余 35 秒'), `expected wall-clock 35s after 55s tab sleep, got: ${bannerTextAfterWake}`);
+    assert.equal(refreshCalls, 1, 'visibilitychange -> visible must call refreshTxStatus when tx is pending');
+
+    // viewMode re-render must NOT reset wall-clock countdown back to 90s
+    store.enterReplay({ seq: 1, ts_sec: 1700000000 });
+    await ft.flushMicrotasks();
+    const textDuringReplay = dom.collectText(dom.findAll(root, (n) => n.className === 'tx-banner')[0]);
+    assert.ok(textDuringReplay.includes('剩余 35 秒'), `viewMode re-render must preserve wall-clock 35s: ${textDuringReplay}`);
+    store.exitReplay();
+
+    // Same-key fresher server remaining via SSE tx.state updates deadline accurately
+    sseListeners.get('tx.state')({
+      lastEventId: '20',
+      data: JSON.stringify({ tx: { id: 'tx-sleep-1', kind: 'ferro_tx', domains: ['wireless_core'], phase: 'pending_confirm', remaining_secs: 18 } }),
+    });
+    await ft.flushMicrotasks();
+    const textAfterServerSync = dom.collectText(dom.findAll(root, (n) => n.className === 'tx-banner')[0]);
+    assert.ok(textAfterServerSync.includes('剩余 18 秒'), `same-key server remaining must resync to 18s: ${textAfterServerSync}`);
+
+    // Another tab sleep past deadline expires immediately
+    ft.jumpClock(20_000);
+    await ft.advanceBy(1_000);
+    assert.equal(refreshCalls, 2, 'sleeping past deadline must immediately expire and refreshTxStatus');
+
+    // When tx is idle, visibilitychange -> visible must NOT spam refreshTxStatus
+    store.setState({ txStatus: { phase: 'idle', pending: false } });
+    await ft.flushMicrotasks();
+    const callsBeforeIdleVis = refreshCalls;
+    globalThis.document.visibilityState = 'hidden';
+    docEt.dispatchEvent(new Event('visibilitychange'));
+    globalThis.document.visibilityState = 'visible';
+    docEt.dispatchEvent(new Event('visibilitychange'));
+    await ft.flushMicrotasks();
+    assert.equal(refreshCalls, callsBeforeIdleVis, 'visibilitychange must not call refreshTxStatus when tx is idle');
+
+    sse.disconnect();
+    shell.destroy();
+  } finally {
+    globalThis.window = prevWin;
+    ft.restore();
+    dom.restore();
+  }
+});
+
+test('txActionInFlight lock survives renderBanners re-render preventing double-submit and re-enables live buttons on error', async () => {
+  const dom = installMiniDom();
+  const ft = installFakeTimers();
+  const prevWin = globalThis.window;
+  const winEt = new EventTarget();
+  globalThis.window = {
+    innerWidth: 1280,
+    addEventListener: winEt.addEventListener.bind(winEt),
+    removeEventListener: winEt.removeEventListener.bind(winEt),
+    dispatchEvent: winEt.dispatchEvent.bind(winEt),
+  };
+  try {
+    const store = createStore({
+      auth: { checked: true, authenticated: true, username: 'root', csrfToken: 't', error: '' },
+      txStatus: { tx_id: 'tx-race-1', tx_kind: 'ferro_tx', domains: ['firewall_core'], phase: 'pending_confirm', deadline_remaining_s: 90 },
+    });
+    store.bindHooks({ refreshTxStatus: async () => null, navigate: () => {}, refreshOverview: async () => ({}) });
+
+    let postCount = 0;
+    let rejectInFlight;
+    const api = {
+      isReplayMode: () => false,
+      get: async () => ({}),
+      post: () => new Promise((_res, rej) => { postCount += 1; rejectInFlight = rej; }),
+      authStatus: async () => ({ password_empty: false }),
+    };
+
+    const root = document.createElement('div');
+    const shell = mountAppShell({ rootEl: root, store, api });
+    await ft.flushMicrotasks();
+
+    const getBtns = () => dom.findAll(dom.findAll(root, (n) => n.className === 'tx-banner')[0], (n) => n.tagName === 'BUTTON');
+    const [firstConfirm] = getBtns();
+    const clickPromise = firstConfirm.click();
+    assert.equal(postCount, 1);
+
+    // Trigger banner re-render mid-flight via SSE tx.state and viewMode change
+    store.setState({
+      txStatus: { tx_id: 'tx-race-1', tx_kind: 'ferro_tx', domains: ['firewall_core'], phase: 'pending_confirm', deadline_remaining_s: 88 },
+    });
+    store.enterReplay({ seq: 5, ts_sec: 1700000000 });
+    store.exitReplay();
+    await ft.flushMicrotasks();
+
+    const [rerenderedConfirm, rerenderedRollback] = getBtns();
+    assert.notEqual(rerenderedConfirm, firstConfirm, 'banner buttons were recreated by re-render');
+    assert.equal(rerenderedConfirm.disabled, true, 're-rendered confirm button must stay disabled while in flight');
+    assert.equal(rerenderedRollback.disabled, true, 're-rendered rollback button must stay disabled while in flight');
+
+    // Programmatic click during in-flight must NOT fire a duplicate POST
+    await rerenderedConfirm.click();
+    await rerenderedRollback.click();
+    assert.equal(postCount, 1, 'must prevent duplicate tx action POST while in flight');
+
+    // Failing in-flight request must re-enable the LIVE re-rendered buttons
+    rejectInFlight(new Error('transient timeout'));
+    await clickPromise;
+    await ft.flushMicrotasks();
+    assert.equal(rerenderedConfirm.disabled, false, 'live confirm button must re-enable after failure');
+    assert.equal(rerenderedRollback.disabled, false, 'live rollback button must re-enable after failure');
+
+    shell.destroy();
+  } finally {
+    globalThis.window = prevWin;
+    ft.restore();
+    dom.restore();
+  }
+});
+
+test('exhausted txExpireRetries >= 5 renders inline 重新检测 button that recovers cleanly on click', async () => {
+  const dom = installMiniDom();
+  const ft = installFakeTimers();
+  const prevWin = globalThis.window;
+  const winEt = new EventTarget();
+  globalThis.window = {
+    innerWidth: 1280,
+    addEventListener: winEt.addEventListener.bind(winEt),
+    removeEventListener: winEt.removeEventListener.bind(winEt),
+    dispatchEvent: winEt.dispatchEvent.bind(winEt),
+  };
+  let reverted = 0;
+  winEt.addEventListener('ferro:tx-reverted', () => { reverted += 1; });
+  try {
+    let online = false;
+    let refreshCount = 0;
+    const store = createStore({
+      auth: { checked: true, authenticated: true, username: 'root', csrfToken: 't', error: '' },
+      txStatus: { tx_id: 'tx-exh-1', tx_kind: 'ferro_tx', domains: ['pon_uplink'], phase: 'pending_confirm', deadline_remaining_s: 2 },
+    });
+    store.bindHooks({
+      refreshTxStatus: async () => {
+        refreshCount += 1;
+        if (!online) throw new Error('router recovering');
+        const idle = { tx_id: 'tx-exh-1', phase: 'rolled_back', pending: false };
+        store.setState({ txStatus: idle });
+        return idle;
+      },
+      navigate: () => {},
+      refreshOverview: async () => ({}),
+    });
+    const root = document.createElement('div');
+    const shell = mountAppShell({
+      rootEl: root,
+      store,
+      api: { isReplayMode: () => false, get: async () => ({}), post: async () => ({ ok: true }), authStatus: async () => ({ password_empty: false }) },
+    });
+    await ft.flushMicrotasks();
+
+    // Advance past 2s countdown + 5 * 3s retries = 17s+
+    await ft.advanceBy(25_000);
+    assert.equal(refreshCount, 6, '1 initial check + 5 automatic retries');
+    assert.equal(ft.pendingCount, 0, 'polling stops cleanly after exhaustion');
+
+    const banner = dom.findAll(root, (n) => n.className === 'tx-banner')[0];
+    assert.ok(banner, 'banner must still be present with manual escape hatch');
+    const retryBtn = dom.findAll(banner, (n) => n.tagName === 'BUTTON' && dom.collectText(n).trim() === '重新检测')[0];
+    assert.ok(retryBtn, 'exhausted banner must render inline 重新检测 button');
+    assert.equal(retryBtn.disabled, false);
+
+    // Bring router back online and click 重新检测 -> recovers cleanly and emits ferro:tx-reverted
+    online = true;
+    await retryBtn.click();
+    await ft.flushMicrotasks();
+    assert.equal(refreshCount, 7);
+    assert.equal(dom.findAll(root, (n) => n.className === 'tx-banner').length, 0, 'manual retry clears banner upon recovery');
+    assert.equal(reverted, 1);
+
+    shell.destroy();
+  } finally {
+    globalThis.window = prevWin;
+    ft.restore();
+    dom.restore();
+  }
+});
+
+test('non-network failure alerts, ledger card dynamic tx_kind, LAN IP redirect modal, and HTTPS switch tx-aware guidance', async () => {
+  const dom = installMiniDom();
+  const prevWin = globalThis.window;
+  const prevLoc = globalThis.location;
+  const winEt = new EventTarget();
+  let replacedUrl = null;
+  globalThis.window = {
+    innerWidth: 1280,
+    addEventListener: winEt.addEventListener.bind(winEt),
+    removeEventListener: winEt.removeEventListener.bind(winEt),
+    dispatchEvent: winEt.dispatchEvent.bind(winEt),
+  };
+  globalThis.location = {
+    protocol: 'http:',
+    hostname: '192.168.10.1',
+    port: '',
+    pathname: '/',
+    search: '',
+    hash: '#security/access',
+    replace: (u) => { replacedUrl = u; },
+  };
+  try {
+    // 1. Non-network failure alert copy in app-shell uses domain label instead of hardcoded 网络配置
+    const store = createStore({
+      auth: { checked: true, authenticated: true, username: 'root', csrfToken: 't', error: '' },
+      txStatus: { tx_id: 'tx-wf-fail', tx_kind: 'ferro_tx', domains: ['wireless_core'], phase: 'rollback_failed', detail: 'sha mismatch' },
+    });
+    store.bindHooks({ refreshTxStatus: async () => null, navigate: () => {}, refreshOverview: async () => ({}) });
+    const root = document.createElement('div');
+    const shell = mountAppShell({
+      rootEl: root,
+      store,
+      api: { isReplayMode: () => false, get: async () => ({}), post: async () => ({ ok: true }), authStatus: async () => ({ password_empty: false }) },
+    });
+    const alertTxt = dom.collectText(dom.findAll(root, (n) => String(n.className).includes('alert-danger'))[0]);
+    assert.ok(alertTxt.includes('无线配置回滚失败'), `expected domain-aware alert title: ${alertTxt}`);
+    assert.equal(alertTxt.includes('网络配置'), false, 'must not hardcode 网络配置 for wireless domain');
+    shell.destroy();
+
+    // 2. system/index.js ledger card sends dynamic tx_kind and avoids hardcoded /etc/config/network
+    const ledPosts = [];
+    const ledStore = createStore();
+    ledStore.bindHooks({ refreshTxStatus: async () => null });
+    const ledCtx = {
+      store: ledStore,
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => {
+          if (url === '/api/tx/ledger') {
+            return {
+              current_phase: 'pending_confirm',
+              package_count: 8,
+              live_config_sha256: 'abcdef1234567890',
+              pending_tx: { tx_id: 'tx-led-9', tx_kind: 'ferro_tx', domains: ['firewall_core'], phase: 'pending_confirm', remaining_sec: 72 },
+            };
+          }
+          return {};
+        },
+        post: async (url, body) => { ledPosts.push({ url, body }); return { ok: true, phase: 'confirmed' }; },
+      },
+    };
+    const ledView = await renderSystemView(ledCtx, 'ledger');
+    const ledTxt = dom.collectText(ledView);
+    assert.ok(ledTxt.includes('防火墙配置'), `ledger card must show domain label: ${ledTxt}`);
+    assert.equal(ledTxt.includes('/etc/config/network'), false, 'ledger card must not hardcode /etc/config/network');
+    const cfBtn = dom.findAll(ledView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('确认保留改动'))[0];
+    await cfBtn.click();
+    assert.deepEqual(ledPosts[0], { url: '/api/tx/confirm', body: { tx_id: 'tx-led-9', tx_kind: 'ferro_tx' } });
+    ledView._cleanup?.();
+
+    // 3. #wan/interfaces LAN IP change opens 管理地址已变更 modal with 前往新管理地址 ↗
+    const ifStore = createStore();
+    const mkJson = (b) => ({ ok: true, status: 200, headers: new Map([['content-type', 'application/json']]), text: async () => JSON.stringify(b) });
+    const ifApi = createApiClient({
+      store: ifStore,
+      fetchImpl: async (url, init) => {
+        if ((init?.method || 'GET') === 'POST') {
+          return mkJson({ ok: true, tx: { id: 'tx-lan-ip', kind: 'ferro_tx', domains: ['network_core'], phase: 'pending', remaining_secs: 90, redirect_url: 'http://192.168.50.1/#wan/interfaces' } });
+        }
+        if (url === '/api/wan/interfaces') {
+          return mkJson({
+            devices: [],
+            interfaces: [{ name: 'lan', device: 'br-lan', config_device: 'br-lan', proto: 'static', ipaddr: '192.168.10.1', netmask: '255.255.255.0', zone: 'lan', protected: true, up: true }],
+            zones: ['lan', 'wan'],
+          });
+        }
+        return mkJson({});
+      },
+    });
+    const ifView = await renderInterfacesTab({ store: ifStore, api: ifApi }, 'interfaces');
+    await dom.findAll(ifView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).trim() === '编辑')[0].click();
+    const ipIn = dom.findAll(ifStore.getState().modal.content, (n) => n.tagName === 'INPUT' && n.value === '192.168.10.1')[0];
+    ipIn.value = '192.168.50.1';
+    await ipIn.dispatch('input');
+    await dom.findAll(ifStore.getState().modal.footer, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('保存并应用'))[0].click();
+    assert.equal(ifStore.getState().txStatus?.tx_id, 'tx-lan-ip');
+    assert.equal(ifStore.getState().modal.open, true, 'LAN IP change in #wan/interfaces must open redirect modal');
+    const jumpLink = dom.findAll(ifStore.getState().modal.footer, (n) => n.tagName === 'A')[0];
+    assert.ok(jumpLink && jumpLink.attrs.href === 'http://192.168.50.1/#wan/interfaces');
+    assert.equal(dom.collectText(jumpLink).trim(), '前往新管理地址 ↗');
+    ifView._cleanup?.();
+
+    // 4. #security/access HTTP -> HTTPS shows tx-aware auto-rollback modal instead of blindly calling location.replace
+    const secStore = createStore();
+    const secApi = createApiClient({
+      store: secStore,
+      fetchImpl: async (url, init) => {
+        if ((init?.method || 'GET') === 'POST') {
+          return mkJson({
+            ok: true,
+            reloading_http_plane: true,
+            tx: { id: 'tx-https-1', kind: 'ferro_tx', domains: ['system_access'], phase: 'pending', remaining_secs: 90, redirect_url: 'https://192.168.10.1/#security/access' },
+          });
+        }
+        if (url === '/api/security/access') {
+          return mkJson({ dropbear: { port: 22, interface: 'lan', password_auth: true, root_password_auth: true }, uhttpd: { redirect_https: false }, ssh_keys: [] });
+        }
+        return mkJson({ sessions: [] });
+      },
+    });
+    const secView = await renderSecurityView({ store: secStore, api: secApi, viewState: { accTab: 'ssh' } }, 'access');
+    const httpsCheckbox = dom.findAll(secView, (n) => n.tagName === 'INPUT' && n.attrs?.type === 'checkbox')[2];
+    httpsCheckbox.checked = true;
+    const sshForm = dom.findAll(secView, (n) => n.tagName === 'FORM')[0];
+    await sshForm.dispatch('submit');
+    assert.equal(replacedUrl, null, 'must NOT blindly call location.replace() on HTTPS toggle');
+    assert.equal(secStore.getState().txStatus?.tx_id, 'tx-https-1');
+    assert.equal(secStore.getState().modal.open, true, 'must open tx-aware protocol switch modal');
+    assert.ok(dom.collectText(secStore.getState().modal.content).includes('90 秒'));
+    assert.ok(dom.collectText(secStore.getState().modal.content).includes('自动回滚'));
+    const secJump = dom.findAll(secStore.getState().modal.footer, (n) => n.tagName === 'A')[0];
+    assert.ok(secJump && secJump.attrs.href === 'https://192.168.10.1/#security/access');
+    secView._cleanup?.();
+  } finally {
+    globalThis.window = prevWin;
+    globalThis.location = prevLoc;
+    dom.restore();
+  }
+});
+
+test('notifyTxReverted clears API cache and auto-refreshes active view when idle, but skips refresh when modal or form input is active', async () => {
+  const dom = installMiniDom();
+  const ft = installFakeTimers();
+  const prevWin = globalThis.window;
+  const winEt = new EventTarget();
+  globalThis.window = {
+    innerWidth: 1280,
+    addEventListener: winEt.addEventListener.bind(winEt),
+    removeEventListener: winEt.removeEventListener.bind(winEt),
+    dispatchEvent: winEt.dispatchEvent.bind(winEt),
+  };
+  try {
+    let clearCacheCalls = 0;
+    let firewallGets = 0;
+    const store = createStore({
+      auth: { checked: true, authenticated: true, username: 'root', csrfToken: 't', error: '' },
+      route: { domain: 'security', subRoute: 'firewall', hash: '#security/firewall' },
+      txStatus: { tx_id: 'tx-rev-1', tx_kind: 'ferro_tx', domains: ['firewall_core'], phase: 'pending_confirm', deadline_remaining_s: 90 },
+    });
+    store.bindHooks({ refreshTxStatus: async () => null, navigate: () => {}, refreshOverview: async () => ({}) });
+
+    const api = {
+      isReplayMode: () => false,
+      clearCache: () => { clearCacheCalls += 1; },
+      get: async (url) => {
+        if (url === '/api/security/firewall') {
+          firewallGets += 1;
+          return { defaults: { input: 'ACCEPT', output: 'ACCEPT', forward: 'REJECT' }, zones: [], rules: [] };
+        }
+        return {};
+      },
+      post: async () => ({ ok: true }),
+      authStatus: async () => ({ password_empty: false }),
+    };
+
+    const root = document.createElement('div');
+    const shell = mountAppShell({ rootEl: root, store, api });
+    await ft.advanceBy(100);
+    assert.equal(firewallGets, 1, 'initial firewall view mount fetches once');
+
+    // 1. Idle revert: clears API cache and auto-refreshes active view without any per-view listener
+    store.setState({ txStatus: { tx_id: 'tx-rev-1', phase: 'rolled_back', pending: false } });
+    await ft.advanceBy(100);
+    assert.equal(clearCacheCalls, 1, 'notifyTxReverted must clear API cache');
+    assert.equal(firewallGets, 2, 'notifyTxReverted must auto-refresh active view when idle');
+
+    // 2. Open modal active: clears API cache but skips disruptive active view refresh
+    store.setState({ txStatus: { tx_id: 'tx-rev-2', tx_kind: 'ferro_tx', domains: ['firewall_core'], phase: 'pending_confirm', deadline_remaining_s: 90 } });
+    await ft.flushMicrotasks();
+    store.openModal('编辑规则', document.createElement('div'));
+    store.setState({ txStatus: { tx_id: 'tx-rev-2', phase: 'rolled_back', pending: false } });
+    await ft.advanceBy(100);
+    assert.equal(clearCacheCalls, 2);
+    assert.equal(firewallGets, 2, 'must skip active view refresh while modal is open');
+    store.closeModal();
+
+    // 3. Focused form input active: clears API cache but skips disruptive active view refresh
+    store.setState({ txStatus: { tx_id: 'tx-rev-3', tx_kind: 'ferro_tx', domains: ['firewall_core'], phase: 'pending_confirm', deadline_remaining_s: 90 } });
+    await ft.flushMicrotasks();
+    globalThis.document.activeElement = document.createElement('input');
+    store.setState({ txStatus: { tx_id: 'tx-rev-3', phase: 'rolled_back', pending: false } });
+    await ft.advanceBy(100);
+    assert.equal(clearCacheCalls, 3);
+    assert.equal(firewallGets, 2, 'must skip active view refresh while user is focused in an input');
+    globalThis.document.activeElement = null;
+
+    shell.destroy();
+  } finally {
+    globalThis.window = prevWin;
+    ft.restore();
+    dom.restore();
+  }
+});
+
+test('P1-1: sanitizeRedirectUrl blocks open-redirects & userinfo, accepts local router hosts, and blocks Captive Portal tx.redirect_url: null leak', () => {
+  const prevLoc = globalThis.location;
+  globalThis.location = { hostname: 'my-router.example.test' };
+  try {
+    // Rejected open-redirects, userinfo, schemes, and malformed hosts -> null
+    for (const bad of [
+      '//evil.com',
+      '//evil.com/phish',
+      '/\\evil.com',
+      '/\\evil.com/phish',
+      'https://evil.com',
+      'https://evil.com/fake-router-login',
+      'http://192.168.10.1@evil.com',
+      'http://192.168.10.1@evil.com/',
+      'http://user:pass@192.168.10.1/',
+      'javascript:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'http://.lan/',
+      'http://evil.lan.attacker.com/',
+      'http://192.168.10.1\\@evil.com/',
+    ]) {
+      const tx = normalizeTxPayload({ tx: { id: 'tx-bad', phase: 'pending', redirect_url: bad } });
+      assert.equal(tx.redirect_url, null, `must reject unsafe redirect_url: ${bad}`);
+    }
+
+    // Accepted relative, IPv4, IPv6, localhost, *.lan, *.local, and matching location.hostname
+    for (const good of [
+      '/#wan/interfaces',
+      '#security/access',
+      'http://192.168.10.2/',
+      'https://[::1]/',
+      'http://router.lan/',
+      'http://gateway.local/#overview',
+      'http://localhost:8080/',
+      'https://my-router.example.test/#security/access',
+    ]) {
+      const tx = normalizeTxPayload({ tx: { id: 'tx-good', phase: 'pending', redirect_url: good } });
+      assert.equal(tx.redirect_url, good, `must accept safe redirect_url: ${good}`);
+    }
+
+    // Captive Portal response with top-level guest redirect_url and nested tx.redirect_url: null
+    const portalExternal = normalizeTxPayload({
+      ok: true,
+      redirect_url: 'https://example.com/welcome',
+      tx: { id: 't1', phase: 'pending', redirect_url: null },
+    });
+    assert.equal(portalExternal.tx_id, 't1');
+    assert.equal(portalExternal.redirect_url, null, 'explicit tx.redirect_url: null must NOT fall back to top-level guest redirect_url');
+
+    const portalLanGuest = normalizeTxPayload({
+      ok: true,
+      redirect_url: 'http://192.168.10.200/splash',
+      tx: { id: 't2', phase: 'pending', redirect_url: null },
+    });
+    assert.equal(portalLanGuest.redirect_url, null, 'explicit tx.redirect_url: null must NOT fall back even to LAN guest URL');
+
+    // Empty operation_id with pending_count (P2-3) must NOT be treated as a pending tx
+    assert.equal(normalizeTxPayload({ ok: true, pending: true, pending_count: 1, operation_id: '' }), null);
+  } finally {
+    globalThis.location = prevLoc;
+  }
+});
+
+test('P1-2: ferro:tx-reverted skips clobbering focused inline inputs on #wan/interfaces & #wan/multiwan, and logout/401 clears txTickTimer without wiping #ferro-login-pass', async () => {
+  const dom = installMiniDom();
+  const ft = installFakeTimers();
+  const prevWin = globalThis.window;
+  const winEt = new EventTarget();
+  globalThis.window = {
+    innerWidth: 1280,
+    addEventListener: winEt.addEventListener.bind(winEt),
+    removeEventListener: winEt.removeEventListener.bind(winEt),
+    dispatchEvent: winEt.dispatchEvent.bind(winEt),
+  };
+  const attachContains = (node) => {
+    node.contains = (target) => {
+      if (!target) return false;
+      let hit = false;
+      dom.walk(node, (n) => { if (n === target) hit = true; });
+      return hit;
+    };
+  };
+  try {
+    // 1. #wan/interfaces IPv6 inline ULA input preserved across ferro:tx-reverted when focused
+    let ifGets = 0;
+    const ifStore = createStore({
+      auth: { checked: true, authenticated: true, username: 'root', csrfToken: 't', error: '' },
+    });
+    const ifCtx = {
+      store: ifStore,
+      api: {
+        isReplayMode: () => false,
+        get: async (u) => {
+          if (u === '/api/wan/interfaces') {
+            ifGets += 1;
+            return { interfaces: [], devices: [], globals: { ula_prefix: 'fd00::/48' } };
+          }
+          if (u === '/api/wan/ipv6') return { interfaces: [], ra_mode: 'server', dhcpv6_mode: 'server' };
+          return {};
+        },
+        post: async () => ({ ok: true }),
+      },
+    };
+    const ifView = await renderInterfacesTab(ifCtx, 'ipv6');
+    attachContains(ifView);
+    const ulaInput = dom.findAll(ifView, (n) => n.tagName === 'INPUT' && n.value === 'fd00::/48')[0];
+    assert.ok(ulaInput, 'expected inline ULA input on #wan/interfaces ipv6 subtab');
+    ulaInput.value = 'fd99:dead:beef::/48';
+    await ulaInput.dispatch('input');
+    globalThis.document.activeElement = ulaInput;
+    const ifGetsBefore = ifGets;
+    winEt.dispatchEvent(new CustomEvent('ferro:tx-reverted'));
+    await ft.flushMicrotasks();
+    assert.equal(ifGets, ifGetsBefore, '#wan/interfaces must skip reload on ferro:tx-reverted while inline input is focused');
+    assert.equal(ulaInput.value, 'fd99:dead:beef::/48');
+    globalThis.document.activeElement = null;
+    ifView._cleanup?.();
+
+    // 2. #wan/multiwan balance inline weight input preserved across ferro:tx-reverted when focused
+    let mwGets = 0;
+    const mwStore = createStore({
+      auth: { checked: true, authenticated: true, username: 'root', csrfToken: 't', error: '' },
+    });
+    const mwCtx = {
+      store: mwStore,
+      api: {
+        isReplayMode: () => false,
+        get: async (u) => {
+          if (u === '/api/wan/multiwan') {
+            mwGets += 1;
+            return {
+              lines: [
+                { logical_wan_id: 'wan', proto: 'pppoe', device: 'pon.41', up: true, weight: 5 },
+                { logical_wan_id: 'wan2', proto: 'dhcp', device: 'eth1', up: true, weight: 5 },
+              ],
+            };
+          }
+          if (u === '/api/wan/mwan-policy') {
+            return {
+              enabled: true,
+              mode: 'weighted_balance',
+              weights: { wan: 5, wan2: 5 },
+              available_wans: [
+                { iface: 'wan', up: true, weight: 5 },
+                { iface: 'wan2', up: true, weight: 5 },
+              ],
+            };
+          }
+          return { mode: 'router' };
+        },
+        post: async () => ({ ok: true }),
+      },
+    };
+    const mwView = await renderMultiwanTab(mwCtx, 'balance');
+    attachContains(mwView);
+    const weightIn = dom.findAll(mwView, (n) => n.tagName === 'INPUT' && n.attrs?.type === 'number')[0];
+    assert.ok(weightIn, 'expected inline weight number input on #wan/multiwan balance subtab');
+    weightIn.value = '42';
+    globalThis.document.activeElement = weightIn;
+    const mwGetsBefore = mwGets;
+    winEt.dispatchEvent(new CustomEvent('ferro:tx-reverted'));
+    await ft.flushMicrotasks();
+    assert.equal(mwGets, mwGetsBefore, '#wan/multiwan must skip reload on ferro:tx-reverted while inline input is focused');
+    assert.equal(weightIn.value, '42');
+    globalThis.document.activeElement = null;
+    mwView._cleanup?.();
+
+    // 3. app-shell notifyTxReverted gates ferro:tx-reverted when shellMounted && !canRefreshActiveViewOnRevert()
+    let shellReverted = 0;
+    const onShellRev = () => { shellReverted += 1; };
+    winEt.addEventListener('ferro:tx-reverted', onShellRev);
+    const gStore = createStore({
+      auth: { checked: true, authenticated: true, username: 'root', csrfToken: 't', error: '' },
+      route: { domain: 'security', subRoute: 'firewall', hash: '#security/firewall' },
+      txStatus: { tx_id: 'tx-gate-1', tx_kind: 'ferro_tx', domains: ['firewall_core'], phase: 'pending_confirm', deadline_remaining_s: 30 },
+    });
+    gStore.bindHooks({ refreshTxStatus: async () => null, navigate: () => {}, refreshOverview: async () => ({}) });
+    const gRoot = document.createElement('div');
+    const gShell = mountAppShell({
+      rootEl: gRoot,
+      store: gStore,
+      api: {
+        isReplayMode: () => false,
+        clearCache: () => {},
+        get: async () => ({ defaults: {}, zones: [], rules: [] }),
+        post: async () => ({ ok: true }),
+        authStatus: async () => ({ password_empty: false }),
+      },
+    });
+    await ft.advanceBy(100);
+    gStore.openModal('编辑', document.createElement('div'));
+    gStore.setState({ txStatus: { tx_id: 'tx-gate-1', phase: 'rolled_back', pending: false } });
+    await ft.flushMicrotasks();
+    assert.equal(shellReverted, 0, 'notifyTxReverted must NOT dispatch ferro:tx-reverted while modal/input is busy');
+    gStore.closeModal();
+    winEt.removeEventListener('ferro:tx-reverted', onShellRev);
+    gShell.destroy();
+
+    // 4. Logout / 401 during pending tx clears txTickTimer and NEVER wipes #ferro-login-pass
+    let txStatusChecks = 0;
+    const authStore = createStore({
+      auth: { checked: true, authenticated: true, username: 'root', csrfToken: 'tok', error: '' },
+      route: { domain: 'overview', subRoute: 'overview', hash: '#overview' },
+      txStatus: { tx_id: 'tx-logout-1', tx_kind: 'ferro_tx', domains: ['network_core'], phase: 'pending_confirm', deadline_remaining_s: 5 },
+    });
+    const authApi = createApiClient({
+      store: authStore,
+      fetchImpl: async (url) => {
+        if (url === '/api/tx/status') {
+          txStatusChecks += 1;
+          return {
+            ok: false,
+            status: 401,
+            headers: new Map([['content-type', 'application/json']]),
+            text: async () => JSON.stringify({ code: 'UNAUTHORIZED', message: 'session expired' }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([['content-type', 'application/json']]),
+          text: async () => JSON.stringify({ password_empty: false }),
+        };
+      },
+    });
+    authStore.bindHooks({
+      refreshTxStatus: async () => {
+        const res = await authApi.get('/api/tx/status');
+        authStore.setState({ txStatus: res });
+        return res;
+      },
+      navigate: () => {},
+      refreshOverview: async () => ({}),
+    });
+    const loginRoot = document.createElement('div');
+    const authShell = mountAppShell({ rootEl: loginRoot, store: authStore, api: authApi });
+    await ft.flushMicrotasks();
+    assert.equal(ft.intervalCount(), 1, 'pending tx must have active txTickTimer before logout');
+
+    // Simulate logout / 401 auth transition
+    authStore.setState({
+      auth: { checked: true, authenticated: false, username: '', csrfToken: '', error: '' },
+      txStatus: null,
+    });
+    await ft.flushMicrotasks();
+    assert.equal(ft.intervalCount(), 0, 'logout/401 must clear txTickTimer immediately');
+
+    const passInput = dom.findAll(loginRoot, (n) => n.tagName === 'INPUT' && n.attrs?.id === 'ferro-login-pass')[0];
+    assert.ok(passInput, 'login screen must render #ferro-login-pass');
+    passInput.value = 'MySecretAdminPass!';
+
+    // Advance well past original 5s deadline + 5 * 3s retries
+    await ft.advanceBy(30_000);
+    assert.equal(txStatusChecks, 0, 'orphaned expiry timer must NEVER fire GET /api/tx/status after logout/401');
+    const passInputAfter = dom.findAll(loginRoot, (n) => n.tagName === 'INPUT' && n.attrs?.id === 'ferro-login-pass')[0];
+    assert.equal(passInputAfter, passInput, '#ferro-login-pass DOM node must not be destroyed');
+    assert.equal(passInputAfter.value, 'MySecretAdminPass!', '#ferro-login-pass value must remain intact');
+
+    authShell.destroy();
+  } finally {
+    globalThis.window = prevWin;
+    ft.restore();
+    dom.restore();
+  }
+});
+
+test('P2-1 & P2-3: non-LAN save during chained tx skips blank-IP redirect modal, and ledger card disables both buttons in flight', async () => {
+  const dom = installMiniDom();
+  try {
+    // 1. P2-1: Non-LAN (wan PPPoE) save while chained tx inherits redirect_url must NOT open blank-IP modal
+    const ifStore = createStore();
+    let ifGetCount = 0;
+    const mkJson = (b) => ({ ok: true, status: 200, headers: new Map([['content-type', 'application/json']]), text: async () => JSON.stringify(b) });
+    const ifApi = createApiClient({
+      store: ifStore,
+      fetchImpl: async (url, init) => {
+        if ((init?.method || 'GET') === 'POST') {
+          return mkJson({
+            ok: true,
+            tx: { id: 'tx-chain-1', kind: 'ferro_tx', domains: ['network_core'], phase: 'pending', remaining_secs: 90, redirect_url: 'http://192.168.50.1/#wan/interfaces' },
+          });
+        }
+        if (url === '/api/wan/interfaces') {
+          ifGetCount += 1;
+          return mkJson({
+            devices: [],
+            interfaces: [
+              { name: 'wan', device: 'pon.41', config_device: 'pon.41', proto: 'pppoe', username: 'isp-user', zone: 'wan', up: true },
+            ],
+            zones: ['lan', 'wan'],
+          });
+        }
+        return mkJson({});
+      },
+    });
+    const ifView = await renderInterfacesTab({ store: ifStore, api: ifApi }, 'interfaces');
+    assert.equal(ifGetCount, 1);
+    await dom.findAll(ifView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).trim() === '编辑')[0].click();
+    await dom.findAll(ifStore.getState().modal.footer, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('保存并应用'))[0].click();
+    assert.equal(ifStore.getState().modal.open, false, 'non-LAN save must NOT pop blank-IP redirect modal');
+    assert.equal(ifGetCount, 2, 'non-LAN save must complete onReload()');
+    ifView._cleanup?.();
+
+    // 2. P2-3: system/index.js netTxLedgerCard disables BOTH cfBtn and rbBtn while in flight and re-enables both on error
+    let rejectPost;
+    const ledStore = createStore();
+    ledStore.bindHooks({ refreshTxStatus: async () => null });
+    const ledView = await renderSystemView({
+      store: ledStore,
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => (url === '/api/tx/ledger'
+          ? {
+              current_phase: 'pending_confirm',
+              package_count: 6,
+              live_config_sha256: '1234567890abcdef',
+              pending_tx: { tx_id: 'tx-mut-1', tx_kind: 'ferro_tx', domains: ['network_core'], phase: 'pending_confirm', remaining_sec: 80 },
+            }
+          : {}),
+        post: () => new Promise((_res, rej) => { rejectPost = rej; }),
+      },
+    }, 'ledger');
+    const cfBtn = dom.findAll(ledView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('确认保留改动'))[0];
+    const rbBtn = dom.findAll(ledView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('立即回滚'))[0];
+    assert.equal(cfBtn.disabled, false);
+    assert.equal(rbBtn.disabled, false);
+
+    const p = cfBtn.click();
+    assert.equal(cfBtn.disabled, true, 'cfBtn must be disabled while confirm is in flight');
+    assert.equal(rbBtn.disabled, true, 'rbBtn must ALSO be disabled while confirm is in flight');
+    rejectPost(new Error('temporary error'));
+    await p;
+    assert.equal(cfBtn.disabled, false, 'cfBtn must re-enable after error');
+    assert.equal(rbBtn.disabled, false, 'rbBtn must ALSO re-enable after error');
+    ledView._cleanup?.();
+  } finally {
+    dom.restore();
+  }
+});
+
+// ============================================================================
+// FerroOS 6.0 Frontend Regression Tests
+// ============================================================================
+
+test('FerroOS 6.0 overview: flowtable_hw_pct 24/24 -> 100% + 活跃连接 104, hw=0 keeps 0 (未命中硬解), Triple Engine strip, Health Radar modal & 6.0 shield footer', async () => {
+  const dom = installMiniDom();
+  try {
+    const navTargets = [];
+    const store = createStore();
+    store.bindHooks({ navigate: (t) => navTargets.push(t) });
+    const fullOv = {
+      board_id: 'g100s-17n3',
+      compatible: 'zte,g100s-17n3',
+      home: {
+        device: { model: 'G100S-17N3', fw_version: 'FerroOS 6.0.0' },
+        wan: { up: true, rx_bps: 120_000_000, tx_bps: 35_000_000, rtt_ms: 4.2 },
+        pon: { online: true, mode: 'XG-PON', state: 'O5', rx_dbm: -16.5 },
+        npu: {
+          flowtable_hw: 24,
+          flowtable_total: 24,
+          flowtable_hw_pct: 100,
+          conntrack_total: 104,
+          ct_total: 104,
+          ddr_flows: 24,
+          zcam_used: 24,
+          zcam_capacity: 5120,
+          fullcone: true,
+        },
+        engines: {
+          npu: { flowtable_hw: 24, flowtable_total: 24, flowtable_hw_pct: 100, conntrack_total: 104 },
+          woe: { active: true, enabled: true, stas: 4, errors: 0 },
+          sec: { present: true, active: true, hw_packets: 12800, hw_errors: 0 },
+        },
+        ferro6: { version: '6.0.0', schema_version: 14, tx_domains: 8 },
+        wifi: { mlo_active: true, woe_enabled: true, stas: 4 },
+      },
+      memory: { total_kb: 405504, available_kb: 245760, buffers_kb: 16384, cached_kb: 32768, slab_kb: 12288 },
+    };
+    const mkCtx = (ov) => ({
+      store,
+      board: { board_id: 'g100s-17n3', compatible: 'zte,g100s-17n3', capabilities: {} },
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => {
+          if (url.startsWith('/api/overview')) return ov;
+          if (url.startsWith('/api/clients/list')) return { clients: [{ mac: 'aa:bb:cc:11:22:33', online: true, access: 'MLO' }] };
+          if (url.startsWith('/api/wireless/fttr')) return { onus: [] };
+          return {};
+        },
+        post: async () => ({ ok: true }),
+      },
+    });
+
+    const v1 = await renderOverviewView(mkCtx(fullOv), 'overview');
+    const txt1 = dom.collectText(v1);
+    assert.ok(txt1.includes('转发硬解 100% (24/24)'), `expected 24/24 100% flowtable offload: ${txt1}`);
+    assert.ok(txt1.includes('活跃连接 104'), `expected 活跃连接 104: ${txt1}`);
+
+    const engStrip = dom.findAll(v1, (n) => n.className === 'hw-engine-strip')[0];
+    assert.ok(engStrip, 'expected .hw-engine-strip');
+    const engTxt = dom.collectText(engStrip);
+    assert.ok(engTxt.includes('NPU 转发') && engTxt.includes('WOE Wi-Fi 7') && engTxt.includes('BTTL SEC'), `expected triple engines: ${engTxt}`);
+    assert.ok(engTxt.includes('4 STA · 0 错') && engTxt.includes('硬件加密加速'), `expected WOE & SEC telemetry: ${engTxt}`);
+
+    const shieldFoot = dom.findAll(v1, (n) => n.className === 'ferro6-shield')[0];
+    assert.ok(shieldFoot, 'expected .ferro6-shield footer');
+    const shieldTxt = dom.collectText(shieldFoot);
+    assert.ok(shieldTxt.includes('FerroOS 6.0.0') && shieldTxt.includes('8 域事务护盾'), `expected 6.0 shield copy: ${shieldTxt}`);
+
+    const ledgerLink = dom.findAll(shieldFoot, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('事务账本'))[0];
+    await ledgerLink.click();
+    assert.equal(navTargets[navTargets.length - 1], 'system/ledger');
+
+    const auditBtn = dom.findAll(shieldFoot, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('全链路体检'))[0];
+    await auditBtn.click();
+    assert.equal(store.getState().modal.open, true);
+    assert.equal(store.getState().modal.title, 'FerroOS 6.0 全链路健康体检');
+    const modalTxt = dom.collectText(store.getState().modal.content);
+    assert.ok(modalTxt.includes('NPU 转发硬解') && modalTxt.includes('WOE Wi-Fi 7') && modalTxt.includes('BTTL SEC'), `expected health radar items: ${modalTxt}`);
+    store.closeModal();
+    v1._cleanup?.();
+
+    // Anti-false-green 0/0 invariant
+    const zeroOv = {
+      board_id: 'g100s-17n3',
+      home: {
+        npu: { flowtable_hw: 0, flowtable_total: 0, flowtable_hw_pct: 0, conntrack_total: 40, ct_total: 40, ct_hw_offload: 0, ddr_flows: 0, zcam_used: 0, zcam_capacity: 5120 },
+      },
+      npu: { zcam_used: 0, zcam_capacity: 5120, conntrack_complete: true, ct_total: 40, ct_hw_offload: 0, ct_sw_offload: 40 },
+    };
+    const v0 = await renderOverviewView(mkCtx(zeroOv), 'overview');
+    const txt0 = dom.collectText(v0);
+    assert.ok(txt0.includes('0 (未命中硬解)'), `0/0 must preserve honest hw=0 label: ${txt0}`);
+    assert.equal(txt0.includes('转发硬解 100%'), false, '0/0 must never render fake 100%');
+    v0._cleanup?.();
+  } finally {
+    dom.restore();
+  }
+});
+
+test('FerroOS 6.0 Flow C: Force HTTPS rollback immediately unchecks checkbox and keeps saveB enabled on #security/access', async () => {
+  const dom = installMiniDom();
+  const ft = installFakeTimers();
+  const prevWin = globalThis.window;
+  const prevLoc = globalThis.location;
+  const winEt = new EventTarget();
+  globalThis.window = {
+    innerWidth: 1280,
+    addEventListener: winEt.addEventListener.bind(winEt),
+    removeEventListener: winEt.removeEventListener.bind(winEt),
+    dispatchEvent: winEt.dispatchEvent.bind(winEt),
+  };
+  globalThis.location = { protocol: 'http:', hostname: '192.168.10.1', port: '', pathname: '/', search: '', hash: '#security/access' };
+  try {
+    let httpsEnabled = false;
+    let accessGets = 0;
+    const mkJson = (b) => ({ ok: true, status: 200, headers: new Map([['content-type', 'application/json']]), text: async () => JSON.stringify(b) });
+    const store = createStore({
+      auth: { checked: true, authenticated: true, username: 'root', csrfToken: 't', error: '' },
+      route: { domain: 'security', subRoute: 'access', hash: '#security/access' },
+    });
+    const api = createApiClient({
+      store,
+      fetchImpl: async (url, init) => {
+        if ((init?.method || 'GET') === 'POST') {
+          const body = init?.body ? JSON.parse(init.body) : {};
+          if (url === '/api/security/access') {
+            httpsEnabled = Boolean(body.redirect_https);
+            return mkJson({
+              ok: true,
+              reloading_http_plane: true,
+              tx: { id: 'tx-flowc-https', kind: 'ferro_tx', domains: ['system_access'], phase: 'pending', remaining_secs: 90, redirect_url: 'https://192.168.10.1/#security/access' },
+            });
+          }
+          if (url === '/api/tx/rollback') {
+            httpsEnabled = false;
+            return mkJson({ ok: true, tx_id: 'tx-flowc-https', phase: 'rolled_back', pending: false });
+          }
+        }
+        if (url === '/api/security/access') {
+          accessGets += 1;
+          return mkJson({ dropbear: { port: 22, interface: 'lan', password_auth: true, root_password_auth: true }, uhttpd: { redirect_https: httpsEnabled }, ssh_keys: [] });
+        }
+        return mkJson({ sessions: [], password_empty: false });
+      },
+    });
+    store.bindHooks({ refreshTxStatus: async () => null, navigate: () => {}, refreshOverview: async () => ({}) });
+
+    const root = document.createElement('div');
+    const shell = mountAppShell({ rootEl: root, store, api });
+    try {
+      await ft.flushMicrotasks(40);
+
+      // Switch #security/access to SSH 与 HTTPS sub-tab
+      const sshTabBtn = dom.findAll(root, (n) => n.attrs?.role === 'tab' && dom.collectText(n).includes('SSH 与 HTTPS'))[0];
+      assert.ok(sshTabBtn, 'expected SSH 与 HTTPS tab');
+      await sshTabBtn.click();
+      await ft.flushMicrotasks(40);
+      const getsBeforeSubmit = accessGets;
+
+      const getHttpsChk = () => dom.findAll(root, (n) => n.tagName === 'INPUT' && n.attrs?.type === 'checkbox')[2];
+      const getSaveB = () => dom.findAll(root, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('保存访问策略'))[0];
+      assert.equal(getHttpsChk().checked, false);
+      getHttpsChk().checked = true;
+      await getHttpsChk().dispatch('change');
+      const sshForm = dom.findAll(root, (n) => n.tagName === 'FORM')[0];
+      await sshForm.dispatch('submit');
+      await ft.flushMicrotasks(40);
+
+      // Modal opened for protocol switch, saveB must be re-enabled immediately (not stuck disabled)
+      assert.equal(store.getState().modal.open, true);
+      assert.equal(getSaveB().disabled, false, 'saveB must be re-enabled immediately after opening HTTPS protocol modal');
+      store.closeModal();
+      await ft.flushMicrotasks(16);
+
+      // Rollback via topbar tx-banner -> immediately reloads #security/access, unchecks Force HTTPS, and keeps saveB enabled
+      const rbBtn = dom.findAll(root, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('立即恢复'))[0];
+      assert.ok(rbBtn, 'expected 立即恢复 button on tx-banner');
+      await rbBtn.click();
+      await ft.flushMicrotasks(40);
+
+      assert.ok(accessGets > getsBeforeSubmit, 'rollback must immediately re-fetch /api/security/access');
+      assert.equal(getHttpsChk().checked, false, 'Force HTTPS checkbox must uncheck immediately after rollback');
+      assert.equal(getSaveB().disabled, false, 'saveB must stay enabled after rollback');
+    } finally {
+      shell.destroy();
+    }
+  } finally {
+    globalThis.window = prevWin;
+    globalThis.location = prevLoc;
+    ft.restore();
+    dom.restore();
+  }
+});
+
+test('FerroOS 6.0 #system/ledger 2-tab view, ⌘K EXTRA_SEARCH_ENTRIES (system/ledger, services/socat), and 45/35 route invariants', async () => {
+  assert.equal(getAllCanonicalRoutes().length, 45, 'canonical route count must remain 45');
+  const sidebarRoutes = Object.values(SIDEBAR_SUBMENUS).flat();
+  assert.equal(sidebarRoutes.length, 35, 'sidebar route count must remain 35');
+  assert.equal(Object.keys(ROUTE_TOPIC_MAP).length, 35, 'ROUTE_TOPIC_MAP count must remain 35');
+
+  const searchable = getSearchableRoutes();
+  assert.ok(searchable.some((r) => r.route === 'system/ledger' && r.title.includes('事务账本')), '⌘K search must include system/ledger');
+  assert.ok(searchable.some((r) => r.route === 'services/socat' && r.title.includes('socat')), '⌘K search must include services/socat');
+
+  const dom = installMiniDom();
+  try {
+    const store = createStore();
+    const fetched = [];
+    const ctx = {
+      store,
+      viewState: {},
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => {
+          fetched.push(url);
+          if (url === '/api/tx/ledger') return { current_phase: 'idle', package_count: 8, live_config_sha256: 'deadbeef00112233', history: [] };
+          if (url === '/api/system/backup') return { uci_files: [] };
+          return {};
+        },
+        post: async () => ({ ok: true }),
+      },
+    };
+    const ledView = await renderSystemView(ctx, 'ledger');
+    const tabBtns = dom.findAll(ledView, (n) => n.attrs?.role === 'tab');
+    assert.deepEqual(tabBtns.map((b) => dom.collectText(b).trim()), ['备份与维护', '事务账本']);
+    assert.ok(fetched.includes('/api/tx/ledger'), '#system/ledger must open directly on 事务账本 tab');
+    assert.ok(dom.collectText(ledView).includes('deadbeef'), 'ledger view must render tx ledger card');
+
+    await tabBtns[0].click();
+    assert.ok(fetched.includes('/api/system/backup'), 'clicking 备份与维护 must switch to backup tab');
+    ledView._cleanup?.();
+  } finally {
+    dom.restore();
+  }
+});
+
+test('FerroOS 6.0 PR #40 SMB password validation/badges & hardened structured socat sub-tab inside services/ddns', async () => {
+  const dom = installMiniDom();
+  try {
+    const store = createStore();
+    const posts = [];
+    const ctx = {
+      store,
+      viewState: {},
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => {
+          if (url === '/api/services/storage') {
+            return {
+              disks: [],
+              mounts: [{ mountpoint: '/mnt/sda1', fstype: 'ext4' }],
+              shares: [
+                { name: 'pub', path: '/mnt/sda1/pub', read_only: false, guest_ok: true, browseable: true },
+                { name: 'work', path: '/mnt/sda1/work', read_only: false, guest_ok: false, has_password: true, users: 'alice', browseable: true },
+                { name: 'tmp', path: '/mnt/sda1/tmp', read_only: true, guest_ok: false, has_password: false, users: 'bob', browseable: true },
+              ],
+              smb_users: ['alice'],
+            };
+          }
+          if (url === '/api/services/ddns') return { installed: true, services: [] };
+          if (url === '/api/services/upnp') return { installed: true, enabled: false, leases: [] };
+          if (url === '/api/services/socat') {
+            return {
+              installed: true,
+              enabled: true,
+              running: true,
+              active_instances: 1,
+              rules: [{ id: 'rule_1', name: 'NAS-HTTPS', proto: 'tcp6', listen_addr: '', listen_port: 8443, dest_addr: '192.168.10.50', dest_port: 443, open_wan: true, enabled: true }],
+            };
+          }
+          return {};
+        },
+        post: async (url, body) => { posts.push({ url, body }); return { ok: true }; },
+      },
+    };
+
+    // 1. SMB badges & password validation
+    const stView = await renderServicesView(ctx, 'storage');
+    const stTxt = dom.collectText(stView);
+    assert.ok(stTxt.includes('免密'), 'guest share badge missing');
+    assert.ok(stTxt.includes('认证 · 已设密'), 'has_password badge missing');
+    assert.ok(stTxt.includes('认证 · 未设密'), 'missing-password badge missing');
+
+    const addShareB = dom.findAll(stView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('添加共享目录'))[0];
+    await addShareB.click();
+    const shContent = store.getState().modal.content;
+    const shFooter = store.getState().modal.footer;
+    const shInputs = dom.findAll(shContent, (n) => n.tagName === 'INPUT');
+    const [nameIn, pathIn, userIn, pwIn, _roChk, guestChk] = shInputs;
+    nameIn.value = 'media';
+    pathIn.value = '/mnt/sda1/media';
+    guestChk.checked = false;
+    await guestChk.dispatch('change');
+    userIn.value = 'alice';
+    // Control char in password must be rejected without POST
+    pwIn.value = 'bad\x07pass';
+    const saveShareB = dom.findAll(shFooter, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('添加'))[0];
+    await saveShareB.click();
+    assert.equal(posts.length, 0, 'SMB password with control chars must be rejected client-side');
+
+    pwIn.value = 'StrongPass#60';
+    await saveShareB.click();
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].url, '/api/services/storage');
+    assert.equal(posts[0].body.action, 'add_share');
+    assert.equal(posts[0].body.guest_ok, false);
+    assert.equal(posts[0].body.users, 'alice');
+    assert.equal(posts[0].body.password, 'StrongPass#60');
+
+    // 2. Hardened structured socat sub-tab inside services/ddns
+    const scView = await renderServicesView(ctx, 'socat');
+    const scTabs = dom.findAll(scView, (n) => n.attrs?.role === 'tab');
+    assert.deepEqual(scTabs.map((b) => dom.collectText(b).trim()), ['DDNS 与 UPnP', 'IPv4/IPv6 端口转发 (socat)']);
+    assert.ok(dom.collectText(scView).includes('NAS-HTTPS'), 'socat sub-tab must render rules table');
+
+    const addRuleB = dom.findAll(scView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('新增规则'))[0];
+    await addRuleB.click();
+    const scContent = store.getState().modal.content;
+    const scFooter = store.getState().modal.footer;
+    const scInputs = dom.findAll(scContent, (n) => n.tagName === 'INPUT');
+    const [rNameIn, _lAddrIn, lPortIn, dAddrIn, dPortIn, owChk] = scInputs;
+    const protoSel = dom.findAll(scContent, (n) => n.tagName === 'SELECT')[0];
+    rNameIn.value = 'Web-V6';
+    protoSel.value = 'tcp6';
+    lPortIn.value = '9443';
+    dAddrIn.value = '192.168.10.20,exec:sh'; // Injection attempt rejected
+    dPortIn.value = '443';
+    owChk.checked = true;
+    const saveRuleB = dom.findAll(scFooter, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('添加转发规则'))[0];
+    await saveRuleB.click();
+    assert.equal(posts.length, 1, 'socat injection payload must be blocked client-side');
+
+    dAddrIn.value = '192.168.10.20';
+    await saveRuleB.click();
+    assert.equal(posts.length, 2);
+    assert.equal(posts[1].url, '/api/services/socat');
+    assert.deepEqual(posts[1].body, {
+      action: 'add',
+      name: 'Web-V6',
+      proto: 'tcp6',
+      listen_addr: '',
+      listen_port: 9443,
+      dest_addr: '192.168.10.20',
+      dest_port: 443,
+      enabled: true,
+      open_wan: true,
+    });
+    assert.equal('spec' in posts[1].body, false, 'socat must use structured fields, never raw spec');
+  } finally {
+    dom.restore();
+  }
+});
+
+test('FerroOS 6.0 Issue #50: Tailscale netfilter_mode selector defaults off, renders saved mode, and posts updated value', async () => {
+  const dom = installMiniDom();
+  try {
+    const store = createStore();
+    let saved = null;
+    const api = {
+      get: async (url) => {
+        if (url === '/api/system/packages') return { packages: [], catalog: [] };
+        if (url.endsWith('app=all')) return { apps: [{ id: 'tailscale', installed: true, zh_name: 'Tailscale' }] };
+        return { app: 'tailscale', installed: true, accept_dns: false, netfilter_mode: 'nodivert' };
+      },
+      post: async (_url, body) => { saved = body; return { ok: true, app: 'tailscale', ...body }; },
+    };
+    const host = await renderAppStoreTab({ api, store }, async () => {}, {}, { mkPills: () => document.createElement('div') });
+    const btnBy = (node, text) => dom.findAll(node, (n) => n.tagName === 'BUTTON' && dom.collectText(n).trim() === text)[0];
+    await btnBy(host, '配置').click();
+    const { content, footer } = store.getState().modal;
+    const nfSel = dom.findAll(content, (n) => n.tagName === 'SELECT')[0];
+    assert.ok(nfSel, 'expected netfilter_mode <select> in Tailscale modal');
+    assert.equal(nfSel.value, 'nodivert');
+    assert.deepEqual(nfSel.options.map((o) => o.attrs?.value ?? o.value), ['off', 'nodivert', 'on']);
+    nfSel.value = 'on';
+    await btnBy(footer, '应用并上线').click();
+    assert.equal(saved.action, 'save');
+    assert.equal(saved.netfilter_mode, 'on');
+  } finally {
+    dom.restore();
+  }
+});
+
+test('FerroOS 6.0 ZMesh PR #543: switch_bands + warnings/tx, null-safe radio pills, set_node_radio & wireless-backhaul guard', async () => {
+  const dom = installMiniDom();
+  try {
+    // 1. summarizeRadio null-safety & states
+    assert.equal(summarizeRadio({ subband: '2g', channel: 6, bw_mhz: 20, live: true, up: true }).text, '2.4G ch6 · 20M');
+    assert.equal(summarizeRadio({ subband: '5g', channel: 149, bw_mhz: 80, live: true, up: true, cfg_state: 'pending' }).text, '5G ch149 · 80M · 待生效');
+    assert.equal(summarizeRadio({ subband: '2g', disabled: true, mesh_off: true }).text, '2.4G 已关');
+    const offlineSum = summarizeRadio({ subband: '5g', live: false, channel: null, bw_mhz: null, htmode: null, txpower: null, cfg_state: 'rejected', cfg_error: 'caps' });
+    assert.equal(offlineSum.text, '5G 被拒绝');
+    assert.equal(offlineSum.tone, 'danger');
+
+    // 2. renderMeshTab mesh-wide band switch + node list live radio pills
+    const store = createStore();
+    const posts = [];
+    const mkJson = (b) => ({ ok: true, status: 200, headers: new Map([['content-type', 'application/json']]), text: async () => JSON.stringify(b) });
+    const meshPayload = {
+      enabled: true,
+      running: true,
+      arch_mode: 'zmesh_hybrid',
+      role: 'controller',
+      al_mac: '02:5a:4d:00:00:01',
+      backhaul_policy: 'auto',
+      band_2g_disabled: false,
+      band_5g_disabled: true,
+      nodes: [
+        {
+          al_mac: 'aa:bb:cc:dd:ee:01',
+          name: 'Study-AP',
+          role: 'agent',
+          online: true,
+          backhaul_type: 'ethernet',
+          radios: [
+            { subband: '2g', band: '2.4G', live: true, up: true, channel: 6, bw_mhz: 20, htmode: 'HE20', txpower: 17, chan_util_pct: 18, sta_count: 3, disabled: false, mesh_off: false, cfg_state: 'applied', cfg_error: '', supported_channels: ['auto', '1', '6', '11'], supported_htmodes: ['HT20', 'HE20', 'HE40'] },
+            { subband: '5g', band: '5G', live: false, up: false, channel: null, bw_mhz: null, htmode: null, txpower: null, chan_util_pct: null, sta_count: null, disabled: false, mesh_off: true, cfg_state: 'pending', cfg_error: '' },
+          ],
+        },
+        {
+          al_mac: 'aa:bb:cc:dd:ee:02',
+          name: 'Bedroom-Wireless',
+          role: 'agent',
+          online: true,
+          backhaul_type: 'wireless',
+          radios: [
+            { subband: '5g', band: '5G', live: true, up: true, channel: 149, bw_mhz: 80, htmode: 'HE80', txpower: 20, chan_util_pct: 25, sta_count: 1, disabled: false, mesh_off: false, cfg_state: 'rejected', cfg_error: 'caps' },
+          ],
+        },
+      ],
+      discovered: [],
+    };
+    const api = createApiClient({
+      store,
+      fetchImpl: async (url, init) => {
+        if ((init?.method || 'GET') === 'POST') {
+          const body = init?.body ? JSON.parse(init.body) : {};
+          posts.push({ url, body });
+          if (body.action === 'switch_bands') {
+            return mkJson({
+              ok: true,
+              saved: true,
+              tx_id: 'tx-zmesh-543',
+              tx: { id: 'tx-zmesh-543', kind: 'ferro_tx', domains: ['wireless_core'], phase: 'pending', remaining_secs: 90 },
+              band_2g_disabled: body.band === '2g' ? body.disabled : meshPayload.band_2g_disabled,
+              band_5g_disabled: body.band === '5g' ? body.disabled : meshPayload.band_5g_disabled,
+              warnings: body.disabled ? ['已跳过非有线回程节点 Bedroom-Wireless 的 2g 关闭操作'] : [],
+            });
+          }
+          return mkJson({ ok: true, saved: true, queued: false, online: true });
+        }
+        if (url === '/api/wireless/mesh') return mkJson(meshPayload);
+        return mkJson({ clients: [] });
+      },
+    });
+    const ctx = { store, api };
+    const mView = await renderMeshTab(ctx);
+
+    const sw2g = dom.findAll(mView, (n) => n.tagName === 'INPUT' && n.dataset?.meshBand === '2g')[0];
+    const sw5g = dom.findAll(mView, (n) => n.tagName === 'INPUT' && n.dataset?.meshBand === '5g')[0];
+    assert.ok(sw2g && sw5g, 'expected 全网 2.4G & 全网 5G switches');
+    assert.equal(sw2g.checked, true, '2.4G enabled => checked=true');
+    assert.equal(sw5g.checked, false, '5G disabled => checked=false');
+
+    // Switch to 节点列表 tab and verify null-safe radio summary pills
+    const listTab = dom.findAll(mView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).trim() === '节点列表')[0];
+    await listTab.click();
+    const listTxt = dom.collectText(mView);
+    assert.ok(listTxt.includes('2.4G ch6 · 20M'), `expected live 2.4G pill: ${listTxt}`);
+    assert.ok(listTxt.includes('5G 已关') && listTxt.includes('待生效'), `expected mesh_off/pending pill: ${listTxt}`);
+    assert.ok(listTxt.includes('5G ch149 · 80M · 被拒绝'), `expected rejected pill: ${listTxt}`);
+    assert.equal(/\b(null|undefined|NaN)\b/.test(listTxt), false, `must never print null/undefined/NaN: ${listTxt}`);
+
+    // Disabling 2.4G opens confirmation modal with wireless-backhaul warning -> confirm triggers switch_bands + txStatus + warning toast
+    sw2g.checked = false;
+    await sw2g.dispatch('change');
+    assert.equal(store.getState().modal.open, true);
+    assert.ok(dom.collectText(store.getState().modal.content).includes('无线回程'), 'disable modal must warn about wireless backhaul');
+    const confirmDisableB = dom.findAll(store.getState().modal.footer, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('确认关闭'))[0];
+    await confirmDisableB.click();
+    assert.deepEqual(posts[0], { url: '/api/wireless/mesh', body: { action: 'switch_bands', band: '2g', disabled: true } });
+    assert.equal(store.getState().txStatus?.tx_id, 'tx-zmesh-543', 'Class A switch_bands must trigger global txStatus via api.js');
+    assert.ok(store.getState().toasts.some((t) => t.tone === 'warn' && t.message.includes('Bedroom-Wireless')), 'warnings[] must surface as warn toast');
+
+    // Enabling 5G directly sends switch_bands { band: '5g', disabled: false }
+    const sw5gReloaded = dom.findAll(mView, (n) => n.tagName === 'INPUT' && n.dataset?.meshBand === '5g')[0];
+    sw5gReloaded.checked = true;
+    await sw5gReloaded.dispatch('change');
+    assert.deepEqual(posts[1], { url: '/api/wireless/mesh', body: { action: 'switch_bands', band: '5g', disabled: false } });
+    mView._cleanup?.();
+
+    // 3. subont-drawer.js per-band set_node_radio + supported_channels/htmodes + null telemetry + wireless backhaul guard
+    openSubOntConsole(ctx, { node: meshPayload.nodes[0], meshData: meshPayload, allNodes: meshPayload.nodes, initialTab: 'rf' });
+    const drw = store.getState().drawer.content;
+    const drwTxt = dom.collectText(drw);
+    assert.ok(drwTxt.includes('全网已关') && drwTxt.includes('待生效'), `expected mesh_off & pending badges: ${drwTxt}`);
+    assert.equal(/\b(null|undefined|NaN)\b/.test(drwTxt), false, `subont drawer must never render null/undefined/NaN: ${drwTxt}`);
+
+    const card2g = dom.findAll(drw, (n) => n.className === 'subont-radio-card' && n.attrs?.['data-band'] === '2g')[0];
+    const chSel2g = dom.findAll(card2g, (n) => n.dataset?.radioField === 'channel')[0];
+    const htSel2g = dom.findAll(card2g, (n) => n.dataset?.radioField === 'htmode')[0];
+    const plSel2g = dom.findAll(card2g, (n) => n.dataset?.radioField === 'power_level')[0];
+    const enChk2g = dom.findAll(card2g, (n) => n.dataset?.radioEnable === '2g')[0];
+    assert.deepEqual(chSel2g.options.map((o) => o.attrs?.value ?? o.value), ['auto', '1', '6', '11']);
+    assert.deepEqual(htSel2g.options.map((o) => o.attrs?.value ?? o.value), ['auto', 'HT20', 'HE20', 'HE40']);
+    chSel2g.value = '11';
+    htSel2g.value = 'HE40';
+    plSel2g.value = 'middle';
+    enChk2g.checked = false;
+    const apply2g = dom.findAll(card2g, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('应用射频设置'))[0];
+    await apply2g.click();
+    assert.deepEqual(posts[2], {
+      url: '/api/wireless/mesh',
+      body: {
+        action: 'set_node_radio',
+        al_mac: 'aa:bb:cc:dd:ee:01',
+        band: '2g',
+        channel: 11,
+        htmode: 'HE40',
+        disabled: true,
+        is_local: false,
+        power_level: 'middle',
+      },
+    });
+    store.closeDrawer();
+
+    // 4. Wireless backhaul satellite guard blocks disabling radio (0 POSTs)
+    openSubOntConsole(ctx, { node: meshPayload.nodes[1], meshData: meshPayload, allNodes: meshPayload.nodes, initialTab: 'rf' });
+    const wDrw = store.getState().drawer.content;
+    assert.ok(dom.collectText(wDrw).includes('被拒绝') && dom.collectText(wDrw).includes('能力不支持'), 'rejected cfg_error must render clearly');
+    const wCard5g = dom.findAll(wDrw, (n) => n.className === 'subont-radio-card' && n.attrs?.['data-band'] === '5g')[0];
+    const wEnChk = dom.findAll(wCard5g, (n) => n.dataset?.radioEnable === '5g')[0];
+    wEnChk.checked = false;
+    await wEnChk.dispatch('change');
+    assert.equal(wEnChk.checked, true, 'wireless backhaul guard must immediately revert disable toggle');
+    wEnChk.checked = false;
+    const wApply = dom.findAll(wCard5g, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('应用射频设置'))[0];
+    const postsBeforeGuard = posts.length;
+    await wApply.click();
+    assert.equal(posts.length, postsBeforeGuard, 'wireless backhaul guard must block set_node_radio disabled:true POST');
+    store.closeDrawer();
+  } finally {
+    dom.restore();
+  }
+});
+
+test('FerroOS 6.0 sticky .tx-banner-progress countdown bar & clients live sparkline / quick actions', async () => {
+  const dom = installMiniDom();
+  const ft = installFakeTimers();
+  const prevWin = globalThis.window;
+  const winEt = new EventTarget();
+  globalThis.window = {
+    innerWidth: 1280,
+    addEventListener: winEt.addEventListener.bind(winEt),
+    removeEventListener: winEt.removeEventListener.bind(winEt),
+    dispatchEvent: winEt.dispatchEvent.bind(winEt),
+  };
+  try {
+    // 1. Sticky .tx-banner-progress countdown bar tracks remaining seconds
+    const shellStore = createStore({
+      auth: { checked: true, authenticated: true, username: 'root', csrfToken: 't', error: '' },
+      txStatus: { tx_id: 'tx-prog-1', tx_kind: 'ferro_tx', domains: ['wireless_core'], phase: 'pending_confirm', deadline_remaining_s: 90 },
+    });
+    shellStore.bindHooks({ refreshTxStatus: async () => null, navigate: () => {}, refreshOverview: async () => ({}) });
+    const root = document.createElement('div');
+    const shell = mountAppShell({
+      rootEl: root,
+      store: shellStore,
+      api: { isReplayMode: () => false, get: async () => ({}), post: async () => ({ ok: true }), authStatus: async () => ({ password_empty: false }) },
+    });
+    try {
+      await ft.flushMicrotasks(24);
+      const progWrap = dom.findAll(root, (n) => n.className === 'tx-banner-progress')[0];
+      assert.ok(progWrap, 'expected .tx-banner-progress inside .tx-banner');
+      assert.equal(progWrap.children[0].style.width, '100.0%');
+      await ft.advanceBy(45_000);
+      assert.equal(progWrap.children[0].style.width, '50.0%', 'progress bar must shrink to 50.0% after 45s of 90s countdown');
+    } finally {
+      shell.destroy();
+    }
+
+    // 2. Clients live rate emphasis, VIP/限速/拉黑 quick actions, and live SVG sparkline + offload breakdown in drawer
+    const cliStore = createStore();
+    const cliPosts = [];
+    const clientRow = {
+      mac: 'aa:bb:cc:11:22:33',
+      hostname: 'MacBook-Pro',
+      ip: '192.168.10.22',
+      online: true,
+      access: 'MLO',
+      access_type: 'wifi',
+      mld_sta: true,
+      wifi_standard: 'Wi-Fi 7 MLO',
+      signal_dbm: -52,
+      rx_bit_s: 24_000_000,
+      tx_bit_s: 4_000_000,
+      hw_offload_conns: 18,
+      active_conns: 20,
+      member_groups: [],
+    };
+    const cliCtx = {
+      store: cliStore,
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => {
+          if (url === '/api/clients/list') return { clients: [clientRow] };
+          if (url === '/api/clients/groups') return { groups: [] };
+          if (url === '/api/traffic/limits') return { used: 0, max: 32, entries: [] };
+          if (url === '/api/traffic/ikuai') return { conn_limits: [], schedules: [] };
+          return {};
+        },
+        post: async (url, body) => { cliPosts.push({ url, body }); return { ok: true }; },
+        del: async () => ({ ok: true }),
+      },
+    };
+    const cView = await renderClientsView(cliCtx, 'list');
+    const cTxt = dom.collectText(cView);
+    assert.ok(cTxt.includes('↓') && cTxt.includes('↑'), 'active client must display live ↓/↑ rates');
+    const vipBtn = dom.findAll(cView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).trim() === 'VIP')[0];
+    const limBtn = dom.findAll(cView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).trim() === '限速')[0];
+    const blkBtn = dom.findAll(cView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).trim() === '拉黑')[0];
+    assert.ok(vipBtn && limBtn && blkBtn, 'expected VIP, 限速, 拉黑 quick action controls');
+
+    await vipBtn.click();
+    assert.equal(cliPosts[0].url, '/api/clients/groups');
+    assert.equal(cliPosts[0].body.id, 'ferro_vip');
+    assert.deepEqual(cliPosts[0].body.members, ['AA:BB:CC:11:22:33']);
+
+    const mgrBtn = dom.findAll(cView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).trim() === '管理')[0];
+    await mgrBtn.click();
+    const drawerContent = cliStore.getState().drawer.content;
+    const svgs = dom.findAll(drawerContent, (n) => n.tagName === 'SVG');
+    const polylines = dom.findAll(drawerContent, (n) => n.tagName === 'POLYLINE');
+    assert.ok(svgs.length >= 1 && polylines.length >= 2, 'client drawer must render inline SVG DL/UL sparkline');
+    const dTxt = dom.collectText(drawerContent);
+    assert.ok(dTxt.includes('极佳'), `expected signal quality badge 极佳: ${dTxt}`);
+    assert.ok(dTxt.includes('硬件卸载 18 (90%)'), `expected offload breakdown: ${dTxt}`);
+    cliStore.closeDrawer();
+    cView._cleanup?.();
+  } finally {
+    globalThis.window = prevWin;
+    ft.restore();
+    dom.restore();
+  }
+});
+
+test('FerroOS 6.0 final audit fixes: P1-1 backhaul_policy, P1-2 sticky .wb-banners, P1-3 isMeshOff override, P2-1 armed SSE guard, P2-2 cmdkOpen logout reset, P2-3 audit timer cleanup', async () => {
+  const dom = installMiniDom();
+  const ft = installFakeTimers();
+  const prevWin = globalThis.window;
+  const winEt = new EventTarget();
+  globalThis.window = {
+    innerWidth: 1280,
+    addEventListener: winEt.addEventListener.bind(winEt),
+    removeEventListener: winEt.removeEventListener.bind(winEt),
+    dispatchEvent: winEt.dispatchEvent.bind(winEt),
+  };
+  try {
+    // [P1-1] ZMesh backhaul_policy init (prefers backhaul_policy over legacy backhaul_mode, defaults to 'wired') & POST
+    const meshPosts = [];
+    const mkMeshCtx = (payload) => ({
+      store: createStore(),
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => (url === '/api/wireless/mesh' ? payload : { clients: [] }),
+        post: async (url, body) => { meshPosts.push({ url, body }); return { ok: true }; },
+      },
+    });
+    const mView1 = await renderMeshTab(mkMeshCtx({
+      enabled: true, running: true, arch_mode: 'zmesh_hybrid', role: 'controller',
+      backhaul_policy: 'wired', backhaul_mode: 'auto', smart_connect: true,
+      ssid: 'MeshHome', encryption: 'sae-mixed', nodes: [], discovered: [],
+    }));
+    const findBhSel = (root) => dom.findAll(root, (n) => n.tagName === 'SELECT').find((s) =>
+      dom.findAll(s, (o) => o.tagName === 'OPTION' && (o.attrs?.value ?? o.value) === 'wireless').length > 0
+    );
+    const bhSel1 = findBhSel(mView1);
+    assert.ok(bhSel1, 'expected 回程策略 <select>');
+    assert.equal(bhSel1.value, 'wired', 'P1-1: must read backhaul_policy (wired) over legacy backhaul_mode (auto)');
+    bhSel1.value = 'wireless';
+    await dom.findAll(mView1, (n) => n.tagName === 'FORM')[0].dispatch('submit');
+    await ft.flushMicrotasks(24);
+    assert.equal(meshPosts[0].body.backhaul_policy, 'wireless', 'P1-1: save payload must include backhaul_policy');
+    assert.equal(meshPosts[0].body.backhaul_mode, 'wireless', 'P1-1: save payload must also keep backhaul_mode');
+    mView1._cleanup?.();
+
+    const mViewDef = await renderMeshTab(mkMeshCtx({
+      enabled: true, running: true, arch_mode: 'zmesh_hybrid', role: 'controller',
+      smart_connect: true, ssid: 'MeshHome', encryption: 'sae-mixed', nodes: [], discovered: [],
+    }));
+    assert.equal(findBhSel(mViewDef).value, 'wired', 'P1-1: missing backhaul_policy/backhaul_mode must default to wired');
+    mViewDef._cleanup?.();
+
+    // [P1-2] Sticky .tx-banner containing block: .wb-banners class + CSS display: contents & flex: none
+    const cssText = fs.readFileSync(path.join(WEB_ROOT, 'src/styles/app.css'), 'utf8');
+    assert.match(cssText, /\.wb-banners\s*\{\s*display:\s*contents;\s*\}/, 'P1-2: app.css must declare .wb-banners { display: contents; }');
+    assert.match(cssText, /\.tx-banner,\s*\.replay-banner\s*\{[^}]*flex:\s*none;/, 'P1-2: .tx-banner, .replay-banner must declare flex: none;');
+
+    const shellStore = createStore({
+      auth: { checked: true, authenticated: true, username: 'root', csrfToken: 't1', error: '' },
+      txStatus: { tx_id: 'tx-sticky-1', tx_kind: 'ferro_tx', domains: ['wireless_core'], phase: 'pending_confirm', deadline_remaining_s: 90 },
+    });
+    shellStore.bindHooks({ refreshTxStatus: async () => null, navigate: () => {}, refreshOverview: async () => ({}) });
+    const shellRoot = document.createElement('div');
+    const shell = mountAppShell({
+      rootEl: shellRoot,
+      store: shellStore,
+      api: { isReplayMode: () => false, get: async () => ({}), post: async () => ({ ok: true }), authStatus: async () => ({ password_empty: false }) },
+    });
+    try {
+      await ft.flushMicrotasks(24);
+      const bannersHost = dom.findAll(shellRoot, (n) => n.className === 'wb-banners')[0];
+      assert.ok(bannersHost, 'P1-2: bannerHost must have class wb-banners');
+      assert.ok(dom.findAll(bannersHost, (n) => n.className === 'tx-banner').length === 1, 'P1-2: .tx-banner must render inside .wb-banners');
+
+      // [P2-2] cmdkOpen must reset on logout/401 so re-login does not pop stale ⌘K palette
+      shellStore.setCmdkOpen(true);
+      await ft.flushMicrotasks(16);
+      assert.equal(shellStore.getState().cmdkOpen, true);
+      assert.ok(dom.findAll(shellRoot, (n) => String(n.className).includes('cmdk-box')).length === 1, 'P2-2: cmdk box should render while open');
+
+      shellStore.setState({ auth: { checked: true, authenticated: false, username: '', csrfToken: '', error: '' }, txStatus: null });
+      await ft.flushMicrotasks(16);
+      assert.equal(shellStore.getState().cmdkOpen, false, 'P2-2: cmdkOpen must reset to false on logout/401');
+
+      shellStore.setState({ auth: { checked: true, authenticated: true, username: 'root', csrfToken: 't2', error: '' } });
+      await ft.flushMicrotasks(24);
+      assert.equal(shellStore.getState().cmdkOpen, false, 'P2-2: cmdkOpen must remain false after re-login');
+      assert.equal(dom.findAll(shellRoot, (n) => String(n.className).includes('cmdk-box')).length, 0, 'P2-2: stale ⌘K palette must NOT re-open upon re-login');
+    } finally {
+      shell.destroy();
+    }
+
+    // [P1-3] subont-drawer.js isMeshOff: omit disabled when reqOv.disabled == null, preserve explicit reqOv.disabled, allow wireless-backhaul edits
+    const rfStore = createStore();
+    const rfPosts = [];
+    const rfCtx = {
+      store: rfStore,
+      api: {
+        isReplayMode: () => false,
+        get: async () => ({}),
+        post: async (url, body) => { rfPosts.push({ url, body }); return { ok: true, saved: true, queued: false }; },
+      },
+    };
+    const meshOffNode = {
+      al_mac: 'aa:bb:cc:dd:ee:10',
+      name: 'Wired-Sat',
+      role: 'agent',
+      online: true,
+      backhaul_type: 'ethernet',
+      radios: [
+        { subband: '5g', band: '5G', live: true, up: false, channel: 36, bw_mhz: 80, htmode: 'HE80', txpower: 20, disabled: true, mesh_off: true, requested: { disabled: null }, supported_channels: ['auto', '36', '149'], supported_htmodes: ['HE40', 'HE80'] },
+        { subband: '2g', band: '2.4G', live: true, up: false, channel: 6, bw_mhz: 20, htmode: 'HE20', txpower: 17, disabled: true, mesh_off: true, requested: { disabled: true }, supported_channels: ['auto', '1', '6', '11'], supported_htmodes: ['HE20', 'HE40'] },
+      ],
+    };
+    const wirelessMeshOffNode = {
+      al_mac: 'aa:bb:cc:dd:ee:11',
+      name: 'Wireless-Sat',
+      role: 'agent',
+      online: true,
+      backhaul_type: 'wireless',
+      radios: [
+        { subband: '2g', band: '2.4G', live: true, up: false, channel: 6, bw_mhz: 20, htmode: 'HE20', txpower: 17, disabled: true, mesh_off: true, requested: { disabled: null }, supported_channels: ['auto', '1', '6', '11'], supported_htmodes: ['HE20', 'HE40'] },
+      ],
+    };
+    openSubOntConsole(rfCtx, { node: meshOffNode, meshData: { al_mac: '02:5a:4d:00:00:01', band_5g_disabled: true, band_2g_disabled: true }, allNodes: [meshOffNode, wirelessMeshOffNode], initialTab: 'rf' });
+    const drwRf = rfStore.getState().drawer.content;
+    const card5gOff = dom.findAll(drwRf, (n) => n.className === 'subont-radio-card' && n.attrs?.['data-band'] === '5g')[0];
+    dom.findAll(card5gOff, (n) => n.dataset?.radioField === 'channel')[0].value = '149';
+    await dom.findAll(card5gOff, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('应用射频设置'))[0].click();
+    assert.equal(rfPosts.length, 1);
+    assert.equal(rfPosts[0].body.channel, 149);
+    assert.equal('disabled' in rfPosts[0].body, false, 'P1-3: isMeshOff with reqOv.disabled==null must omit disabled from set_node_radio payload');
+
+    const card2gExplicit = dom.findAll(drwRf, (n) => n.className === 'subont-radio-card' && n.attrs?.['data-band'] === '2g')[0];
+    dom.findAll(card2gExplicit, (n) => n.dataset?.radioField === 'channel')[0].value = '11';
+    await dom.findAll(card2gExplicit, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('应用射频设置'))[0].click();
+    assert.equal(rfPosts.length, 2);
+    assert.equal(rfPosts[1].body.channel, 11);
+    assert.equal(rfPosts[1].body.disabled, true, 'P1-3: isMeshOff with explicit reqOv.disabled=true must preserve disabled:true');
+    rfStore.closeDrawer();
+
+    openSubOntConsole(rfCtx, { node: wirelessMeshOffNode, meshData: { al_mac: '02:5a:4d:00:00:01', band_2g_disabled: true }, allNodes: [meshOffNode, wirelessMeshOffNode], initialTab: 'rf' });
+    const wCard2gOff = dom.findAll(rfStore.getState().drawer.content, (n) => n.className === 'subont-radio-card' && n.attrs?.['data-band'] === '2g')[0];
+    dom.findAll(wCard2gOff, (n) => n.dataset?.radioField === 'channel')[0].value = '11';
+    await dom.findAll(wCard2gOff, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('应用射频设置'))[0].click();
+    assert.equal(rfPosts.length, 3, 'P1-3: wireless-backhaul satellite channel edit under isMeshOff must NOT be falsely blocked');
+    assert.equal(rfPosts[2].body.channel, 11);
+    assert.equal('disabled' in rfPosts[2].body, false, 'P1-3: wireless-backhaul isMeshOff edit must omit disabled');
+    rfStore.closeDrawer();
+
+    // [P2-1] clients/list SSE clients.delta does NOT reset armed 拉黑 confirmBtn mid-confirmation, and flushes deferred repaint after disarm timeout
+    const cliStore = createStore({
+      auth: { checked: true, authenticated: true, username: 'root', csrfToken: 't', error: '' },
+      route: { domain: 'clients', subRoute: 'list', hash: '#clients/list' },
+    });
+    const cliPosts = [];
+    const baseClient = {
+      mac: 'aa:bb:cc:11:22:33', hostname: 'Studio-Mac', ip: '192.168.10.25',
+      online: true, access: 'MLO', access_type: 'wifi', rx_bit_s: 10_000_000, tx_bit_s: 2_000_000,
+    };
+    const cliView = await renderClientsView({
+      store: cliStore,
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => (url === '/api/clients/list' ? { clients: [baseClient] } : {}),
+        post: async (url, body) => { cliPosts.push({ url, body }); return { ok: true }; },
+      },
+    }, 'list');
+    cliView.isConnected = true;
+
+    const getBlkBtn = () => dom.findAll(cliView, (n) => n.tagName === 'BUTTON' && (n.textContent === '确认拉黑?' || dom.collectText(n).trim() === '拉黑'))[0];
+    const blk1 = getBlkBtn();
+    assert.equal(dom.collectText(blk1).trim(), '拉黑');
+    await blk1.click();
+    assert.equal(blk1.textContent, '确认拉黑?');
+    assert.equal(blk1.dataset.armed, '1');
+
+    // Simulate 4s SSE clients.delta arriving while confirmBtn is armed
+    cliStore.setState({ clients: [{ ...baseClient, hostname: 'Studio-Mac-SSE' }] });
+    await ft.flushMicrotasks(12);
+    assert.equal(getBlkBtn(), blk1, 'P2-1: SSE clients.delta must NOT destroy armed confirmBtn');
+    assert.equal(blk1.textContent, '确认拉黑?', 'P2-1: armed confirmBtn label must stay intact across SSE frame');
+    assert.equal(blk1.dataset.armed, '1');
+
+    // Letting 3.5s disarm window expire flushes deferred SSE repaint cleanly
+    await ft.advanceBy(3600);
+    assert.ok(dom.collectText(cliView).includes('Studio-Mac-SSE'), 'P2-1: deferred SSE repaint must flush once confirmBtn disarms');
+
+    // Arm again, survive SSE frame, and complete 2nd click -> POST block
+    const blk2 = getBlkBtn();
+    await blk2.click();
+    assert.equal(blk2.textContent, '确认拉黑?');
+    cliStore.setState({ clients: [{ ...baseClient, hostname: 'Studio-Mac-SSE2' }] });
+    await ft.flushMicrotasks(12);
+    assert.equal(getBlkBtn(), blk2);
+    assert.equal(blk2.dataset.armed, '1');
+    await blk2.click();
+    await ft.flushMicrotasks(12);
+    assert.equal(cliPosts.length, 1, 'P2-1: 2nd click after SSE frame must execute block POST');
+    assert.equal(cliPosts[0].body.action, 'block');
+    cliView.isConnected = false;
+    cliView._cleanup?.();
+
+    // [P2-3] overview/index.js tracks 40ms __ferroPendingHealthAudit timer in staggerTimers so _cleanup clears it
+    globalThis.window.__ferroPendingHealthAudit = true;
+    const ovStore = createStore({ route: { domain: 'overview', subRoute: 'overview', hash: '#overview' } });
+    const timersBeforeOv = ft.pendingCount;
+    const ovView = await renderOverviewView({
+      store: ovStore,
+      board: { board_id: 'g100s-17n3', compatible: 'zte,g100s-17n3', capabilities: {} },
+      api: {
+        isReplayMode: () => false,
+        get: async () => ({ home: { device: { model: 'G100S-17N3' } } }),
+      },
+    }, 'overview');
+    assert.equal(globalThis.window.__ferroPendingHealthAudit, false);
+    assert.equal(ft.pendingCount, timersBeforeOv + 4, 'P2-3: 3 stagger timers + 40ms health audit timer must be scheduled');
+    ovView._cleanup();
+    assert.equal(ft.pendingCount, timersBeforeOv, 'P2-3: _cleanup() must cancel the 40ms health audit timer deterministically');
+    await ft.advanceBy(100);
+    assert.equal(ovStore.getState().modal.open, false, 'P2-3: cancelled 40ms timer must not open health audit modal');
+  } finally {
+    delete globalThis.window?.__ferroPendingHealthAudit;
+    globalThis.window = prevWin;
+    ft.restore();
     dom.restore();
   }
 });

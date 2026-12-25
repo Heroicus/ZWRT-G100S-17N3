@@ -539,10 +539,578 @@ pub fn sanitize_reqopts(raw: &str) -> String {
 }
 
 pub fn format_dns_csv(raw: &str) -> String {
-    raw.replace(',', " ")
-        .split_whitespace()
+    sanitize_ipv4_dns_list(raw)
+        .into_iter()
+        .map(|ip| ip.to_string())
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// Strip ASCII control bytes (`< 0x20` and `0x7f`, including `\r`/`\n`/`\0`) and truncate
+/// strictly at a valid UTF-8 character boundary `<= max_bytes` (never panics on multi-byte UTF-8).
+pub fn sanitize_and_truncate_utf8(s: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max_bytes));
+    for ch in s.chars() {
+        if (ch as u32) < 0x20 || ch == '\x7f' {
+            continue;
+        }
+        let clen = ch.len_utf8();
+        if out.len() + clen > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Strictly validate a Linux network device name (`IFNAMSIZ - 1 == 15`, `[A-Za-z0-9_.-]`,
+/// no path traversal `..`/`/`, no leading `-` or `.`, no whitespace/quotes).
+pub fn is_valid_netdev_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 15
+        && !s.starts_with('-')
+        && !s.starts_with('.')
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Validate a safe sysfs/procfs device path segment (same character & traversal safety as
+/// [`is_valid_netdev_name`], allowing up to 31 chars for config-level names like `pppoe-zte_iptv_wan`).
+pub fn is_safe_sysfs_dev_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 31
+        && !s.starts_with('-')
+        && !s.starts_with('.')
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Validate a UCI network interface token (safe for triggers and lookup).
+pub fn is_valid_uci_iface_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && !s.starts_with('-')
+        && !s.starts_with('.')
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Parse and deduplicate valid unicast IPv4 DNS server addresses from whitespace/comma-separated input.
+/// Rejects non-IPv4 tokens, `0.0.0.0`, `255.255.255.255`, and multicast addresses.
+pub fn sanitize_ipv4_dns_list(raw: &str) -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    for tok in raw.replace(',', " ").split_whitespace() {
+        if let Ok(ip) = tok.parse::<Ipv4Addr>() {
+            if ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() {
+                continue;
+            }
+            if !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+    }
+    out
+}
+
+/// Return the 32-bit IPv4 netmask for a CIDR prefix length (`0..=32`).
+#[inline]
+pub fn ipv4_mask(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else if prefix >= 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - u32::from(prefix))
+    }
+}
+
+/// Return `true` iff two IPv4 CIDR ranges `(net_a, pfx_a)` and `(net_b, pfx_b)` overlap.
+pub fn cidr_v4_overlaps(a: (Ipv4Addr, u8), b: (Ipv4Addr, u8)) -> bool {
+    let min_pfx = a.1.min(b.1);
+    let mask = ipv4_mask(min_pfx);
+    (u32::from(a.0) & mask) == (u32::from(b.0) & mask)
+}
+
+/// Strictly parse an IPv4 CIDR token (`a.b.c.d/p`, `0 <= p <= 32`) and canonicalize its network bits.
+pub fn parse_cidr_v4(raw: &str) -> Option<(Ipv4Addr, u8)> {
+    let (ip_s, pfx_s) = raw.split_once('/')?;
+    if pfx_s.is_empty() || !pfx_s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let ip: Ipv4Addr = ip_s.parse().ok()?;
+    let pfx: u8 = pfx_s.parse().ok()?;
+    if pfx > 32 {
+        return None;
+    }
+    let net = Ipv4Addr::from(u32::from(ip) & ipv4_mask(pfx));
+    Some((net, pfx))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClasslessRoute {
+    pub network: Ipv4Addr,
+    pub prefix: u8,
+    /// `None` represents on-link (`0.0.0.0`).
+    pub gateway: Option<Ipv4Addr>,
+}
+
+impl ClasslessRoute {
+    pub fn cidr(&self) -> String {
+        format!("{}/{}", self.network, self.prefix)
+    }
+
+    pub fn gw_str(&self) -> String {
+        self.gateway
+            .map(|g| g.to_string())
+            .unwrap_or_else(|| "0.0.0.0".to_string())
+    }
+}
+
+/// Pure-Rust RFC 3442 Option 121 / Microsoft Option 249 route parser.
+///
+/// Consumes whitespace-separated `<dest/prefix> <gateway>` pairs (udhcpc format) with strict
+/// IPv4 + CIDR validation and bounded count, discarding any malformed/injection tokens safely.
+pub fn parse_classless_routes(raw: &str, max_routes: usize) -> Vec<ClasslessRoute> {
+    let mut out: Vec<ClasslessRoute> = Vec::new();
+    let mut toks = raw.split_whitespace().peekable();
+    while out.len() < max_routes {
+        let Some(dest_tok) = toks.next() else {
+            break;
+        };
+        let Some((network, prefix)) = parse_cidr_v4(dest_tok) else {
+            continue;
+        };
+        let Some(&gw_tok) = toks.peek() else {
+            break;
+        };
+        let Ok(gw_ip) = gw_tok.parse::<Ipv4Addr>() else {
+            continue;
+        };
+        toks.next();
+        if gw_ip.is_multicast() || gw_ip.is_broadcast() {
+            continue;
+        }
+        let gateway = if gw_ip.is_unspecified() {
+            None
+        } else {
+            Some(gw_ip)
+        };
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|r| r.network == network && r.prefix == prefix)
+        {
+            existing.gateway = gateway;
+        } else {
+            out.push(ClasslessRoute {
+                network,
+                prefix,
+                gateway,
+            });
+        }
+    }
+    out
+}
+
+/// Check whether an Option 121/249 route is safe to mirror into the Linux `main` routing table.
+///
+/// Rejects:
+/// - `prefix < 8` (`0.0.0.0/0..7`)
+/// - `0.0.0.0/8` (unspecified/this-network), `127.0.0.0/8` (loopback),
+///   `169.254.0.0/16` (link-local), `224.0.0.0/4` (multicast), `240.0.0.0/4` (reserved/broadcast)
+/// - Any overlap with router LAN (`br-lan`), IPTV LAN (`br-iptv`), or active VPN subnets.
+pub fn is_safe_main_opt121_route(
+    network: Ipv4Addr,
+    prefix: u8,
+    forbidden_subnets: &[(Ipv4Addr, u8)],
+) -> bool {
+    if !(8..=32).contains(&prefix) {
+        return false;
+    }
+    const RESERVED: &[(Ipv4Addr, u8)] = &[
+        (Ipv4Addr::new(0, 0, 0, 0), 8),
+        (Ipv4Addr::new(127, 0, 0, 0), 8),
+        (Ipv4Addr::new(169, 254, 0, 0), 16),
+        (Ipv4Addr::new(224, 0, 0, 0), 4),
+        (Ipv4Addr::new(240, 0, 0, 0), 4),
+    ];
+    let cand = (network, prefix);
+    for &res in RESERVED {
+        if cidr_v4_overlaps(cand, res) {
+            return false;
+        }
+    }
+    for &forb in forbidden_subnets {
+        if cidr_v4_overlaps(cand, forb) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Check whether a gateway `/32` host route is safe to insert into `main`.
+pub fn is_safe_main_gw_host(gw: Ipv4Addr, forbidden_subnets: &[(Ipv4Addr, u8)]) -> bool {
+    if gw.is_unspecified() || gw.is_broadcast() || gw.is_multicast() || gw.is_loopback() {
+        return false;
+    }
+    is_safe_main_opt121_route(gw, 32, forbidden_subnets)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DhcpRoutePlan {
+    /// Connected subnet of the IPTV WAN lease (for Table `<T>`).
+    pub wan_connected: Option<(Ipv4Addr, u8)>,
+    /// Option 3 default gateway (ALWAYS `None` when RFC 3442 Option 121 carries valid routes).
+    pub option3_default_gw: Option<Ipv4Addr>,
+    /// Validated Option 121 + Option 249 classless routes for Table `<T>`.
+    pub classless_routes: Vec<ClasslessRoute>,
+    /// Fallback `metric 500` default gateway (first non-`0.0.0.0` classless GW) when neither
+    /// Option 3 default nor an explicit `0.0.0.0/0` classless route is present.
+    pub fallback_default_gw: Option<Ipv4Addr>,
+    /// Safe routes to mirror into `main` (`metric 208`) when `sync_opt121_main=1`.
+    pub main_routes: Vec<ClasslessRoute>,
+    /// Distinct gateway `/32` host routes required in `main` (`metric 208`) so off-subnet
+    /// (and `noprefixroute`) gateways resolve cleanly.
+    pub main_gw_hosts: Vec<Ipv4Addr>,
+    /// Effective router string for `lease.env`.
+    pub effective_router: String,
+}
+
+/// Pure RFC 3442 / Option 249 / `sync_opt121_main` route planner.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_dhcp_routes(
+    lease_ip: Option<Ipv4Addr>,
+    lease_mask_str: Option<&str>,
+    option3_router: &str,
+    staticroutes: &str,
+    msstaticroutes: &str,
+    sync_opt121_main: bool,
+    forbidden_main_subnets: &[(Ipv4Addr, u8)],
+) -> DhcpRoutePlan {
+    let wan_connected = match (lease_ip, lease_mask_str) {
+        (Some(ip), Some(mask_s)) => ipcalc_v4(&ip.to_string(), mask_s),
+        _ => None,
+    };
+
+    let opt121 = parse_classless_routes(staticroutes, 128);
+    let opt249 = parse_classless_routes(msstaticroutes, 128);
+
+    let mut classless = opt121.clone();
+    for r in opt249 {
+        if classless.len() >= 128 {
+            break;
+        }
+        if !classless
+            .iter()
+            .any(|e| e.network == r.network && e.prefix == r.prefix)
+        {
+            classless.push(r);
+        }
+    }
+
+    // RFC 3442 §3: ignore DHCP Option 3 `router` whenever Option 121 carries valid routes.
+    let option3_default_gw = if !opt121.is_empty() {
+        None
+    } else {
+        option3_router
+            .split_whitespace()
+            .find_map(|tok| tok.parse::<Ipv4Addr>().ok())
+            .filter(|ip| !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast())
+    };
+
+    let has_explicit_default = classless
+        .iter()
+        .any(|r| r.network == Ipv4Addr::UNSPECIFIED && r.prefix == 0);
+
+    // Scan for the first non-0.0.0.0 gateway across ALL classless routes (not just NR==1),
+    // and skip if Option 3 default or explicit 0.0.0.0/0 is already installed.
+    let fallback_default_gw = if option3_default_gw.is_none() && !has_explicit_default {
+        classless.iter().find_map(|r| r.gateway)
+    } else {
+        None
+    };
+
+    let mut main_routes = Vec::new();
+    let mut main_gw_hosts = Vec::new();
+    if sync_opt121_main {
+        for r in &classless {
+            if !is_safe_main_opt121_route(r.network, r.prefix, forbidden_main_subnets) {
+                continue;
+            }
+            if let Some(gw) = r.gateway {
+                if !is_safe_main_gw_host(gw, forbidden_main_subnets) {
+                    continue;
+                }
+                if !main_gw_hosts.contains(&gw) {
+                    main_gw_hosts.push(gw);
+                }
+            }
+            main_routes.push(r.clone());
+        }
+    }
+
+    let explicit_default_gw = classless
+        .iter()
+        .find(|r| r.network == Ipv4Addr::UNSPECIFIED && r.prefix == 0)
+        .and_then(|r| r.gateway);
+    let effective_router = option3_default_gw
+        .or(explicit_default_gw)
+        .or(fallback_default_gw)
+        .map(|g| g.to_string())
+        .unwrap_or_default();
+
+    DhcpRoutePlan {
+        wan_connected,
+        option3_default_gw,
+        classless_routes: classless,
+        fallback_default_gw,
+        main_routes,
+        main_gw_hosts,
+        effective_router,
+    }
+}
+
+/// Update ONLY `6,*` entries in a `dhcp.zte_iptv_lan.dhcp_option` list while preserving all
+/// other STB DHCP options (e.g. Option 43, 121, 125).
+///
+/// Returns `Some(updated_list)` iff the resulting list differs from `existing`, or `None` if clean.
+pub fn update_dhcp_option_6(existing: &[String], want_opt6: Option<&str>) -> Option<Vec<String>> {
+    let mut desired: Vec<String> = Vec::with_capacity(existing.len() + 1);
+    for entry in existing {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() || trimmed.starts_with("6,") || trimmed == "6" {
+            continue;
+        }
+        desired.push(trimmed.to_string());
+    }
+    if let Some(opt6) = want_opt6 {
+        let t = opt6.trim();
+        if !t.is_empty() {
+            desired.push(t.to_string());
+        }
+    }
+    if existing.len() == desired.len()
+        && existing
+            .iter()
+            .zip(desired.iter())
+            .all(|(a, b)| a.trim() == b.as_str())
+    {
+        None
+    } else {
+        Some(desired)
+    }
+}
+
+/// Single deterministic precedence rule for `/proc/sys/net/ipv4/conf/<dev>/force_igmp_version`
+/// across `zte-iptv-omcproxy` and `zte-iptv-msd` (eliminates clobbering and stuck `2` on reset).
+pub fn resolve_force_igmp_version(
+    omc_enabled: bool,
+    omc_igmp_ver: &str,
+    msd_enabled: bool,
+    msd_igmp_ver: &str,
+) -> u8 {
+    if omc_enabled && omc_igmp_ver.trim() == "2" {
+        return 2;
+    }
+    if msd_enabled {
+        match msd_igmp_ver.trim() {
+            "2" => return 2,
+            "3" => return 3,
+            _ => {}
+        }
+    }
+    0
+}
+
+/// Parse `bind_cpu` from CLI (`-C <val>`) or `runtime.cfg`: accepts `0`, `1`, `cpu0`, `cpu1`, etc.
+/// Returns `-1` for disabled/invalid values.
+pub fn parse_bind_cpu_cli(raw: &str) -> i32 {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "none" || s == "off" || s == "-1" {
+        return -1;
+    }
+    let digits = s.strip_prefix("cpu").unwrap_or(&s);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return -1;
+    }
+    match digits.parse::<i32>() {
+        Ok(n) if (0..16).contains(&n) => n,
+        _ => -1,
+    }
+}
+
+/// Parse `zte_msd.main.bind_cpu` UCI option where `""` or `"0"` means unpinned (`-1`),
+/// while `"cpu0"` pins CPU 0 and `"cpu1"`/`"1"` pin CPU 1.
+pub fn parse_bind_cpu_uci(raw: &str) -> i32 {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "0" || s == "none" || s == "off" || s == "-1" {
+        return -1;
+    }
+    parse_bind_cpu_cli(&s)
+}
+
+/// Parse `/proc/net/route` and return every active interface carrying an IPv4 default route (`0.0.0.0/0`).
+pub fn parse_proc_net_route_default_devs(content: &str) -> Vec<String> {
+    let mut devs = Vec::new();
+    for line in content.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 8 {
+            continue;
+        }
+        let iface = cols[0];
+        let dest = cols[1];
+        let flags = u32::from_str_radix(cols[3], 16).unwrap_or(0);
+        let mask = cols[7];
+        // RTF_UP = 0x1; default route has dest == 00000000 and mask == 00000000
+        if (flags & 0x1) != 0 && dest == "00000000" && mask == "00000000" {
+            add_unique_word(&mut devs, iface);
+        }
+    }
+    devs
+}
+
+/// Render pure-fw4 nftables `chain-pre/{input,forward}` hooks for `zte-iptv-omcproxy`.
+/// Returns `None` if any device name fails strict [`is_valid_netdev_name`] validation.
+pub fn render_omc_nft_hooks(
+    up_dev: &str,
+    down_devs: &[String],
+    v6_scope: &str,
+    igmp_up_dev: Option<&str>,
+) -> Option<(String, String)> {
+    if !is_valid_netdev_name(up_dev) || down_devs.is_empty() {
+        return None;
+    }
+    for d in down_devs {
+        if !is_valid_netdev_name(d) {
+            return None;
+        }
+    }
+    let asym_igmp = match igmp_up_dev {
+        Some(d) if !d.is_empty() && d != up_dev => {
+            if !is_valid_netdev_name(d) {
+                return None;
+            }
+            Some(d)
+        }
+        _ => None,
+    };
+
+    let down_match = if down_devs.len() > 1 {
+        let joined = down_devs
+            .iter()
+            .map(|d| format!("\"{d}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{{ {joined} }}")
+    } else {
+        format!("\"{}\"", down_devs[0])
+    };
+
+    let mut in_buf = String::with_capacity(512);
+    let _ = writeln!(in_buf, "# Managed by zte-iptv-omcproxy (pure fw4)");
+    let _ = writeln!(
+        in_buf,
+        "iifname \"{up_dev}\" meta nfproto ipv4 meta l4proto igmp counter accept comment \"!zte-iptv-omcproxy: allow upstream IGMP\""
+    );
+    let _ = writeln!(
+        in_buf,
+        "iifname {down_match} meta nfproto ipv4 meta l4proto igmp counter accept comment \"!zte-iptv-omcproxy: allow downstream IGMP\""
+    );
+    if let Some(igmp_d) = asym_igmp {
+        let _ = writeln!(
+            in_buf,
+            "iifname \"{igmp_d}\" meta nfproto ipv4 meta l4proto igmp counter accept comment \"!zte-iptv-omcproxy: allow asymmetric IGMP uplink\""
+        );
+    }
+
+    let mut fwd_buf = String::with_capacity(512);
+    let _ = writeln!(fwd_buf, "# Managed by zte-iptv-omcproxy (pure fw4)");
+    let _ = writeln!(
+        fwd_buf,
+        "iifname \"{up_dev}\" oifname {down_match} meta nfproto ipv4 meta l4proto udp ip daddr 239.255.255.250 counter drop comment \"!zte-iptv-omcproxy: block SSDP leak\""
+    );
+    let _ = writeln!(
+        fwd_buf,
+        "iifname \"{up_dev}\" oifname {down_match} meta nfproto ipv4 meta l4proto udp ip daddr 224.0.0.0/4 counter accept comment \"!zte-iptv-omcproxy: forward IPv4 multicast\""
+    );
+
+    if !v6_scope.is_empty() && v6_scope != "none" {
+        let _ = writeln!(
+            in_buf,
+            "iifname \"{up_dev}\" meta nfproto ipv6 icmpv6 type {{ mld-listener-query, mld-listener-report, mld-listener-done, mld2-listener-report }} counter accept comment \"!zte-iptv-omcproxy: allow upstream MLD\""
+        );
+        let _ = writeln!(
+            in_buf,
+            "iifname {down_match} meta nfproto ipv6 icmpv6 type {{ mld-listener-query, mld-listener-report, mld-listener-done, mld2-listener-report }} counter accept comment \"!zte-iptv-omcproxy: allow downstream MLD\""
+        );
+        if let Some(igmp_d) = asym_igmp {
+            let _ = writeln!(
+                in_buf,
+                "iifname \"{igmp_d}\" meta nfproto ipv6 icmpv6 type {{ mld-listener-query, mld-listener-report, mld-listener-done, mld2-listener-report }} counter accept comment \"!zte-iptv-omcproxy: allow asymmetric MLD uplink\""
+            );
+        }
+        let _ = writeln!(
+            fwd_buf,
+            "iifname \"{up_dev}\" oifname {down_match} meta nfproto ipv6 meta l4proto udp ip6 daddr ff00::/8 counter accept comment \"!zte-iptv-omcproxy: forward IPv6 multicast\""
+        );
+    }
+
+    Some((in_buf, fwd_buf))
+}
+
+/// FCC/RTP local port pool matching `msd::hub` (`32000..=51999`, modulo 20000).
+pub const MSD_FCC_UDP_PORT_RANGE: &str = "32000-51999";
+
+/// Render pure-fw4 nftables `chain-pre/input` hook for `zte-iptv-msd`.
+/// Every non-empty device name must already be checked against `is_public_wan_dev`;
+/// this function additionally enforces strict [`is_valid_netdev_name`] sanitization.
+pub fn render_msd_nft_hook(
+    mdev: Option<&str>,
+    udev: Option<&str>,
+    en_fcc: bool,
+    idev: Option<&str>,
+) -> Option<String> {
+    let mdev = mdev.filter(|s| !s.is_empty() && is_valid_netdev_name(s));
+    let udev = if en_fcc {
+        udev.filter(|s| !s.is_empty() && is_valid_netdev_name(s))
+    } else {
+        None
+    };
+    let idev = idev
+        .filter(|s| !s.is_empty() && is_valid_netdev_name(s))
+        .filter(|&d| Some(d) != mdev);
+
+    if mdev.is_none() && udev.is_none() && idev.is_none() {
+        return None;
+    }
+
+    let mut out = String::with_capacity(384);
+    let _ = writeln!(out, "# Managed by zte-iptv-msd (pure fw4)");
+    if let Some(m) = mdev {
+        let _ = writeln!(
+            out,
+            "iifname \"{m}\" meta nfproto ipv4 meta l4proto igmp counter accept comment \"!zte-iptv-msd: allow IGMP\""
+        );
+        let _ = writeln!(
+            out,
+            "iifname \"{m}\" meta nfproto ipv4 meta l4proto udp ip daddr 224.0.0.0/4 counter accept comment \"!zte-iptv-msd: allow multicast UDP\""
+        );
+    }
+    if let Some(ig) = idev {
+        let _ = writeln!(
+            out,
+            "iifname \"{ig}\" meta nfproto ipv4 meta l4proto igmp counter accept comment \"!zte-iptv-msd: allow IGMP upstream\""
+        );
+    }
+    if let Some(u) = udev {
+        let _ = writeln!(
+            out,
+            "iifname \"{u}\" meta nfproto ipv4 meta l4proto udp udp dport {MSD_FCC_UDP_PORT_RANGE} counter accept comment \"!zte-iptv-msd: allow FCC/RTP unicast burst\""
+        );
+    }
+    Some(out)
 }
 
 pub fn resolve_clientid_hex(clientid: &str, clone_mac: bool, eff_mac: &str) -> Option<String> {

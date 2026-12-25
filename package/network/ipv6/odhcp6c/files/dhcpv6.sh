@@ -69,6 +69,38 @@ proto_dhcpv6_add_sendopts() {
 	[ -n "$1" ] && append "$3" "-x$1"
 }
 
+proto_dhcpv6_parent_has_native_ipv4() {
+	local cfg="$1"
+	local dev="$2"
+	local udev="" parent_iface="" parent_ip4=""
+
+	case "$dev" in
+		""|ds-*|map-*|464-*) ;;
+		*)
+			if ip -4 -o addr show dev "$dev" scope global 2>/dev/null | grep -q 'inet '; then
+				return 0
+			fi
+			;;
+	esac
+
+	if command -v uci >/dev/null 2>&1; then
+		udev="$(uci -q get "network.${cfg}.device" 2>/dev/null || uci -q get "network.${cfg}.ifname" 2>/dev/null || true)"
+		case "$udev" in
+			@*) parent_iface="${udev#@}" ;;
+		esac
+	fi
+	if [ -z "$parent_iface" ]; then
+		case "$cfg" in
+			*_6) parent_iface="${cfg%_6}" ;;
+			wan6) parent_iface="wan" ;;
+		esac
+	fi
+	if [ -n "$parent_iface" ] && network_get_ipaddr parent_ip4 "$parent_iface" 2>/dev/null && [ -n "$parent_ip4" ]; then
+		return 0
+	fi
+	return 1
+}
+
 proto_dhcpv6_setup() {
 	local config="$1"
 	local iface="$2"
@@ -172,12 +204,19 @@ proto_dhcpv6_setup() {
 
 	json_for_each_item proto_dhcpv6_add_sendopts sendopts opts
 
-	[ "$iface_dslite" = 0 -a "$iface_map" = 0 ] || {
+	local want_dslite_oro=1
+	if [ "$iface_dslite" = 0 ]; then
+		want_dslite_oro=0
+	elif [ -z "$iface_dslite" ] && proto_dhcpv6_parent_has_native_ipv4 "$config" "$iface"; then
+		want_dslite_oro=0
+	fi
+
+	[ "$want_dslite_oro" = 0 -a "$iface_map" = 0 ] || {
 		local handler_map handler_dslite
 		# Dynamically add OROs to support loaded packages.
 		json_load "$(ubus call network get_proto_handlers)"
 		[ "$iface_map" = 0 ] || json_get_var handler_map map
-		[ "$iface_dslite" = 0 ] || json_get_var handler_dslite dslite
+		[ "$want_dslite_oro" = 0 ] || json_get_var handler_dslite dslite
 
 		[ -n "$handler_dslite" ] && append reqopts "64"
 		[ -n "$handler_map" ] && append reqopts "94"

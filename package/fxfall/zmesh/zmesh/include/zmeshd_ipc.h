@@ -15,6 +15,6 @@
 #define ZMESH_DEFAULT_HOOK_DIR     "/usr/libexec/zmesh/hooks.d/roam.d"
 
 #define ZMESH_IPC_MAX_REQ          8192U
-#define ZMESH_IPC_MAX_RESP         65536U
+#define ZMESH_IPC_MAX_RESP         262144U
 
 #endif /* ZMESHD_IPC_H */

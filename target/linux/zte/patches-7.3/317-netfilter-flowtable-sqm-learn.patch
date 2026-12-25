@@ -314,7 +314,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +
 +static inline bool nf_flow_sqm_mark_is_fast(u32 mark)
 +{
-+	return (mark & 0xffff0000U) == 0x53510000U &&
++	return (mark & 0xffff0000U) == 0x53000000U &&
 +	       (mark & 0xc0U) == 0xc0U;
 +}
 +
@@ -1260,7 +1260,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +#define NF_SQM_MAX_AUDIT_RING		64
 +#define NF_SQM_EP_CACHE_SLOTS		128
 +#define NF_SQM_HW_DPI_MAX_CODE		32
-+#define NF_SQM_MARK_L7_DROP		0x5351fffeU
++#define NF_SQM_MARK_L7_DROP		0x5300fffeU
 +
 +#define NF_SQM_RULE_F_QMASK		0x07U
 +#define NF_SQM_RULE_F_QUIC_DROP		BIT(3)
@@ -1316,14 +1316,14 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +};
 +
 +/*
-+ * 32-bit ct->mark layout when owned by SQM:
-+ *   Legacy static pin: 0x53514d00..0x53514d07 (low bits 7..3 == 0)
-+ *   Active SQM mark:   0x53510000 | meta_bits | flags | queue
++ * 32-bit ct->mark layout when owned by SQM (bits 23..16 = 0x00, Tailscale-safe):
++ *   Legacy static pin: 0x53004d00..0x53004d07 (low bits 7..3 == 0)
++ *   Active SQM mark:   0x53000000 | meta_bits | flags | queue
 + */
 +#define NF_SQM_MARK_PREFIX_MASK		0xffff0000U
-+#define NF_SQM_MARK_PREFIX		0x53510000U
++#define NF_SQM_MARK_PREFIX		0x53000000U
 +#define NF_SQM_LEGACY_MASK		0xfffffff8U
-+#define NF_SQM_LEGACY_PREFIX		0x53514d00U
++#define NF_SQM_LEGACY_PREFIX		0x53004d00U
 +
 +#define NF_SQM_QUEUE_MASK		0x07U
 +#define NF_SQM_F_EXEMPT			BIT(3)

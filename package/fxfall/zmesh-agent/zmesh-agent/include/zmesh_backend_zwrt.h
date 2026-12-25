@@ -22,6 +22,12 @@ const struct zmesh_agent_backend_ops *zmesh_agent_backend_zwrt_ops(void);
 void zmesh_zwrt_set_work_dir(const char *work_dir);
 void zmesh_zwrt_set_options(bool dry_run, uint16_t deadman_sec_override, const char *bridge);
 
+/*
+ * The wireless backhaul will use this 5 GHz channel, 0 = none: the radio is
+ * taken from the start, not only when mesh0 is there.
+ */
+void zmesh_zwrt_reserve_uplink(uint8_t channel);
+
 /* Test/sandbox hook: override filesystem root ("" = live "/" root) */
 void zmesh_zwrt_set_root_prefix(const char *root_prefix);
 

@@ -242,11 +242,53 @@ pub fn normalize_unicast_mac(raw: &str) -> Option<String> {
     }
 }
 
+fn parse_unicast_mac_bytes(raw: &str) -> Option<[u8; 6]> {
+    let norm = normalize_unicast_mac(raw)?;
+    let b = norm.as_bytes();
+    let mut out = [0u8; 6];
+    for i in 0..6 {
+        let hi = hex_nibble(b[i * 3]);
+        let lo = hex_nibble(b[i * 3 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn mac_add_offset_nic(base: &[u8; 6], offset: u32) -> [u8; 6] {
+    let nic = (((base[3] as u32) << 16) | ((base[4] as u32) << 8) | (base[5] as u32))
+        .wrapping_add(offset)
+        & 0x00ff_ffff;
+    [
+        base[0],
+        base[1],
+        base[2],
+        ((nic >> 16) & 0xff) as u8,
+        ((nic >> 8) & 0xff) as u8,
+        (nic & 0xff) as u8,
+    ]
+}
+
+/// Compute effective PON MAC (lowercase `xx:xx:xx:xx:xx:xx`) matching `zte-ponctl`:
+/// explicit valid unicast override wins unless equal to factory base/label; else `factory + 8`.
+pub fn effective_pon_mac_lower(factory_mac: Option<&str>, uci_mac: Option<&str>) -> Option<String> {
+    let base = factory_mac.and_then(parse_unicast_mac_bytes);
+    let label = base.map(|b| mac_add_offset_nic(&b, 8));
+    let cand = uci_mac.and_then(parse_unicast_mac_bytes);
+    let chosen = cand
+        .filter(|m| Some(*m) != base && Some(*m) != label)
+        .or(label)?;
+    Some(format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        chosen[0], chosen[1], chosen[2], chosen[3], chosen[4], chosen[5]
+    ))
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FactoryVars {
     pub model: String,
     pub hw_ver: String,
     pub sn: String,
+    pub mac: String,
     pub vendor_id: String,
     pub invalid_sn: bool,
     pub regid: String,
@@ -263,6 +305,7 @@ pub fn parse_factory_cache(content: &str) -> FactoryVars {
                 "factory_model" => vars.model = v.to_string(),
                 "factory_hw_ver" => vars.hw_ver = v.to_string(),
                 "factory_sn" => vars.sn = v.to_string(),
+                "factory_mac" => vars.mac = v.to_string(),
                 "factory_sn_invalid" => vars.invalid_sn = v == "1",
                 "factory_vssn" => vssn = v,
                 "factory_vendor_id" => vars.vendor_id = v.to_string(),

@@ -22,29 +22,51 @@ const ROOMS = ['客厅', '主卧', '次卧', '书房', '餐厅', '阳台', '走�
 const MAC_RE = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i;
 
 const CH_2G = [
-  ['0', '自动 (Auto)'],
+  ['auto', '自动 (Auto)'],
   ...Array.from({ length: 13 }, (_, i) => [String(i + 1), `CH ${i + 1}`]),
 ];
 const CH_5G = [
-  ['0', '自动 (Auto)'],
+  ['auto', '自动 (Auto)'],
   ...[36, 40, 44, 48, 52, 56, 60, 64, 149, 153, 157, 161, 165].map((c) => [String(c), `CH ${c}`]),
 ];
 const CH_6G = [
-  ['0', '自动 (Auto)'],
+  ['auto', '自动 (Auto)'],
   ...[1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61].map((c) => [String(c), `CH ${c}`]),
 ];
-const BW_2G = [
-  ['20', '20 MHz'],
-  ['40', '40 MHz'],
+const HT_2G = [
+  ['auto', '自动 (Auto)'],
+  ['HT20', 'HT20 (20 MHz)'],
+  ['HT40', 'HT40 (40 MHz)'],
+  ['HE20', 'HE20 (20 MHz)'],
+  ['HE40', 'HE40 (40 MHz)'],
 ];
-const BW_5G = [
-  ['20', '20 MHz'],
-  ['40', '40 MHz'],
-  ['80', '80 MHz'],
-  ['160', '160 MHz'],
+const HT_5G = [
+  ['auto', '自动 (Auto)'],
+  ['HE20', 'HE20 (20 MHz)'],
+  ['HE40', 'HE40 (40 MHz)'],
+  ['HE80', 'HE80 (80 MHz)'],
+  ['HE160', 'HE160 (160 MHz)'],
+  ['VHT80', 'VHT80 (80 MHz)'],
+  ['EHT80', 'EHT80 (80 MHz)'],
+  ['EHT160', 'EHT160 (160 MHz)'],
 ];
+const POWER_LEVEL_OPTS = [
+  ['', '按 dBm / 自动'],
+  ['high', '高功率 (high)'],
+  ['middle', '中功率 (middle)'],
+  ['low', '低功率 (low)'],
+];
+const POWER_LEVEL_LABELS = { high: '高功率', middle: '中功率', low: '低功率' };
+const CFG_ERR_LABELS = {
+  channel: '信道不支持',
+  mode: '频宽模式不支持',
+  backhaul: '回程保护',
+  write: '写入失败',
+  noradio: '无对应射频',
+  caps: '能力不支持',
+};
 const TXP_OPTS = [
-  ['auto', '自动 (跟随从猫默认)'],
+  ['auto', '自动 (跟随节点默认)'],
   ['23', '23 dBm (高功率)'],
   ['20', '20 dBm (标准满功)'],
   ['17', '17 dBm (均衡)'],
@@ -172,7 +194,8 @@ const sel = (opts, val, dis) => {
   if (cur && !opts.some(([v]) => String(v) === cur)) {
     s.appendChild(h('option', { value: cur, selected: true }, cur));
   }
-  s.value = cur && Array.from(s.options).some((o) => o.value === cur) ? cur : String(opts[0]?.[0] ?? '');
+  const optsList = Array.from(s.options || s.children || []);
+  s.value = cur && optsList.some((o) => o.value === cur) ? cur : String(opts[0]?.[0] ?? '');
   return s;
 };
 const kvList = (rows, cols = 'minmax(108px, 140px) minmax(0, 1fr)') =>
@@ -221,8 +244,11 @@ function fmtRateMbps(v) {
   return `${Math.round(n)}M`;
 }
 
+const finNum = (v) => (v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
+
 function normBandKey(raw) {
   const s = String(raw || '').trim().toLowerCase();
+  if (s === '5gh') return '5gh';
   if (/6g|6\s*ghz|radio2|phy2/.test(s)) return '6g';
   if (/5g|5\s*ghz|radio1|phy1/.test(s)) return '5g';
   return '2g';
@@ -230,7 +256,40 @@ function normBandKey(raw) {
 
 function bandLabel(raw) {
   const k = normBandKey(raw);
+  if (k === '5gh') return '5 GHz (高频)';
   return k === '6g' ? '6 GHz' : k === '5g' ? '5 GHz' : '2.4 GHz';
+}
+
+function buildSupportedChannelOpts(r, bKey) {
+  if (Array.isArray(r?.supported_channels) && r.supported_channels.length > 0) {
+    const seen = new Set();
+    const out = [];
+    for (const raw of r.supported_channels) {
+      const s = String(raw ?? '').trim().toLowerCase();
+      if (!s) continue;
+      const val = s === '0' || s === 'auto' ? 'auto' : s;
+      if (seen.has(val)) continue;
+      seen.add(val);
+      out.push([val, val === 'auto' ? '自动 (Auto)' : `CH ${val}`]);
+    }
+    if (out.length) return out;
+  }
+  return bKey === '6g' ? CH_6G : (bKey === '5g' || bKey === '5gh') ? CH_5G : CH_2G;
+}
+
+function buildSupportedHtmodeOpts(r, bKey) {
+  if (Array.isArray(r?.supported_htmodes) && r.supported_htmodes.length > 0) {
+    const seen = new Set(['auto']);
+    const out = [['auto', '自动 (Auto)']];
+    for (const raw of r.supported_htmodes) {
+      const s = String(raw ?? '').trim();
+      if (!s || seen.has(s.toLowerCase())) continue;
+      seen.add(s.toLowerCase());
+      out.push([s, s]);
+    }
+    if (out.length > 1) return out;
+  }
+  return bKey === '2g' ? HT_2G : HT_5G;
 }
 
 function backhaulBadge(node, onu) {
@@ -598,6 +657,9 @@ export function openSubOntConsole(ctx, opts = {}) {
   async function postMesh(body, okMsg, { refresh = true, closeOnDone = false } = {}) {
     const res = assertApiOk(await ctx.api.post(MESH_API, body, { timeoutMs: 60000 }), 'Mesh 控制指令执行失败');
     if (okMsg) ctx.store.toast(typeof okMsg === 'function' ? okMsg(res) : okMsg, 'ok');
+    if (Array.isArray(res?.warnings) && res.warnings.length) {
+      ctx.store.toast(res.warnings.join('；'), 'warn', 6000);
+    }
     if (closeOnDone) {
       ctx.store.closeDrawer();
       if (reloadParent) await reloadParent();
@@ -1160,33 +1222,97 @@ export function openSubOntConsole(ctx, opts = {}) {
     const rawRadios = Array.isArray(n?.radios) && n.radios.length > 0
       ? n.radios
       : [
-          { band: '2.4g', channel: 0, bw_mhz: 20, htmode: 'HE20', txpower: 0, chan_util_pct: 0, sta_count: 0, ssid: state.meshData?.ssid || '', _placeholder: true },
-          { band: '5g', channel: 0, bw_mhz: 80, htmode: 'HE80', txpower: 0, chan_util_pct: 0, sta_count: 0, ssid: state.meshData?.ssid_5g || state.meshData?.ssid || '', _placeholder: true },
+          { band: '2.4g', subband: '2g', live: false, channel: null, bw_mhz: null, htmode: null, txpower: null, chan_util_pct: null, sta_count: null, ssid: state.meshData?.ssid || '', _placeholder: true },
+          { band: '5g', subband: '5g', live: false, channel: null, bw_mhz: null, htmode: null, txpower: null, chan_util_pct: null, sta_count: null, ssid: state.meshData?.ssid_5g || state.meshData?.ssid || '', _placeholder: true },
         ];
 
     if (rawRadios[0]?._placeholder) {
-      out.appendChild(alrt('info', '尚未收到子节点 AP Capability 上报', '当前显示默认 2.4G / 5G 频段控台，您仍可直接查询信道偏好 (0x8004) 或远程下发射频参数 (0x8006)。'));
+      out.appendChild(alrt('info', '尚未收到子节点 AP Capability 上报', '当前显示默认 2.4G / 5G 频段控台，您仍可直接查询信道偏好 (0x8004) 或下发射频参数。'));
     }
+
+    const isLocalNode = Boolean(opts.isLocal)
+      || Boolean(state.meshData?.al_mac && nMac(state.meshData.al_mac) === nMac(alMac))
+      || Boolean(n && /^(controller|master)$/i.test(String(n.role || '')) && String(state.meshData?.role || '').toLowerCase() !== 'agent');
+    const nodeBhRaw = String(n?.backhaul_type || n?.backhaul || '').toLowerCase();
+    const isWirelessBh = !isLocalNode && /wireless|wifi|wlan|4addr|wds|11s|无线/.test(nodeBhRaw);
+    const nodeOverrides = state.meshData?.node_radio_overrides?.[nMac(alMac)] || {};
 
     const rfCards = [];
     for (let idx = 0; idx < rawRadios.length; idx++) {
       const r = rawRadios[idx];
-      const bKey = normBandKey(r.band);
-      const bLbl = bandLabel(r.band);
+      const bKey = normBandKey(r.subband || r.band);
+      const bLbl = bandLabel(bKey);
       const rKey = `${bKey}_${r.ruid || idx}`;
-      const chOpts = bKey === '6g' ? CH_6G : bKey === '5g' ? CH_5G : CH_2G;
-      const bwOpts = bKey === '2g' ? BW_2G : BW_5G;
-      const curCh = Number(r.channel || 0);
-      const curBw = Number(r.bw_mhz || String(r.htmode || '').match(/(\d{2,3})$/)?.[1] || (bKey === '2g' ? 20 : 80));
-      const curTxp = Number(r.txpower || 0);
-      const utilPct = Math.max(0, Math.min(100, Number(r.chan_util_pct || 0)));
-      const utilCls = utilPct >= 75 ? 'is-danger' : utilPct >= 50 ? 'is-warn' : 'is-ok';
-      const txpVal = curTxp > 0 ? String(curTxp) : 'auto';
-      const txpDisp = r.txpower_label || r.power_level || (curTxp > 0 ? `${curTxp} dBm` : '自动');
+      const reqOv = r.requested || nodeOverrides[bKey] || null;
+      const chOpts = buildSupportedChannelOpts(r, bKey);
+      const htOpts = buildSupportedHtmodeOpts(r, bKey);
 
-      const chSel = sel(chOpts, String(curCh), ro);
-      const bwSel = sel(bwOpts, String(curBw), ro);
-      const txpSel = sel(TXP_OPTS, txpVal, ro);
+      const liveCh = finNum(r.channel);
+      const liveBw = finNum(r.bw_mhz);
+      const liveHt = typeof r.htmode === 'string' && r.htmode.trim() ? r.htmode.trim() : '';
+      const liveTxp = finNum(r.txpower);
+      const liveUtil = finNum(r.chan_util_pct);
+      const liveSta = finNum(r.sta_count);
+      const isMeshOff = Boolean(r.mesh_off);
+      const isDisabled = Boolean(r.disabled || isMeshOff);
+      const cfgState = String(r.cfg_state || '').trim().toLowerCase();
+      const cfgErr = String(r.cfg_error || '').trim();
+      const cfgErrTxt = cfgErr ? (CFG_ERR_LABELS[cfgErr] || cfgErr) : '';
+
+      const utilPct = liveUtil != null ? Math.max(0, Math.min(100, Math.round(liveUtil))) : null;
+      const utilCls = utilPct == null ? '' : utilPct >= 75 ? 'is-danger' : utilPct >= 50 ? 'is-warn' : 'is-ok';
+
+      const chDisp = liveCh != null && liveCh > 0 ? `CH ${Math.round(liveCh)}` : liveCh === 0 ? '自动' : '--';
+      const chSub = finNum(r.cfg_channel) != null && finNum(r.cfg_channel) !== liveCh
+        ? `目标 ${Number(r.cfg_channel) === 0 ? '自动' : `CH ${Math.round(Number(r.cfg_channel))}`}`
+        : '';
+      const bwDisp = liveHt || (liveBw != null && liveBw > 0 ? `${Math.round(liveBw)} MHz` : '--');
+      const bwSub = liveHt && liveBw != null && liveBw > 0
+        ? `${Math.round(liveBw)} MHz`
+        : (typeof r.cfg_htmode === 'string' && r.cfg_htmode && r.cfg_htmode !== liveHt ? `目标 ${r.cfg_htmode}` : '');
+      const plKey = String(r.power_level || '').trim().toLowerCase();
+      const txpDisp = (typeof r.txpower_label === 'string' && r.txpower_label.trim())
+        || (plKey && POWER_LEVEL_LABELS[plKey] ? POWER_LEVEL_LABELS[plKey] : '')
+        || (liveTxp != null && liveTxp > 0 ? `${Math.round(liveTxp)} dBm` : '--');
+      const staDisp = liveSta != null ? `${Math.round(liveSta)} 台` : '--';
+
+      const initChRaw = reqOv?.channel != null && String(reqOv.channel).trim() !== ''
+        ? String(reqOv.channel).trim().toLowerCase()
+        : (finNum(r.cfg_channel) != null ? (Number(r.cfg_channel) === 0 ? 'auto' : String(Math.round(Number(r.cfg_channel))))
+          : (liveCh != null && liveCh > 0 ? String(Math.round(liveCh)) : 'auto'));
+      const initCh = initChRaw === '0' ? 'auto' : initChRaw;
+      const initHt = String(reqOv?.htmode || r.cfg_htmode || liveHt || 'auto').trim() || 'auto';
+      const initPl = String(reqOv?.power_level || plKey || '').trim().toLowerCase();
+      const initTxpNum = finNum(reqOv?.txpower) ?? finNum(r.cfg_txpower) ?? liveTxp;
+      const initTxp = initTxpNum != null && initTxpNum > 0 ? String(Math.round(initTxpNum)) : 'auto';
+      const initDisabled = reqOv?.disabled != null ? Boolean(reqOv.disabled) : Boolean(r.disabled);
+
+      const enChk = h('input', {
+        type: 'checkbox',
+        class: 'apple-switch',
+        checked: !initDisabled && !isMeshOff,
+        disabled: ro || isMeshOff,
+      });
+      enChk.dataset.radioEnable = bKey;
+      enChk.setAttribute('aria-label', `${bLbl} 启用射频`);
+      enChk.addEventListener('change', () => {
+        if (isWirelessBh && !enChk.checked) {
+          enChk.checked = true;
+          ctx.store.toast('无线回程子节点禁止关闭射频，否则将导致子节点永久失联', 'warn');
+        }
+      });
+
+      const chSel = sel(chOpts, initCh, ro);
+      chSel.dataset.radioField = 'channel';
+      const htSel = sel(htOpts, initHt, ro);
+      htSel.dataset.radioField = 'htmode';
+      const plSel = sel(POWER_LEVEL_OPTS, POWER_LEVEL_LABELS[initPl] ? initPl : '', ro);
+      plSel.dataset.radioField = 'power_level';
+      const txpSel = sel(TXP_OPTS, initTxp, ro || Boolean(plSel.value));
+      txpSel.dataset.radioField = 'txpower';
+      plSel.addEventListener('change', () => {
+        txpSel.disabled = ro || Boolean(plSel.value);
+      });
 
       const prefBox = cls('stack');
       prefBox.style.gap = '6px';
@@ -1205,7 +1331,7 @@ export function openSubOntConsole(ctx, opts = {}) {
       const prefB = btn('查信道偏好 (0x8004)', 'btn-sm', ro, async () => {
         await runBusy(prefB, '查询中…', ro, async () => {
           try {
-            const payload = { action: 'node_action', al_mac: alMac, node_action: 'channel_pref_query', band: bKey };
+            const payload = { action: 'node_action', al_mac: alMac, node_action: 'channel_pref_query', band: bKey === '5gh' ? '5g' : bKey };
             if (r.ruid) payload.ruid = r.ruid;
             const res = await postMesh(payload, `已向 ${bLbl} 发送信道偏好查询 (0x8004)`, { refresh: false });
             state.chanPrefResults[rKey] = res?.rpc_result || res;
@@ -1216,53 +1342,103 @@ export function openSubOntConsole(ctx, opts = {}) {
         });
       });
 
-      const applyRfB = btn('下发射频参数 (0x8006)', 'btn-sm btn-primary', ro, async () => {
-        const nextCh = Number(chSel.value || 0);
-        const nextBw = Number(bwSel.value || 20);
-        const nextHt = inferHtmode(bKey, nextBw, r.htmode);
+      const applyRfB = btn('应用射频设置', 'btn-sm btn-primary', ro, async () => {
+        const nextDisabled = isMeshOff ? (reqOv?.disabled != null ? Boolean(reqOv.disabled) : null) : !enChk.checked;
+        if (!isMeshOff && isWirelessBh && nextDisabled) {
+          enChk.checked = true;
+          ctx.store.toast('无线回程子节点禁止关闭射频，否则将导致子节点永久失联', 'warn');
+          return;
+        }
+        const chRaw = String(chSel.value || 'auto').trim().toLowerCase();
+        const nextCh = chRaw === 'auto' || chRaw === '0' ? 'auto' : Number(chRaw);
+        const nextHt = String(htSel.value || 'auto').trim() || 'auto';
+        if (bKey === '2g' && nextCh === 14 && /40/.test(nextHt)) {
+          ctx.store.toast('2.4G CH 14 仅支持 20 MHz 频宽', 'warn');
+          return;
+        }
         const payload = {
-          action: 'node_action',
+          action: 'set_node_radio',
           al_mac: alMac,
-          node_action: 'set_radio',
           band: bKey,
           channel: nextCh,
-          bw_mhz: nextBw,
           htmode: nextHt,
+          is_local: isLocalNode,
         };
-        if (r.ruid) payload.ruid = r.ruid;
-        if (txpSel.value !== 'auto') payload.txpower = Number(txpSel.value);
+        if (nextDisabled !== null) {
+          payload.disabled = nextDisabled;
+        }
+        if (plSel.value) {
+          payload.power_level = plSel.value;
+        } else if (txpSel.value !== 'auto') {
+          payload.txpower = Number(txpSel.value);
+        } else if (reqOv?.txpower != null || reqOv?.power_level) {
+          payload.txpower = 0;
+        }
         await runBusy(applyRfB, '下发中…', ro, async () => {
           try {
-            await postMesh(payload, `已向 ${bLbl} 下发射频参数（${nextCh ? `CH ${nextCh}` : '自动信道'} · ${nextBw} MHz）`);
+            await postMesh(
+              payload,
+              (res) => res?.queued
+                ? `${bLbl} 射频设置已排队（节点离线，上线后自动生效）`
+                : `已向 ${bLbl} 下发射频设置（${nextDisabled ? '已关闭' : `${nextCh === 'auto' ? '自动信道' : `CH ${nextCh}`} · ${nextHt}`}）`
+            );
           } catch (e) {
-            ctx.store.toast(`射频参数下发失败：${e?.message || e}`, 'danger');
+            ctx.store.toast(`射频设置下发失败：${e?.message || e}`, 'danger');
           }
         });
       });
 
-      rfCards.push(h('div', { class: 'subont-radio-card' },
+      const statusBdg = isMeshOff
+        ? bdg('muted', '全网已关')
+        : r.disabled
+          ? bdg('muted', '已关闭')
+          : r.live === false
+            ? bdg('muted', '离线')
+            : r.up === false
+              ? bdg('warn', '未就绪')
+              : bdg('ok', '运行中');
+      const cfgBdg = cfgState === 'applied'
+        ? bdg('ok', '已生效')
+        : cfgState === 'pending'
+          ? bdg('warn', cfgErrTxt ? `待生效 · ${cfgErrTxt}` : '待生效')
+          : cfgState === 'rejected'
+            ? bdg('danger', cfgErrTxt ? `被拒绝 · ${cfgErrTxt}` : '被拒绝')
+            : null;
+
+      rfCards.push(h('div', { class: 'subont-radio-card', 'data-band': bKey },
         h('div', { class: 'subont-radio-head' },
           row(8,
             bdg(bKey === '2g' ? 'ok' : 'info', bLbl),
             h('strong', { style: { fontSize: '13.5px' } }, r.ssid || `${bLbl} 射频`),
-            bdg(r.disabled ? 'muted' : 'ok', r.disabled ? '已关闭' : '运行中')
+            statusBdg,
+            cfgBdg
           ),
           h('span', { class: 'hint mono', style: { fontSize: '11.5px' } }, r.bssid || r.ruid || '')
         ),
+        isMeshOff ? alrt('info', '受全网频段开关控制', `当前全网 ${bKey === '2g' ? '2.4G' : '5G'} 已被关闭，如需恢复请在 Mesh 拓扑页开启全网频段开关。`) : null,
+        cfgState === 'rejected' && cfgErr ? alrt('danger', `射频配置被拒绝 (${cfgErr})`, `节点返回错误原因：${cfgErrTxt}，请调整参数后重新下发。`) : null,
         h('div', { class: 'subont-radio-metrics' },
-          metricTile('当前信道', curCh > 0 ? `CH ${curCh}` : '自动', '', ''),
-          metricTile('频宽 / 模式', r.htmode || `${curBw} MHz`, '', ''),
+          metricTile('当前信道', chDisp, chSub, ''),
+          metricTile('频宽 / 模式', bwDisp, bwSub, ''),
           metricTile('发射功率', txpDisp, '', ''),
-          metricTile('关联终端', `${Number(r.sta_count || 0)} 台`, '', '')
+          metricTile('关联终端', staDisp, '', '')
         ),
         h('div', { class: 'subont-util-wrap' },
-          spr(8, h('span', { class: 'hint' }, '信道利用率'), h('span', { class: 'mono', style: { fontSize: '12px', fontWeight: 600 } }, `${utilPct}%`)),
-          h('div', { class: 'subont-util-bar' }, h('i', { class: `subont-util-fill ${utilCls}`, style: { width: `${utilPct}%` } }))
+          spr(8, h('span', { class: 'hint' }, '信道利用率'), h('span', { class: 'mono', style: { fontSize: '12px', fontWeight: 600 } }, utilPct != null ? `${utilPct}%` : '--')),
+          h('div', { class: 'subont-util-bar' }, h('i', { class: `subont-util-fill${utilCls ? ` ${utilCls}` : ''}`, style: { width: `${utilPct ?? 0}%` } }))
+        ),
+        spr(8,
+          h('label', { class: 'row', style: { gap: '8px', cursor: ro || isMeshOff ? 'not-allowed' : 'pointer' } },
+            enChk,
+            h('strong', { style: { fontSize: '13px' } }, '启用射频')
+          ),
+          h('span', { class: 'hint' }, isMeshOff ? '全网已关' : isWirelessBh ? '无线回程保护：禁止关闭射频' : isDisabled ? '当前已关闭' : '射频开启')
         ),
         h('div', { class: 'subont-radio-grid' },
           fld('目标信道', chSel),
-          fld('频宽', bwSel),
-          fld('发射功率', txpSel)
+          fld('频宽模式 (htmode)', htSel),
+          fld('功率档位', plSel),
+          fld('发射功率 (dBm)', txpSel)
         ),
         spr(8, prefB, applyRfB),
         prefBox

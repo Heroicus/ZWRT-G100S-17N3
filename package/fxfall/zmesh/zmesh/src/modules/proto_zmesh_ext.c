@@ -26,7 +26,8 @@ static int zmesh_ext_match(const struct zmesh_rx_frame *rx)
 		    zmesh_ext_find_sub(rx->tlvs, ZMESH_EXT_SUB_ROAM_STEER, NULL, NULL) ||
 		    zmesh_ext_find_sub(rx->tlvs, ZMESH_EXT_SUB_ROAM_FLUSH, NULL, NULL) ||
 		    zmesh_ext_find_sub(rx->tlvs, ZMESH_EXT_SUB_NEIGHBOR_LIST, NULL, NULL) ||
-		    zmesh_ext_find_sub(rx->tlvs, ZMESH_EXT_SUB_FT_CONFIG, NULL, NULL))
+		    zmesh_ext_find_sub(rx->tlvs, ZMESH_EXT_SUB_FT_CONFIG, NULL, NULL) ||
+		    zmesh_ext_find_sub(rx->tlvs, ZMESH_EXT_SUB_RADIO_STATE, NULL, NULL))
 			return 96;
 	}
 	if (rx->has_oui && memcmp(rx->oui, ZMESH_EXT_OUI, 3U) == 0 &&
@@ -118,8 +119,6 @@ static zmesh_err_t zmesh_ext_decode(const struct zmesh_rx_frame *rx,
 
 		p = zmesh_ext_find_sub(rx->tlvs, ZMESH_EXT_SUB_TELEMETRY, NULL, &plen);
 		if (p && zmesh_ext_parse_telemetry(p, plen, &tel) == ZMESH_OK) {
-			if (ev->node.radio_count == 0U && tel.radio_count > 0U)
-				ev->node.radio_count = tel.radio_count;
 			if (tel.link_tier <= (uint8_t)ZMESH_LINK_80211S) {
 				ev->node.link_tier = (uint8_t)(tel.link_tier + 1U);
 				ev->node.backhaul = (zmesh_backhaul_tier_t)tel.link_tier;
@@ -147,6 +146,8 @@ static zmesh_err_t zmesh_ext_decode(const struct zmesh_rx_frame *rx,
 
 		p = zmesh_ext_find_sub(rx->tlvs, ZMESH_EXT_SUB_CAPS, NULL, &plen);
 		if (p && zmesh_ext_parse_caps(p, plen, &caps) == ZMESH_OK) {
+			if ((caps.caps_bitmap & ZMESH_EXT_CAP_RADIO_CFG) != 0U)
+				ev->node.caps_mask |= ZMESH_CAP_RADIO_OVERRIDE;
 			ev->kind = (rx->msg_type == ZMESH_CMDU_TOPO_RESPONSE) ?
 				   ZMESH_IR_EV_TOPO_UPDATE : ZMESH_IR_EV_NODE_SEEN;
 			if (caps.backend_id[0]) {
@@ -345,7 +346,10 @@ static zmesh_err_t zmesh_ext_exec_action(const struct zmesh_mod_host_api *host,
 		memcpy(req.sta_mac, act->sta_mac, 6U);
 		memcpy(req.src_bssid, act->src_bssid, 6U);
 		memcpy(req.dst_bssid, act->target_bssid, 6U);
-		req.dst_channel    = act->channel ? act->channel : 36U;
+		/* No guess: a station told a wrong channel looks for the AP in vain */
+		if (act->channel == 0U)
+			return ZMESH_ERR_INVAL;
+		req.dst_channel    = act->channel;
 		req.disassoc_timer = act->disassoc_timer;
 		req.steer_flags    = act->steer_flags;
 		req.cand_count     = (act->cand_count > ZMESH_MAX_BTM_CANDS) ?

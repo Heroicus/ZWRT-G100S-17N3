@@ -3,7 +3,13 @@
 //! FCC RTCP encoder/parser, HTTP request router, RTSP parser, and CLI parsing
 //! for `zte-iptv-msd`. Zero OS I/O dependencies.
 
+use std::fmt::Write as _;
+use std::fs;
 use std::net::Ipv4Addr;
+
+use crate::ctl::domain::{
+    is_valid_netdev_name, parse_bind_cpu_cli, sanitize_and_truncate_utf8,
+};
 
 pub const MAX_CLIENTS_CAP: usize = 128;
 pub const MAX_HUBS: usize = 64;
@@ -406,8 +412,7 @@ pub fn parse_rtsp_url(raw: &str) -> Option<RtspUrl> {
     if host.is_empty() || host.len() >= 128 {
         return None;
     }
-    let mut uri = format!("rtsp://{host}:{port}{path}");
-    uri.truncate(511);
+    let uri = sanitize_and_truncate_utf8(&format!("rtsp://{host}:{port}{path}"), 511);
     Some(RtspUrl {
         host: host.to_string(),
         port,
@@ -451,14 +456,10 @@ pub fn parse_rtsp_response(buf: &[u8]) -> Option<ParsedRtspResponse> {
             if k.eq_ignore_ascii_case("Content-Length") {
                 content_len = v.trim().parse().unwrap_or(0);
             } else if k.eq_ignore_ascii_case("Location") {
-                let mut loc = v.to_string();
-                loc.truncate(511);
-                location = Some(loc);
+                location = Some(sanitize_and_truncate_utf8(v, 511));
             } else if k.eq_ignore_ascii_case("Session") {
-                let sess = v.split(';').next().unwrap_or("").to_string();
-                let mut s = sess;
-                s.truncate(127);
-                session_id = Some(s);
+                let sess = v.split(';').next().unwrap_or("");
+                session_id = Some(sanitize_and_truncate_utf8(sess, 127));
             }
         }
     }
@@ -491,22 +492,10 @@ pub fn extract_sdp_control_uri(sdp: &str, base_uri: &str) -> Option<String> {
         .get(..7)
         .is_some_and(|b| b.eq_ignore_ascii_case(b"rtsp://"))
     {
-        let mut s = ctrl.to_string();
-        let mut n = s.len().min(511);
-        while n > 0 && !s.is_char_boundary(n) {
-            n -= 1;
-        }
-        s.truncate(n);
-        Some(s)
+        Some(sanitize_and_truncate_utf8(ctrl, 511))
     } else {
         let base = base_uri.split('?').next().unwrap_or(base_uri);
-        let mut s = format!("{base}/{ctrl}");
-        let mut n = s.len().min(511);
-        while n > 0 && !s.is_char_boundary(n) {
-            n -= 1;
-        }
-        s.truncate(n);
-        Some(s)
+        Some(sanitize_and_truncate_utf8(&format!("{base}/{ctrl}"), 511))
     }
 }
 
@@ -728,7 +717,136 @@ fn c_atoi_prefix(s: &str) -> i32 {
     acc.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
-/// Parse getopt-compatible CLI flags: `b:p:m:g:u:R:P:B:c:j:F:T:U:k:s:C:DNXh`.
+/// Format an [`MsdConfig`] as a line-oriented `runtime.cfg` state file (zero shell quoting).
+pub fn format_msd_state(cfg: &MsdConfig) -> String {
+    let mut out = String::with_capacity(512);
+    let _ = writeln!(out, "bind_ip={}", cfg.bind_ip);
+    let _ = writeln!(out, "bind_port={}", cfg.bind_port);
+    if !cfg.mcast_ifname.is_empty() {
+        let _ = writeln!(out, "mcast_if={}", cfg.mcast_ifname);
+    }
+    if !cfg.igmp_ifname.is_empty() {
+        let _ = writeln!(out, "igmp_if={}", cfg.igmp_ifname);
+    }
+    if !cfg.ucast_ifname.is_empty() {
+        let _ = writeln!(out, "ucast_if={}", cfg.ucast_ifname);
+    }
+    let _ = writeln!(out, "ring_kb={}", cfg.ring_bytes / 1024);
+    let _ = writeln!(out, "precache_kb={}", cfg.precache_bytes / 1024);
+    let _ = writeln!(out, "rcvbuf_kb={}", cfg.rcvbuf_bytes / 1024);
+    let _ = writeln!(out, "max_clients={}", cfg.max_clients);
+    let _ = writeln!(out, "drop_slow={}", if cfg.drop_slow { 1 } else { 0 });
+    let _ = writeln!(out, "rejoin_sec={}", cfg.rejoin_sec);
+    let _ = writeln!(out, "enable_fcc={}", if cfg.enable_fcc { 1 } else { 0 });
+    if let Some(ip) = cfg.def_fcc_addr {
+        if cfg.def_fcc_port > 0 {
+            let _ = writeln!(out, "default_fcc={ip}:{}", cfg.def_fcc_port);
+        }
+    }
+    let _ = writeln!(out, "fcc_timeout_ms={}", cfg.fcc_timeout_ms);
+    let _ = writeln!(out, "enable_rtsp={}", if cfg.enable_rtsp { 1 } else { 0 });
+    let ua_safe = sanitize_and_truncate_utf8(&cfg.rtsp_ua, 95);
+    let _ = writeln!(out, "rtsp_ua={ua_safe}");
+    let tok_safe = sanitize_and_truncate_utf8(&cfg.token, 95);
+    if !tok_safe.is_empty() {
+        let _ = writeln!(out, "token={tok_safe}");
+    }
+    let _ = writeln!(out, "bind_cpu={}", cfg.bind_cpu);
+    let status_safe = sanitize_and_truncate_utf8(&cfg.status_path, 255);
+    let _ = writeln!(out, "status_path={status_safe}");
+    out
+}
+
+/// Parse an `msd` `runtime.cfg` state file into a validated [`MsdConfig`].
+/// Strictly validates `bind_ip` (never silently falls back to `0.0.0.0`) and netdev names.
+pub fn parse_msd_state_str(text: &str) -> Result<MsdConfig, ()> {
+    let mut cfg = MsdConfig::default();
+    let mut ring_kb: i32 = 2048;
+    let mut precache_kb: i32 = 512;
+    let mut rcvbuf_kb: i32 = 1024;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            return Err(());
+        };
+        let k = k.trim();
+        let v = v.trim();
+        match k {
+            "bind_ip" => {
+                let ip: Ipv4Addr = v.parse().map_err(|_| ())?;
+                cfg.bind_ip = ip.to_string();
+            }
+            "bind_port" => {
+                let p = parse_port_strict(v).ok_or(())?;
+                cfg.bind_port = p;
+            }
+            "mcast_if" => {
+                if !v.is_empty() {
+                    if !is_valid_netdev_name(v) {
+                        return Err(());
+                    }
+                    cfg.mcast_ifname = v.to_string();
+                }
+            }
+            "igmp_if" => {
+                if !v.is_empty() {
+                    if !is_valid_netdev_name(v) {
+                        return Err(());
+                    }
+                    cfg.igmp_ifname = v.to_string();
+                }
+            }
+            "ucast_if" => {
+                if !v.is_empty() {
+                    if !is_valid_netdev_name(v) {
+                        return Err(());
+                    }
+                    cfg.ucast_ifname = v.to_string();
+                }
+            }
+            "ring_kb" => ring_kb = c_atoi_prefix(v),
+            "precache_kb" => precache_kb = c_atoi_prefix(v),
+            "rcvbuf_kb" => rcvbuf_kb = c_atoi_prefix(v),
+            "max_clients" => {
+                cfg.max_clients = c_atoi_prefix(v).clamp(1, MAX_CLIENTS_CAP as i32) as usize;
+            }
+            "drop_slow" => cfg.drop_slow = v == "1" || v.eq_ignore_ascii_case("true"),
+            "rejoin_sec" => cfg.rejoin_sec = c_atoi_prefix(v).max(0),
+            "enable_fcc" => cfg.enable_fcc = v == "1" || v.eq_ignore_ascii_case("true"),
+            "default_fcc" => {
+                if !v.is_empty() {
+                    if let Some((ip, p)) = parse_ip_port(v) {
+                        cfg.def_fcc_addr = Some(ip);
+                        cfg.def_fcc_port = p;
+                    }
+                }
+            }
+            "fcc_timeout_ms" => cfg.fcc_timeout_ms = c_atoi_prefix(v).max(1000) as u32,
+            "enable_rtsp" => cfg.enable_rtsp = v == "1" || v.eq_ignore_ascii_case("true"),
+            "rtsp_ua" => cfg.rtsp_ua = sanitize_and_truncate_utf8(v, 95),
+            "token" => cfg.token = sanitize_and_truncate_utf8(v, 95),
+            "bind_cpu" => cfg.bind_cpu = parse_bind_cpu_cli(v),
+            "status_path" => cfg.status_path = sanitize_and_truncate_utf8(v, 255),
+            _ => {}
+        }
+    }
+
+    if cfg.bind_ip.parse::<Ipv4Addr>().is_err() {
+        return Err(());
+    }
+    let ring_kb = ring_kb.clamp(256, 32768) as usize;
+    cfg.ring_bytes = round_pow2(ring_kb * 1024);
+    let pre = (precache_kb.max(0) as usize) * 1024;
+    cfg.precache_bytes = pre.min(cfg.ring_bytes / 2);
+    cfg.rcvbuf_bytes = rcvbuf_kb.max(128) * 1024;
+    Ok(cfg)
+}
+
+/// Parse getopt-compatible CLI flags: `b:p:m:g:u:R:P:B:c:j:F:T:U:k:s:C:DNXh` and `--from-state <path>`.
 pub fn parse_msd_args(args: &[String]) -> Result<MsdConfig, ()> {
     let mut cfg = MsdConfig::default();
     let mut ring_kb: i32 = 2048;
@@ -740,6 +858,23 @@ pub fn parse_msd_args(args: &[String]) -> Result<MsdConfig, ()> {
         let arg = args[i].as_str();
         if arg == "--" {
             break;
+        }
+        if arg == "--from-state" || arg.starts_with("--from-state=") {
+            let path = if let Some(p) = arg.strip_prefix("--from-state=") {
+                p.to_string()
+            } else if i + 1 < args.len() {
+                i += 1;
+                args[i].clone()
+            } else {
+                return Err(());
+            };
+            let text = fs::read_to_string(&path).map_err(|_| ())?;
+            cfg = parse_msd_state_str(&text)?;
+            ring_kb = (cfg.ring_bytes / 1024) as i32;
+            precache_kb = (cfg.precache_bytes / 1024) as i32;
+            rcvbuf_kb = cfg.rcvbuf_bytes / 1024;
+            i += 1;
+            continue;
         }
         if !arg.starts_with('-') || arg == "-" {
             i += 1;
@@ -772,30 +907,14 @@ pub fn parse_msd_args(args: &[String]) -> Result<MsdConfig, ()> {
 
             let val = val_str.unwrap_or_default();
             match ch {
-                'b' => {
-                    let mut v = val;
-                    v.truncate(63);
-                    cfg.bind_ip = v;
-                }
+                'b' => cfg.bind_ip = sanitize_and_truncate_utf8(&val, 63),
                 'p' => {
                     let p = c_atoi_prefix(&val) as u16;
                     cfg.bind_port = if p == 0 { 4022 } else { p };
                 }
-                'm' => {
-                    let mut v = val;
-                    v.truncate(crate::net_ffi::IFNAMSIZ - 1);
-                    cfg.mcast_ifname = v;
-                }
-                'g' => {
-                    let mut v = val;
-                    v.truncate(crate::net_ffi::IFNAMSIZ - 1);
-                    cfg.igmp_ifname = v;
-                }
-                'u' => {
-                    let mut v = val;
-                    v.truncate(crate::net_ffi::IFNAMSIZ - 1);
-                    cfg.ucast_ifname = v;
-                }
+                'm' => cfg.mcast_ifname = sanitize_and_truncate_utf8(&val, crate::net_ffi::IFNAMSIZ - 1),
+                'g' => cfg.igmp_ifname = sanitize_and_truncate_utf8(&val, crate::net_ffi::IFNAMSIZ - 1),
+                'u' => cfg.ucast_ifname = sanitize_and_truncate_utf8(&val, crate::net_ffi::IFNAMSIZ - 1),
                 'R' => ring_kb = c_atoi_prefix(&val),
                 'P' => precache_kb = c_atoi_prefix(&val),
                 'B' => rcvbuf_kb = c_atoi_prefix(&val),
@@ -813,18 +932,10 @@ pub fn parse_msd_args(args: &[String]) -> Result<MsdConfig, ()> {
                     let t = c_atoi_prefix(&val);
                     cfg.fcc_timeout_ms = (t.max(1000)) as u32;
                 }
-                'U' => {
-                    let mut v = val;
-                    v.truncate(95);
-                    cfg.rtsp_ua = v;
-                }
-                'k' => {
-                    let mut v = val;
-                    v.truncate(95);
-                    cfg.token = v;
-                }
-                's' => cfg.status_path = val,
-                'C' => cfg.bind_cpu = c_atoi_prefix(&val),
+                'U' => cfg.rtsp_ua = sanitize_and_truncate_utf8(&val, 95),
+                'k' => cfg.token = sanitize_and_truncate_utf8(&val, 95),
+                's' => cfg.status_path = sanitize_and_truncate_utf8(&val, 255),
+                'C' => cfg.bind_cpu = parse_bind_cpu_cli(&val),
                 'D' => cfg.drop_slow = true,
                 'N' => cfg.enable_fcc = false,
                 'X' => cfg.enable_rtsp = false,
@@ -834,6 +945,9 @@ pub fn parse_msd_args(args: &[String]) -> Result<MsdConfig, ()> {
         i += 1;
     }
 
+    if cfg.bind_ip.parse::<Ipv4Addr>().is_err() {
+        return Err(());
+    }
     let ring_kb = ring_kb.clamp(256, 32768) as usize;
     cfg.ring_bytes = round_pow2(ring_kb * 1024);
     let pre = (precache_kb.max(0) as usize) * 1024;

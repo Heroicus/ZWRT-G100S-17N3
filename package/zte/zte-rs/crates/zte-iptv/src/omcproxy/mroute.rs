@@ -1071,9 +1071,22 @@ impl OmcRuntime {
             return;
         }
         let payload = self.render_status_json();
-        let tmp_path = format!("{}.tmp", self.cfg.status_path);
-        if fs::write(&tmp_path, payload.as_bytes()).is_ok() {
-            let _ = fs::rename(&tmp_path, &self.cfg.status_path);
+        let _ = ferro_common::atomic_io::write_atomic_str(
+            std::path::Path::new(&self.cfg.status_path),
+            &payload,
+            0o644,
+        );
+    }
+
+    /// Expire IPv6 multicast forwarding cache entries that have been idle for >300s.
+    pub fn expire_idle_mfcs_v6(&mut self, now: u64) {
+        for i in 0..MAX_MFC_V6 {
+            if self.mfcs6[i].used && now > self.mfcs6[i].last_active_sec.saturating_add(300) {
+                let src = self.mfcs6[i].src;
+                let grp = self.mfcs6[i].grp;
+                self.program_mfc_v6(src, grp, 0, true);
+                self.mfcs6[i].used = false;
+            }
         }
     }
 
@@ -1166,6 +1179,8 @@ impl OmcRuntime {
                 }
             }
         }
+
+        self.expire_idle_mfcs_v6(now);
 
         self.write_status_json();
     }

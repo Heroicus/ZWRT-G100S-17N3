@@ -22,10 +22,66 @@ dslite_dns_backoff_reset() {
 	rm -f "$(dslite_backoff_file "$1")"
 }
 
+dslite_resolve_parent_iface() {
+	local iface="$1" dev=""
+	[ -n "$iface" ] || return 1
+	if command -v uci >/dev/null 2>&1; then
+		dev="$(uci -q get "network.${iface}.device" 2>/dev/null || uci -q get "network.${iface}.ifname" 2>/dev/null || true)"
+		case "$dev" in
+			@*)
+				printf '%s\n' "${dev#@}"
+				return 0
+				;;
+		esac
+	fi
+	case "$iface" in
+		*_6)
+			printf '%s\n' "${iface%_6}"
+			return 0
+			;;
+		wan6)
+			printf 'wan\n'
+			return 0
+			;;
+	esac
+	return 1
+}
+
+dslite_dev_has_native_ipv4() {
+	local dev="$1"
+	case "$dev" in
+		""|ds-*|map-*|464-*) return 1 ;;
+	esac
+	if ip -4 -o addr show dev "$dev" scope global 2>/dev/null | grep -q 'inet '; then
+		return 0
+	fi
+	if ip -4 route show default dev "$dev" 2>/dev/null | awk -v target="$dev" '
+		{
+			rdev = ""
+			for (i = 1; i <= NF; i++) {
+				if ($i == "dev" && i + 1 <= NF) {
+					rdev = $(i + 1)
+					break
+				}
+			}
+			if (rdev == target) {
+				found = 1
+				exit 0
+			}
+		}
+		END { exit !found }
+	'; then
+		return 0
+	fi
+	return 1
+}
+
 dslite_dns_backoff() {
 	local cfg="$1"
 	local peer="$2"
-	local bfile prev_fails prev_peer fails=1 delay
+	local tunlink="${3:-}"
+	local auto_dslite="${4:-0}"
+	local bfile prev_fails prev_peer fails=1 delay rem step slice
 
 	bfile="$(dslite_backoff_file "$cfg")"
 	if [ -r "$bfile" ]; then
@@ -48,51 +104,45 @@ dslite_dns_backoff() {
 	esac
 
 	proto_notify_error "$cfg" "AFTR_DNS_FAIL"
-	[ "$delay" -gt 0 ] 2>/dev/null && sleep "$delay"
+	if [ "${auto_dslite:-0}" = "1" ] && [ "$delay" -gt 0 ] 2>/dev/null; then
+		rem="$delay"
+		slice="${DSLITE_BACKOFF_SLICE:-5}"
+		[ "$slice" -gt 0 ] 2>/dev/null || slice=5
+		while [ "$rem" -gt 0 ]; do
+			step="$slice"
+			[ "$rem" -lt "$step" ] && step="$rem"
+			sleep "$step"
+			rem=$((rem - step))
+			if dslite_has_native_ipv4 "$tunlink"; then
+				dslite_dns_backoff_reset "$cfg"
+				proto_notify_error "$cfg" "NATIVE_IPV4_PRESENT"
+				proto_block_restart "$cfg"
+				return
+			fi
+		done
+	elif [ "$delay" -gt 0 ] 2>/dev/null; then
+		sleep "$delay"
+	fi
 }
 
 dslite_has_native_ipv4() {
 	local tunlink="$1"
-	local tundev="" parent_iface="" parent_ip4=""
+	local tundev="" parent_iface="" parent_ip4="" parent_dev=""
 
-	if ip -4 route show default 2>/dev/null | awk '
-		{
-			dev = ""
-			for (i = 1; i <= NF; i++) {
-				if ($i == "dev" && i + 1 <= NF) {
-					dev = $(i + 1)
-					break
-				}
-			}
-			if (dev != "" && dev !~ /^(ds|map|464)-/) {
-				found = 1
-				exit 0
-			}
-		}
-		END { exit !found }
-	'; then
+	[ -n "$tunlink" ] || return 1
+
+	if network_get_device tundev "$tunlink" 2>/dev/null && dslite_dev_has_native_ipv4 "$tundev"; then
 		return 0
 	fi
 
-	if [ -n "$tunlink" ]; then
-		if network_get_device tundev "$tunlink" 2>/dev/null && [ -n "$tundev" ]; then
-			case "$tundev" in
-				ds-*|map-*|464-*) ;;
-				*)
-					if ip -4 -o addr show dev "$tundev" scope global 2>/dev/null | grep -q 'inet '; then
-						return 0
-					fi
-					;;
-			esac
+	parent_iface="$(dslite_resolve_parent_iface "$tunlink" 2>/dev/null || true)"
+	if [ -n "$parent_iface" ]; then
+		if network_get_ipaddr parent_ip4 "$parent_iface" 2>/dev/null && [ -n "$parent_ip4" ]; then
+			return 0
 		fi
-		case "$tunlink" in
-			*_6)
-				parent_iface="${tunlink%_6}"
-				if [ -n "$parent_iface" ] && network_get_ipaddr parent_ip4 "$parent_iface" 2>/dev/null && [ -n "$parent_ip4" ]; then
-					return 0
-				fi
-				;;
-		esac
+		if network_get_device parent_dev "$parent_iface" 2>/dev/null && dslite_dev_has_native_ipv4 "$parent_dev"; then
+			return 0
+		fi
 	fi
 
 	return 1
@@ -132,7 +182,7 @@ tnl_setup() {
 		sleep "${DSLITE_RETRY_DELAY:-3}"
 		remoteip6=$(resolveip -6 "$peeraddr")
 		if [ -z "$remoteip6" ]; then
-			dslite_dns_backoff "$cfg" "$peeraddr"
+			dslite_dns_backoff "$cfg" "$peeraddr" "$tunlink" "${auto_dslite:-0}"
 			return
 		fi
 	fi
@@ -220,6 +270,7 @@ proto_ipip6_setup() {
 
 proto_ipip6_teardown() {
 	local cfg="$1"
+	dslite_dns_backoff_reset "$cfg"
 }
 
 proto_dslite_init_config() {
@@ -232,6 +283,7 @@ proto_dslite_setup() {
 
 proto_dslite_teardown() {
 	local cfg="$1"
+	dslite_dns_backoff_reset "$cfg"
 }
 
 [ -n "$INCLUDE_ONLY" ] || {

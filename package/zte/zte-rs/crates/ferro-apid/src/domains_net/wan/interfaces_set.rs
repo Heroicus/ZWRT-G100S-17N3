@@ -3,27 +3,30 @@
 
 use std::path::Path;
 
+use ferro_common::uci::UciPackage;
 use zte_sys::json::JsonWriter;
 
 use crate::http::{extract_json_bool, extract_json_string, HttpRequest, HttpResponse};
+use crate::infra::tx::{
+    apply_sync_bundle, commit_timed_tx, ReloadHook, SysfsBaseline, TxBundle, TxCommitResult,
+    TxFileChange, DEFAULT_MIN_CONFIRM_MS,
+};
+use crate::infra::tx_schema::{validate_firewall_uci, validate_network_uci};
 use crate::receipt::HwProgrammed;
 use crate::snapshot::BoardCapabilities;
 
 use super::super::devices::{
-    apply_network_doc_atomic, commit_mgmt_network_tx, handle_create_device, handle_delete_device,
-    handle_net_tx_action, handle_save_device, is_system_managed_iface, lock_net_write,
-    reload_network_sync, validate_mgmt_bridge_candidate,
+    handle_create_device, handle_delete_device, handle_net_tx_action, handle_save_device,
+    is_system_managed_iface, lock_net_op, reload_network_sync, validate_mgmt_bridge_candidate,
 };
 use super::super::shared::{
-    build_write_receipt, canonical_uci_ref, extract_json_str_flex, extract_json_string_array,
-    extract_json_u64_flex, is_live_openwrt_host, is_valid_mac_or_empty, is_valid_netdev_name,
-    is_valid_uci_section, is_valid_uci_value, json_key_is_explicit_clear, load_tsv_map,
-    load_tsv_rows, parse_uci_file, run_uci, run_uci_set_kv, save_tsv_map, save_tsv_rows,
-    write_board_header,
+    build_write_receipt, extract_json_str_flex, extract_json_string_array, extract_json_u64_flex,
+    is_live_openwrt_host, is_valid_mac_or_empty, is_valid_netdev_name, is_valid_uci_section,
+    is_valid_uci_value, json_key_is_explicit_clear, load_tsv_map, load_tsv_rows, save_tsv_map,
+    save_tsv_rows, spawn_detached, write_board_header,
 };
 use super::dial::{
-    apply_live_firewall_zone_binding, execute_wan_redial, is_valid_ip_token, is_valid_keepalive,
-    is_valid_pppd_options,
+    execute_wan_redial, is_valid_ip_token, is_valid_keepalive, is_valid_pppd_options,
 };
 use super::ubus::{fetch_live_ubus_interface_status, parse_firewall_zone_map};
 
@@ -34,6 +37,175 @@ fn read_network_doc_lenient(sysroot: Option<&Path>, live: bool) -> crate::wan_mo
         crate::wan_mode::UciDocument::parse(&raw)
     } else {
         crate::wan_mode::UciDocument::default()
+    }
+}
+
+fn should_use_uci_tx(sysroot: Option<&Path>, live: bool) -> bool {
+    live || (sysroot.is_some() && crate::wan_mode::network_uci_path(sysroot).exists())
+}
+
+fn extract_lan_ipv4_host(doc: &crate::wan_mode::UciDocument) -> Option<String> {
+    doc.sections
+        .iter()
+        .find(|s| s.stype == "interface" && s.name.as_deref() == Some("lan"))
+        .and_then(|s| s.get_list("ipaddr").into_iter().next())
+        .map(|raw| raw.split('/').next().unwrap_or(&raw).trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn build_lan_redirect_url(req: &HttpRequest, sysroot: Option<&Path>, new_ip: &str) -> Option<String> {
+    let ip = new_ip.split('/').next().unwrap_or(new_ip).trim();
+    if ip.is_empty() || ip.parse::<std::net::Ipv4Addr>().is_err() {
+        return None;
+    }
+    let proto_hdr = req
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-proto"))
+        .map(|(_, v)| v.trim().to_ascii_lowercase());
+    let is_https = proto_hdr.as_deref() == Some("https")
+        || ferro_common::tx::read_uhttpd_redirect_https(sysroot);
+    let scheme = if is_https { "https" } else { "http" };
+    let port_opt = req
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+        .and_then(|(_, host)| {
+            let h = host.trim();
+            let (_, p) = if let Some(rest) = h.strip_prefix('[') {
+                rest.split_once("]:")?
+            } else {
+                h.rsplit_once(':')?
+            };
+            let port_num = p.parse::<u16>().ok()?;
+            if (is_https && port_num == 443) || (!is_https && port_num == 80) {
+                None
+            } else {
+                Some(port_num)
+            }
+        });
+    Some(match port_opt {
+        Some(p) => format!("{scheme}://{ip}:{p}/"),
+        None => format!("{scheme}://{ip}/"),
+    })
+}
+
+/// Pure in-memory firewall zone binding editor using `ferro_common::uci::UciPackage`.
+/// Returns `Ok(Some(rendered_firewall_uci))` iff `/etc/config/firewall` exists and changed.
+fn stage_firewall_zone_binding(
+    sysroot: Option<&Path>,
+    iface_name: &str,
+    target_zone: Option<&str>,
+) -> Result<Option<String>, String> {
+    let root = sysroot.unwrap_or_else(|| Path::new("/"));
+    let fw_path = root.join("etc/config/firewall");
+    if !fw_path.exists() {
+        return Ok(None);
+    }
+    let mut pkg = UciPackage::load(root, "firewall")
+        .map_err(|e| format!("读取 /etc/config/firewall 失败: {e}"))?;
+
+    let zone_specs: Vec<(String, String, Vec<String>)> = pkg
+        .sections_of_type("zone")
+        .into_iter()
+        .enumerate()
+        .map(|(z_idx, sec)| {
+            let zref = sec
+                .name()
+                .filter(|n| !n.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("@zone[{z_idx}]"));
+            let zname = sec
+                .get("name")
+                .or_else(|| sec.name())
+                .unwrap_or("")
+                .to_string();
+            let mut nets: Vec<String> = Vec::new();
+            if let Some(opt_val) = sec.get("network") {
+                for tok in opt_val.split_ascii_whitespace() {
+                    if !tok.is_empty() && !nets.iter().any(|x| x == tok) {
+                        nets.push(tok.to_string());
+                    }
+                }
+            }
+            for item in sec.get_list("network") {
+                for tok in item.split_ascii_whitespace() {
+                    if !tok.is_empty() && !nets.iter().any(|x| x == tok) {
+                        nets.push(tok.to_string());
+                    }
+                }
+            }
+            (zref, zname, nets)
+        })
+        .collect();
+
+    for (zref, zname, mut nets) in zone_specs {
+        let has_iface = nets.iter().any(|n| n == iface_name);
+        if Some(zname.as_str()) == target_zone {
+            if !has_iface {
+                nets.push(iface_name.to_string());
+                let refs: Vec<&str> = nets.iter().map(String::as_str).collect();
+                pkg.set_list(&zref, "network", &refs);
+            }
+        } else if has_iface {
+            nets.retain(|n| n != iface_name);
+            if nets.is_empty() {
+                pkg.delete_option(&zref, "network");
+            } else {
+                let refs: Vec<&str> = nets.iter().map(String::as_str).collect();
+                pkg.set_list(&zref, "network", &refs);
+            }
+        }
+    }
+
+    if pkg.is_dirty() {
+        Ok(Some(pkg.render()))
+    } else {
+        Ok(None)
+    }
+}
+
+fn is_active_wan_iface(
+    doc: &crate::wan_mode::UciDocument,
+    name: &str,
+    sysroot: Option<&Path>,
+) -> bool {
+    if matches!(name, "lan" | "loopback") {
+        return false;
+    }
+    let (fw_zones, _) = parse_firewall_zone_map(sysroot);
+    let sec = doc
+        .sections
+        .iter()
+        .find(|s| s.stype == "interface" && s.name.as_deref() == Some(name));
+    let Some(s) = sec else {
+        return false;
+    };
+    if matches!(s.get_option("auto"), Some("0" | "false" | "no" | "off"))
+        || matches!(s.get_option("disabled"), Some("1" | "true" | "yes" | "on"))
+    {
+        return false;
+    }
+    let proto = s.get_option("proto").unwrap_or("dhcp");
+    if proto == "none" {
+        return false;
+    }
+    name.starts_with("wan")
+        || proto == "pppoe"
+        || fw_zones.get(name).is_some_and(|z| z == "wan")
+}
+
+fn canonical_sysfs_rel_path(sysroot: Option<&Path>, path: &Path) -> String {
+    if let Some(root) = sysroot {
+        if let Ok(rel) = path.strip_prefix(root) {
+            return format!("/{}", rel.to_string_lossy().trim_start_matches('/'));
+        }
+    }
+    let s = path.to_string_lossy();
+    if s.starts_with('/') {
+        s.into_owned()
+    } else {
+        format!("/{s}")
     }
 }
 
@@ -228,10 +400,7 @@ pub fn handle_wan_interfaces_set_with_sysroot(
                     request_id,
                 );
             }
-            let _net_guard = match lock_net_write(sysroot, request_id) {
-                Ok(g) => g,
-                Err(resp) => return resp,
-            };
+            let _op_guard = lock_net_op();
             let path = tx_state_dir.join("wan_interfaces.tsv");
             let mut rows = load_tsv_rows(&path);
             rows.retain(|r| r.first().map(|s| s.as_str()) != Some(name.as_str()));
@@ -239,45 +408,95 @@ pub fn handle_wan_interfaces_set_with_sysroot(
                 return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
             }
             let mut applied_live = false;
-            if live {
-                let net_uci = parse_uci_file(Path::new("/etc/config/network"));
-                let has_sec = net_uci
+            let mut tx_commit: Option<TxCommitResult> = None;
+            if should_use_uci_tx(sysroot, live) {
+                let net_path = crate::wan_mode::network_uci_path(sysroot);
+                let (_orig_raw, mut doc) = match crate::wan_mode::read_network_uci_strict(&net_path) {
+                    Ok(v) => v,
+                    Err(e) => return HttpResponse::error_json(500, "UCI_READ_ERROR", &e, request_id),
+                };
+                let was_active_wan = is_active_wan_iface(&doc, &name, sysroot);
+                if let Some(idx) = doc
+                    .sections
                     .iter()
-                    .any(|s| s.stype == "interface" && s.name == name);
-                let del_res = (|| -> Result<(), String> {
-                    if has_sec {
-                        run_uci(&["delete", &format!("network.{name}")])?;
-                        run_uci(&["commit", "network"])?;
+                    .position(|s| s.stype == "interface" && s.name.as_deref() == Some(name.as_str()))
+                {
+                    doc.remove_section_at(idx);
+                }
+                let new_raw = doc.render();
+                let fw_raw_opt = match stage_firewall_zone_binding(sysroot, &name, None) {
+                    Ok(v) => v,
+                    Err(e) => return HttpResponse::error_json(500, "UCI_READ_ERROR", &e, request_id),
+                };
+                let has_fw = fw_raw_opt.is_some();
+                let mut bundle = TxBundle::new("network_core")
+                    .with_file(TxFileChange::uci("network", "/etc/config/network", new_raw, 0))
+                    .with_hook(ReloadHook::Network)
+                    .with_min_confirm_ms(if live { DEFAULT_MIN_CONFIRM_MS } else { 0 });
+                if let Some(fw_raw) = fw_raw_opt {
+                    bundle = bundle
+                        .with_file(TxFileChange::uci("firewall", "/etc/config/firewall", fw_raw, 0))
+                        .with_hook(ReloadHook::Firewall);
+                }
+                let validator = |files: &[TxFileChange]| {
+                    validate_network_uci(files, sysroot)?;
+                    if has_fw {
+                        validate_firewall_uci(files, sysroot)?;
                     }
                     Ok(())
-                })();
-                if let Err(e) = del_res {
-                    let _ = run_uci(&["revert", "network"]);
-                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+                };
+                if was_active_wan || has_fw {
+                    match commit_timed_tx(sysroot, &bundle, validator, || {
+                        if live {
+                            if has_fw {
+                                spawn_detached("/etc/init.d/firewall", &["reload"]);
+                            }
+                            crate::wan_mode::schedule_live_network_reload(true);
+                        }
+                        Ok(())
+                    }) {
+                        Ok(res) => tx_commit = Some(res),
+                        Err(err) => return err.to_http_response(request_id),
+                    }
+                } else {
+                    match apply_sync_bundle(sysroot, &bundle, validator, || {
+                        if live {
+                            reload_network_sync()?;
+                        }
+                        Ok(())
+                    }) {
+                        Ok(()) => applied_live = live,
+                        Err(err) => return err.to_http_response(request_id),
+                    }
                 }
-                if let Err(e) = apply_live_firewall_zone_binding(&name, None) {
-                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
-                }
-                if let Err(e) = reload_network_sync() {
-                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
-                }
-                applied_live = true;
             }
-            let receipt = build_write_receipt(
+            let mut receipt = build_write_receipt(
                 board,
                 HwProgrammed::NotApplicable,
                 format!(
                     "interface '{name}' deleted{}",
-                    if applied_live { " and network reloaded" } else { "" }
+                    if tx_commit.is_some() {
+                        " (pending confirmation)"
+                    } else if applied_live {
+                        " and network reloaded"
+                    } else {
+                        ""
+                    }
                 ),
             );
-            let mut w = JsonWriter::with_capacity(512);
+            if tx_commit.is_some() {
+                receipt.runtime_applied = false;
+            }
+            let mut w = JsonWriter::with_capacity(640);
             w.begin_obj();
             write_board_header(&mut w, board);
             w.kv_str("name", &name);
             w.kv_str("action", "delete");
             w.kv_bool("deleted", true);
             w.kv_bool("applied_live", applied_live);
+            if let Some(ref t) = tx_commit {
+                t.to_json_fields(&mut w);
+            }
             w.key("receipt");
             receipt.write_json(&mut w);
             w.end_obj();
@@ -295,10 +514,7 @@ pub fn handle_wan_interfaces_set_with_sysroot(
                     request_id,
                 );
             }
-            let _net_guard = match lock_net_write(sysroot, request_id) {
-                Ok(g) => g,
-                Err(resp) => return resp,
-            };
+            let _op_guard = lock_net_op();
             let path = tx_state_dir.join("wan_globals.tsv");
             let mut map = load_tsv_map(&path);
             map.insert("sfp_combo".to_string(), mode.clone());
@@ -307,64 +523,118 @@ pub fn handle_wan_interfaces_set_with_sysroot(
             }
             let mut applied_live = false;
             let mut live_state = None;
-            if live {
-                match crate::live_hw::write_sfp_combo_mode(None, &mode) {
-                    Ok(st) => {
-                        live_state = Some(st);
-                        applied_live = true;
-                    }
-                    Err(e) => {
-                        let code = if e.contains("mode=none") || e.contains("not present") {
-                            409
-                        } else {
-                            502
-                        };
-                        return HttpResponse::error_json(code, "SFP_COMBO_ERROR", &e, request_id);
+            let mut tx_commit: Option<TxCommitResult> = None;
+            if should_use_uci_tx(sysroot, live) {
+                let prev_sfp = crate::live_hw::read_sfp_combo_state(sysroot);
+                if live && prev_sfp.is_none() {
+                    return HttpResponse::error_json(
+                        409,
+                        "SFP_COMBO_ERROR",
+                        "sfp_combo sysfs attribute not present on this device",
+                        request_id,
+                    );
+                }
+                if let Some(ref st) = prev_sfp {
+                    if !st.supported {
+                        return HttpResponse::error_json(
+                            409,
+                            "SFP_COMBO_ERROR",
+                            "sfp_combo mode=none (hardware does not support SFP/LAN1 combo switching)",
+                            request_id,
+                        );
                     }
                 }
-                let net_uci = parse_uci_file(Path::new("/etc/config/network"));
-                let existing_gref = net_uci
-                    .iter()
-                    .enumerate()
-                    .find(|(_, s)| s.stype == "globals")
-                    .map(|(i, _)| canonical_uci_ref(&net_uci, i));
-                let uci_res = (|| -> Result<(), String> {
-                    let gref = match existing_gref {
-                        Some(r) => r,
-                        None => {
-                            run_uci_set_kv("network.globals", "globals")?;
-                            "globals".to_string()
+                let root = sysroot.unwrap_or_else(|| Path::new("/"));
+                let mut pkg = match UciPackage::load(root, "network") {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return HttpResponse::error_json(
+                            500,
+                            "UCI_READ_ERROR",
+                            &format!("读取 /etc/config/network 失败: {e}"),
+                            request_id,
+                        );
+                    }
+                };
+                let gref = pkg
+                    .sections_of_type("globals")
+                    .first()
+                    .map(|s| {
+                        s.name()
+                            .filter(|n| !n.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| "@globals[0]".to_string())
+                    })
+                    .unwrap_or_else(|| {
+                        pkg.ensure_named_section("globals", "globals");
+                        "globals".to_string()
+                    });
+                pkg.set(&gref, "sfp_combo", &mode);
+                let new_raw = pkg.render();
+
+                let mut bundle = TxBundle::new("network_core")
+                    .with_file(TxFileChange::uci("network", "/etc/config/network", new_raw, 0))
+                    .with_hook(ReloadHook::Network)
+                    .with_min_confirm_ms(if live { DEFAULT_MIN_CONFIRM_MS } else { 0 });
+                if let Some(ref st) = prev_sfp {
+                    if let Some(ref sp) = st.sysfs_path {
+                        let rel = canonical_sysfs_rel_path(sysroot, sp);
+                        let baseline_val = if crate::live_hw::is_valid_sfp_combo_mode(&st.mode) {
+                            st.mode.clone()
+                        } else {
+                            "auto".to_string()
+                        };
+                        bundle = bundle.with_sysfs(SysfsBaseline::new(rel, baseline_val));
+                    }
+                }
+
+                let has_sysfs = prev_sfp.is_some();
+                match commit_timed_tx(
+                    sysroot,
+                    &bundle,
+                    |files| validate_network_uci(files, sysroot),
+                    || {
+                        if has_sysfs {
+                            let st = crate::live_hw::write_sfp_combo_mode(sysroot, &mode)?;
+                            live_state = Some(st);
                         }
-                    };
-                    run_uci_set_kv(&format!("network.{gref}.sfp_combo"), &mode)?;
-                    run_uci(&["commit", "network"])?;
-                    Ok(())
-                })();
-                if let Err(e) = uci_res {
-                    let _ = run_uci(&["revert", "network"]);
-                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+                        if live {
+                            crate::wan_mode::schedule_live_network_reload(true);
+                            applied_live = true;
+                        }
+                        Ok(())
+                    },
+                ) {
+                    Ok(res) => tx_commit = Some(res),
+                    Err(err) => return err.to_http_response(request_id),
                 }
             }
-            let receipt = build_write_receipt(
+            let mut receipt = build_write_receipt(
                 board,
                 if applied_live {
                     HwProgrammed::True
                 } else {
                     HwProgrammed::NotApplicable
                 },
-                if applied_live {
-                    "SFP/LAN1 2.5G combo mode applied live and persisted to UCI network.globals.sfp_combo"
+                if tx_commit.is_some() {
+                    "SFP/LAN1 2.5G combo mode applied under 90s auto-rollback transaction"
                 } else {
                     "SFP/LAN1 2.5G combo mode staged"
                 },
             );
-            let mut w = JsonWriter::with_capacity(512);
+            if tx_commit.is_some() && !applied_live {
+                receipt.runtime_applied = false;
+            }
+            let mut w = JsonWriter::with_capacity(640);
             w.begin_obj();
             write_board_header(&mut w, board);
             w.kv_str("action", "set_sfp_combo");
             w.kv_str("mode", &mode);
             w.kv_bool("saved", true);
             w.kv_bool("applied_live", applied_live);
+            if let Some(ref t) = tx_commit {
+                t.to_json_fields(&mut w);
+            }
             if let Some(ref st) = live_state {
                 w.key_obj("sfp_combo");
                 w.kv_bool("supported", st.supported);
@@ -397,10 +667,7 @@ pub fn handle_wan_interfaces_set_with_sysroot(
                     );
                 }
             }
-            let _net_guard = match lock_net_write(sysroot, request_id) {
-                Ok(g) => g,
-                Err(resp) => return resp,
-            };
+            let _op_guard = lock_net_op();
             let path = tx_state_dir.join("wan_globals.tsv");
             let mut map = load_tsv_map(&path);
             if let Some(ref v) = ula_opt {
@@ -419,61 +686,77 @@ pub fn handle_wan_interfaces_set_with_sysroot(
                 return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
             }
             let mut applied_live = false;
-            if live {
-                let net_uci = parse_uci_file(Path::new("/etc/config/network"));
-                let g_idx = net_uci.iter().position(|s| s.stype == "globals");
-                let uci_res = (|| -> Result<(), String> {
-                    let gref = match g_idx {
-                        Some(i) => canonical_uci_ref(&net_uci, i),
-                        None => {
-                            run_uci_set_kv("network.globals", "globals")?;
-                            "globals".to_string()
-                        }
-                    };
-                    let has_opt = |opt: &str| {
-                        g_idx.is_some_and(|i| net_uci[i].opt(opt).is_some())
-                    };
-                    if let Some(ref v) = ula_opt {
-                        if v.trim().is_empty() {
-                            if has_opt("ula_prefix") {
-                                run_uci(&["delete", &format!("network.{gref}.ula_prefix")])?;
-                            }
-                        } else {
-                            run_uci_set_kv(&format!("network.{gref}.ula_prefix"), v.trim())?;
-                        }
+            if should_use_uci_tx(sysroot, live) {
+                let root = sysroot.unwrap_or_else(|| Path::new("/"));
+                let mut pkg = match UciPackage::load(root, "network") {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return HttpResponse::error_json(
+                            500,
+                            "UCI_READ_ERROR",
+                            &format!("读取 /etc/config/network 失败: {e}"),
+                            request_id,
+                        );
                     }
-                    if let Some(ref v) = steer_opt {
-                        run_uci_set_kv(&format!("network.{gref}.packet_steering"), v.trim())?;
+                };
+                let gref = pkg
+                    .sections_of_type("globals")
+                    .first()
+                    .map(|s| {
+                        s.name()
+                            .filter(|n| !n.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| "@globals[0]".to_string())
+                    })
+                    .unwrap_or_else(|| {
+                        pkg.ensure_named_section("globals", "globals");
+                        "globals".to_string()
+                    });
+                if let Some(ref v) = ula_opt {
+                    let t = v.trim();
+                    if t.is_empty() {
+                        pkg.delete_option(&gref, "ula_prefix");
+                    } else {
+                        pkg.set(&gref, "ula_prefix", t);
                     }
-                    if let Some(ref v) = flows_opt {
-                        if v.trim().is_empty() {
-                            if has_opt("steering_flows") {
-                                run_uci(&["delete", &format!("network.{gref}.steering_flows")])?;
-                            }
-                        } else {
-                            run_uci_set_kv(&format!("network.{gref}.steering_flows"), v.trim())?;
-                        }
-                    }
-                    if let Some(ref v) = duid_opt {
-                        if v.trim().is_empty() {
-                            if has_opt("dhcp_default_duid") {
-                                run_uci(&["delete", &format!("network.{gref}.dhcp_default_duid")])?;
-                            }
-                        } else {
-                            run_uci_set_kv(&format!("network.{gref}.dhcp_default_duid"), v.trim())?;
-                        }
-                    }
-                    run_uci(&["commit", "network"])?;
-                    Ok(())
-                })();
-                if let Err(e) = uci_res {
-                    let _ = run_uci(&["revert", "network"]);
-                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
                 }
-                if let Err(e) = reload_network_sync() {
-                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+                if let Some(ref v) = steer_opt {
+                    pkg.set(&gref, "packet_steering", v.trim());
                 }
-                applied_live = true;
+                if let Some(ref v) = flows_opt {
+                    let t = v.trim();
+                    if t.is_empty() {
+                        pkg.delete_option(&gref, "steering_flows");
+                    } else {
+                        pkg.set(&gref, "steering_flows", t);
+                    }
+                }
+                if let Some(ref v) = duid_opt {
+                    let t = v.trim();
+                    if t.is_empty() {
+                        pkg.delete_option(&gref, "dhcp_default_duid");
+                    } else {
+                        pkg.set(&gref, "dhcp_default_duid", t);
+                    }
+                }
+                let new_raw = pkg.render();
+                let bundle = TxBundle::new("network_core")
+                    .with_file(TxFileChange::uci("network", "/etc/config/network", new_raw, 0))
+                    .with_hook(ReloadHook::Network);
+                if let Err(err) = apply_sync_bundle(
+                    sysroot,
+                    &bundle,
+                    |files| validate_network_uci(files, sysroot),
+                    || {
+                        if live {
+                            reload_network_sync()?;
+                        }
+                        Ok(())
+                    },
+                ) {
+                    return err.to_http_response(request_id);
+                }
+                applied_live = live;
             }
             let receipt = build_write_receipt(
                 board,
@@ -758,10 +1041,7 @@ pub fn handle_wan_interfaces_set_with_sysroot(
                 }
             }
 
-            let _net_guard = match lock_net_write(sysroot, request_id) {
-                Ok(g) => g,
-                Err(resp) => return resp,
-            };
+            let _op_guard = lock_net_op();
             let device = device_opt.clone().unwrap_or_default();
             let path = tx_state_dir.join("wan_interfaces.tsv");
             let mut rows = load_tsv_rows(&path);
@@ -790,13 +1070,15 @@ pub fn handle_wan_interfaces_set_with_sysroot(
 
             let mut applied_live = false;
             let mut iface_state = if live { "reloaded" } else { "staged" };
-            let mut tx_handle: Option<crate::wan_mode::NetTxHandle> = None;
-            if live {
-                let net_path = crate::wan_mode::network_uci_path(None);
-                let (orig_raw, mut doc) = match crate::wan_mode::read_network_uci_strict(&net_path) {
+            let mut tx_commit: Option<TxCommitResult> = None;
+            if should_use_uci_tx(sysroot, live) {
+                let net_path = crate::wan_mode::network_uci_path(sysroot);
+                let (_orig_raw, mut doc) = match crate::wan_mode::read_network_uci_strict(&net_path) {
                     Ok(v) => v,
                     Err(e) => return HttpResponse::error_json(500, "UCI_READ_ERROR", &e, request_id),
                 };
+                let old_lan_ip = extract_lan_ipv4_host(&doc);
+                let was_active_wan = is_active_wan_iface(&doc, &name, sysroot);
                 let existing_idx = doc
                     .sections
                     .iter()
@@ -849,7 +1131,7 @@ pub fn handle_wan_interfaces_set_with_sysroot(
                     {
                         let has_existing_uci_dns = existing_idx
                             .is_some_and(|i| !doc.sections[i].get_list("dns").is_empty());
-                        if !has_existing_uci_dns {
+                        if !has_existing_uci_dns && live {
                             if let Some(ubus_st) = fetch_live_ubus_interface_status(&name) {
                                 if !ubus_st.dns_servers.is_empty()
                                     && dns_list == &ubus_st.dns_servers
@@ -972,34 +1254,89 @@ pub fn handle_wan_interfaces_set_with_sysroot(
                     }
                 }
                 if lan_mgmt_changed {
-                    if let Err((status, code, msg)) = validate_mgmt_bridge_candidate(&doc, None) {
+                    if let Err((status, code, msg)) = validate_mgmt_bridge_candidate(&doc, sysroot) {
                         return HttpResponse::error_json(status, code, &msg, request_id);
                     }
                 }
-                let new_raw = doc.render();
-                if lan_mgmt_changed {
-                    let tx = match commit_mgmt_network_tx(
-                        sysroot, &net_path, &orig_raw, &new_raw, true, request_id,
-                    ) {
-                        Ok(t) => t,
-                        Err(resp) => return resp,
-                    };
-                    iface_state = "pending_confirm";
-                    applied_live = false;
-                    tx_handle = Some(tx);
+                let now_active_wan = is_active_wan_iface(&doc, &name, sysroot)
+                    || (zone_opt.as_deref() == Some("wan") && disabled_opt != Some(true));
+                let new_lan_ip = extract_lan_ipv4_host(&doc);
+                let redirect_url = if name == "lan" && new_lan_ip != old_lan_ip {
+                    new_lan_ip
+                        .as_deref()
+                        .and_then(|ip| build_lan_redirect_url(req, sysroot, ip))
                 } else {
-                    match apply_network_doc_atomic(sysroot, &net_path, &orig_raw, &new_raw, true, None) {
-                        Ok(reloaded) => {
-                            iface_state = if reloaded { "reloaded" } else { "staged" };
-                            applied_live = reloaded;
+                    None
+                };
+                let fw_raw_opt = if zone_opt.is_some() || zone_clear {
+                    let z_target = zone_opt
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|z| !z.is_empty());
+                    match stage_firewall_zone_binding(sysroot, &name, z_target) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return HttpResponse::error_json(500, "UCI_READ_ERROR", &e, request_id);
                         }
-                        Err(e) => return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id),
                     }
+                } else {
+                    None
+                };
+                let has_fw = fw_raw_opt.is_some();
+                let new_raw = doc.render();
+
+                let mut bundle = TxBundle::new("network_core")
+                    .with_file(TxFileChange::uci("network", "/etc/config/network", new_raw, 0))
+                    .with_hook(ReloadHook::Network)
+                    .with_redirect_url(redirect_url)
+                    .with_min_confirm_ms(if live { DEFAULT_MIN_CONFIRM_MS } else { 0 });
+                if let Some(fw_raw) = fw_raw_opt {
+                    bundle = bundle
+                        .with_file(TxFileChange::uci("firewall", "/etc/config/firewall", fw_raw, 0))
+                        .with_hook(ReloadHook::Firewall);
                 }
-                if let Some(ref z) = zone_opt {
-                    let z_target = (!z.is_empty()).then_some(z.as_str());
-                    if let Err(e) = apply_live_firewall_zone_binding(&name, z_target) {
-                        return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+                let validator = |files: &[TxFileChange]| {
+                    validate_network_uci(files, sysroot)?;
+                    if has_fw {
+                        validate_firewall_uci(files, sysroot)?;
+                    }
+                    Ok(())
+                };
+
+                let requires_timed_tx = name == "lan"
+                    || lan_mgmt_changed
+                    || was_active_wan
+                    || now_active_wan
+                    || has_fw;
+                if requires_timed_tx {
+                    match commit_timed_tx(sysroot, &bundle, validator, || {
+                        if live {
+                            if has_fw {
+                                spawn_detached("/etc/init.d/firewall", &["reload"]);
+                            }
+                            crate::wan_mode::schedule_live_network_reload(true);
+                        }
+                        Ok(())
+                    }) {
+                        Ok(res) => {
+                            iface_state = "pending_confirm";
+                            applied_live = false;
+                            tx_commit = Some(res);
+                        }
+                        Err(err) => return err.to_http_response(request_id),
+                    }
+                } else {
+                    match apply_sync_bundle(sysroot, &bundle, validator, || {
+                        if live {
+                            reload_network_sync()?;
+                        }
+                        Ok(())
+                    }) {
+                        Ok(()) => {
+                            iface_state = if live { "reloaded" } else { "staged" };
+                            applied_live = live;
+                        }
+                        Err(err) => return err.to_http_response(request_id),
                     }
                 }
             }
@@ -1011,22 +1348,21 @@ pub fn handle_wan_interfaces_set_with_sysroot(
                     "interface '{name}' ({proto}) state={iface_state}"
                 ),
             );
-            if tx_handle.is_some() {
+            if tx_commit.is_some() {
                 receipt.runtime_applied = false;
             }
-            let mut w = JsonWriter::with_capacity(512);
+            let mut w = JsonWriter::with_capacity(768);
             w.begin_obj();
             write_board_header(&mut w, board);
             w.kv_str("name", &name);
             w.kv_str("proto", &proto);
             w.kv_str("action", &action);
-            w.kv_str("state", iface_state);
             w.kv_bool("saved", true);
             w.kv_bool("applied_live", applied_live);
-            if let Some(ref t) = tx_handle {
-                w.kv_str("tx_id", &t.tx_id);
-                w.kv_bool("confirm_required", true);
-                w.kv_u64("rollback_timeout_s", t.remaining_sec);
+            if let Some(ref t) = tx_commit {
+                t.to_json_fields(&mut w);
+            } else {
+                w.kv_str("state", iface_state);
             }
             w.key("receipt");
             receipt.write_json(&mut w);

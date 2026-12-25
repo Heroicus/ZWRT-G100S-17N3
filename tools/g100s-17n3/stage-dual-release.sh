@@ -110,8 +110,8 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 # Only rename the release copies. Check each short name against the original
 # OpenWrt profile, fwtool metadata and sysupgrade tar directory below.
-s=FerroOS-G100-17N3-5.0.10
-n=FerroOS-G100-17N6-5.0.10
+s=FerroOS-G100-17N3-6.0.0
+n=FerroOS-G100-17N6-6.0.0
 boards=()
 stage_image() {
     local board=$1 image=$2.bin
@@ -163,10 +163,10 @@ for board in sys.argv[5:]:
     core_bin = read_bytes("usr/sbin/zte-core")
     if not core_bin.startswith(b"\x7fELF\x02\x01") or b"ZTE_RS_ENGINE" not in core_bin:
         sys.exit(f"Missing or non-Rust zte-core ELF in {board}")
-    for helper in ("ferro-apid", "zte-mru", "zte-wifi7", "zte-npu-status", "zte-pon-mgr", "zte-iptv-ctl", "zte-ota", "zwrt-olt"):
+    for helper in ("ferro-apid", "ferro-upgrade", "ferro-migrate", "ferro-pkg-restore", "ferro-ipsec", "ferro-ops", "zte-mru", "zte-wifi7", "zte-npu-status", "zte-pon-mgr", "zte-iptv-ctl", "zte-ota", "zwrt-olt"):
         if f" squashfs-root/usr/sbin/{helper} -> zte-core" not in listing:
             sys.exit(f"Missing zte-core symlink for {helper} in {board}")
-    if read("etc/zwrt_version").strip() != "5.0.10":
+    if read("etc/zwrt_version").strip() != "6.0.0":
         sys.exit(f"Missing or invalid etc/zwrt_version in {board}")
     npu_fw = read_bytes("etc/firmware/zte/zx279133/mcode_intel.bin")
     if len(npu_fw) != 103456:
@@ -177,8 +177,8 @@ for board in sys.argv[5:]:
     if "/ferro/" not in root_idx or "location.replace" not in root_idx:
         sys.exit(f"Missing / -> /ferro/ redirect in www/index.html in {board}")
     ferro_idx = read("www/ferro/index.html")
-    if "FerroOS 5.0.10" not in ferro_idx or "./main.js" not in ferro_idx:
-        sys.exit(f"Missing FerroOS 5.0.10 cockpit index in {board}")
+    if "FerroOS 6.0.0" not in ferro_idx or "./main.js" not in ferro_idx:
+        sys.exit(f"Missing FerroOS 6.0.0 cockpit index in {board}")
     for forbidden_path in (" squashfs-root/www/cgi-bin/luci", " squashfs-root/www/luci-static", " squashfs-root/usr/lib/lua"):
         if forbidden_path in listing:
             sys.exit(f"Forbidden legacy LuCI path {forbidden_path.strip()} in {board}")
@@ -190,9 +190,17 @@ for board in sys.argv[5:]:
     if not lines or sorted(lines) not in manifests:
         sys.exit(f"No build manifest matches {board}")
     (dest / (name + ".manifest")).write_text("\n".join(sorted(lines)) + "\n")
-    defaults = read("etc/uci-defaults/95-g100s-17n3-defaults")
-    if "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v5.0.10/packages.adb" not in defaults:
-        sys.exit(f"Missing v5.0.10 feed in {board}")
+    ferroos_cfg = read("etc/config/ferroos")
+    if "option schema_version '0'" not in ferroos_cfg:
+        sys.exit(f"Missing ferroos schema_version baseline in {board}")
+    for script, needle in (
+        ("etc/uci-defaults/13-ferro-migrate-early", "/usr/sbin/ferro-migrate run --phase early"),
+        ("etc/uci-defaults/95-ferro-migrate", "/usr/sbin/ferro-migrate run --phase main"),
+        ("etc/hotplug.d/iface/98-ferro-pkg-restore", "/usr/sbin/ferro-pkg-restore run --reason iface"),
+        ("etc/hotplug.d/ntp/98-ferro-pkg-restore", "/usr/sbin/ferro-pkg-restore run --reason ntp"),
+    ):
+        if needle not in read(script):
+            sys.exit(f"Missing Wave 1 hook {script} in {board}")
     distfeeds = read("etc/apk/repositories.d/distfeeds.list")
     if "/targets/zte/zx279133/" in distfeeds or "/base/packages.adb" not in distfeeds:
         sys.exit(f"Invalid ROM distfeeds.list in {board}")

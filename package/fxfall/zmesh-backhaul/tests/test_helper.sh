@@ -202,7 +202,7 @@ ap_moves() {
 }
 hostapd_conf() { printf 'interface=x\ncountry_code=DE\nbeacon_int=%s\n' "${1:-100}" > "$T/run/hostapd-phy0.1.conf"; }
 conf() {
-	printf 'mode=auto\nchannel=%s\ncontroller=02:00:00:00:00:01\nmesh_id=a "b"=c\nmesh_key=%s\n' "$1" "$2" > "$T/conf"
+	printf 'mode=auto\nchannel=%s\ncontroller=02:00:00:00:00:01\nmesh_id=%s\nmesh_key=%s\n' "$1" "${3:-a b=c}" "$2" > "$T/conf"
 }
 calls() { grep -c . "$T/calls" || true; }
 C="$T/run/wpa_supplicant-mesh0.conf"
@@ -211,7 +211,15 @@ TOUCHED='wifi\|switch_channel\|create'
 # From 149 to 36, then mesh0, then nothing more to do. 80 MHz: the upper half
 # of 160 has radar channels without a CAC
 ap 5745 3 5775
-conf 36 'k"ey 0123'
+# Nothing that could end the quoted key in the supplicant's file
+for bad in '"' '\'; do
+	conf 36 "k${bad}ey 0123"
+	up; [ $rc = 2 ] || [ $rc = 0 ] && fail "key with $bad"
+	conf 36 'key 01234' "a$bad"
+	up; [ $rc = 2 ] || [ $rc = 0 ] && fail "ID with $bad"
+	[ ! -e "$C" ] || fail "file written with $bad"
+done
+conf 36 'key 01234'
 up; [ $rc = 2 ] || fail "switch rc $rc"
 has '"sec_channel": 1, "oper_chwidth": 1, "frequency": 5180, "center_freq1": 5210, "radio": 1' || fail "CSA"
 hostapd_conf 200
@@ -222,7 +230,7 @@ printf '%s\n' 'create mesh0 phy0' 'ip link set mesh0 master br-lan' \
 	'wpa_supplicant config_add' > "$T/want"
 grep -o '^create.*\|^ip.*\|^bridge.*\|^PORT.*\|^wpa_supplicant config_add' "$T/calls" | cmp - "$T/want" || fail "order"
 [ "$(stat -c %a "$C")" = 600 ] || fail "mode of the file with the key"
-grep -q 'sae_password="k"ey 0123"' "$C" && grep -q 'ssid=61202262223d63$' "$C" &&
+grep -q 'sae_password="key 01234"' "$C" && grep -q 'ssid=6120623d63$' "$C" &&
 	grep -q 'frequency=5180' "$C" && grep -q 'max_oper_chwidth=1' "$C" &&
 	grep -q 'beacon_int=200' "$C" || fail "supplicant conf"
 grep -q 'country' "$C" && fail "country without radar channels"

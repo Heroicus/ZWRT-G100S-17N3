@@ -1,0 +1,3 @@
+config migration 'migration'
+	option schema_version '0'
+	option last_firmware ''

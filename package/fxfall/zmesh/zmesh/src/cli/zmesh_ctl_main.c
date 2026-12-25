@@ -108,7 +108,7 @@ int main(int argc, char **argv)
 	}
 	if (argi >= argc || strcmp(argv[argi], "--help") == 0) {
 		printf("Usage: zmesh-ctl [--sock PATH] "
-		       "<status|dashboard|roam-status|modules|reload-modules|nodes|frames [AL_MAC]|sync [SSID]|pair [start|stop]|node-action AL_MAC ACTION [EXTRA_JSON]|adopt HOST [--proto PROTO] [--user USER] [--pass PASS] [--port PORT] [--mac AL_MAC] [PROFILE]|roam STA_MAC [DST_BSSID]|--version>\n");
+		       "<status|dashboard|roam-status|modules|reload-modules|nodes|frames [AL_MAC]|sync [SSID|AL_MAC]|pair [start|stop]|node-action AL_MAC ACTION [EXTRA_JSON]|adopt HOST [--proto PROTO] [--user USER] [--pass PASS] [--port PORT] [--mac AL_MAC] [PROFILE]|roam STA_MAC [DST_BSSID]|--version>\n");
 		return 0;
 	}
 	if (strcmp(argv[argi], "--version") == 0) {
@@ -142,12 +142,16 @@ int main(int argc, char **argv)
 		return send_rpc(sock, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.debug.frames\"}\n");
 	}
 	if (strcmp(argv[argi], "sync") == 0) {
-		const char *ssid = (argi + 1 < argc) ? argv[argi + 1] : "";
-		char essid[96];
-		zmesh_json_escape(essid, sizeof(essid), ssid);
+		const char *arg = (argi + 1 < argc) ? argv[argi + 1] : "";
+		uint8_t mac[6];
+		char earg[96];
+
+		/* A MAC is one node to bring up to date, anything else the SSID */
+		zmesh_json_escape(earg, sizeof(earg), arg);
 		(void)snprintf(req, sizeof(req),
 			       "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zmesh.sync\","
-			       "\"params\":{\"ssid\":\"%s\"}}\n", essid);
+			       "\"params\":{\"%s\":\"%s\"}}\n",
+			       zmesh_parse_mac(arg, mac) ? "al_mac" : "ssid", earg);
 		return send_rpc(sock, req);
 	}
 	if (strcmp(argv[argi], "adopt") == 0 && argi + 1 < argc) {

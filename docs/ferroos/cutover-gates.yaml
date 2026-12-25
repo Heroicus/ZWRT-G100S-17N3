@@ -149,7 +149,7 @@ gates:
     stage: ga
     domains: ["F2", "F4"]
     criteria:
-      - "PolicyMetadataContract strictly separates SQM ct->mark (0x5351xxxx) from packet meta mark (0 bit overlap)"
+      - "PolicyMetadataContract strictly separates SQM ct->mark (0x5300xxxx) from packet meta mark (0 bit overlap)"
       - "Patch 749 (ifindex, vlan_id, pppoe_sid) precision flush and connection_generation prevent stale multidial flows"
       - "Weight balancing, source/port/domain nftset routing, and IPv6 multi-prefix source-specific routing verified"
 

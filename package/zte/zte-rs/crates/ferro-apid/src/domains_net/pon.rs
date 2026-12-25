@@ -5,11 +5,17 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+use ferro_common::uci::UciPackage;
 use zte_pon_core::uci_cfg::parse_factory_cache_str;
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::monotonic_ms;
 
 use crate::http::{extract_json_bool, extract_json_string, HttpRequest, HttpResponse};
+use crate::infra::tx::{
+    apply_sync_bundle, commit_timed_tx, ReloadHook, TxBundle, TxCommitResult, TxFileChange,
+    DEFAULT_MIN_CONFIRM_MS,
+};
+use crate::infra::tx_schema::validate_pon_uci;
 use crate::receipt::{
     EvidenceLevel, ExecutionStage, Freshness, HealthStatus, HwProgrammed, Receipt5D, SupportLevel,
 };
@@ -18,8 +24,8 @@ use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 use super::shared::{
     build_write_receipt, extract_json_str_flex, extract_json_u64_flex, is_live_openwrt_host,
     is_valid_mac_or_empty, is_valid_netdev_name, is_valid_uci_section, is_valid_uci_value,
-    json_key_is_explicit_clear, load_tsv_map, parse_uci_file, read_sys_str, run_uci,
-    run_uci_quiet, run_uci_set_kv, save_tsv_map, write_board_header, UciSection,
+    json_key_is_explicit_clear, load_tsv_map, parse_uci_file, read_sys_str, save_tsv_map,
+    write_board_header, UciSection,
 };
 
 fn is_hex_len(s: &str, expected_len: usize) -> bool {
@@ -699,6 +705,7 @@ pub fn handle_wan_pon_get(
     HttpResponse::json(200, w.into_string())
 }
 
+#[cfg(test)]
 fn rollback_pon_cfg(
     pon_uci_path: &Path,
     orig_raw: Option<&str>,
@@ -717,9 +724,35 @@ fn rollback_pon_cfg(
         None => {}
     }
     if run_revert {
-        let _ = run_uci_quiet(&["revert", pkg]);
+        let _ = super::shared::run_uci_quiet(&["revert", pkg]);
     }
     let _ = fs::remove_file(tsv_path);
+}
+
+fn select_pon_uci_pkg(sysroot: Option<&Path>) -> &'static str {
+    let pon_p = resolve_in_sysroot(sysroot, "/etc/config/pon");
+    let zte_pon_p = resolve_in_sysroot(sysroot, "/etc/config/zte_pon");
+    if pon_p.exists() || !zte_pon_p.exists() {
+        "pon"
+    } else {
+        "zte_pon"
+    }
+}
+
+fn should_use_pon_uci_tx(sysroot: Option<&Path>, live: bool) -> bool {
+    live || (sysroot.is_some()
+        && (resolve_in_sysroot(sysroot, "/etc/config/pon").exists()
+            || resolve_in_sysroot(sysroot, "/etc/config/zte_pon").exists()))
+}
+
+fn resolve_pon_uci_section(pkg_doc: &UciPackage) -> String {
+    pkg_doc
+        .section_by_name("main")
+        .or_else(|| pkg_doc.sections().first())
+        .and_then(|s| s.name())
+        .filter(|n| !n.starts_with('@') && is_valid_uci_section(n))
+        .map(str::to_string)
+        .unwrap_or_else(|| "main".to_string())
 }
 
 fn pon_clear_option_keys(clear_reg_id: bool, clear_mac: bool) -> Vec<&'static str> {
@@ -787,86 +820,89 @@ fn apply_live_pon_mgr() -> Result<String, String> {
 
 fn handle_wan_pon_action(
     action: &str,
+    sysroot: Option<&Path>,
     tx_state_dir: &Path,
     board: &BoardCapabilities,
     request_id: &str,
 ) -> HttpResponse {
-    let live = is_live_openwrt_host(tx_state_dir);
+    let live = sysroot.is_none() && is_live_openwrt_host(tx_state_dir);
 
     if action == "clear_mac" {
         let path = tx_state_dir.join("pon_state.tsv");
-        let mut map = load_tsv_map(&path);
-        map.insert("macaddr".to_string(), "__CLEARED__".to_string());
-        if let Err(e) = save_tsv_map(&path, &map) {
-            return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
-        }
+        let use_uci = should_use_pon_uci_tx(sysroot, live);
         let mut applied_live = false;
-        if live {
-            let pkg = if Path::new("/etc/config/pon").exists()
-                || !Path::new("/etc/config/zte_pon").exists()
-            {
-                "pon"
-            } else {
-                "zte_pon"
+        let mut tx_commit: Option<TxCommitResult> = None;
+        if use_uci {
+            let pkg = select_pon_uci_pkg(sysroot);
+            let root = sysroot.unwrap_or_else(|| Path::new("/"));
+            let mut pkg_doc = match UciPackage::load_or_empty(root, pkg) {
+                Ok(p) => p,
+                Err(e) => {
+                    return HttpResponse::error_json(
+                        500,
+                        "UCI_READ_ERROR",
+                        &format!("failed reading /etc/config/{pkg}: {e}"),
+                        request_id,
+                    );
+                }
             };
-            let pon_uci_path_str = format!("/etc/config/{pkg}");
-            let pon_uci_path = Path::new(&pon_uci_path_str);
-            let pon_existed = pon_uci_path.exists();
-            let orig_pon_raw = if pon_existed {
-                match fs::read_to_string(pon_uci_path) {
-                    Ok(raw) => Some(raw),
-                    Err(e) => {
-                        return HttpResponse::error_json(
-                            500,
-                            "UCI_READ_ERROR",
-                            &format!("failed reading {}: {e}", pon_uci_path.display()),
-                            request_id,
+            let sec = resolve_pon_uci_section(&pkg_doc);
+            pkg_doc.ensure_named_section("pon", &sec);
+            for key in pon_clear_option_keys(false, true) {
+                pkg_doc.delete_option(&sec, key);
+            }
+            let new_raw = pkg_doc.render();
+            let bundle = TxBundle::new("pon_uplink")
+                .with_file(TxFileChange::uci(
+                    pkg,
+                    format!("/etc/config/{pkg}"),
+                    new_raw,
+                    0o600,
+                ))
+                .with_hook(ReloadHook::Pon)
+                .with_min_confirm_ms(if live { DEFAULT_MIN_CONFIRM_MS } else { 0 });
+
+            match commit_timed_tx(sysroot, &bundle, validate_pon_uci, || {
+                if live {
+                    if Path::new("/etc/init.d/zte-pon-mac").exists() {
+                        let _ = crate::live_hw::run_cmd_capture_timeout(
+                            "/etc/init.d/zte-pon-mac",
+                            &["start"],
+                            5000,
                         );
                     }
+                    apply_live_pon_mgr()?;
+                    crate::live_hw::invalidate_live_caches_for_pkg("pon");
+                    let _ = fs::remove_file(&path);
+                    applied_live = true;
                 }
-            } else {
-                None
-            };
-            let existing = parse_uci_file(pon_uci_path);
-            let sec = existing
-                .iter()
-                .find(|s| s.name == "main")
-                .or_else(|| existing.first())
-                .filter(|s| !s.name.starts_with('@') && is_valid_uci_section(&s.name))
-                .map(|s| s.name.clone())
-                .unwrap_or_else(|| "main".to_string());
-            for key in pon_clear_option_keys(false, true) {
-                let _ = run_uci_quiet(&["delete", &format!("{pkg}.{sec}.{key}")]);
+                Ok(())
+            }) {
+                Ok(res) => tx_commit = Some(res),
+                Err(err) => return err.to_http_response(request_id),
             }
-            if let Err(e) = run_uci(&["commit", pkg]) {
-                rollback_pon_cfg(pon_uci_path, orig_pon_raw.as_deref(), pon_existed, pkg, &path, true);
-                return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+        } else {
+            let mut map = load_tsv_map(&path);
+            map.insert("macaddr".to_string(), "__CLEARED__".to_string());
+            if let Err(e) = save_tsv_map(&path, &map) {
+                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
             }
-            if Path::new("/etc/init.d/zte-pon-mac").exists() {
-                let _ = crate::live_hw::run_cmd_capture_timeout(
-                    "/etc/init.d/zte-pon-mac",
-                    &["start"],
-                    5000,
-                );
-            }
-            if let Err(e) = apply_live_pon_mgr() {
-                rollback_pon_cfg(pon_uci_path, orig_pon_raw.as_deref(), pon_existed, pkg, &path, true);
-                return HttpResponse::error_json(500, "PON_APPLY_ERROR", &e, request_id);
-            }
-            crate::live_hw::invalidate_live_caches_for_pkg("pon");
-            let _ = fs::remove_file(&path);
-            applied_live = true;
         }
-        let receipt = build_write_receipt(
+        let mut receipt = build_write_receipt(
             board,
             HwProgrammed::Unknown,
             if applied_live {
                 "PON cloned MAC cleared, restored factory MAC, and zte-pon-mgr apply succeeded"
+            } else if tx_commit.is_some() {
+                "PON cloned MAC cleared under 90s auto-rollback transaction"
             } else {
                 "PON cloned MAC clear staged"
             },
         );
-        let mut w = JsonWriter::with_capacity(512);
+        if tx_commit.is_some() && !applied_live {
+            receipt.runtime_applied = false;
+        }
+        let mut w = JsonWriter::with_capacity(640);
         w.begin_obj();
         write_board_header(&mut w, board);
         w.kv_bool("ok", true);
@@ -874,10 +910,15 @@ fn handle_wan_pon_action(
         w.kv_str("action", "clear_mac");
         w.kv_str("macaddr", "");
         w.kv_bool("applied_live", applied_live);
+        if let Some(ref t) = tx_commit {
+            t.to_json_fields(&mut w);
+        }
         w.kv_str(
             "message",
             if applied_live {
-                "已清除克隆 MAC 并恢复出厂 MAC"
+                "已清除克隆 MAC 并恢复出厂 MAC，请在 90 秒内确认连通性"
+            } else if tx_commit.is_some() {
+                "已清除克隆 MAC（待确认，超时自动回滚）"
             } else {
                 "已暂存清除克隆 MAC 操作"
             },
@@ -1011,11 +1052,21 @@ pub fn handle_wan_pon_set(
     board: &BoardCapabilities,
     request_id: &str,
 ) -> HttpResponse {
+    handle_wan_pon_set_with_sysroot(req, None, tx_state_dir, board, request_id)
+}
+
+pub(crate) fn handle_wan_pon_set_with_sysroot(
+    req: &HttpRequest,
+    sysroot: Option<&Path>,
+    tx_state_dir: &Path,
+    board: &BoardCapabilities,
+    request_id: &str,
+) -> HttpResponse {
     let body = std::str::from_utf8(&req.body).unwrap_or("");
     if let Some(act) = extract_json_string(body, "action") {
         let a = act.trim();
         if !a.is_empty() && a != "save" {
-            return handle_wan_pon_action(a, tx_state_dir, board, request_id);
+            return handle_wan_pon_action(a, sysroot, tx_state_dir, board, request_id);
         }
     }
 
@@ -1352,307 +1403,332 @@ pub fn handle_wan_pon_set(
         }
     }
 
-    // 2. Persist non-secret staging TSV (NEVER write loid_password, registration_id, or custom PSK!)
+    let live = sysroot.is_none() && is_live_openwrt_host(tx_state_dir);
+    let use_uci = should_use_pon_uci_tx(sysroot, live);
     let path = tx_state_dir.join("pon_state.tsv");
-    let mut map = load_tsv_map(&path);
-    let stage_opt_str = |m: &mut BTreeMap<String, String>, k: &str, val: &Option<String>| {
-        if let Some(ref v) = val {
-            let trimmed = v.trim();
-            if trimmed.is_empty() {
-                m.insert(k.to_string(), "__CLEARED__".to_string());
-            } else {
-                m.insert(k.to_string(), trimmed.to_string());
-            }
-        }
-    };
-    if let Some(v) = enabled_opt {
-        map.insert("enabled".to_string(), if v { "1" } else { "0" }.to_string());
-    }
-    if let Some(ref v) = mode_opt {
-        if !v.trim().is_empty() {
-            map.insert("mode".to_string(), v.trim().to_string());
-        }
-    }
-    stage_opt_str(&mut map, "loid", &loid_opt);
-    stage_opt_str(&mut map, "serial_number", &sn_opt);
-    stage_opt_str(&mut map, "macaddr", &mac_opt);
-    stage_opt_str(&mut map, "operator_id", &norm_operator_id);
-    if let Some(ref v) = norm_oam_operator {
-        if v.is_empty() {
-            map.insert("oam_operator".to_string(), "__CLEARED__".to_string());
-        } else {
-            map.insert("oam_operator".to_string(), v.clone());
-            map.insert("operator".to_string(), v.clone());
-        }
-    } else if let Some(ref v) = legacy_op_opt {
-        let lc = v.trim().to_ascii_lowercase();
-        if !lc.is_empty() {
-            map.insert("operator".to_string(), lc.clone());
-            if let Some(norm) = normalize_oam_operator_token(&lc) {
-                map.insert("oam_operator".to_string(), norm.to_string());
-            }
-        }
-    }
-    stage_opt_str(&mut map, "vendor_id", &vendor_opt);
-    stage_opt_str(&mut map, "equipment_id", &equip_opt);
-    stage_opt_str(&mut map, "hardware_version", &hw_ver_opt);
-    stage_opt_str(&mut map, "software_version_a", &sw_ver_a_opt);
-    stage_opt_str(&mut map, "software_version_b", &sw_ver_b_opt);
-    stage_opt_str(&mut map, "omcc_version", &norm_omcc_ver);
-    if let Some(gp) = ge_ports_opt {
-        map.insert("ge_ports".to_string(), gp.to_string());
-    } else if ge_ports_clear {
-        map.insert("ge_ports".to_string(), "__CLEARED__".to_string());
-    }
-    if let Some(v) = disable_enh_sec_opt {
-        map.insert(
-            "disable_enhanced_security".to_string(),
-            if v { "1" } else { "0" }.to_string(),
-        );
-    }
-    stage_opt_str(&mut map, "enh_sec_mode", &norm_enh_mode);
-    stage_opt_str(&mut map, "omci_tx_mode", &omci_tx_mode_opt);
-    stage_opt_str(&mut map, "omci_ik_mode", &omci_ik_mode_opt);
-    if let Some(v) = auto_cal_opt {
-        map.insert(
-            "auto_calibrate".to_string(),
-            if v { "1" } else { "0" }.to_string(),
-        );
-    }
-    stage_opt_str(&mut map, "device", &device_opt);
-    if let Some(bus) = i2c_bus_opt {
-        map.insert("i2c_bus".to_string(), bus.to_string());
-    } else if i2c_bus_clear {
-        map.insert("i2c_bus".to_string(), "__CLEARED__".to_string());
-    }
-    stage_opt_str(&mut map, "ctc_oui", &norm_ctc_oui);
-    stage_opt_str(&mut map, "epon_auth_mode", &norm_epon_auth);
-    if let Some(ref v) = vid_opt {
-        map.insert("vlan_id".to_string(), v.clone());
-    }
 
-    // Secret presence flags ONLY (zero plaintext written to disk!)
-    if clear_loid_pass {
-        map.insert("has_loid_password".to_string(), "0".to_string());
-    } else if let Some(ref pw) = loid_pass_opt {
-        if !pw.is_empty() {
-            map.insert("has_loid_password".to_string(), "1".to_string());
-        }
-    }
-    if clear_reg_id {
-        map.insert("has_registration_id".to_string(), "0".to_string());
-    } else if let Some(ref r) = reg_id_opt {
-        if !r.is_empty() {
-            map.insert("has_registration_id".to_string(), "1".to_string());
-        }
-    }
-    if clear_enh_sec_psk {
-        map.insert("has_enh_sec_psk".to_string(), "0".to_string());
-        map.insert("enh_sec_psk_kind".to_string(), "__CLEARED__".to_string());
-    } else if let Some(ref psk) = enh_sec_psk_opt {
-        let t = psk.trim();
-        if !t.is_empty() {
-            let kind = classify_enh_sec_psk_kind(t);
-            map.insert("has_enh_sec_psk".to_string(), "1".to_string());
-            map.insert("enh_sec_psk_kind".to_string(), kind.to_string());
-        }
-    }
-
-    if let Err(e) = save_tsv_map(&path, &map) {
-        return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
-    }
-
-    // 3. Commit full UCI `pon.<sec>.*` and run `zte-pon-mgr apply` on real OpenWrt host
+    // 2. Commit atomic in-memory UCI bundle via `crate::infra::tx` when live or sysroot UCI present
     let mut applied_live = false;
-    if is_live_openwrt_host(tx_state_dir) {
-        let pkg = if Path::new("/etc/config/pon").exists()
-            || !Path::new("/etc/config/zte_pon").exists()
-        {
-            "pon"
-        } else {
-            "zte_pon"
-        };
-        let pon_uci_path_str = format!("/etc/config/{pkg}");
-        let pon_uci_path = Path::new(&pon_uci_path_str);
-        let pon_existed = pon_uci_path.exists();
-        let orig_pon_raw = if pon_existed {
-            match fs::read_to_string(pon_uci_path) {
-                Ok(raw) => Some(raw),
-                Err(e) => {
-                    return HttpResponse::error_json(
-                        500,
-                        "UCI_READ_ERROR",
-                        &format!("failed reading {}: {e}", pon_uci_path.display()),
-                        request_id,
-                    );
-                }
+    let mut tx_commit: Option<TxCommitResult> = None;
+    if use_uci {
+        let pkg = select_pon_uci_pkg(sysroot);
+        let root = sysroot.unwrap_or_else(|| Path::new("/"));
+        let mut pkg_doc = match UciPackage::load_or_empty(root, pkg) {
+            Ok(p) => p,
+            Err(e) => {
+                return HttpResponse::error_json(
+                    500,
+                    "UCI_READ_ERROR",
+                    &format!("failed reading /etc/config/{pkg}: {e}"),
+                    request_id,
+                );
             }
-        } else {
-            None
         };
-        let existing = parse_uci_file(pon_uci_path);
-        let sec = existing
-            .iter()
-            .find(|s| s.name == "main")
-            .or_else(|| existing.first())
-            .filter(|s| !s.name.starts_with('@') && is_valid_uci_section(&s.name))
-            .map(|s| s.name.clone())
-            .unwrap_or_else(|| "main".to_string());
-        let _ = run_uci_set_kv(&format!("{pkg}.{sec}"), "pon");
+        let sec = resolve_pon_uci_section(&pkg_doc);
+        pkg_doc.ensure_named_section("pon", &sec);
 
-        let uci_set_or_del = |opt: &str, val: &Option<String>| {
+        let uci_set_or_del = |doc: &mut UciPackage, opt: &str, val: &Option<String>| {
             if let Some(ref v) = val {
                 let t = v.trim();
                 if t.is_empty() {
-                    let _ = run_uci_quiet(&["delete", &format!("{pkg}.{sec}.{opt}")]);
+                    doc.delete_option(&sec, opt);
                 } else {
-                    let _ = run_uci_set_kv(&format!("{pkg}.{sec}.{opt}"), t);
+                    doc.set(&sec, opt, t);
                 }
             }
         };
 
         if let Some(v) = enabled_opt {
-            let _ = run_uci_set_kv(
-                &format!("{pkg}.{sec}.enabled"),
-                if v { "1" } else { "0" },
-            );
+            pkg_doc.set(&sec, "enabled", if v { "1" } else { "0" });
         }
         if let Some(ref v) = mode_opt {
             let t = v.trim();
             if !t.is_empty() {
-                if let Err(e) = run_uci_set_kv(&format!("{pkg}.{sec}.mode"), t) {
-                    rollback_pon_cfg(pon_uci_path, orig_pon_raw.as_deref(), pon_existed, pkg, &path, true);
-                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
-                }
+                pkg_doc.set(&sec, "mode", t);
             }
         }
-        uci_set_or_del("loid", &loid_opt);
+        uci_set_or_del(&mut pkg_doc, "loid", &loid_opt);
         if clear_loid_pass {
-            let _ = run_uci_quiet(&["delete", &format!("{pkg}.{sec}.loid_password")]);
-            let _ = run_uci_quiet(&["delete", &format!("{pkg}.{sec}.loid_passwd")]);
+            pkg_doc.delete_option(&sec, "loid_password");
+            pkg_doc.delete_option(&sec, "loid_passwd");
         } else if let Some(ref v) = loid_pass_opt {
             if !v.is_empty() {
-                let _ = run_uci_set_kv(&format!("{pkg}.{sec}.loid_password"), v);
+                pkg_doc.set(&sec, "loid_password", v);
             }
         }
-        uci_set_or_del("serial_number", &sn_opt);
+        uci_set_or_del(&mut pkg_doc, "serial_number", &sn_opt);
         if clear_reg_id {
             for key in pon_clear_option_keys(true, false) {
-                let _ = run_uci_quiet(&["delete", &format!("{pkg}.{sec}.{key}")]);
+                pkg_doc.delete_option(&sec, key);
             }
         } else if let Some(ref v) = reg_id_opt {
             if !v.is_empty() {
-                let _ = run_uci_set_kv(&format!("{pkg}.{sec}.registration_id"), v);
+                let norm_reg = if v.len() > 72 {
+                    v.strip_prefix("0x")
+                        .or_else(|| v.strip_prefix("0X"))
+                        .unwrap_or(v.as_str())
+                } else {
+                    v.as_str()
+                };
+                pkg_doc.set(&sec, "registration_id", norm_reg);
             }
         }
         if let Some(ref v) = mac_opt {
             let t = v.trim();
             if t.is_empty() {
                 for key in pon_clear_option_keys(false, true) {
-                    let _ = run_uci_quiet(&["delete", &format!("{pkg}.{sec}.{key}")]);
+                    pkg_doc.delete_option(&sec, key);
                 }
             } else {
-                let _ = run_uci_set_kv(&format!("{pkg}.{sec}.macaddr"), t);
+                pkg_doc.set(&sec, "macaddr", t);
             }
         }
-        uci_set_or_del("operator_id", &norm_operator_id);
+        uci_set_or_del(&mut pkg_doc, "operator_id", &norm_operator_id);
         if let Some(ref v) = norm_oam_operator {
             if v.is_empty() {
-                let _ = run_uci_quiet(&["delete", &format!("{pkg}.{sec}.oam_operator")]);
+                pkg_doc.delete_option(&sec, "oam_operator");
             } else {
-                let _ = run_uci_set_kv(&format!("{pkg}.{sec}.oam_operator"), v);
+                pkg_doc.set(&sec, "oam_operator", v);
             }
         } else if let Some(ref v) = legacy_op_opt {
             if let Some(norm) = normalize_oam_operator_token(v) {
-                // Strictly only touch oam_operator; never clobber decoupled operator_id
-                let _ = run_uci_set_kv(&format!("{pkg}.{sec}.oam_operator"), norm);
+                pkg_doc.set(&sec, "oam_operator", norm);
             }
         }
-        uci_set_or_del("vendor_id", &vendor_opt);
-        uci_set_or_del("equipment_id", &equip_opt);
-        uci_set_or_del("hardware_version", &hw_ver_opt);
-        uci_set_or_del("software_version_a", &sw_ver_a_opt);
-        uci_set_or_del("software_version_b", &sw_ver_b_opt);
-        uci_set_or_del("omcc_version", &norm_omcc_ver);
+        uci_set_or_del(&mut pkg_doc, "vendor_id", &vendor_opt);
+        uci_set_or_del(&mut pkg_doc, "equipment_id", &equip_opt);
+        uci_set_or_del(&mut pkg_doc, "hardware_version", &hw_ver_opt);
+        uci_set_or_del(&mut pkg_doc, "software_version_a", &sw_ver_a_opt);
+        uci_set_or_del(&mut pkg_doc, "software_version_b", &sw_ver_b_opt);
+        uci_set_or_del(&mut pkg_doc, "omcc_version", &norm_omcc_ver);
         if let Some(gp) = ge_ports_opt {
-            let _ = run_uci_set_kv(&format!("{pkg}.{sec}.ge_ports"), &gp.to_string());
+            pkg_doc.set(&sec, "ge_ports", &gp.to_string());
         } else if ge_ports_clear {
-            let _ = run_uci_quiet(&["delete", &format!("{pkg}.{sec}.ge_ports")]);
+            pkg_doc.delete_option(&sec, "ge_ports");
         }
         if let Some(v) = disable_enh_sec_opt {
-            let _ = run_uci_set_kv(
-                &format!("{pkg}.{sec}.disable_enhanced_security"),
-                if v { "1" } else { "0" },
-            );
+            pkg_doc.set(&sec, "disable_enhanced_security", if v { "1" } else { "0" });
         }
-        uci_set_or_del("enh_sec_mode", &norm_enh_mode);
+        uci_set_or_del(&mut pkg_doc, "enh_sec_mode", &norm_enh_mode);
         if clear_enh_sec_psk {
-            let _ = run_uci_quiet(&["delete", &format!("{pkg}.{sec}.enh_sec_psk")]);
-            let _ = run_uci_quiet(&["delete", &format!("{pkg}.{sec}.enh_custom_psk")]);
+            pkg_doc.delete_option(&sec, "enh_sec_psk");
+            pkg_doc.delete_option(&sec, "enh_custom_psk");
         } else if let Some(ref v) = enh_sec_psk_opt {
             let t = v.trim();
             if !t.is_empty() {
-                let _ = run_uci_set_kv(&format!("{pkg}.{sec}.enh_sec_psk"), t);
+                pkg_doc.set(&sec, "enh_sec_psk", t);
             }
         }
-        uci_set_or_del("omci_tx_mode", &omci_tx_mode_opt);
-        uci_set_or_del("omci_ik_mode", &omci_ik_mode_opt);
+        uci_set_or_del(&mut pkg_doc, "omci_tx_mode", &omci_tx_mode_opt);
+        uci_set_or_del(&mut pkg_doc, "omci_ik_mode", &omci_ik_mode_opt);
         if let Some(v) = auto_cal_opt {
-            let _ = run_uci_set_kv(
-                &format!("{pkg}.{sec}.auto_calibrate"),
-                if v { "1" } else { "0" },
-            );
+            pkg_doc.set(&sec, "auto_calibrate", if v { "1" } else { "0" });
         }
-        uci_set_or_del("device", &device_opt);
+        uci_set_or_del(&mut pkg_doc, "device", &device_opt);
         if let Some(bus) = i2c_bus_opt {
-            let _ = run_uci_set_kv(&format!("{pkg}.{sec}.i2c_bus"), &bus.to_string());
+            pkg_doc.set(&sec, "i2c_bus", &bus.to_string());
         } else if i2c_bus_clear {
-            let _ = run_uci_quiet(&["delete", &format!("{pkg}.{sec}.i2c_bus")]);
+            pkg_doc.delete_option(&sec, "i2c_bus");
         }
-        uci_set_or_del("ctc_oui", &norm_ctc_oui);
-        uci_set_or_del("epon_auth_mode", &norm_epon_auth);
+        uci_set_or_del(&mut pkg_doc, "ctc_oui", &norm_ctc_oui);
+        uci_set_or_del(&mut pkg_doc, "epon_auth_mode", &norm_epon_auth);
 
-        if let Err(e) = run_uci(&["commit", pkg]) {
-            rollback_pon_cfg(pon_uci_path, orig_pon_raw.as_deref(), pon_existed, pkg, &path, true);
-            return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+        let new_raw = pkg_doc.render();
+        let is_class_a = enabled_opt.is_some()
+            || mode_opt.is_some()
+            || loid_opt.is_some()
+            || loid_pass_opt.is_some()
+            || clear_loid_pass
+            || sn_opt.is_some()
+            || reg_id_opt.is_some()
+            || clear_reg_id
+            || mac_opt.is_some()
+            || disable_enh_sec_opt.is_some()
+            || enh_sec_mode_opt.is_some()
+            || enh_sec_psk_opt.is_some()
+            || clear_enh_sec_psk
+            || omci_tx_mode_opt.is_some()
+            || omci_ik_mode_opt.is_some()
+            || omcc_ver_opt.is_some()
+            || device_opt.is_some()
+            || epon_auth_opt.is_some();
+
+        let bundle = TxBundle::new("pon_uplink")
+            .with_file(TxFileChange::uci(
+                pkg,
+                format!("/etc/config/{pkg}"),
+                new_raw,
+                0o600,
+            ))
+            .with_hook(ReloadHook::Pon)
+            .with_min_confirm_ms(if live { DEFAULT_MIN_CONFIRM_MS } else { 0 });
+
+        let mac_changed = mac_opt.is_some();
+        let reload_fn = || -> Result<(), String> {
+            if live {
+                if mac_changed && Path::new("/etc/init.d/zte-pon-mac").exists() {
+                    let _ = crate::live_hw::run_cmd_capture_timeout(
+                        "/etc/init.d/zte-pon-mac",
+                        &["start"],
+                        5000,
+                    );
+                }
+                apply_live_pon_mgr()?;
+                crate::live_hw::invalidate_live_caches_for_pkg("pon");
+                let _ = fs::remove_file(&path);
+                applied_live = true;
+            }
+            Ok(())
+        };
+
+        if is_class_a {
+            match commit_timed_tx(sysroot, &bundle, validate_pon_uci, reload_fn) {
+                Ok(res) => tx_commit = Some(res),
+                Err(err) => return err.to_http_response(request_id),
+            }
+        } else if let Err(err) = apply_sync_bundle(sysroot, &bundle, validate_pon_uci, reload_fn) {
+            return err.to_http_response(request_id);
         }
-        if mac_opt.is_some() && Path::new("/etc/init.d/zte-pon-mac").exists() {
-            let _ = crate::live_hw::run_cmd_capture_timeout(
-                "/etc/init.d/zte-pon-mac",
-                &["start"],
-                5000,
+    } else {
+        // Offline non-sysroot staging TSV (NEVER write loid_password, registration_id, or custom PSK!)
+        let mut map = load_tsv_map(&path);
+        let stage_opt_str = |m: &mut BTreeMap<String, String>, k: &str, val: &Option<String>| {
+            if let Some(ref v) = val {
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    m.insert(k.to_string(), "__CLEARED__".to_string());
+                } else {
+                    m.insert(k.to_string(), trimmed.to_string());
+                }
+            }
+        };
+        if let Some(v) = enabled_opt {
+            map.insert("enabled".to_string(), if v { "1" } else { "0" }.to_string());
+        }
+        if let Some(ref v) = mode_opt {
+            if !v.trim().is_empty() {
+                map.insert("mode".to_string(), v.trim().to_string());
+            }
+        }
+        stage_opt_str(&mut map, "loid", &loid_opt);
+        stage_opt_str(&mut map, "serial_number", &sn_opt);
+        stage_opt_str(&mut map, "macaddr", &mac_opt);
+        stage_opt_str(&mut map, "operator_id", &norm_operator_id);
+        if let Some(ref v) = norm_oam_operator {
+            if v.is_empty() {
+                map.insert("oam_operator".to_string(), "__CLEARED__".to_string());
+            } else {
+                map.insert("oam_operator".to_string(), v.clone());
+                map.insert("operator".to_string(), v.clone());
+            }
+        } else if let Some(ref v) = legacy_op_opt {
+            let lc = v.trim().to_ascii_lowercase();
+            if !lc.is_empty() {
+                map.insert("operator".to_string(), lc.clone());
+                if let Some(norm) = normalize_oam_operator_token(&lc) {
+                    map.insert("oam_operator".to_string(), norm.to_string());
+                }
+            }
+        }
+        stage_opt_str(&mut map, "vendor_id", &vendor_opt);
+        stage_opt_str(&mut map, "equipment_id", &equip_opt);
+        stage_opt_str(&mut map, "hardware_version", &hw_ver_opt);
+        stage_opt_str(&mut map, "software_version_a", &sw_ver_a_opt);
+        stage_opt_str(&mut map, "software_version_b", &sw_ver_b_opt);
+        stage_opt_str(&mut map, "omcc_version", &norm_omcc_ver);
+        if let Some(gp) = ge_ports_opt {
+            map.insert("ge_ports".to_string(), gp.to_string());
+        } else if ge_ports_clear {
+            map.insert("ge_ports".to_string(), "__CLEARED__".to_string());
+        }
+        if let Some(v) = disable_enh_sec_opt {
+            map.insert(
+                "disable_enhanced_security".to_string(),
+                if v { "1" } else { "0" }.to_string(),
             );
         }
-        if let Err(e) = apply_live_pon_mgr() {
-            rollback_pon_cfg(pon_uci_path, orig_pon_raw.as_deref(), pon_existed, pkg, &path, true);
-            return HttpResponse::error_json(500, "PON_APPLY_ERROR", &e, request_id);
+        stage_opt_str(&mut map, "enh_sec_mode", &norm_enh_mode);
+        stage_opt_str(&mut map, "omci_tx_mode", &omci_tx_mode_opt);
+        stage_opt_str(&mut map, "omci_ik_mode", &omci_ik_mode_opt);
+        if let Some(v) = auto_cal_opt {
+            map.insert(
+                "auto_calibrate".to_string(),
+                if v { "1" } else { "0" }.to_string(),
+            );
         }
-        crate::live_hw::invalidate_live_caches_for_pkg("pon");
-        let _ = fs::remove_file(&path);
-        applied_live = true;
+        stage_opt_str(&mut map, "device", &device_opt);
+        if let Some(bus) = i2c_bus_opt {
+            map.insert("i2c_bus".to_string(), bus.to_string());
+        } else if i2c_bus_clear {
+            map.insert("i2c_bus".to_string(), "__CLEARED__".to_string());
+        }
+        stage_opt_str(&mut map, "ctc_oui", &norm_ctc_oui);
+        stage_opt_str(&mut map, "epon_auth_mode", &norm_epon_auth);
+        if let Some(ref v) = vid_opt {
+            map.insert("vlan_id".to_string(), v.clone());
+        }
+
+        // Secret presence flags ONLY (zero plaintext written to disk!)
+        if clear_loid_pass {
+            map.insert("has_loid_password".to_string(), "0".to_string());
+        } else if let Some(ref pw) = loid_pass_opt {
+            if !pw.is_empty() {
+                map.insert("has_loid_password".to_string(), "1".to_string());
+            }
+        }
+        if clear_reg_id {
+            map.insert("has_registration_id".to_string(), "0".to_string());
+        } else if let Some(ref r) = reg_id_opt {
+            if !r.is_empty() {
+                map.insert("has_registration_id".to_string(), "1".to_string());
+            }
+        }
+        if clear_enh_sec_psk {
+            map.insert("has_enh_sec_psk".to_string(), "0".to_string());
+            map.insert("enh_sec_psk_kind".to_string(), "__CLEARED__".to_string());
+        } else if let Some(ref psk) = enh_sec_psk_opt {
+            let t = psk.trim();
+            if !t.is_empty() {
+                let kind = classify_enh_sec_psk_kind(t);
+                map.insert("has_enh_sec_psk".to_string(), "1".to_string());
+                map.insert("enh_sec_psk_kind".to_string(), kind.to_string());
+            }
+        }
+
+        if let Err(e) = save_tsv_map(&path, &map) {
+            return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+        }
     }
 
     let apply_state = if applied_live {
-        read_pon_apply_state(None)
+        read_pon_apply_state(sysroot)
     } else {
         "idle".to_string()
     };
-    let receipt = build_write_receipt(
+    let mut receipt = build_write_receipt(
         board,
         HwProgrammed::Unknown,
         if applied_live {
             "PON parameters committed to UCI pon and applied via zte-pon-mgr apply"
+        } else if tx_commit.is_some() {
+            "PON parameters committed under 90s auto-rollback transaction"
         } else {
             "PON parameters staged for deterministic apply (OLT re-registration required)"
         },
     );
-    let mut w = JsonWriter::with_capacity(512);
+    if tx_commit.is_some() && !applied_live {
+        receipt.runtime_applied = false;
+    }
+    let mut w = JsonWriter::with_capacity(640);
     w.begin_obj();
     write_board_header(&mut w, board);
     w.kv_bool("ok", true);
     w.kv_bool("saved", true);
     w.kv_bool("applied_live", applied_live);
     w.kv_str("apply_state", &apply_state);
+    if let Some(ref t) = tx_commit {
+        t.to_json_fields(&mut w);
+    }
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -1928,6 +2004,91 @@ mod tests {
         );
         assert!(body.contains(r#""hw_programmed":"true""#), "{body}");
         assert!(body.contains(r#""stage":"Proven""#), "{body}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave3_pon_class_a_timed_tx_clear_mac_class_b_and_schema_rejection() {
+        let dir = temp_dir("w3_pon_tx");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+        let pon_path = sys.join("etc/config/pon");
+        let base_pon = "\
+config pon 'main'
+\toption enabled '1'
+\toption mode 'xgpon'
+\toption serial_number 'ZTEG1234ABCD'
+\toption loid 'LOID0001'
+\toption macaddr '02:11:22:33:44:55'
+";
+        fs::write(&pon_path, base_pon).unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+
+        // 1. Pre-commit schema rejection (multicast MAC) -> 400 & 0 disk writes & no tx dir
+        let bad = handle_wan_pon_set_with_sysroot(
+            &make_req(r#"{"macaddr":"01:11:22:33:44:55"}"#),
+            Some(&sys),
+            &tx,
+            &board,
+            "pon-bad-mac",
+        );
+        assert_eq!(bad.status, 400, "{}", resp_body(&bad));
+        assert_eq!(fs::read_to_string(&pon_path).unwrap(), base_pon);
+        assert!(!ferro_common::tx::tx_dir_path(Some(&sys)).exists());
+
+        // 2. Class B metadata-only edit (`ge_ports`) -> ZERO /tmp/ferro-net-tx!
+        let meta = handle_wan_pon_set_with_sysroot(
+            &make_req(r#"{"ge_ports":4}"#),
+            Some(&sys),
+            &tx,
+            &board,
+            "pon-meta",
+        );
+        assert_eq!(meta.status, 200, "{}", resp_body(&meta));
+        assert!(!resp_body(&meta).contains(r#""confirm_required":true"#));
+        assert!(!ferro_common::tx::tx_dir_path(Some(&sys)).exists());
+        assert!(fs::read_to_string(&pon_path).unwrap().contains("option ge_ports '4'"));
+
+        // Reset baseline for Class A tests
+        fs::write(&pon_path, base_pon).unwrap();
+
+        // 3. Class A save changing mode/LOID/SN -> commit_timed_tx with tx_id + nested tx -> rollback restores!
+        let r_a = handle_wan_pon_set_with_sysroot(
+            &make_req(r#"{"mode":"10gepon_asym","loid":"LOID9999","serial_number":"ZTEG87654321"}"#),
+            Some(&sys),
+            &tx,
+            &board,
+            "pon-a",
+        );
+        assert_eq!(r_a.status, 200, "{}", resp_body(&r_a));
+        let ab = resp_body(&r_a);
+        assert!(ab.contains(r#""confirm_required":true"#), "{ab}");
+        assert!(ab.contains(r#""domains":["pon_uplink"]"#), "{ab}");
+        assert!(ab.contains(r#""tx":{"id":""#), "{ab}");
+        let tx_id = extract_json_string(&ab, "tx_id").expect("pon tx_id");
+        assert!(fs::read_to_string(&pon_path).unwrap().contains("option mode '10gepon_asym'"));
+        let rb = crate::infra::tx::rollback_tx(Some(&sys), Some(&tx_id), None).unwrap();
+        assert_eq!(rb.tx_id, tx_id);
+        assert_eq!(fs::read_to_string(&pon_path).unwrap(), base_pon);
+
+        // 4. Class A clear_mac -> clears macaddr under 90s tx, rollback restores original MAC!
+        let r_clr = handle_wan_pon_set_with_sysroot(
+            &make_req(r#"{"action":"clear_mac"}"#),
+            Some(&sys),
+            &tx,
+            &board,
+            "pon-clr-mac",
+        );
+        assert_eq!(r_clr.status, 200, "{}", resp_body(&r_clr));
+        let cb = resp_body(&r_clr);
+        assert!(cb.contains(r#""confirm_required":true"#), "{cb}");
+        assert!(!fs::read_to_string(&pon_path).unwrap().contains("macaddr"));
+        let clr_id = extract_json_string(&cb, "tx_id").expect("clr tx_id");
+        crate::infra::tx::rollback_tx(Some(&sys), Some(&clr_id), None).unwrap();
+        assert_eq!(fs::read_to_string(&pon_path).unwrap(), base_pon);
 
         let _ = fs::remove_dir_all(&dir);
     }

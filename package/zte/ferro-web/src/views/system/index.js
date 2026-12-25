@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 5.0.10 System Settings: General & OTA, Services & Cron, Logs & Processes, Backup & Maintenance
+// FerroOS 6.0.0 System Settings: General & OTA, Services & Cron, Logs & Processes, Backup & Maintenance
 
 import {
   h,
@@ -22,6 +22,7 @@ import {
   renderStatTile as S,
 } from '../../lib/ui-kit.js';
 import { renderBrandLogoSvg } from '../../lib/icons.js';
+import { normalizeTxPayload, formatTxDomains } from '../../lib/api.js';
 import { renderSetupWizardView } from './setup.js';
 import { renderAppStoreTab } from './app-store.js';
 
@@ -1424,71 +1425,131 @@ function maintCard(ctx, nandRo) {
 
 function netTxLedgerCard(ctx, led, lE, reload) {
   const locked = isRo(ctx);
-  const pend = led?.pending_tx && typeof led.pending_tx === 'object' ? led.pending_tx : null;
-  const phase = String(led?.current_phase || (pend ? 'pending_confirm' : 'idle'));
+  const rawPend = led?.pending_tx && typeof led.pending_tx === 'object' ? led.pending_tx : null;
+  const pend = rawPend ? (normalizeTxPayload(rawPend) || rawPend) : null;
+  const phase = String(led?.current_phase || (pend ? pend.phase || 'pending_confirm' : 'idle'));
   const sha = String(led?.live_config_sha256 || '').trim();
   const pkgs = +(led?.package_count || 0);
+  const txId = String(pend?.tx_id || rawPend?.tx_id || rawPend?.id || '').trim();
+  const txKind = String(pend?.tx_kind || rawPend?.tx_kind || rawPend?.kind || led?.tx_kind || '').trim();
+  const txPayload = { tx_id: txId, ...(txKind ? { tx_kind: txKind } : {}) };
+  const scopeLabel = formatTxDomains(pend || led) || '配置';
+  const remSec = pend ? (pend.deadline_remaining_s ?? +(rawPend?.remaining_sec || 0)) : 0;
   let busyOps = 0;
   const acts = [];
   if (pend && !locked) {
-    const cfBtn = mkB('确认保留改动', 'btn-sm btn-primary', async () => {
-      busyOps += 1; cfBtn.disabled = true;
+    let cfBtn;
+    let rbBtn;
+    const setActionBusy = (busy) => {
+      if (cfBtn) cfBtn.disabled = busy;
+      if (rbBtn) rbBtn.disabled = busy;
+    };
+    cfBtn = mkB('确认保留改动', 'btn-sm btn-primary', async () => {
+      if (busyOps > 0) return;
+      busyOps += 1; setActionBusy(true);
       try {
-        await ctx.api.post('/api/tx/confirm', { tx_id: pend.tx_id, tx_kind: 'net_tx' }, T15);
-        ctx.store.toast('网络改动已确认生效', 'ok');
-        await ctx.store.refreshTxStatus();
+        await ctx.api.post('/api/tx/confirm', txPayload, T15);
+        ctx.store.toast(`${scopeLabel}改动已确认生效`, 'ok');
+        try { await ctx.store.refreshTxStatus(); } catch (_) {}
         await reload();
-      } catch (e) { ctx.store.toast(`确认失败：${errS(e)}`, 'danger'); cfBtn.disabled = false; }
+      } catch (e) { ctx.store.toast(`确认失败：${errS(e)}`, 'danger'); setActionBusy(false); }
       finally { busyOps = Math.max(0, busyOps - 1); }
     });
-    const rbBtn = mkB('立即回滚', 'btn-sm btn-danger', async () => {
-      busyOps += 1; rbBtn.disabled = true;
+    rbBtn = mkB('立即回滚', 'btn-sm btn-danger', async () => {
+      if (busyOps > 0) return;
+      busyOps += 1; setActionBusy(true);
       try {
-        await ctx.api.post('/api/tx/rollback', { tx_id: pend.tx_id, tx_kind: 'net_tx' }, T15);
-        ctx.store.toast('已受理回滚并恢复原配置', 'warn');
-        await ctx.store.refreshTxStatus();
+        await ctx.api.post('/api/tx/rollback', txPayload, T15);
+        ctx.store.toast(`已受理回滚并恢复原${scopeLabel}`, 'warn');
+        try { await ctx.store.refreshTxStatus(); } catch (_) {}
         await reload();
-      } catch (e) { ctx.store.toast(`回滚失败：${errS(e)}`, 'danger'); rbBtn.disabled = false; }
+      } catch (e) { ctx.store.toast(`回滚失败：${errS(e)}`, 'danger'); setActionBusy(false); }
       finally { busyOps = Math.max(0, busyOps - 1); }
     });
     acts.push(cfBtn, rbBtn);
   }
   const body = stk(12,
-    lE ? A('warn', '读取网络事务状态失败', lE) : null,
+    lE ? A('warn', '读取配置事务状态失败', lE) : null,
     pend
-      ? A('warn', `存在待确认的网络变更（剩余 ${+(pend.remaining_sec || 0)} 秒自动回滚）`, `事务 ID：${pend.tx_id || '--'} · 阶段：${pend.phase || phase}。若连接正常请点击确认，超时将自动恢复 /etc/config/network。`)
-      : A('ok', '当前无待确认的网络回滚事务', '所有网络与系统配置均直接以 OpenWrt 原生 /etc/config/* 为准；危险改网操作自动启用限时回滚保护。'),
+      ? A('warn', `存在待确认的${scopeLabel}变更（剩余 ${remSec} 秒自动回滚）`, `事务 ID：${txId || '--'} · 阶段：${pend.phase || phase}。若连接正常请点击确认，超时将自动恢复原配置。`)
+      : A('ok', '当前无待确认的配置回滚事务', '所有系统与网络配置均直接以 OpenWrt 原生 /etc/config/* 为准；高风险变更自动启用 90 秒限时回滚保护。'),
     h('div', { class: 'stat-grid' },
-      S('当前状态', pend ? '待确认' : '空闲', pend ? `ID ${pend.tx_id || '--'}` : phase, pend ? 'warn' : 'ok'),
+      S('当前状态', pend ? '待确认' : '空闲', pend ? `ID ${txId || '--'}` : phase, pend ? 'warn' : 'ok'),
       S('原生 UCI 包', `${pkgs} 个`, '/etc/config/*', 'info'),
       S('配置摘要', sha ? sha.slice(0, 12) : '--', '原生 UCI SHA-256', 'neutral')
     ),
     acts.length ? row(8, ...acts) : null
   );
-  const card = C(hd(h('h3', null, '网络事务与回滚状态'), B(pend ? 'warn' : 'ok', pend ? '待确认' : '原生空闲')), body);
+  const card = C(hd(row(8, h('h3', null, '配置事务与回滚状态'), B(pend ? 'warn' : 'ok', pend ? '待确认' : '原生空闲')), mkB('刷新', 'btn-sm', reload)), body);
   card._busy = () => busyOps > 0;
   return card;
 }
 
-async function backupTab(ctx, reload, { showLedger = false } = {}) {
-  const reqs = [ctx.api.get('/api/system/backup', T15), ctx.api.get('/api/system/general', T15)];
-  if (showLedger) reqs.push(ctx.api.get('/api/tx/ledger', T15));
-  const [bS, gS, lS] = await Promise.allSettled(reqs);
+async function backupPanel(ctx, reload) {
+  const [bS, gS] = await Promise.allSettled([ctx.api.get('/api/system/backup', T15), ctx.api.get('/api/system/general', T15)]);
   const bk = bS.status === 'fulfilled' ? bS.value : null;
   const bE = bS.status === 'rejected' ? errS(bS.reason) : '';
   const nandRo = Boolean((gS.status === 'fulfilled' ? gS.value : null)?.heyang_nand_read_only_guard);
-  const led = lS && lS.status === 'fulfilled' ? lS.value : null;
-  const lE = lS && lS.status === 'rejected' ? errS(lS.reason) : '';
   const archiveUrl = typeof bk?.archive_endpoint === 'string' && bk.archive_endpoint.startsWith('/api/') ? bk.archive_endpoint : '/api/system/backup/archive';
   const restoreUrl = typeof bk?.restore_endpoint === 'string' && bk.restore_endpoint.startsWith('/api/') ? bk.restore_endpoint : '/api/system/backup/restore';
-
-  const ledger = showLedger ? netTxLedgerCard(ctx, led, lE, reload) : null;
   const archive = archiveCard(ctx, nandRo, archiveUrl, restoreUrl);
   const maint = maintCard(ctx, nandRo);
-  const wrap = stk(16, ledger, archive, uciSummaryCard(ctx, bk, bE, reload), maint);
-  wrap._sseBusy = () => Boolean(ledger?._busy?.() || archive._busy?.() || maint._busy?.());
+  const wrap = stk(16, archive, uciSummaryCard(ctx, bk, bE, reload), maint);
+  wrap._sseBusy = () => Boolean(archive._busy?.() || maint._busy?.());
   wrap._cleanup = () => { archive._cleanup?.(); maint._cleanup?.(); };
   return wrap;
+}
+
+async function ledgerPanel(ctx, reload) {
+  const [lS] = await Promise.allSettled([ctx.api.get('/api/tx/ledger', T15)]);
+  const led = lS.status === 'fulfilled' ? lS.value : null;
+  const lE = lS.status === 'rejected' ? errS(lS.reason) : '';
+  const card = netTxLedgerCard(ctx, led, lE, reload);
+  const wrap = stk(16, card);
+  wrap._sseBusy = () => Boolean(card._busy?.());
+  return wrap;
+}
+
+async function backupTab(ctx, stateRef, initTab = 'backup') {
+  let tab = initTab === 'ledger' ? 'ledger' : 'backup';
+  stateRef.backupTab = tab;
+  const root = stk(16);
+  const body = stk(16);
+  let loadingOps = 0;
+  let gen = 0;
+  root._sseBusy = () => loadingOps > 0 || Boolean(body.firstChild?._sseBusy?.());
+  root._cleanup = () => { for (const ch of body.children || []) ch?._cleanup?.(); };
+  const tabs = mkTabs([['backup', '备份与维护'], ['ledger', '事务账本']], tab, '备份与账本', (id) => paint(id));
+
+  async function paint(t) {
+    const cur = ++gen;
+    tab = t === 'ledger' ? 'ledger' : 'backup';
+    stateRef.backupTab = tab;
+    tabs.sync(tab);
+    ctx.sse?.setTopics?.(tab === 'ledger' ? [] : ['sys_backup']);
+    loadingOps += 1;
+    try {
+      for (const ch of body.children || []) ch?._cleanup?.();
+      clr(body);
+      body.appendChild(h('div', { class: 'empty-box' }, '加载中…'));
+      const node = tab === 'ledger'
+        ? await ledgerPanel(ctx, () => paint('ledger'))
+        : await backupPanel(ctx, () => paint('backup'));
+      if (cur === gen) {
+        clr(body);
+        body.appendChild(node);
+      } else {
+        node?._cleanup?.();
+      }
+    } finally {
+      loadingOps = Math.max(0, loadingOps - 1);
+    }
+  }
+
+  root.appendChild(tabs.el);
+  root.appendChild(body);
+  await paint(tab);
+  return root;
 }
 
 // ---------------------------------------------------------------------------
@@ -1497,8 +1558,11 @@ async function backupTab(ctx, reload, { showLedger = false } = {}) {
 
 export async function renderView(ctx, subRoute) {
   const host = stk(16);
-  const defSt = { svcTab: subRoute === 'cron' ? 'cron' : 'services', serviceKeyword: '', serviceScope: 'all', pkgKeyword: '', pkgScope: 'all', pkgCat: 'all', storeKeyword: '', apkOpen: false };
+  const initBackupTab = (subRoute === 'ledger' || subRoute === 'transactions') ? 'ledger' : 'backup';
+  const defSt = { svcTab: subRoute === 'cron' ? 'cron' : 'services', backupTab: initBackupTab, serviceKeyword: '', serviceScope: 'all', pkgKeyword: '', pkgScope: 'all', pkgCat: 'all', storeKeyword: '', apkOpen: false };
   const st = ctx.viewState ? (ctx.viewState.sys ||= defSt) : defSt;
+  if (subRoute === 'ledger' || subRoute === 'transactions') st.backupTab = 'ledger';
+  else if (!st.backupTab) st.backupTab = initBackupTab;
   const act = subRoute === 'setup' ? 'setup'
     : subRoute === 'extensions' || subRoute === 'packages' ? 'extensions'
     : subRoute === 'services' || subRoute === 'cron' ? 'services'
@@ -1517,7 +1581,7 @@ export async function renderView(ctx, subRoute) {
       else if (act === 'services') host.appendChild(await svcCronTab(ctx, st, st.svcTab));
       else if (act === 'logs') host.appendChild(await logsTab(ctx, subRoute === 'processes' ? 'processes' : 'syslog'));
       else if (act === 'extensions') host.appendChild(await renderAppStoreTab(ctx, paint, st, { isReplay: isRo, mkPills, row, stk, headRow: hd }));
-      else host.appendChild(await backupTab(ctx, paint, { showLedger: subRoute === 'ledger' || subRoute === 'transactions' }));
+      else host.appendChild(await backupTab(ctx, st, st.backupTab));
       if (host.firstChild?._handlesSse === true) host._handlesSse = true;
     } catch (e) { host.appendChild(A('danger', '加载失败', errS(e))); }
   }

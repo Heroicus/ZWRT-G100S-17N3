@@ -19,7 +19,10 @@ LOWLAT_INIT = ROOT / "target/linux/zte/zx279133/base-files/etc/init.d/g100s-lowl
 HOTPLUG_FW4 = ROOT / "target/linux/zte/zx279133/base-files/etc/hotplug.d/net/99-zte-wifi-fw4"
 HOTPLUG_IEEE80211 = ROOT / "target/linux/zte/zx279133/base-files/etc/hotplug.d/ieee80211/99-g100s-lowlat"
 HOTPLUG_IFACE = ROOT / "target/linux/zte/zx279133/base-files/etc/hotplug.d/iface/99-g100s-lowlat"
-DEFAULTS_95 = ROOT / "target/linux/zte/zx279133/base-files/etc/uci-defaults/95-g100s-17n3-defaults"
+MIGRATE_EARLY = ROOT / "package/zte/zte-core/files/etc/uci-defaults/13-ferro-migrate-early"
+MIGRATE_MAIN = ROOT / "package/zte/zte-core/files/etc/uci-defaults/95-ferro-migrate"
+FERRO_MIGRATE_STEPS = ROOT / "package/zte/zte-rs/crates/ferro-migrate/src/steps.rs"
+FERRO_MIGRATE_RECONCILE = ROOT / "package/zte/zte-rs/crates/ferro-migrate/src/reconcile.rs"
 SQM_NPU_CFG = ROOT / "package/zte/sqm-npu-policy/files/sqm-npu.config"
 CPUPIN_RS = ROOT / "package/zte/zte-rs/crates/zte-npu-ctl/src/cpupin.rs"
 LOWLAT_RS = ROOT / "package/zte/zte-rs/crates/zte-npu-ctl/src/lowlat.rs"
@@ -151,7 +154,7 @@ class LowlatBundleTest(unittest.TestCase):
                 self.assertEqual(bad.returncode, 2, f"Expected rc=2 for {bad_args}, got {bad.returncode}")
 
     def test_scripts_syntax_and_permissions(self):
-        for script in (LOWLAT_INIT, HOTPLUG_FW4, HOTPLUG_IEEE80211, HOTPLUG_IFACE, DEFAULTS_95):
+        for script in (LOWLAT_INIT, HOTPLUG_FW4, HOTPLUG_IEEE80211, HOTPLUG_IFACE, MIGRATE_EARLY, MIGRATE_MAIN):
             self.assertTrue(script.is_file(), f"Missing script: {script}")
             mode = stat.S_IMODE(script.stat().st_mode)
             self.assertEqual(mode, 0o755, f"Expected 0755 on {script}, got {oct(mode)}")
@@ -240,17 +243,21 @@ class LowlatBundleTest(unittest.TestCase):
         self.assertIn("strip_suffix('*')", cpupin_rs)
         self.assertIn("test_prefix_wildcard_and_kthread_only_mt76_tx", cpupin_rs)
 
-        defaults = DEFAULTS_95.read_text(encoding="utf-8")
-        self.assertIn("/etc/init.d/g100s-lowlat enable", defaults)
-        self.assertIn("/etc/init.d/g100s-lowlat start", defaults)
-        # Keep safe performance @ 1200 MHz fixed-rail default cap intact
-        self.assertIn("cpufreq.@cpufreq[0].governor='performance'", defaults)
-        self.assertIn("cpufreq.@cpufreq[0].maxfreq='1200000'", defaults)
+        migrate_reconcile = FERRO_MIGRATE_RECONCILE.read_text(encoding="utf-8")
+        self.assertIn("reconcile_r10_lowlat_boot_kick", migrate_reconcile)
+        self.assertIn("g100s-lowlat", migrate_reconcile)
+        # Keep safe performance @ 1200 MHz fixed-rail default cap intact in ferro-migrate S06
+        migrate_steps = FERRO_MIGRATE_STEPS.read_text(encoding="utf-8")
+        self.assertIn('cf.set("@cpufreq[0]", "governor", "performance")', migrate_steps)
+        self.assertIn('cf.set("@cpufreq[0]", "maxfreq", "1200000")', migrate_steps)
 
         mk = ZTE_CORE_MK.read_text(encoding="utf-8")
+        m_ver = re.search(r"^PKG_VERSION:=(\S+)$", mk, re.M)
         m_rel = re.search(r"^PKG_RELEASE:=(\d+)$", mk, re.M)
+        self.assertIsNotNone(m_ver)
         self.assertIsNotNone(m_rel)
-        self.assertGreaterEqual(int(m_rel.group(1)), 21)
+        major = int(m_ver.group(1).split(".", 1)[0])
+        self.assertTrue(major >= 5 or int(m_rel.group(1)) >= 21)
         main_c = (ZTE_CORE_SRC / "zte_core_main.c").read_text(encoding="utf-8")
         self.assertIn('{ "cpupin",', main_c)
 

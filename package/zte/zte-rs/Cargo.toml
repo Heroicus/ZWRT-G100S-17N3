@@ -2,6 +2,12 @@
 resolver = "2"
 members = [
     "crates/zte-sys",
+    "crates/ferro-common",
+    "crates/ferro-upgrade",
+    "crates/ferro-migrate",
+    "crates/ferro-pkg-restore",
+    "crates/ferro-ipsec",
+    "crates/ferro-ops",
     "crates/zte-hal",
     "crates/zwrt-flight",
     "crates/zwrt-netd",
@@ -25,6 +31,14 @@ members = [
 version = "3.3.1"
 edition = "2021"
 license = "GPL-2.0-only"
+
+[workspace.dependencies]
+ferro-common = { path = "crates/ferro-common" }
+ferro-upgrade = { path = "crates/ferro-upgrade" }
+ferro-migrate = { path = "crates/ferro-migrate" }
+ferro-pkg-restore = { path = "crates/ferro-pkg-restore" }
+ferro-ipsec = { path = "crates/ferro-ipsec" }
+ferro-ops = { path = "crates/ferro-ops" }
 
 [profile.release]
 opt-level = "z"

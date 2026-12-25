@@ -22,7 +22,7 @@ use zte_sys::json::JsonWriter;
 use crate::http::{
     extract_json_bool, extract_json_string, extract_json_u64, HttpRequest, HttpResponse,
 };
-use crate::infra::sys::write_atomic_0600;
+use crate::infra::tx::{apply_sync_bundle, TxBundle, TxFileChange};
 use crate::infra::uci::{is_uci_truthy, UciDoc, UciDocSection as UciSection};
 use crate::live_hw::run_cmd_capture_timeout;
 use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
@@ -464,57 +464,57 @@ pub fn handle_security_ddnsto_post(
                 );
             }
 
-            // Persist UCI enabled state on stop (0) and on start (1 when token exists).
+            // Persist UCI enabled state on stop (0) and on start (1 when token exists) via Class B
+            // `apply_sync_bundle` (atomic rollback on init reload failure, zero stale UCI deltas).
             let desired_enabled = match action.as_str() {
                 "stop" => Some(false),
                 "start" => Some(true),
                 _ => None,
             };
-            let mut uci_updated = false;
+            let mut rendered_opt: Option<String> = None;
             if let Some(en) = desired_enabled {
                 if cfg.enabled != en {
                     let sec = ensure_ddnsto_mut(&mut doc);
                     sec.set_option("enabled", if en { "1" } else { "0" });
-                    let rendered = doc.render();
-                    if let Err(e) = write_atomic_0600(&cfg_path, &rendered) {
-                        return HttpResponse::error_json(500, "UCI_WRITE_ERROR", &e, request_id);
-                    }
+                    rendered_opt = Some(doc.render());
                     cfg = read_ddnsto_config(&doc);
-                    uci_updated = true;
                 }
             }
             let secrets = [cfg.raw_token.as_str(), cfg.raw_feat_password.as_str()];
+            if sysroot.is_none() && !Path::new("/etc/init.d/ddnsto").exists() {
+                return HttpResponse::error_json(
+                    409,
+                    "NOT_INSTALLED",
+                    "未找到 /etc/init.d/ddnsto 服务脚本",
+                    request_id,
+                );
+            }
 
-            let applied_live = if sysroot.is_none() {
-                if uci_updated {
-                    if let Err(e) = run_clean_status("uci", &["commit", "ddnsto"], &secrets) {
-                        return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
-                    }
-                }
-                let init = Path::new("/etc/init.d/ddnsto");
-                if !init.exists() {
-                    return HttpResponse::error_json(
-                        409,
-                        "NOT_INSTALLED",
-                        "未找到 /etc/init.d/ddnsto 服务脚本",
-                        request_id,
-                    );
+            let run_service_cmds = || -> Result<(), String> {
+                if sysroot.is_some() {
+                    return Ok(());
                 }
                 for &cmd in ddnsto_service_action_cmds(action.as_str()) {
-                    if let Err(e) = run_clean_status("/etc/init.d/ddnsto", &[cmd], &secrets) {
-                        return HttpResponse::error_json(
-                            500,
-                            "SERVICE_CONTROL_ERROR",
-                            &e,
-                            request_id,
-                        );
-                    }
+                    run_clean_status("/etc/init.d/ddnsto", &[cmd], &secrets)?;
                 }
                 thread::sleep(Duration::from_millis(200));
-                true
-            } else {
-                false
+                Ok(())
             };
+
+            if let Some(rendered) = rendered_opt {
+                let bundle = TxBundle::new("ddnsto").with_file(TxFileChange::uci(
+                    "ddnsto",
+                    "/etc/config/ddnsto",
+                    rendered,
+                    0o600,
+                ));
+                if let Err(e) = apply_sync_bundle(sysroot, &bundle, |_| Ok(()), run_service_cmds) {
+                    return e.to_http_response(request_id);
+                }
+            } else if let Err(e) = run_service_cmds() {
+                return HttpResponse::error_json(500, "SERVICE_CONTROL_ERROR", &e, request_id);
+            }
+            let applied_live = sysroot.is_none();
 
             let pid = scan_proc_for_ddnstod(&proc_root);
             let (device_id, version) = probe_device_id_and_version(sysroot, installed, cfg.index);
@@ -791,34 +791,34 @@ pub fn handle_security_ddnsto_post(
     }
 
     let rendered = doc.render();
-    if let Err(e) = write_atomic_0600(&cfg_path, &rendered) {
-        return HttpResponse::error_json(500, "UCI_WRITE_ERROR", &e, request_id);
+    let new_cfg = read_ddnsto_config(&doc);
+    let secrets = [new_cfg.raw_token.as_str(), new_cfg.raw_feat_password.as_str()];
+    let bundle = TxBundle::new("ddnsto").with_file(TxFileChange::uci(
+        "ddnsto",
+        "/etc/config/ddnsto",
+        rendered,
+        0o600,
+    ));
+    if let Err(e) = apply_sync_bundle(sysroot, &bundle, |_| Ok(()), || {
+        if sysroot.is_none() {
+            let init = Path::new("/etc/init.d/ddnsto");
+            if init.exists() {
+                let cmds = ddnsto_save_apply_cmds(new_cfg.enabled, new_cfg.has_token);
+                for &cmd in cmds {
+                    run_clean_status("/etc/init.d/ddnsto", &[cmd], &secrets)?;
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+        }
+        Ok(())
+    }) {
+        return e.to_http_response(request_id);
     }
 
-    let new_cfg = read_ddnsto_config(&doc);
     if new_cfg.index != prev_cfg.index {
         invalidate_probe_cache();
     }
-
-    let applied_live = if sysroot.is_none() {
-        let secrets = [new_cfg.raw_token.as_str(), new_cfg.raw_feat_password.as_str()];
-        if let Err(e) = run_clean_status("uci", &["commit", "ddnsto"], &secrets) {
-            return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
-        }
-        let init = Path::new("/etc/init.d/ddnsto");
-        if init.exists() {
-            let cmds = ddnsto_save_apply_cmds(new_cfg.enabled, new_cfg.has_token);
-            for &cmd in cmds {
-                if let Err(e) = run_clean_status("/etc/init.d/ddnsto", &[cmd], &secrets) {
-                    return HttpResponse::error_json(500, "SERVICE_CONTROL_ERROR", &e, request_id);
-                }
-            }
-            thread::sleep(Duration::from_millis(200));
-        }
-        true
-    } else {
-        false
-    };
+    let applied_live = sysroot.is_none();
 
     let pid = scan_proc_for_ddnstod(&proc_root);
     let (device_id, version) = probe_device_id_and_version(sysroot, installed, new_cfg.index);

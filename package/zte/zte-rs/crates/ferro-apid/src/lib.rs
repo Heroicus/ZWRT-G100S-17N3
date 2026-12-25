@@ -32,6 +32,7 @@ pub mod receipt;
 pub mod server;
 pub mod setup_wizard;
 pub mod snapshot;
+pub mod socat;
 pub mod sse;
 pub mod storage_ksmbd;
 pub mod traffic_stats;

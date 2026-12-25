@@ -19,7 +19,10 @@ pub use cache::{
     run_cmd_capture_timeout_with_stdin, TTL_LOWLAT_STATUS_MS, TTL_NPU_STATUS_MS, TTL_PON_HOME_MS,
     TTL_SQM_STATUS_MS, TTL_WIFI7_STATUS_MS,
 };
-pub use home::{enrich_blackbox_raw_o1, fetch_pon_home_json};
+pub use home::{
+    enrich_blackbox_raw_o1, fetch_pon_home_json, read_conntrack_total,
+    read_flowtable_summary_with_fallback, FlowtableSummary,
+};
 pub use network::{
     export_wan_history_json, fetch_ip_neighbors, fetch_latency_radar_json, fetch_live_iface_addrs,
     fetch_npu_offload_summary, fetch_npu_status_json, is_valid_sfp_combo_mode,

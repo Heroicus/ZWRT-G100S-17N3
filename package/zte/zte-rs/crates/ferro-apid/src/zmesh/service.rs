@@ -323,6 +323,27 @@ pub(super) fn apply_zmesh_uci_settings_live(body: &str) -> Result<SavedMeshSetti
     } else {
         None
     };
+    let backhaul_policy_opt = if let Some(bp_raw) = extract_json_string(body, "backhaul_policy") {
+        Some(match bp_raw.as_str() {
+            "auto" => "auto",
+            "wired" | "ethernet" => "wired",
+            "wireless" => "wireless",
+            _ => return Err(format!("invalid backhaul_policy: {bp_raw}")),
+        })
+    } else {
+        None
+    };
+    let band_2g_disabled_opt = extract_json_bool(body, "band_2g_disabled");
+    let band_5g_disabled_opt = extract_json_bool(body, "band_5g_disabled");
+    let eff_bh_policy = backhaul_policy_opt
+        .unwrap_or_else(|| existing_sec.and_then(|s| s.opt("backhaul_policy")).unwrap_or("wired"));
+    let eff_5g_disabled = band_5g_disabled_opt
+        .unwrap_or_else(|| existing_sec.map(|s| s.opt_bool("band_5g_disabled", false)).unwrap_or(false));
+    if eff_enabled && eff_5g_disabled && matches!(eff_bh_policy, "auto" | "wireless") {
+        return Err(
+            "无线回程开启时不允许全网关闭 5G 频段，否则将导致无线子节点永久失联".to_string(),
+        );
+    }
 
     let existing_ssid = existing_sec
         .and_then(|s| s.opt("ssid"))
@@ -444,6 +465,15 @@ pub(super) fn apply_zmesh_uci_settings_live(body: &str) -> Result<SavedMeshSetti
         }
         if let Some(norm) = backhaul_norm {
             run_uci_set_kv("zmesh.global.backhaul_mode", norm)?;
+        }
+        if let Some(bp) = backhaul_policy_opt {
+            run_uci_set_kv("zmesh.global.backhaul_policy", bp)?;
+        }
+        if let Some(b2) = band_2g_disabled_opt {
+            run_uci_set_kv("zmesh.global.band_2g_disabled", if b2 { "1" } else { "0" })?;
+        }
+        if let Some(b5) = band_5g_disabled_opt {
+            run_uci_set_kv("zmesh.global.band_5g_disabled", if b5 { "1" } else { "0" })?;
         }
 
         for (json_k, uci_k) in [

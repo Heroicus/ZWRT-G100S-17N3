@@ -42,6 +42,7 @@ use crate::cpupin::{run_cpupin, LinuxProcessControl, ProcessControl};
 pub const DEFAULT_STATE_PATH: &str = "/var/run/zte-lowlat.json";
 pub const DEFAULT_PID_PATH: &str = "/var/run/zte-lowlat.pid";
 pub const DEFAULT_STOPPED_PATH: &str = "/tmp/g100s-lowlat.stopped";
+pub const DEFAULT_WIFI_FW4_PENDING: &str = "/var/run/ferro-wifi-fw4.pending";
 pub const DEFAULT_AQL_ROOT: &str = "/sys/kernel/debug/ieee80211";
 pub const DEFAULT_PROC_ROOT: &str = "/proc";
 pub const DEFAULT_PCI_ROOT: &str = "/sys/bus/pci/devices";
@@ -70,6 +71,7 @@ const FW4_DEBOUNCE_SEC: u32 = 4;
 const FW4_BRIDGE_RETRY_SEC: u32 = 2;
 const FW4_BRIDGE_RETRY_MAX: u32 = 3;
 const POST_FW4_REPIN_SEC: u32 = 6;
+const COLD_BOOT_WIFI_FW4_DEBOUNCE_MS: u64 = 2_000;
 const WIFI_BRIDGE_WAIT_MAX_MS: u64 = 2_500;
 const WIFI_BRIDGE_WAIT_STEP_MS: u64 = 100;
 const MLO_START_GRACE_SEC: u32 = 90;
@@ -915,10 +917,10 @@ fn is_background_udp_port(port: u16) -> bool {
 }
 
 fn is_sqm_interactive_mark(mark: u32) -> bool {
-    if (mark & 0xFFFF_FFF8) == 0x5351_4D00 {
+    if (mark & 0xFFFF_FFF8) == 0x5300_4D00 {
         return (mark & 0x07) <= 1;
     }
-    (mark & 0xFFFF_0000) == 0x5351_0000 && (mark & 0x80) != 0 && (mark & 0x07) <= 1
+    (mark & 0xFFFF_0000) == 0x5300_0000 && (mark & 0x80) != 0 && (mark & 0x07) <= 1
 }
 
 /// Canonical L3 address used for zero-allocation VIP matching and flow tuple keying.
@@ -1911,8 +1913,8 @@ impl InotifyWatcher {
 ///
 /// Matches UDP flows that are not `[UNREPLIED]` and are not standard background/QUIC
 /// ports, when EITHER:
-/// 1. Carrying a committed ZTE SQM interactive Q0/Q1 ctmark (`0x5351xxxx` with bit 7 set
-///    and queue `(mark & 7) <= 1`, e.g. `0x535138d9` VIP Q1), OR
+/// 1. Carrying a committed ZTE SQM interactive Q0/Q1 ctmark (`0x5300xxxx` with bit 7 set
+///    and queue `(mark & 7) <= 1`, e.g. `0x530038d9` VIP Q1), OR
 /// 2. Originating from one of `vip_ips` (active VIP host).
 pub fn count_active_game_udp_flows(conntrack_text: &str, vip_ips: &[String]) -> u32 {
     let vip_set = vip_ip_set(vip_ips);
@@ -2262,9 +2264,12 @@ fn is_wifi_bridge_wait_candidate(name: &str) -> bool {
 
 fn wifi_netdevs_pending_bridge(net_root: &Path, target_iface: Option<&str>) -> bool {
     if let Some(iface) = target_iface.map(str::trim).filter(|s| !s.is_empty()) {
-        let dev_dir = net_root.join(iface);
-        if dev_dir.is_dir() && !dev_dir.join("master").exists() {
-            return true;
+        // Unbridged client STA interfaces (`phy*-sta*`) do not join `br-lan`; never stall 2.5s on them.
+        if !iface.contains("-sta") {
+            let dev_dir = net_root.join(iface);
+            if dev_dir.is_dir() && !dev_dir.join("master").exists() {
+                return true;
+            }
         }
     }
     let Ok(entries) = fs::read_dir(net_root) else {
@@ -3038,37 +3043,230 @@ fn cmd_restore(paths: &LowlatPaths) -> i32 {
     0
 }
 
-fn cmd_notify_wifi_add(paths: &LowlatPaths, fw4_only: bool) -> i32 {
-    let apply_lowlat = !fw4_only && !paths.stopped_path.exists();
-    if apply_lowlat {
-        let _ = cmd_apply_once(paths);
+#[allow(clippy::too_many_arguments)]
+fn run_notify_wifi_add_coalesced<FSig, FFw4, FApply>(
+    pending_path: &Path,
+    lock_path: &Path,
+    net_root: &Path,
+    target_iface: Option<&str>,
+    debounce_ms: u64,
+    bridge_wait_max_ms: u64,
+    fw4_only: bool,
+    stopped: bool,
+    offloading_enabled: bool,
+    mut signal_fn: FSig,
+    mut fw4_reload_fn: FFw4,
+    mut apply_once_fn: FApply,
+) -> i32
+where
+    FSig: FnMut() -> bool,
+    FFw4: FnMut(),
+    FApply: FnMut(),
+{
+    // When daemon is alive, wake it via SIGUSR1 and return immediately WITHOUT
+    // running synchronous cmd_apply_once() in hotplug context (prevents concurrent
+    // multi-VAP pinning & state-file churn; supervisor handles isolation + debounced fw4).
+    if !fw4_only && signal_fn() {
+        return 0;
     }
+
+    let apply_lowlat = !fw4_only && !stopped;
+    if !offloading_enabled && !apply_lowlat {
+        return 0;
+    }
+
+    // Cold-boot / daemon-absent path: touch pending flag + non-blocking FileLock::try_lock
+    // with 2s debounce, inside-lock pending check, and post-unlock pending re-check loop,
+    // collapsing 4-6 cold-boot VAP add events into a single bounded /sbin/fw4 reload with
+    // zero lost wakeups.
+    if let Some(parent) = pending_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(pending_path, b"1\n");
+
+    let mut lock_guard = match ferro_common::flock::FileLock::try_lock(lock_path) {
+        Ok(Some(g)) => Some(g),
+        Ok(None) => return 0,
+        Err(_) => None,
+    };
+
+    loop {
+        loop {
+            let _ = fs::remove_file(pending_path);
+            if debounce_ms > 0 && lock_guard.is_some() {
+                std::thread::sleep(Duration::from_millis(debounce_ms));
+            }
+            let _ = fs::remove_file(pending_path);
+
+            if offloading_enabled {
+                if !wait_for_wifi_bridge_master(net_root, target_iface, bridge_wait_max_ms) {
+                    eprintln!(
+                        "zte-lowlat: timed out waiting for {} bridge master before fw4 reload",
+                        target_iface.unwrap_or("zte-mld*")
+                    );
+                }
+                fw4_reload_fn();
+            }
+            if apply_lowlat {
+                apply_once_fn();
+            }
+
+            if lock_guard.is_none() || !pending_path.exists() {
+                break;
+            }
+        }
+
+        if lock_guard.is_none() {
+            break;
+        }
+        drop(lock_guard.take());
+
+        // Post-unlock re-check closes the window between `!pending_path.exists()` and unlock.
+        if !pending_path.exists() {
+            break;
+        }
+        match ferro_common::flock::FileLock::try_lock(lock_path) {
+            Ok(Some(g)) => {
+                lock_guard = Some(g);
+                continue;
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    0
+}
+
+fn is_live_lowlat_env() -> bool {
+    const OVERRIDE_VARS: &[&str] = &[
+        "ZTE_SYSROOT",
+        "LOWLAT_PROC_ROOT",
+        "LOWLAT_PCI_ROOT",
+        "LOWLAT_AQL_ROOT",
+        "LOWLAT_STATE_PATH",
+        "LOWLAT_PID_PATH",
+        "LOWLAT_STOPPED",
+        "LOWLAT_SQM_UCI",
+        "LOWLAT_FIREWALL_UCI",
+        "LOWLAT_WIRELESS_UCI",
+        "LOWLAT_DHCP_LEASES",
+    ];
+    !OVERRIDE_VARS
+        .iter()
+        .any(|k| env::var(k).ok().is_some_and(|v| !v.is_empty()))
+}
+
+fn spawn_notify_wifi_add_worker(fw4_only: bool) -> io::Result<()> {
+    let exe = if Path::new("/usr/sbin/zte-lowlat").exists() {
+        PathBuf::from("/usr/sbin/zte-lowlat")
+    } else {
+        env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/sbin/zte-lowlat"))
+    };
+    let base = exe.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let mut cmd = Command::new(&exe);
+    if base == "zte-core" || base == "zwrt-core" {
+        cmd.arg("zte-lowlat");
+    }
+    cmd.arg("_notify-wifi-add-worker");
+    if fw4_only {
+        cmd.arg("--fw4-only");
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        extern "C" {
+            fn setsid() -> c_int;
+        }
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = setsid();
+                Ok(())
+            });
+        }
+    }
+    cmd.spawn().map(|_| ())
+}
+
+/// Non-blocking hotplug frontend: marks `pending_path`, returns immediately if a worker
+/// already holds `lock_path`, otherwise spawns a detached background worker so `procd`'s
+/// serial `hotplug-call net` queue is NEVER stalled across the 2s debounce window.
+/// Returns `Ok(true)` if handled asynchronously, `Ok(false)` if caller should run inline.
+fn try_dispatch_notify_wifi_add_bg<FSpawn>(
+    pending_path: &Path,
+    lock_path: &Path,
+    mut spawn_fn: FSpawn,
+) -> bool
+where
+    FSpawn: FnMut() -> io::Result<()>,
+{
+    if let Some(parent) = pending_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(pending_path, b"1\n");
+
+    match ferro_common::flock::FileLock::try_lock(lock_path) {
+        Ok(None) => true, // Active detached worker holds lock and will consume pending marker
+        Ok(Some(probe_guard)) => {
+            drop(probe_guard);
+            spawn_fn().is_ok()
+        }
+        Err(_) => false,
+    }
+}
+
+fn cmd_notify_wifi_add_impl(
+    paths: &LowlatPaths,
+    fw4_only: bool,
+    background_allowed: bool,
+) -> i32 {
     if !fw4_only && signal_supervisor(paths, SIGUSR1) {
         return 0;
     }
-    // Fallback if supervisor is not running (or fw4-only when g100s-lowlat is disabled/stopped):
-    // wait briefly for newly created `INTERFACE` / `zte-mld*` netdevs to join `br-lan`
-    // (`sys/class/net/<dev>/master`) before reloading `fw4`, preventing `@ft` from missing
-    // `zte-mld0` during cold-boot `wdev_add` -> `wdev_mark_up` races.
-    if firewall_flow_offloading_enabled(paths) {
-        let net_root = sysfs::resolve_path("/sys/class/net");
-        let target_iface = env::var("INTERFACE").ok();
-        if !wait_for_wifi_bridge_master(
-            &net_root,
-            target_iface.as_deref(),
-            WIFI_BRIDGE_WAIT_MAX_MS,
-        ) {
-            eprintln!(
-                "zte-lowlat: timed out waiting for {} bridge master before fw4 reload",
-                target_iface.as_deref().unwrap_or("zte-mld*")
-            );
-        }
+
+    let stopped = paths.stopped_path.exists();
+    let apply_lowlat = !fw4_only && !stopped;
+    let offloading_enabled = firewall_flow_offloading_enabled(paths);
+    if !offloading_enabled && !apply_lowlat {
+        return 0;
     }
-    trigger_fw4_reload_if_offloading(paths);
-    if apply_lowlat {
-        let _ = cmd_apply_once(paths);
+
+    let pending_path = sysfs::resolve_path(DEFAULT_WIFI_FW4_PENDING);
+    let lock_path = sysfs::resolve_path(ferro_common::locks::FERRO_WIFI_FW4_LOCK);
+
+    if background_allowed
+        && paths.state_path == Path::new(DEFAULT_STATE_PATH)
+        && try_dispatch_notify_wifi_add_bg(&pending_path, &lock_path, || {
+            spawn_notify_wifi_add_worker(fw4_only)
+        })
+    {
+        return 0;
     }
-    0
+
+    let net_root = sysfs::resolve_path("/sys/class/net");
+    let target_iface = env::var("INTERFACE").ok();
+
+    run_notify_wifi_add_coalesced(
+        &pending_path,
+        &lock_path,
+        &net_root,
+        target_iface.as_deref(),
+        COLD_BOOT_WIFI_FW4_DEBOUNCE_MS,
+        WIFI_BRIDGE_WAIT_MAX_MS,
+        fw4_only,
+        stopped,
+        offloading_enabled,
+        || false, // Already checked signal_supervisor above
+        || trigger_fw4_reload_if_offloading(paths),
+        || {
+            let _ = cmd_apply_once(paths);
+        },
+    )
+}
+
+fn cmd_notify_wifi_add(paths: &LowlatPaths, fw4_only: bool) -> i32 {
+    cmd_notify_wifi_add_impl(paths, fw4_only, false)
 }
 
 /// Entrypoint for `/usr/sbin/zte-lowlat` (C-style `args[0]` = applet name).
@@ -3084,6 +3282,10 @@ pub fn main_zte_lowlat(args: &[String]) -> i32 {
         }
         "reload" | "signal-reload" => cmd_reload(&paths),
         "notify-wifi-add" => {
+            let fw4_only = args.get(2).map(|s| s.as_str()) == Some("--fw4-only");
+            cmd_notify_wifi_add_impl(&paths, fw4_only, is_live_lowlat_env())
+        }
+        "_notify-wifi-add-worker" => {
             let fw4_only = args.get(2).map(|s| s.as_str()) == Some("--fw4-only");
             cmd_notify_wifi_add(&paths, fw4_only)
         }
@@ -3215,17 +3417,42 @@ mod tests {
     #[test]
     fn conntrack_game_detector_matches_sqm_mark_and_vip_ignores_dns_quic() {
         let ct = "\
-ipv4     2 udp      17 175 src=192.168.1.139 dst=119.29.29.29 sport=51000 dport=53 packets=2 bytes=140 src=119.29.29.29 dst=192.168.1.139 sport=53 dport=51000 packets=2 bytes=220 [ASSURED] mark=0x535138d9 use=2\n\
-ipv4     2 udp      17 175 src=192.168.1.139 dst=14.215.177.38 sport=52000 dport=443 packets=20 bytes=8000 src=14.215.177.38 dst=192.168.1.139 sport=443 dport=52000 packets=20 bytes=9000 [ASSURED] mark=0x535138d9 use=2\n\
-ipv4     2 udp      17 175 src=192.168.1.139 dst=101.32.10.20 sport=53000 dport=10012 packets=120 bytes=9600 src=101.32.10.20 dst=192.168.1.139 sport=10012 dport=53000 packets=120 bytes=14000 [ASSURED] mark=0x535138d9 use=2\n\
-ipv4     2 udp      17 29 src=192.168.1.139 dst=101.32.10.21 sport=53001 dport=10013 packets=1 bytes=64 [UNREPLIED] src=101.32.10.21 dst=192.168.1.139 sport=10013 dport=53001 packets=0 bytes=0 mark=0x535138d9 use=2\n\
+ipv4     2 udp      17 175 src=192.168.1.139 dst=119.29.29.29 sport=51000 dport=53 packets=2 bytes=140 src=119.29.29.29 dst=192.168.1.139 sport=53 dport=51000 packets=2 bytes=220 [ASSURED] mark=0x530038d9 use=2\n\
+ipv4     2 udp      17 175 src=192.168.1.139 dst=14.215.177.38 sport=52000 dport=443 packets=20 bytes=8000 src=14.215.177.38 dst=192.168.1.139 sport=443 dport=52000 packets=20 bytes=9000 [ASSURED] mark=0x530038d9 use=2\n\
+ipv4     2 udp      17 175 src=192.168.1.139 dst=101.32.10.20 sport=53000 dport=10012 packets=120 bytes=9600 src=101.32.10.20 dst=192.168.1.139 sport=10012 dport=53000 packets=120 bytes=14000 [ASSURED] mark=0x530038d9 use=2\n\
+ipv4     2 udp      17 29 src=192.168.1.139 dst=101.32.10.21 sport=53001 dport=10013 packets=1 bytes=64 [UNREPLIED] src=101.32.10.21 dst=192.168.1.139 sport=10013 dport=53001 packets=0 bytes=0 mark=0x530038d9 use=2\n\
 ipv4     2 udp      17 175 src=192.168.1.196 dst=113.96.10.5 sport=55555 dport=17500 packets=90 bytes=7200 src=113.96.10.5 dst=192.168.1.196 sport=17500 dport=55555 packets=90 bytes=8100 [ASSURED] mark=0 use=2\n\
-ipv4     2 tcp      6 432000 ESTABLISHED src=192.168.1.139 dst=101.32.10.20 sport=50000 dport=443 packets=10 bytes=1000 mark=0x535138d9 use=2\n";
+ipv4     2 tcp      6 432000 ESTABLISHED src=192.168.1.139 dst=101.32.10.20 sport=50000 dport=443 packets=10 bytes=1000 mark=0x530038d9 use=2\n";
 
         let vip_ips = vec!["192.168.1.196".to_string()];
         // Matches 192.168.1.139:10012 (SQM Q1 mark) + 192.168.1.196:17500 (VIP IP).
         // Excludes DNS :53, QUIC :443, UNREPLIED :10013, and TCP.
         assert_eq!(count_active_game_udp_flows(ct, &vip_ips), 2);
+    }
+
+    #[test]
+    fn sqm_interactive_mark_avoids_tailscale_0x00ff0000_mask() {
+        const TAILSCALE_MASK: u32 = 0x00FF_0000;
+        let interactive_marks = [
+            0x5300_38d9,
+            0x5300_28d1,
+            0x5300_08d0,
+            0x5300_4d00,
+            0x5300_4d01,
+        ];
+        for m in interactive_marks {
+            assert_eq!(
+                m & TAILSCALE_MASK,
+                0,
+                "SQM interactive ct mark 0x{m:08x} must keep Tailscale 0x00ff0000 bits zero"
+            );
+            assert!(is_sqm_interactive_mark(m), "expected 0x{m:08x} to match");
+        }
+        // Non-interactive Q4, observing (bit 7 clear), and legacy colliding 0x5351 marks MUST NOT match.
+        assert!(!is_sqm_interactive_mark(0x5300_4d04));
+        assert!(!is_sqm_interactive_mark(0x5300_0001));
+        assert!(!is_sqm_interactive_mark(0x5351_38d9));
+        assert!(!is_sqm_interactive_mark(0x5351_4d00));
     }
 
     #[test]
@@ -3435,7 +3662,7 @@ config mac_policy 'ipad_vip'\n\
             AF_INET_U8,
             Some((src_v4, dst_v4, IPPROTO_UDP_U8, 53000, 10012)),
             Some(0x08), // IPS_CONFIRMED only
-            Some(0x5351_38d9),
+            Some(0x5300_38d9),
             Some(1001),
         );
         let parsed_new = parse_ctnetlink_datagram(&msg_new);
@@ -3450,7 +3677,7 @@ config mac_policy 'ipad_vip'\n\
             AF_INET_U8,
             Some((src_v4, dst_v4, IPPROTO_UDP_U8, 53000, 10012)),
             Some(IPS_SEEN_REPLY | 0x08),
-            Some(0x5351_38d9),
+            Some(0x5300_38d9),
             Some(1001),
         );
         let parsed_upd = parse_ctnetlink_datagram(&msg_upd);
@@ -3466,7 +3693,7 @@ config mac_policy 'ipad_vip'\n\
             AF_INET6_U8,
             Some((src_v6, dst_v6, IPPROTO_UDP_U8, 60000, 27015)),
             Some(IPS_SEEN_REPLY | 0x04),
-            Some(0x5351_4d00), // SQM Q0
+            Some(0x5300_4d00), // SQM Q0
             Some(2002),
         );
         for ev in parse_ctnetlink_datagram(&msg_v6).events {
@@ -3519,7 +3746,7 @@ config mac_policy 'ipad_vip'\n\
             AF_INET_U8,
             Some((vip_src, dst, 6, 50000, 10012)), // TCP -> rejected at parser
             Some(IPS_SEEN_REPLY),
-            Some(0x5351_38d9),
+            Some(0x5300_38d9),
             Some(10),
         ));
         batch.extend(build_ctnetlink_msg(
@@ -3527,7 +3754,7 @@ config mac_policy 'ipad_vip'\n\
             AF_INET_U8,
             Some((vip_src, dst, IPPROTO_UDP_U8, 50001, 53)), // DNS -> background port
             Some(IPS_SEEN_REPLY),
-            Some(0x5351_38d9),
+            Some(0x5300_38d9),
             Some(11),
         ));
         batch.extend(build_ctnetlink_msg(
@@ -3535,7 +3762,7 @@ config mac_policy 'ipad_vip'\n\
             AF_INET_U8,
             Some((vip_src, dst, IPPROTO_UDP_U8, 50002, 443)), // QUIC -> background port
             Some(IPS_SEEN_REPLY),
-            Some(0x5351_38d9),
+            Some(0x5300_38d9),
             Some(12),
         ));
         batch.extend(build_ctnetlink_msg(
@@ -3543,7 +3770,7 @@ config mac_policy 'ipad_vip'\n\
             AF_INET_U8,
             Some((vip_src, dst, IPPROTO_UDP_U8, 50003, 17500)), // DYING -> ignored
             Some(IPS_SEEN_REPLY | IPS_DYING),
-            Some(0x5351_38d9),
+            Some(0x5300_38d9),
             Some(13),
         ));
         batch.extend(build_ctnetlink_msg(
@@ -3559,7 +3786,7 @@ config mac_policy 'ipad_vip'\n\
             AF_INET_U8,
             Some((normal_src, dst, IPPROTO_UDP_U8, 50005, 18000)), // Non-VIP with SQM Q1 mark
             Some(IPS_SEEN_REPLY),
-            Some(0x5351_38d9),
+            Some(0x5300_38d9),
             Some(15),
         ));
 
@@ -3572,13 +3799,13 @@ config mac_policy 'ipad_vip'\n\
         }
         assert_eq!(tracker.active_count(), 2);
 
-        // UPDATE downgrades non-VIP flow mark to Q4 (0x5351_4d04) -> evicted from active set.
+        // UPDATE downgrades non-VIP flow mark to Q4 (0x5300_4d04) -> evicted from active set.
         let downgrade = build_ctnetlink_msg(
             IPCTNL_MSG_CT_NEW,
             AF_INET_U8,
             Some((normal_src, dst, IPPROTO_UDP_U8, 50005, 18000)),
             Some(IPS_SEEN_REPLY),
-            Some(0x5351_4d04),
+            Some(0x5300_4d04),
             Some(15),
         );
         for ev in parse_ctnetlink_datagram(&downgrade).events {
@@ -3590,7 +3817,7 @@ config mac_policy 'ipad_vip'\n\
     #[test]
     fn ctnetlink_proc_snapshot_matches_netlink_delete_and_enobufs_resync() {
         let ct_initial = "\
-ipv4     2 udp      17 175 src=192.168.1.139 dst=101.32.10.20 sport=53000 dport=10012 packets=120 bytes=9600 src=101.32.10.20 dst=192.168.1.139 sport=10012 dport=53000 packets=120 bytes=14000 [ASSURED] mark=0x535138d9 use=2\n\
+ipv4     2 udp      17 175 src=192.168.1.139 dst=101.32.10.20 sport=53000 dport=10012 packets=120 bytes=9600 src=101.32.10.20 dst=192.168.1.139 sport=10012 dport=53000 packets=120 bytes=14000 [ASSURED] mark=0x530038d9 use=2\n\
 ipv4     2 udp      17 175 src=192.168.1.196 dst=113.96.10.5 sport=55555 dport=17500 packets=90 bytes=7200 src=113.96.10.5 dst=192.168.1.196 sport=17500 dport=55555 packets=90 bytes=8100 [ASSURED] mark=0 use=2\n";
         let vip_ips = vip_ip_set(&["192.168.1.196".to_string()]);
 
@@ -3845,6 +4072,155 @@ ipv4     2 udp      17 175 src=192.168.1.196 dst=113.96.10.5 sport=55555 dport=1
         assert!(!wifi_netdevs_pending_bridge(&net_root, None));
         fs::create_dir_all(net_root.join("phy0.1-ap0/master")).unwrap();
         assert!(!wifi_netdevs_pending_bridge(&net_root, Some("phy0.1-ap0")));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn notify_wifi_add_daemon_alive_skips_apply_once_and_cold_boot_coalesces_storm() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering as AOrd},
+            Arc, Barrier,
+        };
+
+        let tmp = env::temp_dir().join(format!("zte_lowlat_notify_coalesce_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("sys_net/zte-mld0/master")).unwrap();
+        let pending = tmp.join("var/run/ferro-wifi-fw4.pending");
+        let lock = tmp.join("var/lock/ferro-wifi-fw4.lock");
+        let net_root = tmp.join("sys_net");
+
+        // 1. Daemon alive: SIGUSR1 succeeds -> returns immediately with 0 apply_once & 0 fw4 reloads!
+        let sig_hits = AtomicUsize::new(0);
+        let fw4_hits = AtomicUsize::new(0);
+        let apply_hits = AtomicUsize::new(0);
+        let rc = run_notify_wifi_add_coalesced(
+            &pending,
+            &lock,
+            &net_root,
+            Some("zte-mld0"),
+            50,
+            50,
+            false,
+            false,
+            true,
+            || {
+                sig_hits.fetch_add(1, AOrd::SeqCst);
+                true
+            },
+            || {
+                fw4_hits.fetch_add(1, AOrd::SeqCst);
+            },
+            || {
+                apply_hits.fetch_add(1, AOrd::SeqCst);
+            },
+        );
+        assert_eq!(rc, 0);
+        assert_eq!(sig_hits.load(AOrd::SeqCst), 1);
+        assert_eq!(fw4_hits.load(AOrd::SeqCst), 0);
+        assert_eq!(apply_hits.load(AOrd::SeqCst), 0);
+
+        // 2. Cold boot / daemon absent: 6 concurrent VAP add calls collapse into 1 fw4 reload + 1 apply!
+        let barrier = Arc::new(Barrier::new(6));
+        let cold_fw4 = Arc::new(AtomicUsize::new(0));
+        let cold_apply = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let b = Arc::clone(&barrier);
+            let p = pending.clone();
+            let l = lock.clone();
+            let nr = net_root.clone();
+            let f = Arc::clone(&cold_fw4);
+            let a = Arc::clone(&cold_apply);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                run_notify_wifi_add_coalesced(
+                    &p,
+                    &l,
+                    &nr,
+                    Some("zte-mld0"),
+                    120,
+                    50,
+                    false,
+                    false,
+                    true,
+                    || false,
+                    || {
+                        f.fetch_add(1, AOrd::SeqCst);
+                    },
+                    || {
+                        a.fetch_add(1, AOrd::SeqCst);
+                    },
+                )
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.join().unwrap(), 0);
+        }
+        assert_eq!(
+            cold_fw4.load(AOrd::SeqCst),
+            1,
+            "6 parallel cold-boot VAP adds must coalesce into exactly 1 fw4 reload"
+        );
+        assert_eq!(cold_apply.load(AOrd::SeqCst), 1);
+        assert!(!pending.exists());
+
+        // 3. Late VAP event touching pending DURING fw4 reload triggers one follow-up pass (zero lost wakeup!).
+        let late_fw4 = AtomicUsize::new(0);
+        let p_for_cb = pending.clone();
+        let rc_late = run_notify_wifi_add_coalesced(
+            &pending,
+            &lock,
+            &net_root,
+            Some("zte-mld0"),
+            20,
+            50,
+            true,
+            false,
+            true,
+            || false,
+            || {
+                let n = late_fw4.fetch_add(1, AOrd::SeqCst);
+                if n == 0 {
+                    let _ = fs::write(&p_for_cb, b"1\n");
+                }
+            },
+            || {},
+        );
+        assert_eq!(rc_late, 0);
+        assert_eq!(late_fw4.load(AOrd::SeqCst), 2);
+        assert!(!pending.exists());
+
+        // 4. Detached hotplug frontend: spawns once when free, skips duplicate spawn while
+        //    worker holds FERRO_WIFI_FW4_LOCK (so serial procd hotplug-call never stalls 2s*N!).
+        let spawn_cnt = AtomicUsize::new(0);
+        assert!(try_dispatch_notify_wifi_add_bg(&pending, &lock, || {
+            spawn_cnt.fetch_add(1, AOrd::SeqCst);
+            Ok(())
+        }));
+        assert_eq!(spawn_cnt.load(AOrd::SeqCst), 1);
+        assert!(pending.exists());
+
+        let active_worker_lock = ferro_common::flock::FileLock::lock(&lock).unwrap();
+        let _ = fs::remove_file(&pending);
+        for _ in 0..5 {
+            assert!(try_dispatch_notify_wifi_add_bg(&pending, &lock, || {
+                spawn_cnt.fetch_add(1, AOrd::SeqCst);
+                Ok(())
+            }));
+        }
+        assert_eq!(
+            spawn_cnt.load(AOrd::SeqCst),
+            1,
+            "serial VAP arrivals while worker holds lock must touch pending and spawn 0 extra workers"
+        );
+        assert!(pending.exists());
+        drop(active_worker_lock);
+
+        // 5. Unbridged client STA (`phy0-sta0`) MUST NOT trigger a 2.5s bridge-master stall!
+        fs::create_dir_all(net_root.join("phy0-sta0")).unwrap();
+        assert!(!wifi_netdevs_pending_bridge(&net_root, Some("phy0-sta0")));
+        assert!(wait_for_wifi_bridge_master(&net_root, Some("phy0-sta0"), 0));
 
         let _ = fs::remove_dir_all(&tmp);
     }

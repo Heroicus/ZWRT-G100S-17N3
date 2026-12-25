@@ -7,11 +7,15 @@ import subprocess
 import tempfile
 import unittest
 
+import sys
+
 ROOT = Path(__file__).resolve().parents[2]
 ZTE = ROOT / 'target/linux/zte'
 CORE = ROOT / 'package/zte/zte-core/src'
-MIGRATION = ZTE / 'zx279133/base-files/etc/uci-defaults/97-g100-zx201-conduit'
 NPPT = 'proc/device-tree/soc/ethernet@19000000/'
+
+sys.path.insert(0, str(ROOT / 'tests'))
+from ferro_test_bin import parse_uci_file, run_applet
 
 
 class Fixture(unittest.TestCase):
@@ -35,37 +39,15 @@ class Fixture(unittest.TestCase):
 
 
 class Migration(Fixture):
+    """Exercise ferro-migrate R1 (zx201_conduit_guard) against isolated sysroots."""
+
     def setUp(self):
         super().setUp()
-        script = MIGRATION.read_text()
-        for prefix in ('/proc/', '/tmp/sysinfo/', '/etc/'):
-            script = script.replace(prefix, str(self.root) + prefix)
-        self.write('migrate', script)
-        self.write('network', "network.lan=interface\nnetwork.lan.device='br-lan'\n")
-        self.write('uci', """#!/bin/sh
-[ "$1" = -q ] || exit 2
-case "$2" in
-    show) [ "$3" = network ] && cat network ;;
-    set)
-        echo "$3" >> actions
-        [ "$3" != "$FAIL_SET" ] || exit 1
-        echo "$3" >> network ;;
-    revert)
-        echo "revert $3" >> actions
-        grep -v '^network.zx201_conduit=' network | grep -v '^network.zx201_conduit\\.' > saved
-        mv saved network ;;
-    *) echo "unexpected $*" >> actions; exit 2 ;;
-esac
-""", True)
-        self.write('jsonfilter', """#!/usr/bin/env python3
-import json, sys
-data = json.load(open(sys.argv[2]))
-for key in sys.argv[4].removeprefix('@.').removesuffix('[*]').split('.'):
-    if key not in data:
-        sys.exit(1)
-    data = data[key]
-print(*data, sep='\\n') if isinstance(data, list) else print(data)
-""", True)
+        self.write(
+            'etc/config/ferroos',
+            "config migration 'migration'\n\toption schema_version '14'\n\toption last_firmware '5.0.10'\n",
+        )
+        self.write('etc/config/network', "config interface 'lan'\n\toption device 'br-lan'\n")
         self.board('zte,g100s-17n3')
 
     def board(self, model):
@@ -73,64 +55,78 @@ print(*data, sep='\\n') if isinstance(data, list) else print(data)
         self.write('proc/device-tree/compatible', model + '\0zte,zx279133\0')
         self.write(NPPT + 'label', 'eth0\0')
         self.write(NPPT + 'zte,companion-lan', '\0\0\0\x12')
+        status_path = self.root / (NPPT + 'status')
+        if status_path.exists():
+            status_path.unlink()
         self.data = {'model': {'id': model}, 'network': {
             'lan': {'ports': ['lan1', 'lan2']},
             'zx201_conduit': {'device': 'eth0', 'protocol': 'none'}}}
 
-    def invoke(self, fail='', expected=0):
+    def invoke(self):
         self.write('etc/board.json', json.dumps(self.data))
-        self.write('actions', '')
-        result = subprocess.run(['/bin/sh', 'migrate'], cwd=self.root, timeout=10,
-            env=dict(os.environ, PATH=f'{self.root}:' + os.environ['PATH'], FAIL_SET=fail),
-            capture_output=True, text=True)
-        self.assertEqual(result.returncode, expected, result.stderr)
-        return (self.root / 'actions').read_text().splitlines()
+        before = (self.root / 'etc/config/network').read_text()
+        run_applet('ferro-migrate', 'run', '--phase', 'main', '--root', str(self.root))
+        after = (self.root / 'etc/config/network').read_text()
+        return before != after, parse_uci_file(self.root / 'etc/config/network')
 
     def test_upgrade_and_repeat(self):
-        for model in ('zte,g100s-17n3', 'zte,g100p-17n3-256m', 'zte,g100p-17n6'):
+        for model in ('zte,g100s-17n3', 'zte,zxen-g100s-17n3', 'zte,g100p-17n3-256m', 'zte,g100p-17n6'):
             self.board(model)
-            existing = "network.lan=interface\nnetwork.lan.device='br-lan'\n"
-            self.write('network', existing)
-            additions = ['network.zx201_conduit=interface',
-                         'network.zx201_conduit.proto=none',
-                         'network.zx201_conduit.device=eth0']
-            self.assertEqual(self.invoke(), additions)
-            self.assertEqual(self.invoke(), [])
-            self.assertEqual((self.root / 'network').read_text(),
-                             existing + '\n'.join(additions) + '\n')
+            self.write('etc/config/network', "config interface 'lan'\n\toption device 'br-lan'\n")
+            changed, cfg = self.invoke()
+            self.assertTrue(changed, model)
+            self.assertEqual(cfg['zx201_conduit']['.type'], 'interface')
+            self.assertEqual(cfg['zx201_conduit']['proto'], 'none')
+            self.assertEqual(cfg['zx201_conduit']['device'], 'eth0')
+            changed_again, _ = self.invoke()
+            self.assertFalse(changed_again, f'{model} second run must be strictly idempotent')
 
     def test_custom_ownership(self):
-        for entry in ("network.wan.device='eth0.100'", "network.d.ports='lan1' 'eth0:t'",
-                      "network.lan.ifname='lan1 eth0'", "network.d.name='eth0'",
-                      "network.zx201_conduit=custom", "network.other.device='@zx201_conduit'"):
-            with self.subTest(entry=entry):
-                self.write('network', entry + '\n')
-                self.assertEqual(self.invoke(), [])
+        for body in (
+            "config interface 'wan'\n\toption device 'eth0.100'\n",
+            "config device 'd'\n\tlist ports 'lan1'\n\tlist ports 'eth0:t'\n",
+            "config interface 'lan'\n\toption ifname 'lan1 eth0'\n",
+            "config device 'd'\n\toption name 'eth0'\n",
+            "config custom 'zx201_conduit'\n",
+            "config interface 'other'\n\toption device '@zx201_conduit'\n",
+        ):
+            with self.subTest(body=body):
+                self.write('etc/config/network', body)
+                changed, _ = self.invoke()
+                self.assertFalse(changed)
+                self.assertEqual((self.root / 'etc/config/network').read_text(), body)
 
     def test_mismatch(self):
+        base = "config interface 'lan'\n\toption device 'br-lan'\n"
         self.board('zte,other')
-        self.assertEqual(self.invoke(), [])
+        self.write('etc/config/network', base)
+        self.assertFalse(self.invoke()[0])
         self.board('zte,g100s-17n3')
         self.data['model']['id'] = 'zte,g100p-17n3-256m'
-        self.assertEqual(self.invoke(), [])
+        self.assertFalse(self.invoke()[0])
         self.board('zte,g100s-17n3')
         self.data['network']['zx201_conduit']['protocol'] = 'dhcp'
-        self.assertEqual(self.invoke(), [])
+        self.assertFalse(self.invoke()[0])
         self.board('zte,g100s-17n3')
         self.data['network']['lan']['ports'].append('eth0')
-        self.assertEqual(self.invoke(), [])
+        self.assertFalse(self.invoke()[0])
         for path, value in [('proc/device-tree/compatible', 'zte,other\0'),
                             (NPPT + 'label', 'wan\0'), (NPPT + 'zte,companion-lan', ''),
                             (NPPT + 'status', 'disabled\0')]:
             self.board('zte,g100s-17n3')
             self.write(path, value)
-            self.assertEqual(self.invoke(), [])
+            self.assertFalse(self.invoke()[0])
 
-    def test_write_failure_rolls_back_only_new_section(self):
-        original = (self.root / 'network').read_text()
-        self.assertEqual(self.invoke('network.zx201_conduit.device=eth0', 1)[-1],
-                         'revert network.zx201_conduit')
-        self.assertEqual((self.root / 'network').read_text(), original)
+    def test_atomic_commit_does_not_corrupt_existing_sections(self):
+        # Single-package atomic write preserves comments and unrelated sections identically
+        original = "# keep comment\nconfig interface 'lan'\n\toption device 'br-lan'\n"
+        self.write('etc/config/network', original)
+        changed, cfg = self.invoke()
+        self.assertTrue(changed)
+        text = (self.root / 'etc/config/network').read_text()
+        self.assertIn('# keep comment', text)
+        self.assertEqual(cfg['lan']['device'], 'br-lan')
+        self.assertEqual(cfg['zx201_conduit']['device'], 'eth0')
 
 
 def function(src, name):

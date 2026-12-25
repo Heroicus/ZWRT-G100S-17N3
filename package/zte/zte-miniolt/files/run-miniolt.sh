@@ -20,6 +20,7 @@ SPI_ROOT="${ZTE_MINIOLT_SPI_ROOT:-/sys/bus/spi/drivers/zx279201}"
 NET_ROOT="${ZTE_MINIOLT_NET_ROOT:-/sys/class/net}"
 OLT_OWNER_LOCK="${OLT_OWNER_LOCK:-/var/lock/ferro-olt-owner.lock}"
 OLT_OWNER_FLOCK="${OLT_OWNER_FLOCK:-${OLT_OWNER_LOCK}.flock}"
+ZWRT_OLT_BIN="${ZWRT_OLT_BIN:-/usr/sbin/zwrt-olt}"
 
 CHILD_PID=""
 SPI_DIR=""
@@ -29,6 +30,11 @@ LOCK_ACQUIRED=0
 release_owner_lock() {
 	[ "$LOCK_ACQUIRED" -eq 1 ] || return 0
 	local my_pid="$$" cur_owner="" cur_pid="" line
+	if [ -x "$ZWRT_OLT_BIN" ]; then
+		"$ZWRT_OLT_BIN" owner-lock release --stack zte-miniolt --pid "$my_pid" --lock-path "$OLT_OWNER_LOCK" >/dev/null 2>&1 || true
+		LOCK_ACQUIRED=0
+		return 0
+	fi
 	if command -v flock >/dev/null 2>&1; then
 		mkdir -p "$(dirname "$OLT_OWNER_FLOCK")" 2>/dev/null || true
 		(
@@ -61,6 +67,15 @@ release_owner_lock() {
 
 acquire_owner_lock() {
 	local my_pid="$$" cur_owner="" cur_pid="" line rc=0
+	if [ -x "$ZWRT_OLT_BIN" ]; then
+		"$ZWRT_OLT_BIN" owner-lock acquire --stack zte-miniolt --pid "$my_pid" --lock-path "$OLT_OWNER_LOCK" >/dev/null 2>&1 || rc=$?
+		if [ "$rc" -eq 0 ]; then
+			LOCK_ACQUIRED=1
+			return 0
+		fi
+		log_msg "OLT_OWNER_CONFLICT: failed acquiring $OLT_OWNER_LOCK via zwrt-olt owner-lock (rc=$rc)"
+		return "$rc"
+	fi
 	mkdir -p "$(dirname "$OLT_OWNER_LOCK")" "$(dirname "$OLT_OWNER_FLOCK")" 2>/dev/null || true
 	if ! command -v flock >/dev/null 2>&1; then
 		log_msg "OLT_LOCK_IO_ERROR: flock unavailable; refusing unlocked lock acquisition on $OLT_OWNER_LOCK"

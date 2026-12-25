@@ -8,18 +8,73 @@ has_native_ipv4() {
 	local device="$1"
 	local parent_iface=""
 	local parent_ip4=""
+	local parent_dev=""
 
-	# 1. Existing non-tunnel IPv4 default route (ignore ds-*/map-*/464-* transition tunnels).
-	if ip -4 route show default 2>/dev/null | awk '
+	# 1. Underlying L3 WAN device (e.g. pppoe-wan) already has a global IPv4 address
+	#    or same-device IPv4 default route (strictly scoped to THIS uplink; never checks
+	#    unrelated Multi-WAN interfaces!).
+	if dev_has_native_ipv4 "$device"; then
+		return 0
+	fi
+
+	# 2. Logical parent interface (UCI device='@<parent>', *_6, or static wan6 -> wan)
+	#    already reports native IPv4 on this uplink.
+	parent_iface="$(resolve_parent_iface "$INTERFACE" 2>/dev/null || true)"
+	if [ -n "$parent_iface" ]; then
+		if network_get_ipaddr parent_ip4 "$parent_iface" 2>/dev/null && [ -n "$parent_ip4" ]; then
+			return 0
+		fi
+		if network_get_device parent_dev "$parent_iface" 2>/dev/null && dev_has_native_ipv4 "$parent_dev"; then
+			return 0
+		fi
+	fi
+
+	return 1
+}
+
+resolve_parent_iface() {
+	local iface="$1" dev=""
+	[ -n "$iface" ] || return 1
+	if command -v uci >/dev/null 2>&1; then
+		dev="$(uci -q get "network.${iface}.device" 2>/dev/null || uci -q get "network.${iface}.ifname" 2>/dev/null || true)"
+		case "$dev" in
+			@*)
+				printf '%s\n' "${dev#@}"
+				return 0
+				;;
+		esac
+	fi
+	case "$iface" in
+		*_6)
+			printf '%s\n' "${iface%_6}"
+			return 0
+			;;
+		wan6)
+			printf 'wan\n'
+			return 0
+			;;
+	esac
+	return 1
+}
+
+dev_has_native_ipv4() {
+	local dev="$1"
+	case "$dev" in
+		""|ds-*|map-*|464-*) return 1 ;;
+	esac
+	if ip -4 -o addr show dev "$dev" scope global 2>/dev/null | grep -q 'inet '; then
+		return 0
+	fi
+	if ip -4 route show default dev "$dev" 2>/dev/null | awk -v target="$dev" '
 		{
-			dev = ""
+			rdev = ""
 			for (i = 1; i <= NF; i++) {
 				if ($i == "dev" && i + 1 <= NF) {
-					dev = $(i + 1)
+					rdev = $(i + 1)
 					break
 				}
 			}
-			if (dev != "" && dev !~ /^(ds|map|464)-/) {
+			if (rdev == target) {
 				found = 1
 				exit 0
 			}
@@ -28,28 +83,68 @@ has_native_ipv4() {
 	'; then
 		return 0
 	fi
-
-	# 2. Underlying L3 WAN device (e.g. pppoe-wan) already has a global IPv4 address.
-	case "$device" in
-		""|ds-*|map-*|464-*) ;;
-		*)
-			if ip -4 -o addr show dev "$device" scope global 2>/dev/null | grep -q 'inet '; then
-				return 0
-			fi
-			;;
-	esac
-
-	# 3. Logical parent interface (e.g. wan for wan_6) already reports native IPv4.
-	case "$INTERFACE" in
-		*_6)
-			parent_iface="${INTERFACE%_6}"
-			if [ -n "$parent_iface" ] && network_get_ipaddr parent_ip4 "$parent_iface" 2>/dev/null && [ -n "$parent_ip4" ]; then
-				return 0
-			fi
-			;;
-	esac
-
 	return 1
+}
+
+resolve_fw_zone() {
+	local iface="$1"
+	local parent_iface="$2"
+	local z=""
+	if command -v fw3 >/dev/null 2>&1; then
+		z="$(fw3 -q network "$iface" 2>/dev/null || true)"
+		[ -n "$z" ] && { printf '%s\n' "$z"; return 0; }
+	fi
+	if [ -r "${FW_UCI_CONFIG:-/etc/config/firewall}" ]; then
+		awk -v target="$iface" -v parent="$parent_iface" '
+			function unq(s) {
+				gsub(/^[\047"]|[\047"]$/, "", s)
+				return s
+			}
+			/^[ \t]*config[ \t]+zone([ \t]|$)/ {
+				if (in_zone && matched && zname != "") { print zname; exit 0 }
+				in_zone = 1; zname = ""; matched = 0; next
+			}
+			/^[ \t]*config[ \t]+/ {
+				if (in_zone && matched && zname != "") { print zname; exit 0 }
+				in_zone = 0; zname = ""; matched = 0; next
+			}
+			in_zone && /^[ \t]*option[ \t]+name[ \t]+/ {
+				zname = unq($3); next
+			}
+			in_zone && /^[ \t]*(list|option)[ \t]+network[ \t]+/ {
+				for (i = 3; i <= NF; i++) {
+					v = unq($i)
+					if (v == target || (parent != "" && v == parent)) matched = 1
+				}
+			}
+			END { if (in_zone && matched && zname != "") print zname }
+		' "${FW_UCI_CONFIG:-/etc/config/firewall}" 2>/dev/null
+	fi
+}
+
+dslite_spec_file() {
+	local safe
+	safe="$(printf '%s' "$1" | tr -cd 'a-zA-Z0-9_.-')"
+	printf '%s/dhcpv6-dslite-%s.spec\n' "${DSLITE_SPEC_DIR:-/tmp}" "${safe:-default}"
+}
+
+dslite_already_configured() {
+	local dslite_iface="$1"
+	local want_sig="$2"
+	local status_json="" sfile="" cur_sig=""
+
+	status_json="$(ubus call "network.interface.${dslite_iface}" status 2>/dev/null || true)"
+	[ -n "$status_json" ] || return 1
+	printf '%s' "$status_json" | grep -q '"proto"[[:space:]]*:[[:space:]]*"dslite"' || return 1
+
+	if printf '%s' "$status_json" | grep -q '"peeraddr"[[:space:]]*:'; then
+		printf '%s' "$status_json" | grep -Fq "\"$AFTR\"" && return 0
+		return 1
+	fi
+	sfile="$(dslite_spec_file "$dslite_iface")"
+	[ -r "$sfile" ] || return 1
+	read -r cur_sig < "$sfile" 2>/dev/null || return 1
+	[ "$cur_sig" = "$want_sig" ]
 }
 
 setup_interface () {
@@ -219,7 +314,11 @@ setup_interface () {
 		MAPRULE="$LW4O6"
 	fi
 
-	[ -n "$ZONE" ] || ZONE=$(fw3 -q network $INTERFACE 2>/dev/null)
+	if [ -z "$ZONE" ]; then
+		local fw_parent=""
+		fw_parent="$(resolve_parent_iface "$INTERFACE" 2>/dev/null || true)"
+		ZONE="$(resolve_fw_zone "$INTERFACE" "$fw_parent")"
+	fi
 
 	if [ "$IFACE_MAP" != 0 ] && [ -n "$MAPTYPE" ] && [ -n "$MAPRULE" ]; then
 		[ -z "$IFACE_MAP" -o "$IFACE_MAP" = 1 ] && IFACE_MAP=${INTERFACE}_4
@@ -244,22 +343,27 @@ setup_interface () {
 		else
 			local dslite_iface="$IFACE_DSLITE"
 			local auto_dslite=0
+			local want_sig=""
 			[ -z "$dslite_iface" ] && auto_dslite=1
 			[ -z "$dslite_iface" -o "$dslite_iface" = 1 ] && dslite_iface=${INTERFACE}_4
-			json_init
-			json_add_string name "$dslite_iface"
-			json_add_string ifname "@$INTERFACE"
-			json_add_string proto "dslite"
-			json_add_string peeraddr "$AFTR"
-			json_add_string tunlink "$INTERFACE"
-			[ "$auto_dslite" = 1 ] && json_add_boolean auto_dslite 1
 			[ -n "$ZONE_DSLITE" ] || ZONE_DSLITE=$ZONE
-			[ -n "$ZONE_DSLITE" ] && json_add_string zone "$ZONE_DSLITE"
-			[ -n "$MTU_DSLITE" ] && json_add_string mtu "$MTU_DSLITE"
-			[ -n "$ENCAPLIMIT_DSLITE" ] && json_add_string encaplimit "$ENCAPLIMIT_DSLITE"
-			[ -n "$IFACE_DSLITE_DELEGATE" ] && json_add_boolean delegate "$IFACE_DSLITE_DELEGATE"
-			json_close_object
-			ubus call network add_dynamic "$(json_dump)"
+			want_sig="${AFTR}|${INTERFACE}|${auto_dslite}|${ZONE_DSLITE}|${MTU_DSLITE}|${ENCAPLIMIT_DSLITE}"
+			if ! dslite_already_configured "$dslite_iface" "$want_sig"; then
+				json_init
+				json_add_string name "$dslite_iface"
+				json_add_string ifname "@$INTERFACE"
+				json_add_string proto "dslite"
+				json_add_string peeraddr "$AFTR"
+				json_add_string tunlink "$INTERFACE"
+				[ "$auto_dslite" = 1 ] && json_add_boolean auto_dslite 1
+				[ -n "$ZONE_DSLITE" ] && json_add_string zone "$ZONE_DSLITE"
+				[ -n "$MTU_DSLITE" ] && json_add_string mtu "$MTU_DSLITE"
+				[ -n "$ENCAPLIMIT_DSLITE" ] && json_add_string encaplimit "$ENCAPLIMIT_DSLITE"
+				[ -n "$IFACE_DSLITE_DELEGATE" ] && json_add_boolean delegate "$IFACE_DSLITE_DELEGATE"
+				json_close_object
+				ubus call network add_dynamic "$(json_dump)"
+				printf '%s\n' "$want_sig" > "$(dslite_spec_file "$dslite_iface")" 2>/dev/null || true
+			fi
 		fi
 	elif [ "$IFACE_464XLAT" != 0 ] && [ -f /lib/netifd/proto/464xlat.sh ]; then
 		[ -z "$IFACE_464XLAT" -o "$IFACE_464XLAT" = 1 ] && IFACE_464XLAT=${INTERFACE}_4
@@ -280,6 +384,9 @@ setup_interface () {
 }
 
 teardown_interface() {
+	local dslite_iface="${IFACE_DSLITE:-}"
+	[ -z "$dslite_iface" -o "$dslite_iface" = 1 ] && dslite_iface="${INTERFACE}_4"
+	rm -f "$(dslite_spec_file "$dslite_iface")" 2>/dev/null || true
 	proto_init_update "*" 0
 	proto_send_update "$INTERFACE"
 }

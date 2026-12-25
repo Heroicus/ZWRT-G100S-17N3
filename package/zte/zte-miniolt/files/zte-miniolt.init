@@ -12,6 +12,7 @@ OEM_LOADER="$OEM_DIR/lib/ld-linux-armhf.so.3"
 WORKDIR=/var/run/zte-miniolt
 OLT_OWNER_LOCK="${OLT_OWNER_LOCK:-/var/lock/ferro-olt-owner.lock}"
 OLT_OWNER_FLOCK="${OLT_OWNER_FLOCK:-${OLT_OWNER_LOCK}.flock}"
+ZWRT_OLT_BIN="${ZWRT_OLT_BIN:-/usr/sbin/zwrt-olt}"
 
 miniolt_owner_lock_read_competitor() {
 	local cur_owner="" cur_pid="" line
@@ -44,6 +45,12 @@ miniolt_owner_lock_read_competitor() {
 }
 
 miniolt_owner_lock_held_by_competitor() {
+	local rc=0
+	if [ -x "$ZWRT_OLT_BIN" ]; then
+		"$ZWRT_OLT_BIN" owner-lock check --stack zte-miniolt --lock-path "$OLT_OWNER_LOCK" >/dev/null 2>&1 || rc=$?
+		[ "$rc" -eq 0 ] && return 1
+		[ "$rc" -eq 1 ] && return 0
+	fi
 	if command -v flock >/dev/null 2>&1; then
 		mkdir -p "$(dirname "$OLT_OWNER_FLOCK")" 2>/dev/null || true
 		(

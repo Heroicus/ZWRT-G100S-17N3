@@ -12,15 +12,19 @@ use crate::domains_net::{
     save_tsv_map, save_tsv_rows, write_board_header, UciSection,
 };
 use crate::http::{extract_json_string, extract_json_u64, HttpRequest, HttpResponse};
-use crate::infra::uci::canonical_uci_ref;
+use crate::infra::tx::{
+    apply_sync_bundle, commit_timed_tx, ReloadHook, TxBundle, TxCommitResult, TxFileChange,
+};
+use crate::infra::tx_schema::{validate_dhcp_uci, validate_network_uci};
+use crate::infra::uci::{canonical_uci_ref, parse_uci_str, UciDoc, UciDocSection};
 use crate::receipt::HwProgrammed;
 use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 
 use super::shared::{
-    cidr_prefix_to_netmask, extract_json_bool_flex, extract_json_string_list,
-    extract_json_u64_flex, find_live_uci_section_ref, is_live_openwrt_for_tx, is_valid_host_or_ip,
+    apply_uci_sync, build_lan_redirect_url, cidr_prefix_to_netmask, extract_json_bool_flex,
+    extract_json_string_list, extract_json_u64_flex, is_live_openwrt_for_tx, is_valid_host_or_ip,
     is_valid_mac, is_valid_uci_ident, next_task_id, read_sys_str, read_ttyd_uci_enabled,
-    run_uci_cmd, uci_add_list, uci_add_section, uci_commit_and_reload, uci_delete_quiet, uci_set,
+    resolve_tx_target, run_dnsmasq_test_live, run_reload_cmds_live,
 };
 
 static TOOL_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -32,8 +36,104 @@ impl Drop for ToolSlotGuard {
     }
 }
 
-fn uci_revert(pkg: &str) {
-    let _ = crate::infra::sys::run_uci_quiet(&["revert", pkg]);
+fn parse_ipv4_and_mask(ip_or_cidr: &str, explicit_mask: Option<&str>) -> Option<(u32, u32)> {
+    let t = ip_or_cidr.trim();
+    if let Some((ip_s, pfx_s)) = t.split_once('/') {
+        let ip: std::net::Ipv4Addr = ip_s.trim().parse().ok()?;
+        let pfx: u32 = pfx_s.trim().parse().ok()?;
+        if pfx > 32 {
+            return None;
+        }
+        let mask = if pfx == 0 {
+            0u32
+        } else {
+            (!0u32).checked_shl(32 - pfx).unwrap_or(0)
+        };
+        return Some((u32::from(ip), mask));
+    }
+    let ip: std::net::Ipv4Addr = t.parse().ok()?;
+    let mask_s = explicit_mask.map(str::trim).filter(|s| !s.is_empty())?;
+    let mask: std::net::Ipv4Addr = mask_s.parse().ok()?;
+    Some((u32::from(ip), u32::from(mask)))
+}
+
+/// Returns true iff an IPv4 static route targets the default route (`0.0.0.0/0`) or overlaps
+/// the active LAN subnet configured in `/etc/config/network`.
+fn route_v4_is_lockout_risk(target_ip: &str, netmask: &str, net_doc: &UciDoc) -> bool {
+    let Some((rt_ip, rt_mask)) = parse_ipv4_and_mask(target_ip, Some(netmask)) else {
+        return false;
+    };
+    if rt_ip == 0 && rt_mask == 0 {
+        return true;
+    }
+    if let Some(lan) = net_doc
+        .sections
+        .iter()
+        .find(|s| s.stype == "interface" && s.name.as_deref() == Some("lan"))
+    {
+        let lan_mask_opt = lan.get_option("netmask").or(Some("255.255.255.0"));
+        for lan_ip_s in lan.get_list("ipaddr") {
+            if let Some((lan_ip, lan_mask)) = parse_ipv4_and_mask(&lan_ip_s, lan_mask_opt) {
+                let common_mask = rt_mask & lan_mask;
+                if (rt_ip & common_mask) == (lan_ip & common_mask) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns true iff an IPv6 static route targets the default route (`::/0`).
+fn route_v6_is_lockout_risk(target6: &str) -> bool {
+    let t = target6.trim();
+    if t.eq_ignore_ascii_case("default") {
+        return true;
+    }
+    if let Some((ip_s, pfx_s)) = t.split_once('/') {
+        if let (Ok(ip), Ok(pfx)) = (ip_s.trim().parse::<std::net::Ipv6Addr>(), pfx_s.trim().parse::<u8>()) {
+            return ip.is_unspecified() && pfx == 0;
+        }
+    }
+    false
+}
+
+/// Find the 0-based section index inside `UciDoc` matching a `network.<ref>` string returned by
+/// `resolve_live_route_ref` / `resolve_live_route6_ref`.
+fn find_doc_section_index_by_pkg_ref(doc: &UciDoc, pkg_prefix: &str, sec_ref: &str) -> Option<usize> {
+    let local = sec_ref
+        .strip_prefix(&format!("{pkg_prefix}."))
+        .unwrap_or(sec_ref);
+    if let Some(rest) = local.strip_prefix('@') {
+        let (stype, bracket) = rest.split_once('[')?;
+        let type_idx: usize = bracket.strip_suffix(']')?.parse().ok()?;
+        let mut seen = 0usize;
+        for (idx, sec) in doc.sections.iter().enumerate() {
+            if sec.stype == stype {
+                if seen == type_idx {
+                    return Some(idx);
+                }
+                seen += 1;
+            }
+        }
+        None
+    } else {
+        doc.sections
+            .iter()
+            .position(|s| s.name.as_deref() == Some(local))
+    }
+}
+
+fn reload_dhcp_dns_live(include_odhcpd: bool) -> Result<(), String> {
+    run_dnsmasq_test_live()?;
+    if include_odhcpd {
+        run_reload_cmds_live(&[
+            ("/etc/init.d/dnsmasq", &["reload"]),
+            ("/etc/init.d/odhcpd", &["reload"]),
+        ])
+    } else {
+        run_reload_cmds_live(&[("/etc/init.d/dnsmasq", &["reload"])])
+    }
 }
 
 fn read_memavailable_kib(path: &Path) -> Option<u64> {
@@ -704,7 +804,10 @@ pub fn handle_services_dhcp_post(
 ) -> HttpResponse {
     let body = std::str::from_utf8(&req.body).unwrap_or("");
     let action = extract_json_string(body, "action").unwrap_or_else(|| "add_static".into());
-    let live = is_live_openwrt_for_tx(tx_state_dir);
+    let target = resolve_tx_target(tx_state_dir);
+    let live = target.is_live();
+    let sysroot_opt = target.sysroot_opt();
+    let use_uci = target.is_uci_backed();
 
     if action == "edit_pool" {
         let pool_name = extract_json_string(body, "name")
@@ -816,65 +919,92 @@ pub fn handle_services_dhcp_post(
             }
         }
 
-        if live {
-            let sec_ref = find_live_uci_section_ref("dhcp", "dhcp", |s| {
-                s.name == pool_name || s.opt("interface") == Some(pool_name.as_str())
-            })
-            .unwrap_or_else(|| format!("dhcp.{pool_name}"));
-            let apply = (|| -> Result<(), String> {
-                if let Some(v) = start {
-                    uci_set(&format!("{sec_ref}.start"), &v.to_string())?;
+        let mut tx_commit: Option<TxCommitResult> = None;
+        if use_uci {
+            let dhcp_path = resolve_in_sysroot(sysroot_opt, "/etc/config/dhcp");
+            let raw = fs::read_to_string(&dhcp_path).unwrap_or_default();
+            let mut doc = UciDoc::parse(&raw);
+            let sec_idx = doc.sections.iter().position(|s| {
+                s.stype == "dhcp"
+                    && (s.name.as_deref() == Some(pool_name.as_str())
+                        || s.get_option("interface") == Some(pool_name.as_str()))
+            });
+            let sec = if let Some(idx) = sec_idx {
+                &mut doc.sections[idx]
+            } else {
+                let mut new_sec = UciDocSection::new_named("dhcp", &pool_name);
+                new_sec.set_option("interface", &pool_name);
+                doc.sections.push(new_sec);
+                doc.sections.last_mut().unwrap()
+            };
+            let is_lan_pool =
+                pool_name == "lan" || sec.get_option("interface") == Some("lan");
+            if let Some(v) = start {
+                sec.set_option("start", &v.to_string());
+            }
+            if let Some(v) = limit {
+                sec.set_option("limit", &v.to_string());
+            }
+            if let Some(ref v) = leasetime {
+                if !v.trim().is_empty() {
+                    sec.set_option("leasetime", v.trim());
                 }
-                if let Some(v) = limit {
-                    uci_set(&format!("{sec_ref}.limit"), &v.to_string())?;
+            }
+            if let Some(ref v) = dhcpv6 {
+                if matches!(v.as_str(), "server" | "relay" | "hybrid" | "disabled") {
+                    sec.set_option("dhcpv6", v);
                 }
-                if let Some(ref v) = leasetime {
-                    if !v.trim().is_empty() {
-                        uci_set(&format!("{sec_ref}.leasetime"), v)?;
-                    }
+            }
+            if let Some(ref v) = ra {
+                if matches!(v.as_str(), "server" | "relay" | "hybrid" | "disabled") {
+                    sec.set_option("ra", v);
                 }
-                if let Some(ref v) = dhcpv6 {
-                    if matches!(v.as_str(), "server" | "relay" | "hybrid" | "disabled") {
-                        uci_set(&format!("{sec_ref}.dhcpv6"), v)?;
-                    }
+            }
+            if let Some(slaac) = ra_slaac {
+                sec.set_option("ra_slaac", if slaac { "1" } else { "0" });
+            }
+            if let Some(ref flags) = ra_flags {
+                sec.set_list("ra_flags", flags);
+            }
+            if let Some(ref v) = ndp {
+                let norm = if v.is_empty() { "disabled" } else { v.as_str() };
+                sec.set_option("ndp", norm);
+            }
+            if let Some(ref v) = ra_default {
+                if !v.is_empty() {
+                    sec.set_option("ra_default", v);
                 }
-                if let Some(ref v) = ra {
-                    if matches!(v.as_str(), "server" | "relay" | "hybrid" | "disabled") {
-                        uci_set(&format!("{sec_ref}.ra"), v)?;
-                    }
-                }
-                if let Some(slaac) = ra_slaac {
-                    uci_set(&format!("{sec_ref}.ra_slaac"), if slaac { "1" } else { "0" })?;
-                }
-                if let Some(ref flags) = ra_flags {
-                    uci_delete_quiet(&format!("{sec_ref}.ra_flags"));
-                    for fl in flags {
-                        uci_add_list(&format!("{sec_ref}.ra_flags"), fl)?;
-                    }
-                }
-                if let Some(ref v) = ndp {
-                    let norm = if v.is_empty() { "disabled" } else { v.as_str() };
-                    uci_set(&format!("{sec_ref}.ndp"), norm)?;
-                }
-                if let Some(ref v) = ra_default {
-                    if !v.is_empty() {
-                        uci_set(&format!("{sec_ref}.ra_default"), v)?;
-                    }
-                }
-                if let Some(ig) = ignore {
-                    uci_set(&format!("{sec_ref}.ignore"), if ig { "1" } else { "0" })?;
-                }
-                uci_commit_and_reload(
+            }
+            if let Some(ig) = ignore {
+                sec.set_option("ignore", if ig { "1" } else { "0" });
+            }
+
+            let is_class_a = is_lan_pool && ignore == Some(true);
+            let bundle = TxBundle::new("dhcp_dns_core")
+                .with_file(TxFileChange::uci(
                     "dhcp",
-                    &[
-                        ("/etc/init.d/dnsmasq", &["reload"]),
-                        ("/etc/init.d/odhcpd", &["reload"]),
-                    ],
-                )
-            })();
-            if let Err(e) = apply {
-                uci_revert("dhcp");
-                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+                    "/etc/config/dhcp",
+                    doc.render(),
+                    0o644,
+                ))
+                .with_hook(ReloadHook::DhcpDns);
+            if is_class_a {
+                match commit_timed_tx(
+                    sysroot_opt,
+                    &bundle,
+                    |f| validate_dhcp_uci(f, sysroot_opt),
+                    || if live { reload_dhcp_dns_live(true) } else { Ok(()) },
+                ) {
+                    Ok(tx) => tx_commit = Some(tx),
+                    Err(e) => return e.to_http_response(request_id),
+                }
+            } else if let Err(e) = apply_sync_bundle(
+                sysroot_opt,
+                &bundle,
+                |f| validate_dhcp_uci(f, sysroot_opt),
+                || if live { reload_dhcp_dns_live(true) } else { Ok(()) },
+            ) {
+                return e.to_http_response(request_id);
             }
             let _ = fs::remove_file(tx_state_dir.join("dhcp_pools.tsv"));
         } else {
@@ -934,13 +1064,16 @@ pub fn handle_services_dhcp_post(
             HwProgrammed::NotApplicable,
             format!("DHCP pool '{pool_name}' updated"),
         );
-        let mut w = JsonWriter::with_capacity(512);
+        let mut w = JsonWriter::with_capacity(640);
         w.begin_obj();
         write_board_header(&mut w, board);
         w.kv_str("action", &action);
         w.kv_str("pool", &pool_name);
         w.kv_bool("saved", true);
         w.kv_bool("applied_live", live);
+        if let Some(ref tx) = tx_commit {
+            tx.to_json_fields(&mut w);
+        }
         w.key("receipt");
         receipt.write_json(&mut w);
         w.end_obj();
@@ -1013,7 +1146,7 @@ pub fn handle_services_dhcp_post(
     let path = tx_state_dir.join("static_leases.tsv");
     let mut rows = load_tsv_rows(&path);
 
-    if !live && !is_delete {
+    if !use_uci && !is_delete {
         let edit_idx = if action == "edit_static" {
             rows.iter().position(|r| {
                 let first = r.first().map(|s| s.to_ascii_lowercase());
@@ -1055,8 +1188,11 @@ pub fn handle_services_dhcp_post(
         });
     }
 
-    if live {
-        let dhcp_secs = parse_uci_file(Path::new("/etc/config/dhcp"));
+    if use_uci {
+        let dhcp_path = resolve_in_sysroot(sysroot_opt, "/etc/config/dhcp");
+        let raw = fs::read_to_string(&dhcp_path).unwrap_or_default();
+        let dhcp_secs = parse_uci_str(&raw);
+        let mut doc = UciDoc::parse(&raw);
         let target_idx = match resolve_live_host_target(
             &dhcp_secs,
             &action,
@@ -1095,85 +1231,88 @@ pub fn handle_services_dhcp_post(
             }
         }
 
-        let apply = (|| -> Result<(), String> {
-            if is_delete {
-                let sec_ref = target_idx
-                    .map(|idx| format!("dhcp.{}", canonical_uci_ref(&dhcp_secs, idx)))
-                    .or_else(|| {
-                        if !ip_trim.is_empty() {
-                            find_live_uci_section_ref("dhcp", "host", |s| s.opt("ip") == Some(ip_trim))
+        let mut mutated = false;
+        if is_delete {
+            let remove_idx = target_idx.or_else(|| {
+                if !ip_trim.is_empty() {
+                    dhcp_secs
+                        .iter()
+                        .position(|s| s.stype == "host" && s.opt("ip") == Some(ip_trim))
+                } else {
+                    None
+                }
+            });
+            if let Some(idx) = remove_idx {
+                if idx < doc.sections.len() {
+                    doc.sections.remove(idx);
+                    mutated = true;
+                }
+            }
+        } else {
+            let (sec_idx, updated_macs) = if action == "edit_static" {
+                if let Some(idx) = target_idx {
+                    let existing_macs = section_macs(&dhcp_secs[idx]);
+                    let mut next_macs: Vec<String> = Vec::new();
+                    let mut replaced = false;
+                    for m in existing_macs {
+                        let val = if !old_mac_norm.is_empty() && m == old_mac_norm {
+                            replaced = true;
+                            mac_norm.clone()
                         } else {
-                            None
+                            m
+                        };
+                        if !next_macs.iter().any(|x| x == &val) {
+                            next_macs.push(val);
                         }
-                    });
-                if let Some(sec_ref) = sec_ref {
-                    run_uci_cmd(&["delete", &sec_ref])?;
-                    uci_commit_and_reload(
-                        "dhcp",
-                        &[
-                            ("/etc/init.d/dnsmasq", &["reload"]),
-                            ("/etc/init.d/odhcpd", &["reload"]),
-                        ],
-                    )?;
+                    }
+                    if !replaced && !next_macs.iter().any(|x| x == &mac_norm) {
+                        next_macs.push(mac_norm.clone());
+                    }
+                    (idx, next_macs)
+                } else {
+                    doc.sections.push(UciDocSection::new_unnamed("host"));
+                    (doc.sections.len() - 1, vec![mac_norm.clone()])
                 }
             } else {
-                let (sec_ref, updated_macs) = if action == "edit_static" {
-                    if let Some(idx) = target_idx {
-                        let existing_macs = section_macs(&dhcp_secs[idx]);
-                        let mut next_macs: Vec<String> = Vec::new();
-                        let mut replaced = false;
-                        for m in existing_macs {
-                            let val = if !old_mac_norm.is_empty() && m == old_mac_norm {
-                                replaced = true;
-                                mac_norm.clone()
-                            } else {
-                                m
-                            };
-                            if !next_macs.iter().any(|x| x == &val) {
-                                next_macs.push(val);
-                            }
-                        }
-                        if !replaced && !next_macs.iter().any(|x| x == &mac_norm) {
-                            next_macs.push(mac_norm.clone());
-                        }
-                        (format!("dhcp.{}", canonical_uci_ref(&dhcp_secs, idx)), next_macs)
-                    } else {
-                        (uci_add_section("dhcp", "host")?, vec![mac_norm.clone()])
-                    }
+                doc.sections.push(UciDocSection::new_unnamed("host"));
+                (doc.sections.len() - 1, vec![mac_norm.clone()])
+            };
+            let sec = &mut doc.sections[sec_idx];
+            sec.set_option("name", name.trim());
+            sec.set_list("mac", &updated_macs);
+            sec.set_option("ip", ip_trim);
+            sec.set_option("dns", "1");
+            if clear_hostid {
+                sec.delete_option("hostid");
+            } else if hostid_opt.is_some() {
+                if !hostid.trim().is_empty() {
+                    sec.set_option("hostid", hostid.trim());
                 } else {
-                    (uci_add_section("dhcp", "host")?, vec![mac_norm.clone()])
-                };
-                uci_set(&format!("{sec_ref}.name"), name.trim())?;
-                uci_delete_quiet(&format!("{sec_ref}.mac"));
-                for m in &updated_macs {
-                    uci_add_list(&format!("{sec_ref}.mac"), m)?;
+                    sec.delete_option("hostid");
                 }
-                uci_set(&format!("{sec_ref}.ip"), ip_trim)?;
-                uci_set(&format!("{sec_ref}.dns"), "1")?;
-                if clear_hostid {
-                    uci_delete_quiet(&format!("{sec_ref}.hostid"));
-                } else if hostid_opt.is_some() {
-                    if !hostid.trim().is_empty() {
-                        uci_set(&format!("{sec_ref}.hostid"), hostid.trim())?;
-                    } else {
-                        uci_delete_quiet(&format!("{sec_ref}.hostid"));
-                    }
-                }
-                uci_commit_and_reload(
-                    "dhcp",
-                    &[
-                        ("/etc/init.d/dnsmasq", &["reload"]),
-                        ("/etc/init.d/odhcpd", &["reload"]),
-                    ],
-                )?;
             }
-            Ok(())
-        })();
-        if let Err(e) = apply {
-            uci_revert("dhcp");
-            return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+            mutated = true;
         }
-        // Keep TSV clean on live hardware to prevent duplicate entries in `GET /api/services/dhcp`.
+
+        if mutated {
+            let bundle = TxBundle::new("dhcp_dns_core")
+                .with_file(TxFileChange::uci(
+                    "dhcp",
+                    "/etc/config/dhcp",
+                    doc.render(),
+                    0o644,
+                ))
+                .with_hook(ReloadHook::DhcpDns);
+            if let Err(e) = apply_sync_bundle(
+                sysroot_opt,
+                &bundle,
+                |f| validate_dhcp_uci(f, sysroot_opt),
+                || if live { reload_dhcp_dns_live(true) } else { Ok(()) },
+            ) {
+                return e.to_http_response(request_id);
+            }
+        }
+        // Keep TSV clean when backed by real UCI to prevent duplicate entries in `GET /api/services/dhcp`.
         let _ = save_tsv_rows(&path, &rows);
     } else {
         if !is_delete {
@@ -1363,7 +1502,11 @@ pub fn handle_services_dns_post(
 ) -> HttpResponse {
     let body = std::str::from_utf8(&req.body).unwrap_or("");
     let action = extract_json_string(body, "action").unwrap_or_else(|| "update_dns".into());
-    let live = is_live_openwrt_for_tx(tx_state_dir);
+    let target = resolve_tx_target(tx_state_dir);
+    let live = target.is_live();
+    let sysroot_opt = target.sysroot_opt();
+    let use_uci = target.is_uci_backed();
+    let mut tx_commit: Option<TxCommitResult> = None;
 
     if matches!(action.as_str(), "add_host" | "edit_host" | "delete_host") {
         let id = extract_json_string(body, "id")
@@ -1487,68 +1630,82 @@ pub fn handle_services_dns_post(
             });
         }
 
-        if live {
-            let find_dom_for_add = || {
-                find_live_uci_section_ref("dhcp", "domain", |s| {
-                    s.opt("name")
-                        .map(|n| n.eq_ignore_ascii_case(&domain))
-                        .unwrap_or(false)
-                        && s.opt("ip") == Some(ip.as_str())
-                })
-            };
-            let find_dom_for_edit = || {
-                if !id.is_empty() && !id.starts_with('@') {
-                    if let Some(r) = find_live_uci_section_ref("dhcp", "domain", |s| s.name == id) {
-                        return Some(r);
+        if use_uci {
+            let dhcp_path = resolve_in_sysroot(sysroot_opt, "/etc/config/dhcp");
+            let raw = fs::read_to_string(&dhcp_path).unwrap_or_default();
+            let mut doc = UciDoc::parse(&raw);
+
+            let find_dom_idx = |doc: &UciDoc, mode: &str| -> Option<usize> {
+                match mode {
+                    "add_host" => doc.sections.iter().position(|s| {
+                        s.stype == "domain"
+                            && s.get_option("name")
+                                .is_some_and(|n| n.eq_ignore_ascii_case(&domain))
+                            && s.get_option("ip") == Some(ip.as_str())
+                    }),
+                    "edit_host" => {
+                        if !id.is_empty() && !id.starts_with('@') {
+                            if let Some(i) = doc
+                                .sections
+                                .iter()
+                                .position(|s| s.stype == "domain" && s.name.as_deref() == Some(id.as_str()))
+                            {
+                                return Some(i);
+                            }
+                        }
+                        if !old_ip.is_empty() {
+                            if let Some(i) = doc.sections.iter().position(|s| {
+                                s.stype == "domain"
+                                    && s.get_option("name")
+                                        .is_some_and(|n| n.eq_ignore_ascii_case(target_old_dom))
+                                    && s.get_option("ip") == Some(old_ip.as_str())
+                            }) {
+                                return Some(i);
+                            }
+                        }
+                        doc.sections.iter().position(|s| {
+                            s.stype == "domain"
+                                && s.get_option("name")
+                                    .is_some_and(|n| n.eq_ignore_ascii_case(target_old_dom))
+                                && s.get_option("ip")
+                                    .and_then(|v| v.parse::<std::net::Ipv6Addr>().ok())
+                                    .is_some()
+                                    == new_is_v6
+                        })
+                    }
+                    _ => {
+                        if !id.is_empty() && !id.starts_with('@') {
+                            if let Some(i) = doc
+                                .sections
+                                .iter()
+                                .position(|s| s.stype == "domain" && s.name.as_deref() == Some(id.as_str()))
+                            {
+                                return Some(i);
+                            }
+                        }
+                        if !ip.is_empty() {
+                            if let Some(i) = doc.sections.iter().position(|s| {
+                                s.stype == "domain"
+                                    && s.get_option("name")
+                                        .is_some_and(|n| n.eq_ignore_ascii_case(&domain))
+                                    && s.get_option("ip") == Some(ip.as_str())
+                            }) {
+                                return Some(i);
+                            }
+                        }
+                        doc.sections.iter().position(|s| {
+                            s.stype == "domain"
+                                && (s
+                                    .get_option("name")
+                                    .is_some_and(|n| n.eq_ignore_ascii_case(&domain))
+                                    || s.name.as_deref() == Some(domain.as_str()))
+                        })
                     }
                 }
-                if !old_ip.is_empty() {
-                    if let Some(r) = find_live_uci_section_ref("dhcp", "domain", |s| {
-                        s.opt("name")
-                            .map(|n| n.eq_ignore_ascii_case(target_old_dom))
-                            .unwrap_or(false)
-                            && s.opt("ip") == Some(old_ip.as_str())
-                    }) {
-                        return Some(r);
-                    }
-                }
-                find_live_uci_section_ref("dhcp", "domain", |s| {
-                    let sec_is_v6 = s
-                        .opt("ip")
-                        .and_then(|v| v.parse::<std::net::Ipv6Addr>().ok())
-                        .is_some();
-                    s.opt("name")
-                        .map(|n| n.eq_ignore_ascii_case(target_old_dom))
-                        .unwrap_or(false)
-                        && sec_is_v6 == new_is_v6
-                })
-            };
-            let find_dom_for_delete = || {
-                if !id.is_empty() && !id.starts_with('@') {
-                    if let Some(r) = find_live_uci_section_ref("dhcp", "domain", |s| s.name == id) {
-                        return Some(r);
-                    }
-                }
-                if !ip.is_empty() {
-                    if let Some(r) = find_live_uci_section_ref("dhcp", "domain", |s| {
-                        s.opt("name")
-                            .map(|n| n.eq_ignore_ascii_case(&domain))
-                            .unwrap_or(false)
-                            && s.opt("ip") == Some(ip.as_str())
-                    }) {
-                        return Some(r);
-                    }
-                }
-                find_live_uci_section_ref("dhcp", "domain", |s| {
-                    s.opt("name")
-                        .map(|n| n.eq_ignore_ascii_case(&domain))
-                        .unwrap_or(false)
-                        || s.name == domain
-                })
             };
 
             if action == "delete_host" {
-                let Some(sec_ref) = find_dom_for_delete() else {
+                let Some(idx) = find_dom_idx(&doc, "delete_host") else {
                     return HttpResponse::error_json(
                         404,
                         "NOT_FOUND",
@@ -1556,35 +1713,35 @@ pub fn handle_services_dns_post(
                         request_id,
                     );
                 };
-                let apply = (|| -> Result<(), String> {
-                    run_uci_cmd(&["delete", &sec_ref])?;
-                    uci_commit_and_reload("dhcp", &[("/etc/init.d/dnsmasq", &["reload"])])
-                })();
-                if let Err(e) = apply {
-                    uci_revert("dhcp");
-                    return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
-                }
+                doc.sections.remove(idx);
             } else {
-                let apply = (|| -> Result<(), String> {
-                    let sec_ref = if action == "edit_host" {
-                        match find_dom_for_edit() {
-                            Some(r) => r,
-                            None => uci_add_section("dhcp", "domain")?,
-                        }
-                    } else {
-                        match find_dom_for_add() {
-                            Some(r) => r,
-                            None => uci_add_section("dhcp", "domain")?,
-                        }
-                    };
-                    uci_set(&format!("{sec_ref}.name"), &domain)?;
-                    uci_set(&format!("{sec_ref}.ip"), &ip)?;
-                    uci_commit_and_reload("dhcp", &[("/etc/init.d/dnsmasq", &["reload"])])
-                })();
-                if let Err(e) = apply {
-                    uci_revert("dhcp");
-                    return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
-                }
+                let idx = match find_dom_idx(&doc, &action) {
+                    Some(i) => i,
+                    None => {
+                        doc.sections.push(UciDocSection::new_unnamed("domain"));
+                        doc.sections.len() - 1
+                    }
+                };
+                let sec = &mut doc.sections[idx];
+                sec.set_option("name", &domain);
+                sec.set_option("ip", &ip);
+            }
+
+            let bundle = TxBundle::new("dhcp_dns_core")
+                .with_file(TxFileChange::uci(
+                    "dhcp",
+                    "/etc/config/dhcp",
+                    doc.render(),
+                    0o644,
+                ))
+                .with_hook(ReloadHook::DhcpDns);
+            if let Err(e) = apply_sync_bundle(
+                sysroot_opt,
+                &bundle,
+                |f| validate_dhcp_uci(f, sysroot_opt),
+                || if live { reload_dhcp_dns_live(false) } else { Ok(()) },
+            ) {
+                return e.to_http_response(request_id);
             }
             let _ = save_tsv_rows(&path, &rows);
         } else {
@@ -1640,8 +1797,8 @@ pub fn handle_services_dns_post(
             );
         }
         if noresolv_explicit == Some(true) && servers.is_none() {
-            let existing_has_global = if live {
-                let dhcp_secs = parse_uci_file(Path::new("/etc/config/dhcp"));
+            let existing_has_global = if use_uci {
+                let dhcp_secs = parse_uci_file(&resolve_in_sysroot(sysroot_opt, "/etc/config/dhcp"));
                 dhcp_secs
                     .iter()
                     .find(|s| s.stype == "dnsmasq")
@@ -1676,10 +1833,12 @@ pub fn handle_services_dns_post(
         }
         let effective_noresolv = noresolv_explicit.or(has_global_upstream);
 
-        if live {
-            let dhcp_secs = parse_uci_file(Path::new("/etc/config/dhcp"));
+        if use_uci {
+            let dhcp_path = resolve_in_sysroot(sysroot_opt, "/etc/config/dhcp");
+            let raw = fs::read_to_string(&dhcp_path).unwrap_or_default();
+            let dhcp_secs = parse_uci_str(&raw);
             let dnsmasq_sec = dhcp_secs.iter().find(|s| s.stype == "dnsmasq");
-            if let Some(mgr) = detect_dns_managed_by(None, dnsmasq_sec) {
+            if let Some(mgr) = detect_dns_managed_by(sysroot_opt, dnsmasq_sec) {
                 if !force_override && (servers.is_some() || noresolv_explicit.is_some()) {
                     return HttpResponse::error_json(
                         409,
@@ -1689,32 +1848,59 @@ pub fn handle_services_dns_post(
                     );
                 }
             }
-            let sec_ref = find_live_uci_section_ref("dhcp", "dnsmasq", |_| true)
-                .unwrap_or_else(|| "dhcp.@dnsmasq[0]".to_string());
-            let apply = (|| -> Result<(), String> {
-                if let Some(cs) = cachesize {
-                    uci_set(&format!("{sec_ref}.cachesize"), &cs.min(100_000).to_string())?;
+            let mut doc = UciDoc::parse(&raw);
+            let dm_idx = match doc.sections.iter().position(|s| s.stype == "dnsmasq") {
+                Some(i) => i,
+                None => {
+                    doc.sections.insert(0, UciDocSection::new_unnamed("dnsmasq"));
+                    0
                 }
-                if let Some(rb) = rebind {
-                    uci_set(&format!("{sec_ref}.rebind_protection"), if rb { "1" } else { "0" })?;
+            };
+            let sec = &mut doc.sections[dm_idx];
+            if let Some(cs) = cachesize {
+                sec.set_option("cachesize", &cs.min(100_000).to_string());
+            }
+            if let Some(rb) = rebind {
+                sec.set_option("rebind_protection", if rb { "1" } else { "0" });
+            }
+            if let Some(ref srv_list) = servers {
+                let clean: Vec<String> = srv_list
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                sec.set_list("server", &clean);
+            }
+            if let Some(nr) = effective_noresolv {
+                sec.set_option("noresolv", if nr { "1" } else { "0" });
+            }
+
+            let is_class_a = effective_noresolv == Some(true) || force_override;
+            let bundle = TxBundle::new("dhcp_dns_core")
+                .with_file(TxFileChange::uci(
+                    "dhcp",
+                    "/etc/config/dhcp",
+                    doc.render(),
+                    0o644,
+                ))
+                .with_hook(ReloadHook::DhcpDns);
+            if is_class_a {
+                match commit_timed_tx(
+                    sysroot_opt,
+                    &bundle,
+                    |f| validate_dhcp_uci(f, sysroot_opt),
+                    || if live { reload_dhcp_dns_live(false) } else { Ok(()) },
+                ) {
+                    Ok(tx) => tx_commit = Some(tx),
+                    Err(e) => return e.to_http_response(request_id),
                 }
-                if let Some(ref srv_list) = servers {
-                    uci_delete_quiet(&format!("{sec_ref}.server"));
-                    for srv in srv_list {
-                        let clean = srv.trim();
-                        if !clean.is_empty() {
-                            uci_add_list(&format!("{sec_ref}.server"), clean)?;
-                        }
-                    }
-                }
-                if let Some(nr) = effective_noresolv {
-                    uci_set(&format!("{sec_ref}.noresolv"), if nr { "1" } else { "0" })?;
-                }
-                uci_commit_and_reload("dhcp", &[("/etc/init.d/dnsmasq", &["reload"])])
-            })();
-            if let Err(e) = apply {
-                uci_revert("dhcp");
-                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+            } else if let Err(e) = apply_sync_bundle(
+                sysroot_opt,
+                &bundle,
+                |f| validate_dhcp_uci(f, sysroot_opt),
+                || if live { reload_dhcp_dns_live(false) } else { Ok(()) },
+            ) {
+                return e.to_http_response(request_id);
             }
             let _ = fs::remove_file(tx_state_dir.join("dns_settings.tsv"));
         } else {
@@ -1739,12 +1925,15 @@ pub fn handle_services_dns_post(
         }
     }
     let receipt = build_write_receipt(board, HwProgrammed::NotApplicable, format!("DNS {action} persisted"));
-    let mut w = JsonWriter::with_capacity(512);
+    let mut w = JsonWriter::with_capacity(640);
     w.begin_obj();
     write_board_header(&mut w, board);
     w.kv_str("action", &action);
     w.kv_bool("saved", true);
     w.kv_bool("applied_live", live);
+    if let Some(ref tx) = tx_commit {
+        tx.to_json_fields(&mut w);
+    }
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -1905,7 +2094,10 @@ pub fn handle_services_routes_post(
 ) -> HttpResponse {
     let body = std::str::from_utf8(&req.body).unwrap_or("");
     let action = extract_json_string(body, "action").unwrap_or_else(|| "add_route".into());
-    let live = is_live_openwrt_for_tx(tx_state_dir);
+    let target = resolve_tx_target(tx_state_dir);
+    let live = target.is_live();
+    let sysroot_opt = target.sysroot_opt();
+    let use_uci = target.is_uci_backed();
 
     if action == "edit_lan" {
         let ipaddr = extract_json_string(body, "ipaddr")
@@ -1946,10 +2138,10 @@ pub fn handle_services_routes_post(
         } else {
             None
         };
-        let mut tx_handle: Option<crate::wan_mode::NetTxHandle> = None;
-        if live {
-            let net_path = Path::new("/etc/config/network");
-            let (orig_raw, mut doc) = match crate::wan_mode::read_network_uci_strict(net_path) {
+        let mut tx_commit: Option<TxCommitResult> = None;
+        if use_uci {
+            let net_path = resolve_in_sysroot(sysroot_opt, "/etc/config/network");
+            let (_orig_raw, mut doc) = match crate::wan_mode::read_network_uci_strict(&net_path) {
                 Ok(v) => v,
                 Err(e) => return HttpResponse::error_json(500, "UCI_PARSE_ERROR", &e, request_id),
             };
@@ -1965,6 +2157,9 @@ pub fn handle_services_routes_post(
                     request_id,
                 );
             };
+            let prev_ip = lan_sec
+                .get_option("ipaddr")
+                .map(|s| s.split('/').next().unwrap_or(s).trim().to_string());
             lan_sec.set_option("ipaddr", &ipaddr);
             lan_sec.set_option("netmask", &netmask);
             if let Some(ref opt_v) = ip6assign_norm {
@@ -1974,48 +2169,56 @@ pub fn handle_services_routes_post(
                 }
             }
             let new_raw = doc.render();
-            if let Err(e) = crate::wan_mode::validate_rendered_network_uci(&new_raw) {
-                return HttpResponse::error_json(500, "UCI_VALIDATION_ERROR", &e, request_id);
+            let ip_changed = prev_ip.as_deref() != Some(ipaddr.as_str());
+            let redirect_url = ip_changed.then(|| build_lan_redirect_url(req, &ipaddr));
+            let bundle = TxBundle::new("network_core")
+                .with_file(TxFileChange::uci(
+                    "network",
+                    "/etc/config/network",
+                    new_raw,
+                    0o644,
+                ))
+                .with_hook(ReloadHook::Network)
+                .with_redirect_url(redirect_url);
+            match commit_timed_tx(
+                sysroot_opt,
+                &bundle,
+                |f| validate_network_uci(f, sysroot_opt),
+                || {
+                    if live {
+                        if ip_changed {
+                            // Brief delay so HTTP 200 (carrying tx_id + redirect_url) flushes before IP moves.
+                            crate::wan_mode::schedule_live_network_reload(true);
+                            Ok(())
+                        } else {
+                            run_reload_cmds_live(&[("/etc/init.d/network", &["reload"])])
+                        }
+                    } else {
+                        Ok(())
+                    }
+                },
+            ) {
+                Ok(tx) => tx_commit = Some(tx),
+                Err(e) => return e.to_http_response(request_id),
             }
-            let tx = match crate::wan_mode::begin_net_tx(None, net_path, &orig_raw, true) {
-                Ok(t) => t,
-                Err(e) => return HttpResponse::error_json(500, "NET_TX_ERROR", &e, request_id),
-            };
-            if let Err(e) = crate::wan_mode::write_atomic_0644(net_path, &new_raw) {
-                uci_revert("network");
-                crate::wan_mode::abort_net_tx(None, &tx.tx_id);
-                return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
-            }
-            if let Err(e) = crate::wan_mode::spawn_net_tx_watchdog(None, &tx, true) {
-                let _ = crate::wan_mode::write_atomic_0644(net_path, &orig_raw);
-                uci_revert("network");
-                crate::wan_mode::abort_net_tx(None, &tx.tx_id);
-                return HttpResponse::error_json(500, "NET_TX_ERROR", &e, request_id);
-            }
-            crate::wan_mode::schedule_live_network_reload(true);
-            tx_handle = Some(tx);
         }
         let receipt = build_write_receipt(
             board,
             HwProgrammed::NotApplicable,
-            if tx_handle.is_some() {
-                "LAN addressing updated under 90s ferro-net-tx auto-rollback watchdog"
+            if tx_commit.is_some() {
+                "LAN addressing updated under 90s ferro-tx auto-rollback watchdog"
             } else {
                 "LAN addressing updated"
             },
         );
-        let mut w = JsonWriter::with_capacity(512);
+        let mut w = JsonWriter::with_capacity(640);
         w.begin_obj();
         write_board_header(&mut w, board);
         w.kv_str("action", &action);
         w.kv_bool("saved", true);
         w.kv_bool("applied_live", live);
-        if let Some(ref tx) = tx_handle {
-            w.kv_str("tx_id", &tx.tx_id);
-            w.kv_str("tx_kind", "net_tx");
-            w.kv_bool("confirm_required", true);
-            w.kv_u64("deadline_remaining_s", tx.remaining_sec);
-            w.kv_u64("rollback_timeout_s", tx.remaining_sec);
+        if let Some(ref tx) = tx_commit {
+            tx.to_json_fields(&mut w);
         }
         w.key("receipt");
         receipt.write_json(&mut w);
@@ -2082,7 +2285,7 @@ pub fn handle_services_routes_post(
 
         let path6 = tx_state_dir.join("static_routes6.tsv");
         let mut rows6 = load_tsv_rows(&path6);
-        if is_delete && !live {
+        if is_delete && !use_uci {
             if let Some(ref eid) = explicit_id {
                 rows6.retain(|r| r.first().map(|s| s.as_str()) != Some(eid.as_str()));
             } else {
@@ -2093,53 +2296,100 @@ pub fn handle_services_routes_post(
                     !(iface_ok && tgt_ok && gw_ok)
                 });
             }
-        } else if !live {
+        } else if !use_uci {
             rows6.retain(|r| r.first().map(|s| s.as_str()) != Some(id.as_str()));
         }
 
-        if live {
-            let net_secs = parse_uci_file(Path::new("/etc/config/network"));
-            let apply = (|| -> Result<Option<&'static str>, String> {
-                if is_delete {
-                    let sec_ref = match resolve_live_route6_ref(
-                        &net_secs,
-                        explicit_id.as_deref(),
-                        &target6,
-                        iface_opt.as_deref(),
-                        gateway_opt.as_deref(),
-                    ) {
-                        Ok(Some(r)) => r,
-                        Ok(None) => return Ok(Some("NOT_FOUND")),
-                        Err(msg) => return Ok(Some(msg)),
-                    };
-                    run_uci_cmd(&["delete", &sec_ref])?;
-                    uci_commit_and_reload("network", &[("/etc/init.d/network", &["reload"])])?;
-                } else {
-                    let sec_ref = uci_add_section("network", "route6")?;
-                    uci_set(&format!("{sec_ref}.interface"), &iface)?;
-                    uci_set(&format!("{sec_ref}.target"), &target6)?;
-                    if !gateway.is_empty() {
-                        uci_set(&format!("{sec_ref}.gateway"), &gateway)?;
+        let mut tx_commit: Option<TxCommitResult> = None;
+        if use_uci {
+            let net_path = resolve_in_sysroot(sysroot_opt, "/etc/config/network");
+            let raw = fs::read_to_string(&net_path).unwrap_or_default();
+            let net_secs = parse_uci_str(&raw);
+            let mut doc = UciDoc::parse(&raw);
+            let is_class_a = if is_delete {
+                let sec_ref = match resolve_live_route6_ref(
+                    &net_secs,
+                    explicit_id.as_deref(),
+                    &target6,
+                    iface_opt.as_deref(),
+                    gateway_opt.as_deref(),
+                ) {
+                    Ok(Some(r)) => r,
+                    Ok(None) => {
+                        return HttpResponse::error_json(
+                            404,
+                            "NOT_FOUND",
+                            "未找到匹配的 IPv6 静态路由",
+                            request_id,
+                        );
                     }
-                    if let Some(m) = metric {
-                        uci_set(&format!("{sec_ref}.metric"), &m.to_string())?;
+                    Err(msg) => return HttpResponse::error_json(409, "CONFLICT", msg, request_id),
+                };
+                let Some(idx) = find_doc_section_index_by_pkg_ref(&doc, "network", &sec_ref) else {
+                    return HttpResponse::error_json(
+                        404,
+                        "NOT_FOUND",
+                        "未找到匹配的 IPv6 静态路由",
+                        request_id,
+                    );
+                };
+                let del_tgt = doc.sections[idx]
+                    .get_option("target")
+                    .unwrap_or("")
+                    .to_string();
+                doc.sections.remove(idx);
+                route_v6_is_lockout_risk(&del_tgt)
+            } else {
+                let mut sec = UciDocSection::new_unnamed("route6");
+                sec.set_option("interface", &iface);
+                sec.set_option("target", &target6);
+                if !gateway.is_empty() {
+                    sec.set_option("gateway", &gateway);
+                }
+                if let Some(m) = metric {
+                    sec.set_option("metric", &m.to_string());
+                }
+                doc.sections.push(sec);
+                route_v6_is_lockout_risk(&target6)
+            };
+
+            let bundle = TxBundle::new("network_core")
+                .with_file(TxFileChange::uci(
+                    "network",
+                    "/etc/config/network",
+                    doc.render(),
+                    0o644,
+                ))
+                .with_hook(ReloadHook::Network);
+            if is_class_a {
+                match commit_timed_tx(
+                    sysroot_opt,
+                    &bundle,
+                    |f| validate_network_uci(f, sysroot_opt),
+                    || {
+                        if live {
+                            run_reload_cmds_live(&[("/etc/init.d/network", &["reload"])])
+                        } else {
+                            Ok(())
+                        }
+                    },
+                ) {
+                    Ok(tx) => tx_commit = Some(tx),
+                    Err(e) => return e.to_http_response(request_id),
+                }
+            } else if let Err(e) = apply_sync_bundle(
+                sysroot_opt,
+                &bundle,
+                |f| validate_network_uci(f, sysroot_opt),
+                || {
+                    if live {
+                        run_reload_cmds_live(&[("/etc/init.d/network", &["reload"])])
+                    } else {
+                        Ok(())
                     }
-                    uci_commit_and_reload("network", &[("/etc/init.d/network", &["reload"])])?;
-                }
-                Ok(None)
-            })();
-            match apply {
-                Ok(Some("NOT_FOUND")) => {
-                    return HttpResponse::error_json(404, "NOT_FOUND", "未找到匹配的 IPv6 静态路由", request_id);
-                }
-                Ok(Some(msg)) => {
-                    return HttpResponse::error_json(409, "CONFLICT", msg, request_id);
-                }
-                Err(e) => {
-                    uci_revert("network");
-                    return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
-                }
-                Ok(None) => {}
+                },
+            ) {
+                return e.to_http_response(request_id);
             }
             let _ = save_tsv_rows(&path6, &rows6);
         } else {
@@ -2162,7 +2412,7 @@ pub fn handle_services_routes_post(
             HwProgrammed::NotApplicable,
             format!("IPv6 static route '{id}' ({action}) updated"),
         );
-        let mut w = JsonWriter::with_capacity(512);
+        let mut w = JsonWriter::with_capacity(640);
         w.begin_obj();
         write_board_header(&mut w, board);
         w.kv_bool("ok", true);
@@ -2171,6 +2421,9 @@ pub fn handle_services_routes_post(
         w.kv_str("family", "ipv6");
         w.kv_bool("applied_live", live);
         w.kv_u64("staged_count", rows6.len() as u64);
+        if let Some(ref tx) = tx_commit {
+            tx.to_json_fields(&mut w);
+        }
         w.key("receipt");
         receipt.write_json(&mut w);
         w.end_obj();
@@ -2248,7 +2501,7 @@ pub fn handle_services_routes_post(
 
     let path = tx_state_dir.join("static_routes.tsv");
     let mut rows = load_tsv_rows(&path);
-    if is_delete && !live {
+    if is_delete && !use_uci {
         if let Some(ref eid) = explicit_id {
             rows.retain(|r| r.first().map(|s| s.as_str()) != Some(eid.as_str()));
         } else {
@@ -2260,56 +2513,109 @@ pub fn handle_services_routes_post(
                 !(iface_ok && tgt_ok && gw_ok && nm_ok)
             });
         }
-    } else if !live {
+    } else if !use_uci {
         rows.retain(|r| r.first().map(|s| s.as_str()) != Some(id.as_str()));
     }
 
-    if live {
-        let net_secs = parse_uci_file(Path::new("/etc/config/network"));
-        let apply = (|| -> Result<Option<&'static str>, String> {
-            if is_delete {
-                let sec_ref = match resolve_live_route_ref(
-                    &net_secs,
-                    explicit_id.as_deref(),
-                    &raw_target,
-                    &target_ip,
-                    &netmask,
-                    iface_opt.as_deref(),
-                    gateway_opt.as_deref(),
-                ) {
-                    Ok(Some(r)) => r,
-                    Ok(None) => return Ok(Some("NOT_FOUND")),
-                    Err(msg) => return Ok(Some(msg)),
-                };
-                run_uci_cmd(&["delete", &sec_ref])?;
-                uci_commit_and_reload("network", &[("/etc/init.d/network", &["reload"])])?;
-            } else {
-                let sec_ref = uci_add_section("network", "route")?;
-                uci_set(&format!("{sec_ref}.interface"), &iface)?;
-                uci_set(&format!("{sec_ref}.target"), &target_ip)?;
-                uci_set(&format!("{sec_ref}.netmask"), &netmask)?;
-                if !gateway.is_empty() {
-                    uci_set(&format!("{sec_ref}.gateway"), &gateway)?;
+    let mut tx_commit: Option<TxCommitResult> = None;
+    if use_uci {
+        let net_path = resolve_in_sysroot(sysroot_opt, "/etc/config/network");
+        let raw = fs::read_to_string(&net_path).unwrap_or_default();
+        let net_secs = parse_uci_str(&raw);
+        let mut doc = UciDoc::parse(&raw);
+        let is_class_a = if is_delete {
+            let sec_ref = match resolve_live_route_ref(
+                &net_secs,
+                explicit_id.as_deref(),
+                &raw_target,
+                &target_ip,
+                &netmask,
+                iface_opt.as_deref(),
+                gateway_opt.as_deref(),
+            ) {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    return HttpResponse::error_json(
+                        404,
+                        "NOT_FOUND",
+                        "未找到匹配的 IPv4 静态路由",
+                        request_id,
+                    );
                 }
-                if let Some(m) = metric {
-                    uci_set(&format!("{sec_ref}.metric"), &m.to_string())?;
+                Err(msg) => return HttpResponse::error_json(409, "CONFLICT", msg, request_id),
+            };
+            let Some(idx) = find_doc_section_index_by_pkg_ref(&doc, "network", &sec_ref) else {
+                return HttpResponse::error_json(
+                    404,
+                    "NOT_FOUND",
+                    "未找到匹配的 IPv4 静态路由",
+                    request_id,
+                );
+            };
+            let del_tgt = doc.sections[idx]
+                .get_option("target")
+                .unwrap_or("")
+                .to_string();
+            let del_nm = doc.sections[idx]
+                .get_option("netmask")
+                .unwrap_or("255.255.255.255")
+                .to_string();
+            let risky = route_v4_is_lockout_risk(&del_tgt, &del_nm, &doc);
+            doc.sections.remove(idx);
+            risky
+        } else {
+            let risky = route_v4_is_lockout_risk(&target_ip, &netmask, &doc);
+            let mut sec = UciDocSection::new_unnamed("route");
+            sec.set_option("interface", &iface);
+            sec.set_option("target", &target_ip);
+            sec.set_option("netmask", &netmask);
+            if !gateway.is_empty() {
+                sec.set_option("gateway", &gateway);
+            }
+            if let Some(m) = metric {
+                sec.set_option("metric", &m.to_string());
+            }
+            doc.sections.push(sec);
+            risky
+        };
+
+        let bundle = TxBundle::new("network_core")
+            .with_file(TxFileChange::uci(
+                "network",
+                "/etc/config/network",
+                doc.render(),
+                0o644,
+            ))
+            .with_hook(ReloadHook::Network);
+        if is_class_a {
+            match commit_timed_tx(
+                sysroot_opt,
+                &bundle,
+                |f| validate_network_uci(f, sysroot_opt),
+                || {
+                    if live {
+                        run_reload_cmds_live(&[("/etc/init.d/network", &["reload"])])
+                    } else {
+                        Ok(())
+                    }
+                },
+            ) {
+                Ok(tx) => tx_commit = Some(tx),
+                Err(e) => return e.to_http_response(request_id),
+            }
+        } else if let Err(e) = apply_sync_bundle(
+            sysroot_opt,
+            &bundle,
+            |f| validate_network_uci(f, sysroot_opt),
+            || {
+                if live {
+                    run_reload_cmds_live(&[("/etc/init.d/network", &["reload"])])
+                } else {
+                    Ok(())
                 }
-                uci_commit_and_reload("network", &[("/etc/init.d/network", &["reload"])])?;
-            }
-            Ok(None)
-        })();
-        match apply {
-            Ok(Some("NOT_FOUND")) => {
-                return HttpResponse::error_json(404, "NOT_FOUND", "未找到匹配的 IPv4 静态路由", request_id);
-            }
-            Ok(Some(msg)) => {
-                return HttpResponse::error_json(409, "CONFLICT", msg, request_id);
-            }
-            Err(e) => {
-                uci_revert("network");
-                return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
-            }
-            Ok(None) => {}
+            },
+        ) {
+            return e.to_http_response(request_id);
         }
         let _ = save_tsv_rows(&path, &rows);
     } else {
@@ -2322,12 +2628,15 @@ pub fn handle_services_routes_post(
     }
 
     let receipt = build_write_receipt(board, HwProgrammed::NotApplicable, format!("route {action} persisted"));
-    let mut w = JsonWriter::with_capacity(512);
+    let mut w = JsonWriter::with_capacity(640);
     w.begin_obj();
     write_board_header(&mut w, board);
     w.kv_str("id", &id);
     w.kv_str("action", &action);
     w.kv_bool("applied_live", live);
+    if let Some(ref tx) = tx_commit {
+        tx.to_json_fields(&mut w);
+    }
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -2474,13 +2783,9 @@ pub fn handle_services_ddns_post(
     board: &BoardCapabilities,
     request_id: &str,
 ) -> HttpResponse {
-    handle_services_ddns_post_with_cfg(
-        req,
-        tx_state_dir,
-        Path::new("/etc/config/ddns"),
-        board,
-        request_id,
-    )
+    let target = resolve_tx_target(tx_state_dir);
+    let ddns_cfg_path = resolve_in_sysroot(target.sysroot_opt(), "/etc/config/ddns");
+    handle_services_ddns_post_with_cfg(req, tx_state_dir, &ddns_cfg_path, board, request_id)
 }
 
 fn handle_services_ddns_post_with_cfg(
@@ -2544,7 +2849,10 @@ fn handle_services_ddns_post_with_cfg(
         );
     }
 
-    let live = is_live_openwrt_for_tx(tx_state_dir);
+    let target = resolve_tx_target(tx_state_dir);
+    let live = target.is_live();
+    let sysroot_opt = target.sysroot_opt();
+    let use_uci = target.is_uci_backed();
 
     let domain_raw_opt = extract_json_string(body, "domain");
     let domain_in = domain_raw_opt
@@ -2656,133 +2964,138 @@ fn handle_services_ddns_post_with_cfg(
         }
     }
 
-    if live {
-        let apply = (|| -> Result<(), String> {
-            match action.as_str() {
-                "delete" => {
-                    uci_delete_quiet(&format!("ddns.{name}"));
-                    uci_commit_and_reload("ddns", &[("/etc/init.d/ddns", &["reload"])])?;
+    if use_uci {
+        let raw = fs::read_to_string(ddns_cfg_path).unwrap_or_default();
+        let mut doc = UciDoc::parse(&raw);
+        let mut should_commit = true;
+        let mut enable_init = false;
+        match action.as_str() {
+            "delete" => {
+                doc.sections
+                    .retain(|s| s.name.as_deref() != Some(name.as_str()));
+            }
+            "add" | "edit" | "save" => {
+                let domain = domain_in.as_str();
+                let lookup_host_in = extract_json_string(body, "lookup_host")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                let lookup_host = if !lookup_host_in.is_empty() {
+                    lookup_host_in
+                } else {
+                    domain.to_string()
+                };
+                let service_name = service_name_in.as_str();
+                let username_opt = extract_json_string(body, "username");
+                let password = extract_json_string(body, "password").unwrap_or_default();
+                let clear_password =
+                    extract_json_bool_flex(body, "clear_password").unwrap_or(false);
+                let enabled = effective_enabled_for_save;
+                let use_https = extract_json_bool_flex(body, "use_https");
+                let use_ipv6 = extract_json_bool_flex(body, "use_ipv6").or_else(|| {
+                    interface_opt
+                        .as_deref()
+                        .map(|i| i.eq_ignore_ascii_case("wan6") || i.eq_ignore_ascii_case("wan_6"))
+                });
+                let sec = match doc
+                    .sections
+                    .iter()
+                    .position(|s| s.stype == "service" && s.name.as_deref() == Some(name.as_str()))
+                {
+                    Some(idx) => &mut doc.sections[idx],
+                    None => {
+                        doc.sections.push(UciDocSection::new_named("service", &name));
+                        doc.sections.last_mut().unwrap()
+                    }
+                };
+                if !service_name.is_empty() {
+                    sec.set_option("service_name", service_name);
                 }
-                "add" | "edit" | "save" => {
-                    let domain = domain_in.as_str();
-                    let lookup_host_in = extract_json_string(body, "lookup_host")
-                        .map(|s| s.trim().to_string())
-                        .unwrap_or_default();
-                    let lookup_host = if !lookup_host_in.is_empty() {
-                        lookup_host_in
+                if !domain.is_empty() {
+                    sec.set_option("domain", domain);
+                }
+                if !lookup_host.is_empty() {
+                    sec.set_option("lookup_host", &lookup_host);
+                }
+                if let Some(ref u) = username_opt {
+                    if u.trim().is_empty() {
+                        sec.delete_option("username");
                     } else {
-                        domain.to_string()
-                    };
-                    let service_name = service_name_in.as_str();
-                    let username_opt = extract_json_string(body, "username");
-                    let password = extract_json_string(body, "password").unwrap_or_default();
-                    let clear_password =
-                        extract_json_bool_flex(body, "clear_password").unwrap_or(false);
-                    let enabled = effective_enabled_for_save;
-                    let use_https = extract_json_bool_flex(body, "use_https");
-                    let use_ipv6 = extract_json_bool_flex(body, "use_ipv6").or_else(|| {
-                        interface_opt
-                            .as_deref()
-                            .map(|i| i.eq_ignore_ascii_case("wan6") || i.eq_ignore_ascii_case("wan_6"))
-                    });
-                    uci_set(&format!("ddns.{name}"), "service")?;
-                    if !service_name.is_empty() {
-                        uci_set(&format!("ddns.{name}.service_name"), service_name)?;
+                        sec.set_option("username", u.trim());
                     }
-                    if !domain.is_empty() {
-                        uci_set(&format!("ddns.{name}.domain"), domain)?;
-                    }
-                    if !lookup_host.is_empty() {
-                        uci_set(&format!("ddns.{name}.lookup_host"), &lookup_host)?;
-                    }
-                    if let Some(ref u) = username_opt {
-                        if u.trim().is_empty() {
-                            uci_delete_quiet(&format!("ddns.{name}.username"));
-                        } else {
-                            uci_set(&format!("ddns.{name}.username"), u.trim())?;
+                }
+                if clear_password {
+                    sec.delete_option("password");
+                } else if !password.is_empty() && password != "***REDACTED***" {
+                    sec.set_option("password", &password);
+                }
+                match ip_source_opt.as_deref() {
+                    Some("web") => {
+                        sec.set_option("ip_source", "web");
+                        sec.delete_option("ip_network");
+                        if let Some(ref iface) = interface_opt {
+                            sec.set_option("interface", iface);
                         }
                     }
-                    if clear_password {
-                        uci_delete_quiet(&format!("ddns.{name}.password"));
-                    } else if !password.is_empty() && password != "***REDACTED***" {
-                        uci_set(&format!("ddns.{name}.password"), &password)?;
-                    }
-                    match ip_source_opt.as_deref() {
-                        Some("web") => {
-                            uci_set(&format!("ddns.{name}.ip_source"), "web")?;
-                            uci_delete_quiet(&format!("ddns.{name}.ip_network"));
-                            if let Some(ref iface) = interface_opt {
-                                uci_set(&format!("ddns.{name}.interface"), iface)?;
+                    Some(src) => {
+                        sec.set_option("ip_source", src);
+                        if let Some(ref iface) = interface_opt {
+                            sec.set_option("interface", iface);
+                            if src == "network" {
+                                sec.set_option("ip_network", iface);
+                            } else if src == "interface" {
+                                sec.set_option("ip_interface", iface);
                             }
                         }
-                        Some(src) => {
-                            uci_set(&format!("ddns.{name}.ip_source"), src)?;
-                            if let Some(ref iface) = interface_opt {
-                                uci_set(&format!("ddns.{name}.interface"), iface)?;
-                                if src == "network" {
-                                    uci_set(&format!("ddns.{name}.ip_network"), iface)?;
-                                } else if src == "interface" {
-                                    uci_set(&format!("ddns.{name}.ip_interface"), iface)?;
-                                }
-                            }
+                    }
+                    None => {
+                        if let Some(ref iface) = interface_opt {
+                            sec.set_option("interface", iface);
+                            sec.set_option("ip_source", "network");
+                            sec.set_option("ip_network", iface);
+                        } else if action == "add" {
+                            sec.set_option("interface", "wan");
+                            sec.set_option("ip_source", "network");
+                            sec.set_option("ip_network", "wan");
                         }
+                    }
+                }
+                if let Some(v6) = use_ipv6 {
+                    sec.set_option("use_ipv6", if v6 { "1" } else { "0" });
+                }
+                if let Some(https) = use_https {
+                    sec.set_option("use_https", if https { "1" } else { "0" });
+                    if https {
+                        sec.set_option("cacert", "/etc/ssl/certs");
+                    } else {
+                        sec.delete_option("cacert");
+                    }
+                }
+                sec.set_option("enabled", if enabled { "1" } else { "0" });
+                enable_init = enabled;
+            }
+            "toggle" => {
+                if let Some(en) = extract_json_bool_flex(body, "enabled") {
+                    let sec = match doc
+                        .sections
+                        .iter()
+                        .position(|s| s.stype == "service" && s.name.as_deref() == Some(name.as_str()))
+                    {
+                        Some(idx) => &mut doc.sections[idx],
                         None => {
-                            if let Some(ref iface) = interface_opt {
-                                uci_set(&format!("ddns.{name}.interface"), iface)?;
-                                uci_set(&format!("ddns.{name}.ip_source"), "network")?;
-                                uci_set(&format!("ddns.{name}.ip_network"), iface)?;
-                            } else if action == "add" {
-                                uci_set(&format!("ddns.{name}.interface"), "wan")?;
-                                uci_set(&format!("ddns.{name}.ip_source"), "network")?;
-                                uci_set(&format!("ddns.{name}.ip_network"), "wan")?;
-                            }
+                            doc.sections.push(UciDocSection::new_named("service", &name));
+                            doc.sections.last_mut().unwrap()
                         }
-                    }
-                    if let Some(v6) = use_ipv6 {
-                        uci_set(&format!("ddns.{name}.use_ipv6"), if v6 { "1" } else { "0" })?;
-                    }
-                    if let Some(https) = use_https {
-                        uci_set(&format!("ddns.{name}.use_https"), if https { "1" } else { "0" })?;
-                        if https {
-                            uci_set(&format!("ddns.{name}.cacert"), "/etc/ssl/certs")?;
-                        } else {
-                            uci_delete_quiet(&format!("ddns.{name}.cacert"));
-                        }
-                    }
-                    uci_set(
-                        &format!("ddns.{name}.enabled"),
-                        if enabled { "1" } else { "0" },
-                    )?;
-                    if enabled {
-                        uci_commit_and_reload(
-                            "ddns",
-                            &[
-                                ("/etc/init.d/ddns", &["enable"]),
-                                ("/etc/init.d/ddns", &["reload"]),
-                            ],
-                        )?;
-                    } else {
-                        uci_commit_and_reload("ddns", &[("/etc/init.d/ddns", &["reload"])])?;
-                    }
+                    };
+                    sec.set_option("enabled", if en { "1" } else { "0" });
+                    enable_init = en;
+                } else {
+                    should_commit = false;
                 }
-                "toggle" => {
-                    if let Some(en) = extract_json_bool_flex(body, "enabled") {
-                        uci_set(&format!("ddns.{name}.enabled"), if en { "1" } else { "0" })?;
-                        if en {
-                            uci_commit_and_reload(
-                                "ddns",
-                                &[
-                                    ("/etc/init.d/ddns", &["enable"]),
-                                    ("/etc/init.d/ddns", &["reload"]),
-                                ],
-                            )?;
-                        } else {
-                            uci_commit_and_reload("ddns", &[("/etc/init.d/ddns", &["reload"])])?;
-                        }
-                    }
-                }
-                _ => {
-                    // force_update: run dynamic_dns_updater.sh directly for the target section.
+            }
+            _ => {
+                should_commit = false;
+                // force_update: run dynamic_dns_updater.sh directly for the target section.
+                if live {
                     let updater = "/usr/lib/ddns/dynamic_dns_updater.sh";
                     if Path::new(updater).exists() {
                         crate::infra::sys::spawn_detached_quiet(updater, &["-S", &name, "start"]);
@@ -2791,11 +3104,28 @@ fn handle_services_ddns_post_with_cfg(
                     }
                 }
             }
-            Ok(())
-        })();
-        if let Err(e) = apply {
-            uci_revert("ddns");
-            return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
+        }
+        if should_commit {
+            let reloads: &[(&str, &[&str])] = if enable_init {
+                &[
+                    ("/etc/init.d/ddns", &["enable"]),
+                    ("/etc/init.d/ddns", &["reload"]),
+                ]
+            } else {
+                &[("/etc/init.d/ddns", &["reload"])]
+            };
+            if let Err(e) = apply_uci_sync(
+                sysroot_opt,
+                "ddns",
+                "ddns",
+                doc.render(),
+                0o600,
+                Vec::new(),
+                reloads,
+                |_| Ok(()),
+            ) {
+                return e.to_http_response(request_id);
+            }
         }
     } else {
         let path = tx_state_dir.join("ddns_actions.tsv");
@@ -4222,6 +4552,289 @@ config service 'complete_on'
                 "{vname} must be virtual"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave3_services_edit_lan_routes_dhcp_dns_ddns_tx_and_schema_reject() {
+        let dir = tmp_dir("w3_services_tx");
+        let sysroot = dir.join("sys");
+        let tx_state = sysroot.join("run/zwrt/tx");
+        fs::create_dir_all(sysroot.join("etc/config")).unwrap();
+        fs::create_dir_all(&tx_state).unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+
+        let base_net = "\
+config device
+\toption name 'br-lan'
+\toption type 'bridge'
+\tlist ports 'lan1'
+\tlist ports 'lan2'
+\tlist ports 'lan3'
+\tlist ports 'lan4'
+
+config interface 'lan'
+\toption device 'br-lan'
+\toption proto 'static'
+\toption ipaddr '192.168.10.1'
+\toption netmask '255.255.255.0'
+";
+        let base_dhcp = "\
+config dnsmasq
+\toption domainneeded '1'
+\toption rebind_protection '1'
+\toption cachesize '1000'
+\tlist server '223.5.5.5'
+
+config dhcp 'lan'
+\toption interface 'lan'
+\toption start '100'
+\toption limit '150'
+\toption leasetime '12h'
+";
+        fs::write(sysroot.join("etc/config/network"), base_net).unwrap();
+        fs::write(sysroot.join("etc/config/dhcp"), base_dhcp).unwrap();
+
+        let tx_manifest = sysroot.join("tmp/ferro-net-tx/manifest.json");
+
+        // 1. edit_lan pre-commit schema reject: empty br-lan ports -> 0 disk writes & no tx dir
+        let bad_net = "\
+config device
+\toption name 'br-lan'
+\toption type 'bridge'
+
+config interface 'lan'
+\toption device 'br-lan'
+\toption proto 'static'
+\toption ipaddr '192.168.10.1'
+\toption netmask '255.255.255.0'
+";
+        fs::write(sysroot.join("etc/config/network"), bad_net).unwrap();
+        let bad_lan = handle_services_routes_post(
+            &make_post(
+                "/api/services/routes",
+                r#"{"action":"edit_lan","ipaddr":"192.168.20.1","netmask":"255.255.255.0"}"#,
+            ),
+            &tx_state,
+            &board,
+            "w3-lan-bad",
+        );
+        assert!(bad_lan.status >= 400, "{}", resp_body(&bad_lan));
+        assert_eq!(
+            fs::read_to_string(sysroot.join("etc/config/network")).unwrap(),
+            bad_net
+        );
+        assert!(!tx_manifest.exists());
+
+        // Restore valid network baseline
+        fs::write(sysroot.join("etc/config/network"), base_net).unwrap();
+
+        // 2. edit_lan Class A: emits tx_id + nested tx + redirect_url and rolls back cleanly!
+        let ok_lan = handle_services_routes_post(
+            &make_post(
+                "/api/services/routes",
+                r#"{"action":"edit_lan","ipaddr":"192.168.20.1","netmask":"255.255.255.0"}"#,
+            ),
+            &tx_state,
+            &board,
+            "w3-lan-ok",
+        );
+        assert_eq!(ok_lan.status, 200, "{}", resp_body(&ok_lan));
+        let lan_body = resp_body(&ok_lan);
+        assert!(lan_body.contains(r#""tx_id":"tx-"#), "{lan_body}");
+        assert!(lan_body.contains(r#""tx":{"#), "{lan_body}");
+        assert!(lan_body.contains(r#""network_core""#), "{lan_body}");
+        assert!(
+            lan_body.contains(r#""redirect_url":"http://192.168.20.1/""#),
+            "{lan_body}"
+        );
+        assert!(tx_manifest.exists());
+        assert!(fs::read_to_string(sysroot.join("etc/config/network"))
+            .unwrap()
+            .contains("192.168.20.1"));
+        crate::infra::tx::rollback_tx(Some(&sysroot), None, None).unwrap();
+        assert!(fs::read_to_string(sysroot.join("etc/config/network"))
+            .unwrap()
+            .contains("192.168.10.1"));
+        assert!(!tx_manifest.exists());
+
+        // 3. Static routes: specific non-default route -> Class B (no /tmp/ferro-net-tx)
+        let rt_b = handle_services_routes_post(
+            &make_post(
+                "/api/services/routes",
+                r#"{"action":"add_route","interface":"lan","target":"10.20.30.0","netmask":"255.255.255.0","gateway":"192.168.10.254"}"#,
+            ),
+            &tx_state,
+            &board,
+            "w3-rt-b",
+        );
+        assert_eq!(rt_b.status, 200, "{}", resp_body(&rt_b));
+        let rt_b_body = resp_body(&rt_b);
+        assert!(!rt_b_body.contains(r#""tx_id""#), "{rt_b_body}");
+        assert!(!tx_manifest.exists());
+        assert!(fs::read_to_string(sysroot.join("etc/config/network"))
+            .unwrap()
+            .contains("10.20.30.0"));
+
+        // 4. Static routes: default route 0.0.0.0/0 -> Class A
+        let rt_a = handle_services_routes_post(
+            &make_post(
+                "/api/services/routes",
+                r#"{"action":"add_route","interface":"lan","target":"0.0.0.0","netmask":"0.0.0.0","gateway":"192.168.10.254"}"#,
+            ),
+            &tx_state,
+            &board,
+            "w3-rt-a",
+        );
+        assert_eq!(rt_a.status, 200, "{}", resp_body(&rt_a));
+        let rt_a_body = resp_body(&rt_a);
+        assert!(rt_a_body.contains(r#""tx_id":"tx-"#), "{rt_a_body}");
+        assert!(rt_a_body.contains(r#""tx":{"#), "{rt_a_body}");
+        assert!(tx_manifest.exists());
+        crate::infra::tx::rollback_tx(Some(&sysroot), None, None).unwrap();
+
+        // 5. Static route overlapping LAN subnet -> Class A
+        let rt_lan = handle_services_routes_post(
+            &make_post(
+                "/api/services/routes",
+                r#"{"action":"add_route","interface":"lan","target":"192.168.10.0","netmask":"255.255.255.0","gateway":"192.168.10.254"}"#,
+            ),
+            &tx_state,
+            &board,
+            "w3-rt-lan",
+        );
+        assert_eq!(rt_lan.status, 200, "{}", resp_body(&rt_lan));
+        assert!(resp_body(&rt_lan).contains(r#""tx_id":"tx-"#));
+        crate::infra::tx::rollback_tx(Some(&sysroot), None, None).unwrap();
+
+        // 6. DHCP pre-commit schema reject: /24 overflow (start 200 + limit 100 > 255) -> 0 writes
+        let dhcp_before = fs::read_to_string(sysroot.join("etc/config/dhcp")).unwrap();
+        let dhcp_bad = handle_services_dhcp_post(
+            &make_post(
+                "/api/services/dhcp",
+                r#"{"action":"edit_pool","pool":"lan","start":200,"limit":100}"#,
+            ),
+            &tx_state,
+            &board,
+            "w3-dhcp-bad",
+        );
+        assert_eq!(dhcp_bad.status, 400, "{}", resp_body(&dhcp_bad));
+        assert_eq!(
+            fs::read_to_string(sysroot.join("etc/config/dhcp")).unwrap(),
+            dhcp_before
+        );
+        assert!(!tx_manifest.exists());
+
+        // 7. Normal DHCP pool edit & static lease -> Class B (zero /tmp/ferro-net-tx)
+        let dhcp_b = handle_services_dhcp_post(
+            &make_post(
+                "/api/services/dhcp",
+                r#"{"action":"edit_pool","pool":"lan","start":100,"limit":120,"leasetime":"24h"}"#,
+            ),
+            &tx_state,
+            &board,
+            "w3-dhcp-b",
+        );
+        assert_eq!(dhcp_b.status, 200, "{}", resp_body(&dhcp_b));
+        assert!(!resp_body(&dhcp_b).contains(r#""tx_id""#));
+        assert!(!tx_manifest.exists());
+
+        let lease_b = handle_services_dhcp_post(
+            &make_post(
+                "/api/services/dhcp",
+                r#"{"action":"add_static","name":"nas","mac":"aa:bb:cc:dd:ee:11","ip":"192.168.10.50"}"#,
+            ),
+            &tx_state,
+            &board,
+            "w3-lease-b",
+        );
+        assert_eq!(lease_b.status, 200, "{}", resp_body(&lease_b));
+        assert!(!resp_body(&lease_b).contains(r#""tx_id""#));
+        assert!(!tx_manifest.exists());
+
+        // 8. DHCP edit_pool disabling LAN DHCP (ignore=1) -> Class A (dhcp_dns_core)
+        let dhcp_a = handle_services_dhcp_post(
+            &make_post(
+                "/api/services/dhcp",
+                r#"{"action":"edit_pool","pool":"lan","ignore":true}"#,
+            ),
+            &tx_state,
+            &board,
+            "w3-dhcp-a",
+        );
+        assert_eq!(dhcp_a.status, 200, "{}", resp_body(&dhcp_a));
+        let dhcp_a_body = resp_body(&dhcp_a);
+        assert!(dhcp_a_body.contains(r#""tx_id":"tx-"#), "{dhcp_a_body}");
+        assert!(dhcp_a_body.contains(r#""dhcp_dns_core""#), "{dhcp_a_body}");
+        assert!(tx_manifest.exists());
+        crate::infra::tx::rollback_tx(Some(&sysroot), None, None).unwrap();
+
+        // 9. DNS: noresolv=1 with empty upstream -> pre-commit schema reject (0 disk writes)
+        let dhcp_before_dns = fs::read_to_string(sysroot.join("etc/config/dhcp")).unwrap();
+        let dns_bad = handle_services_dns_post(
+            &make_post(
+                "/api/services/dns",
+                r#"{"action":"update_dns","noresolv":true,"servers":[]}"#,
+            ),
+            &tx_state,
+            &board,
+            "w3-dns-bad",
+        );
+        assert_eq!(dns_bad.status, 400, "{}", resp_body(&dns_bad));
+        assert_eq!(
+            fs::read_to_string(sysroot.join("etc/config/dhcp")).unwrap(),
+            dhcp_before_dns
+        );
+        assert!(!tx_manifest.exists());
+
+        // 10. Normal DNS cachesize & host CRUD -> Class B
+        let dns_b = handle_services_dns_post(
+            &make_post(
+                "/api/services/dns",
+                r#"{"action":"update_dns","cachesize":2000,"rebind_protection":true}"#,
+            ),
+            &tx_state,
+            &board,
+            "w3-dns-b",
+        );
+        assert_eq!(dns_b.status, 200, "{}", resp_body(&dns_b));
+        assert!(!resp_body(&dns_b).contains(r#""tx_id""#));
+        assert!(!tx_manifest.exists());
+
+        // 11. DNS noresolv=true with valid upstream -> Class A (dhcp_dns_core)
+        let dns_a = handle_services_dns_post(
+            &make_post(
+                "/api/services/dns",
+                r#"{"action":"update_dns","noresolv":true,"servers":["223.5.5.5","119.29.29.29"]}"#,
+            ),
+            &tx_state,
+            &board,
+            "w3-dns-a",
+        );
+        assert_eq!(dns_a.status, 200, "{}", resp_body(&dns_a));
+        let dns_a_body = resp_body(&dns_a);
+        assert!(dns_a_body.contains(r#""tx_id":"tx-"#), "{dns_a_body}");
+        assert!(dns_a_body.contains(r#""dhcp_dns_core""#), "{dns_a_body}");
+        assert!(tx_manifest.exists());
+        crate::infra::tx::rollback_tx(Some(&sysroot), None, None).unwrap();
+
+        // 12. DDNS write -> Class B (zero /tmp/ferro-net-tx)
+        let ddns_b = handle_services_ddns_post(
+            &make_post(
+                "/api/services/ddns",
+                r#"{"action":"add","name":"home_ddns","service_name":"cloudflare.com-v4","domain":"home.example.com","enabled":true}"#,
+            ),
+            &tx_state,
+            &board,
+            "w3-ddns-b",
+        );
+        assert_eq!(ddns_b.status, 200, "{}", resp_body(&ddns_b));
+        assert!(!resp_body(&ddns_b).contains(r#""tx_id""#));
+        assert!(!tx_manifest.exists());
+        assert!(fs::read_to_string(sysroot.join("etc/config/ddns"))
+            .unwrap()
+            .contains("home.example.com"));
 
         let _ = fs::remove_dir_all(&dir);
     }

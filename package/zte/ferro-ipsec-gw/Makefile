@@ -13,7 +13,7 @@ define Package/ferro-ipsec-gw
   CATEGORY:=Network
   SUBMENU:=VPN
   TITLE:=FerroOS 4.0 Hardware-Accelerated IPsec Split-Tunnel Gateway (ZX279133 SEC + xfrm0)
-  DEPENDS:=+strongswan +strongswan-charon +strongswan-swanctl +xfrm +kmod-ipsec +kmod-ipsec4 +kmod-nft-xfrm +nftables-json +ip-full
+  DEPENDS:=+zte-core +strongswan +strongswan-charon +strongswan-swanctl +xfrm +kmod-ipsec +kmod-ipsec4 +kmod-ipsec6 +kmod-nft-xfrm +nftables-json +ip-full
   PKGARCH:=all
 endef
 
@@ -39,12 +39,12 @@ define Build/Compile
 endef
 
 define Package/ferro-ipsec-gw/install
-	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/config $(1)/etc/hotplug.d/iface $(1)/etc/uci-defaults
+	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/config $(1)/etc/init.d $(1)/etc/hotplug.d/iface
 	$(INSTALL_DIR) $(1)/etc/ipsec-gw $(1)/etc/ipsec-gw/dnsmasq.d $(1)/lib/upgrade/keep.d $(1)/usr/share/ferro-ipsec-gw
 	$(INSTALL_BIN) ./files/ipsec-gw-ctl $(1)/usr/sbin/ipsec-gw-ctl
 	$(INSTALL_BIN) ./files/ipsec-gw-update $(1)/usr/sbin/ipsec-gw-update
+	$(INSTALL_BIN) ./files/ferro-ipsec.init $(1)/etc/init.d/ferro-ipsec
 	$(INSTALL_BIN) ./files/98-ipsec-gw.hotplug $(1)/etc/hotplug.d/iface/98-ipsec-gw
-	$(INSTALL_BIN) ./files/95-ferro-ipsec-gw-dns-compact $(1)/etc/uci-defaults/95-ferro-ipsec-gw-dns-compact
 	$(INSTALL_BIN) ./files/fw-hook.sh $(1)/etc/ipsec-gw/fw-hook.sh
 	$(INSTALL_DATA) ./files/ipsec_gw.nft $(1)/etc/ipsec-gw/ipsec_gw.nft
 	$(INSTALL_DATA) ./files/geoip_cn.nft $(1)/etc/ipsec-gw/geoip_cn.nft

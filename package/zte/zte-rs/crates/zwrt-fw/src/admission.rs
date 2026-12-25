@@ -26,7 +26,7 @@ use crate::metadata::{
 /// Frozen forward-chain evaluation stages (strict ascending priority).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AdmissionStage {
-    /// 1. Explicit block / quarantine / MAC time-block / SQM L7 app drop (`0x5351fffe`).
+    /// 1. Explicit block / quarantine / MAC time-block / SQM L7 app drop (`0x5300fffe`).
     ExplicitBlockAndQuarantine = 10,
     /// 2. Explicit VPN (`xfrm0`, IPv6 NAT66+XFRM, WireGuard) and TUN-XDP proxy exclusions.
     VpnAndTunnelExclusion = 20,
@@ -288,7 +288,7 @@ impl Default for FlowtableAdmissionPolicy {
 
 impl FlowtableAdmissionPolicy {
     /// Evaluate a flow candidate in strict frozen priority order:
-    /// 1. Explicit Block / Quarantine / MAC-block / L7 App Drop (`0x5351fffe`)
+    /// 1. Explicit Block / Quarantine / MAC-block / L7 App Drop (`0x5300fffe`)
     /// 2. VPN / IPsec `xfrm0` / IPv6 NAT66+XFRM / WireGuard / TUN-XDP exclusions
     /// 3. Software rate-limit / explicit `META_FT_DENY_OFFLOAD` gate
     /// 4. Multicast / protocol / conntrack / ALG / FullCone-984 conditional check
@@ -679,7 +679,7 @@ pub fn verify_forward_chain_order(ruleset: &str) -> Result<ForwardOrderAudit, Ve
         if line.contains(&l7_drop_pat) {
             if seen_flowtable_admit {
                 errs.push(format!(
-                    "line {line_no}: L7 app drop (0x5351fffe) appears AFTER flow add @ft"
+                    "line {line_no}: L7 app drop (0x5300fffe) appears AFTER flow add @ft"
                 ));
             } else {
                 l7_drop_before += 1;

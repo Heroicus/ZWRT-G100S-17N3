@@ -682,9 +682,15 @@ fn codex_2a_lan_zone_lock_and_managed_iface_guards() {
     fs::write(
         sys.join("etc/config/network"),
         "\
+config device
+\toption name 'br-lan'
+\toption type 'bridge'
+\tlist ports 'lan1'
+
 config interface 'lan'
 \toption device 'br-lan'
 \toption proto 'static'
+\toption ipaddr '192.168.10.1'
 
 config interface 'zte_pon_wan'
 \toption device 'pon'
@@ -1269,6 +1275,173 @@ fn iptv_codex_polish_laa_mac_migration_and_enabled_mode_default() {
     let dis_get = resp_body(&handle_wan_iptv_get(Some(&sys), &tx, &board));
     assert!(dis_get.contains(r#""preset":"ipoe_bridge""#), "{dis_get}");
     assert!(dis_get.contains(r#""mode":"ipoe_bridge""#), "{dis_get}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wave3_interfaces_set_atomic_network_firewall_bundle_redirect_url_sfp_sysfs_and_class_b() {
+    let dir = temp_dir("w3_ifaces_tx");
+    let sys = dir.join("sys");
+    let tx = dir.join("tx");
+    fs::create_dir_all(sys.join("etc/config")).unwrap();
+    fs::create_dir_all(sys.join("sys/bus/spi/devices/spi1.0")).unwrap();
+    fs::create_dir_all(sys.join("sys/class/net/lan1")).unwrap();
+    fs::create_dir_all(&tx).unwrap();
+
+    let base_net = "\
+config globals 'globals'
+\toption packet_steering '0'
+
+config device
+\toption name 'br-lan'
+\toption type 'bridge'
+\tlist ports 'lan1'
+
+config interface 'lan'
+\toption device 'br-lan'
+\toption proto 'static'
+\toption ipaddr '192.168.10.1'
+\toption netmask '255.255.255.0'
+
+config interface 'wan'
+\toption device 'pon.41'
+\toption proto 'pppoe'
+\toption username 'ct10000'
+";
+    let base_fw = "\
+config defaults
+\toption input 'REJECT'
+\toption output 'ACCEPT'
+\toption forward 'REJECT'
+
+config zone
+\toption name 'lan'
+\tlist network 'lan'
+\toption input 'ACCEPT'
+\toption output 'ACCEPT'
+\toption forward 'ACCEPT'
+
+config zone
+\toption name 'wan'
+\tlist network 'wan'
+\toption input 'REJECT'
+\toption output 'ACCEPT'
+\toption forward 'REJECT'
+";
+    let net_path = sys.join("etc/config/network");
+    let fw_path = sys.join("etc/config/firewall");
+    let sfp_path = sys.join("sys/bus/spi/devices/spi1.0/sfp_combo");
+    fs::write(&net_path, base_net).unwrap();
+    fs::write(&fw_path, base_fw).unwrap();
+    fs::write(&sfp_path, "mode=auto active=eth present=1 link=1 speed=2500\n").unwrap();
+    let board = BoardCapabilities::g100p_17n6();
+
+    // 1. Class B save_globals -> updates /etc/config/network with ZERO /tmp/ferro-net-tx!
+    let glob = handle_wan_interfaces_set_with_sysroot(
+        &make_req(r#"{"action":"save_globals","packet_steering":"1","steering_flows":"128"}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "w3-glob",
+    );
+    assert_eq!(glob.status, 200, "{}", resp_body(&glob));
+    assert!(!resp_body(&glob).contains(r#""confirm_required":true"#));
+    assert!(!ferro_common::tx::tx_dir_path(Some(&sys)).exists());
+    assert!(fs::read_to_string(&net_path).unwrap().contains("option packet_steering '1'"));
+
+    // Reset baseline for Class A tests
+    fs::write(&net_path, base_net).unwrap();
+
+    // 2. Class A save on `lan` changing IP -> sets `redirect_url` & emits flat + nested `tx`!
+    let mut lan_req = make_req(r#"{"action":"save","name":"lan","proto":"static","ipaddr":"192.168.50.1"}"#);
+    lan_req.headers.insert("host".to_string(), "192.168.10.1:8080".to_string());
+    let lan_resp = handle_wan_interfaces_set_with_sysroot(&lan_req, Some(&sys), &tx, &board, "w3-lan");
+    assert_eq!(lan_resp.status, 200, "{}", resp_body(&lan_resp));
+    let lb = resp_body(&lan_resp);
+    assert!(lb.contains(r#""redirect_url":"http://192.168.50.1:8080/""#), "{lb}");
+    assert!(lb.contains(r#""tx":{"id":""#), "{lb}");
+    let lan_tx = extract_json_string(&lb, "tx_id").expect("lan tx_id");
+    assert_eq!(
+        handle_wan_interfaces_set_with_sysroot(
+            &make_req(&format!(r#"{{"action":"rollback_tx","tx_id":"{lan_tx}"}}"#)),
+            Some(&sys),
+            &tx,
+            &board,
+            "w3-lan-rb"
+        )
+        .status,
+        200
+    );
+    assert_eq!(fs::read_to_string(&net_path).unwrap(), base_net);
+
+    // 3. Class A create WAN2 with zone='wan' -> atomically bundles BOTH network + firewall!
+    let wan2 = handle_wan_interfaces_set_with_sysroot(
+        &make_req(r#"{"action":"create","name":"wan2","proto":"dhcp","device":"lan5","zone":"wan"}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "w3-wan2",
+    );
+    assert_eq!(wan2.status, 200, "{}", resp_body(&wan2));
+    let w2b = resp_body(&wan2);
+    let w2_tx = extract_json_string(&w2b, "tx_id").expect("wan2 tx_id");
+    assert!(w2b.contains(r#""confirm_required":true"#), "{w2b}");
+    assert!(fs::read_to_string(&net_path).unwrap().contains("config interface 'wan2'"));
+    assert!(fs::read_to_string(&fw_path).unwrap().contains("list network 'wan2'"));
+    // Rollback atomically restores BOTH /etc/config/network AND /etc/config/firewall!
+    assert_eq!(
+        handle_wan_interfaces_set_with_sysroot(
+            &make_req(&format!(r#"{{"action":"rollback_tx","tx_id":"{w2_tx}"}}"#)),
+            Some(&sys),
+            &tx,
+            &board,
+            "w3-wan2-rb"
+        )
+        .status,
+        200
+    );
+    assert_eq!(fs::read_to_string(&net_path).unwrap(), base_net);
+    assert_eq!(fs::read_to_string(&fw_path).unwrap(), base_fw);
+
+    // 4. Class A set_sfp_combo -> updates network.globals.sfp_combo + sysfs, rollback restores BOTH!
+    let sfp_resp = handle_wan_interfaces_set_with_sysroot(
+        &make_req(r#"{"action":"set_sfp_combo","mode":"hsgmii"}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "w3-sfp",
+    );
+    assert_eq!(sfp_resp.status, 200, "{}", resp_body(&sfp_resp));
+    let sb = resp_body(&sfp_resp);
+    let sfp_tx = extract_json_string(&sb, "tx_id").expect("sfp tx_id");
+    assert!(sb.contains(r#""confirm_required":true"#), "{sb}");
+    assert!(fs::read_to_string(&net_path).unwrap().contains("option sfp_combo 'hsgmii'"));
+    assert_eq!(fs::read_to_string(&sfp_path).unwrap().trim(), "hsgmii");
+    assert_eq!(
+        handle_wan_interfaces_set_with_sysroot(
+            &make_req(&format!(r#"{{"action":"rollback_tx","tx_id":"{sfp_tx}"}}"#)),
+            Some(&sys),
+            &tx,
+            &board,
+            "w3-sfp-rb"
+        )
+        .status,
+        200
+    );
+    assert_eq!(fs::read_to_string(&net_path).unwrap(), base_net);
+    assert_eq!(fs::read_to_string(&sfp_path).unwrap().trim(), "auto");
+
+    // 5. Pre-commit schema rejection (invalid LAN IP 0.0.0.0) -> 400 with 0 disk writes!
+    let bad_lan = handle_wan_interfaces_set_with_sysroot(
+        &make_req(r#"{"action":"save","name":"lan","proto":"static","ipaddr":"0.0.0.0"}"#),
+        Some(&sys),
+        &tx,
+        &board,
+        "w3-bad-lan",
+    );
+    assert_eq!(bad_lan.status, 400, "{}", resp_body(&bad_lan));
+    assert_eq!(fs::read_to_string(&net_path).unwrap(), base_net);
 
     let _ = fs::remove_dir_all(&dir);
 }

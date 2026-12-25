@@ -53,9 +53,31 @@ jobs:
         run: |
           set -euo pipefail
           cmp .github/workflows/build-istoreos-g100s.yml tools/g100s-17n3/github-workflow-build-istoreos-g100s.yml
-          defaults=target/linux/zte/zx279133/base-files/etc/uci-defaults/95-g100s-17n3-defaults
-          sh -n "$defaults"
-          grep -Fq "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/$RELEASE_TAG/packages.adb" "$defaults"
+          test -f package/zte/zte-core/files/etc/config/ferroos
+          for s in \
+            package/zte/zte-core/files/etc/uci-defaults/13-ferro-migrate-early \
+            package/zte/zte-core/files/etc/uci-defaults/95-ferro-migrate \
+            package/zte/zte-core/files/etc/hotplug.d/iface/98-ferro-pkg-restore \
+            package/zte/zte-core/files/etc/hotplug.d/ntp/98-ferro-pkg-restore \
+            package/zte/zte-core/files/etc/hotplug.d/iface/99-zte-ota-check \
+            package/zte/zte-core/files/etc/hotplug.d/dhcp/25-ferro-dhcp-fp \
+            package/zte/zte-core/files/etc/init.d/zte-ota-confirm \
+            package/zte/ferro-ipsec-gw/files/ipsec-gw-ctl \
+            package/zte/ferro-ipsec-gw/files/ipsec-gw-update \
+            package/zte/ferro-ipsec-gw/files/ferro-ipsec.init \
+            package/zte/ferro-ipsec-gw/files/98-ipsec-gw.hotplug \
+            package/istoreos-files/files/etc/init.d/cpufreq \
+            package/istoreos-files/files/etc/init.d/blockmount \
+            package/istoreos-files/files/usr/libexec/blockmount.sh \
+            package/base-files/files/lib/preinit/80_mount_root \
+            package/base-files/files/sbin/sysupgrade \
+            target/linux/zte/zx279133/base-files/etc/init.d/g100s-boot-confirm \
+            target/linux/zte/zx279133/base-files/etc/hotplug.d/iface/15-zx279133-wan-ports \
+            target/linux/zte/zx279133/base-files/etc/ppp/ip-up.d/15-zx279133-sid \
+            target/linux/zte/zx279133/base-files/etc/ppp/ip-down.d/15-zx279133-sid \
+            target/linux/zte/zx279133/base-files/lib/preinit/91_zte_mru; do
+            sh -n "$s"
+          done
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
           sudo apt-get clean
           df -h .
@@ -71,7 +93,7 @@ jobs:
             git gnutls-dev gperf haveged help2man intltool kmod libelf-dev libglib2.0-dev \
             libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
             libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm mkisofs \
-            ninja-build openssl p7zip p7zip-full patch pkgconf python3 python3-nacl libjson-c-dev device-tree-compiler python3-pip python3-ply \
+            ninja-build openssl p7zip p7zip-full patch pkgconf python3 python3-nacl python3-yaml libjson-c-dev device-tree-compiler python3-pip python3-ply \
             python3-docutils python3-pyelftools qemu-utils re2c rsync scons squashfs-tools \
             subversion swig texinfo uglifyjs upx-ucl unzip wget xmlto xxd xz-utils zlib1g-dev zstd
 
@@ -93,7 +115,8 @@ jobs:
           cargo check --workspace --offline --locked --all-features
           cargo test --workspace --offline --locked
           cargo test -p zwrt-olt --features sim --test probe --offline --locked
-          cargo test -p zte-core-bin --locked --no-default-features --features production
+          cargo test -p zte-core-bin --locked --no-default-features --features production,ferro-api
+          cargo check --bin ferro-upgrade --offline --locked
           cargo test -p zte-core-bin --locked --all-features
 
       - name: Configure both compiled profiles in a single kernel build
@@ -133,9 +156,11 @@ jobs:
         run: |
           set -euo pipefail
           export MT76_ARCHIVE="$PWD/dl/mt76-2026.03.19~39c960c3.tar.zst"
-          for suite in ota release pon ui fault-injection dataplane ksmbd; do
+          for suite in ota release pon ui fault-injection dataplane ksmbd ferroos; do
             python3 -B -m unittest discover -s "tests/$suite" -v
           done
+          python3 -B tools/g100s-17n3/verify-ferro40-gates.py --require-dist
+          node --test tests/ferroos/test_ferro_web.mjs
           python3 -B tests/dataplane/replay.py
           python3 -B scripts/zwrt/prepare-ksmbd.py --root "$PWD" --check
           node tests/home/test_zte_home.js

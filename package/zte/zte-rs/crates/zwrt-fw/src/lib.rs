@@ -231,9 +231,9 @@ mod tests {
         assert!(ruleset.contains("comment \"zwrt:iot-isolate\""));
         // Intent-to-HQoS NPU 8-queue marks & DSCP
         assert!(ruleset.contains("aa:bb:cc:dd:ee:01"));
-        assert!(ruleset.contains("ct mark set 0x535128d1"));
+        assert!(ruleset.contains("ct mark set 0x530028d1"));
         assert!(ruleset.contains("ip dscp set ef"));
-        assert!(ruleset.contains("ct mark set 0x535108d0"));
+        assert!(ruleset.contains("ct mark set 0x530008d0"));
         // Quarantine sets
         assert!(ruleset.contains("set quarantine_v4 {"));
         assert!(ruleset.contains("192.168.1.222 timeout 300s"));
@@ -733,7 +733,7 @@ dmz_host = "192.168.1.188"
             }
         )));
         assert!(matches!(
-            contract.nft_set_ct_mark_expr(&MetadataOwner::MultiWanRouting, 0x5351_00d1),
+            contract.nft_set_ct_mark_expr(&MetadataOwner::MultiWanRouting, 0x5300_00d1),
             Err(MetadataConflictError::CtMarkOwnerViolation { .. })
         ));
 
@@ -1070,13 +1070,13 @@ table inet fw4 {
 	chain forward {
 		ct state established meta nfproto ipv4 meta l4proto { tcp, udp } ip daddr != 224.0.0.0/4 flow add @ft counter
 		ip saddr @quarantine_v4 counter drop
-		ct mark 0x5351fffe counter drop
+		ct mark 0x5300fffe counter drop
 	}
 }
 "#;
         let bad_errs = verify_forward_chain_order(bad_fw4_order).unwrap_err();
         assert!(bad_errs.iter().any(|e| e.contains("quarantine drop appears AFTER")));
-        assert!(bad_errs.iter().any(|e| e.contains("L7 app drop (0x5351fffe) appears AFTER")));
+        assert!(bad_errs.iter().any(|e| e.contains("L7 app drop (0x5300fffe) appears AFTER")));
         assert!(bad_errs.iter().any(|e| e.contains("IPsec xfrm0/VPN exemption guard")));
     }
 }

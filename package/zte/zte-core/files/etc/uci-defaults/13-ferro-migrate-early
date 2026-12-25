@@ -1,0 +1,5 @@
+#!/bin/sh
+for _f in /tmp/.uci/*; do
+	[ -s "$_f" ] && uci -q commit "${_f##*/}" 2>/dev/null || true
+done
+exec /usr/sbin/ferro-migrate run --phase early

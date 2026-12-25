@@ -308,8 +308,8 @@ pub fn parse_conntrack_diag(text: &str, vip_ips: &[String]) -> (Option<f64>, Opt
         if is_rfc1918_or_local(d_ip) {
             continue;
         }
-        let is_sqm_interactive = ((mark & 0xFFFF_FFF8) == 0x5351_4D00 && (mark & 0x07) <= 1)
-            || ((mark & 0xFFFF_0000) == 0x5351_0000 && (mark & 0x80) != 0 && (mark & 0x07) <= 1);
+        let is_sqm_interactive = ((mark & 0xFFFF_FFF8) == 0x5300_4D00 && (mark & 0x07) <= 1)
+            || ((mark & 0xFFFF_0000) == 0x5300_0000 && (mark & 0x80) != 0 && (mark & 0x07) <= 1);
         let is_vip = vip_ips.iter().any(|v| v == s_ip);
         if is_sqm_interactive || is_vip {
             let score = pkts.saturating_add(if is_vip { 1000 } else { 0 });
@@ -745,7 +745,7 @@ mod tests {
     #[test]
     fn conntrack_survey_route_and_nft_parsers_work() {
         let ct = "\
-ipv4 2 udp 17 170 src=192.168.1.139 dst=101.32.10.20 sport=53000 dport=10012 packets=240 bytes=19200 src=101.32.10.20 dst=192.168.1.139 sport=10012 dport=53000 packets=240 bytes=22000 [HW_OFFLOAD] mark=0x535138d9 use=2\n\
+ipv4 2 udp 17 170 src=192.168.1.139 dst=101.32.10.20 sport=53000 dport=10012 packets=240 bytes=19200 src=101.32.10.20 dst=192.168.1.139 sport=10012 dport=53000 packets=240 bytes=22000 [HW_OFFLOAD] mark=0x530038d9 use=2\n\
 ipv4 2 udp 17 170 src=192.168.1.139 dst=223.5.5.5 sport=53001 dport=53 packets=2 bytes=120 src=223.5.5.5 dst=192.168.1.139 sport=53 dport=53001 packets=2 bytes=220 [ASSURED] mark=0 use=2\n";
         let (pct, game) = parse_conntrack_diag(ct, &["192.168.1.139".into()]);
         assert_eq!(pct, Some(50.0));
@@ -759,7 +759,7 @@ Survey data from zte-mld0\n\
 \tchannel busy time:\t\t105 ms\n";
         assert_eq!(parse_iw_survey_5g(survey), (Some(10.5), Some(-92)));
 
-        let nft = "ether saddr @zte_mac_vip counter packets 45 bytes 3600 ct mark set 0x535138d9 comment \"SQM_RULE:MAC_VIP_Priority\"\n";
+        let nft = "ether saddr @zte_mac_vip counter packets 45 bytes 3600 ct mark set 0x530038d9 comment \"SQM_RULE:MAC_VIP_Priority\"\n";
         assert_eq!(parse_nft_vip_hits(nft), 45);
         assert_eq!(format_mac_suffix("AA:BB:CC:DD:F6:AE"), "..:f6:ae");
     }

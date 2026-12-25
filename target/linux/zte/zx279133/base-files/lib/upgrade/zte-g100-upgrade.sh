@@ -59,6 +59,17 @@ g100_prepare_ramfs() {
 	rm -f /tmp/zwrt-upgrade-recovery
 	RAMFS_COPY_BIN="$RAMFS_COPY_BIN mktemp cmp head sha256sum fwtool jsonfilter usign
 		nanddump ubinfo ip nft dropbear dmesg df free ps tr gunzip"
+	if [ -x /rom/usr/sbin/zte-core ]; then
+		if [ "$RAM_ROOT" = /tmp/root ] && [ ! -L "$RAM_ROOT" ]; then
+			mkdir -p "$RAM_ROOT/usr/sbin" &&
+				ln -sf /rom/usr/sbin/zte-core "$RAM_ROOT/usr/sbin/ferro-upgrade" &&
+				ln -sf /rom/usr/sbin/zte-core "$RAM_ROOT/usr/sbin/zte-core" || :
+		fi
+		RAMFS_COPY_BIN="$RAMFS_COPY_BIN /rom/usr/sbin/zte-core"
+	else
+		[ -x /usr/sbin/zte-core ] && RAMFS_COPY_BIN="$RAMFS_COPY_BIN /usr/sbin/zte-core"
+		[ -x /usr/sbin/ferro-upgrade ] && RAMFS_COPY_BIN="$RAMFS_COPY_BIN /usr/sbin/ferro-upgrade"
+	fi
 	RAMFS_COPY_DATA="$RAMFS_COPY_DATA /rom/usr/share/zte-ota/keys/release-current.pub
 		/etc/group /etc/shells /etc/dropbear/authorized_keys /etc/dropbear/dropbear_*_host_key"
 	g100_stage_auth || v "未找到可安全沿用的局域网登录配置，故障时仅保留本机控制台。"
@@ -94,7 +105,8 @@ EOF
 }
 
 g100_preflight() {
-	local cmd backup_size=0 free leb vol count root name bad kerase kwrite uerase uwrite max_bad
+	local cmd backup_size=0 uncompressed_size=0 free leb vol count root name bad
+	local kerase kwrite uerase uwrite max_bad ubi_avail_bytes rootfs_lebs
 	# Never delete the current root or a still-mounted data volume.
 	awk '
 		$2 == "/" && $3 ~ /^(rootfs|tmpfs|ramfs)$/ { in_ram=1 }
@@ -107,55 +119,20 @@ g100_preflight() {
 	done
 	[ -c "/dev/mtd$kmtd" ] && [ -c "/dev/mtd$umtd" ] &&
 		zte_mtd_is_writeable "$kmtd" && zte_mtd_is_writeable "$umtd" || return 1
-	# N6 boots a fixed 15 MiB NAND read: all of it must fit, not just the
-	# payload. Check before removing either live UBI volume.
-	if [ "$board" = zte,g100p-17n6 ]; then
-		kerase="$(cat "/sys/class/mtd/mtd$kmtd/erasesize")" &&
-			kwrite="$(cat "/sys/class/mtd/mtd$kmtd/writesize")" &&
-			uerase="$(cat "/sys/class/mtd/mtd$umtd/erasesize")" &&
-			uwrite="$(cat "/sys/class/mtd/mtd$umtd/writesize")" || return 1
-		[ "$kerase" = "$uerase" ] && [ "$kwrite" = "$uwrite" ] || return 1
-		case "$kerase" in 131072|262144|524288) ;; *) return 1 ;; esac
-		case "$kwrite" in 2048|4096) ;; *) return 1 ;; esac
-		bad="$(cat "/sys/class/mtd/mtd$kmtd/bad_blocks")" || return 1
-		case "$bad" in ''|*[!0-9]*) return 1 ;; esac
-		max_bad=$(( (16777216 - 15728640) / kerase ))
-		[ "$bad" -le "$max_bad" ] || return 1
-	fi
-	if [ -n "$UPGRADE_BACKUP" ]; then
-		[ "$UPGRADE_BACKUP" = /tmp/sysupgrade.tgz ] && [ -s "$UPGRADE_BACKUP" ] &&
-			gunzip -t "$UPGRADE_BACKUP" || return 1
-		if ! tar tzf "$UPGRADE_BACKUP" >"$work/backup.list" 2>"$work/backup.err"; then
-			rm -f "$work/backup.list" "$work/backup.err"
-			return 1
-		fi
-		if grep -qi 'lone zero block' "$work/backup.err"; then
-			v "配置备份归档检测到孤立零块（可能截断用户配置），已中止升级。"
-			rm -f "$work/backup.list" "$work/backup.err"
-			return 1
-		fi
-		if ! awk '
-			{ gsub(/\/+/, "/"); sub(/^(\.\/|\/)+/, ""); gsub(/\/\.\//, "/") }
-			$0 == "" || $0 ~ /\/$/ { next }
-			$0 == "etc/uci-defaults/10_disable_services" { next }
-			$0 == "etc/backup/installed_packages.txt" { next }
-			$0 == "etc/backup/user_world_packages.txt" { next }
-			$0 == "etc/backup/upgrade-preserved-skipped.txt" { next }
-			$0 ~ /^etc\/mihomo\/([cC]ountry\.mmdb|geoip\.metadb|geoip\.dat|geosite\.dat|ASN\.mmdb)$/ { next }
-			$0 ~ /^etc\/sing-box\/(geoip|geosite)\.db$/ { next }
-			$0 ~ /^etc\/xray\/(geoip|geosite)\.dat$/ { next }
-			$0 ~ /^etc\/(init\.d\/|rc\.d\/S[0-9]*)(mihomo|lucky)$/ { next }
-			$0 ~ /^usr\/s?bin\// { next }
-			{ found = 1; exit 0 }
-			END { exit !found }
-		' "$work/backup.list"; then
-			v "配置备份归档缺少有效配置文件（空归档或已被截断），已中止升级。"
-			rm -f "$work/backup.list" "$work/backup.err"
-			return 1
-		fi
-		rm -f "$work/backup.list" "$work/backup.err"
-		backup_size="$(wc -c <"$UPGRADE_BACKUP")" || return 1
-	fi
+	# All G100 boards boot a fixed 15 MiB FIT ceiling inside the 16 MiB kernel MTD:
+	# verify NAND geometry and bad block budget BEFORE removing any live UBI volume.
+	kerase="$(cat "/sys/class/mtd/mtd$kmtd/erasesize")" &&
+		kwrite="$(cat "/sys/class/mtd/mtd$kmtd/writesize")" &&
+		uerase="$(cat "/sys/class/mtd/mtd$umtd/erasesize")" &&
+		uwrite="$(cat "/sys/class/mtd/mtd$umtd/writesize")" || return 1
+	[ "$kerase" = "$uerase" ] && [ "$kwrite" = "$uwrite" ] || return 1
+	case "$kerase" in 131072|262144|524288) ;; *) return 1 ;; esac
+	case "$kwrite" in 2048|4096) ;; *) return 1 ;; esac
+	bad="$(cat "/sys/class/mtd/mtd$kmtd/bad_blocks")" || return 1
+	case "$bad" in ''|*[!0-9]*) return 1 ;; esac
+	max_bad=$(( (16777216 - 15728640) / kerase ))
+	[ "$bad" -le "$max_bad" ] || return 1
+
 	ubidev="$(zte_find_ubi "$umtd")"
 	if [ -z "$ubidev" ]; then
 		ubiattach -m "$umtd" || return 1
@@ -174,8 +151,63 @@ g100_preflight() {
 		free=$((free + count))
 		[ "$name" != rootfs ] || root="$vol"
 	done
-	# Account for UBIFS overhead and the copied backup before erasing.
-	[ "$((free * leb))" -ge "$((rsz + backup_size + 24 * leb))" ] || return 1
+	ubi_avail_bytes=$((free * leb))
+	rootfs_lebs=$(( (rsz + leb - 1) / leb ))
+
+	if [ -n "$UPGRADE_BACKUP" ]; then
+		[ "$UPGRADE_BACKUP" = /tmp/sysupgrade.tgz ] && [ -s "$UPGRADE_BACKUP" ] || return 1
+		if command -v ferro-upgrade >/dev/null 2>&1; then
+			ferro-upgrade verify --mode upgrade \
+				--ubi-avail-bytes "$ubi_avail_bytes" \
+				--rootfs-bytes "$rsz" \
+				--leb-bytes "$leb" \
+				"$UPGRADE_BACKUP" || {
+				v "配置备份校验失败或目标存储剩余空间不足（含解压后容量），已中止升级。"
+				return 1
+			}
+		else
+			gunzip -t "$UPGRADE_BACKUP" || return 1
+			if ! tar tzf "$UPGRADE_BACKUP" >"$work/backup.list" 2>"$work/backup.err"; then
+				rm -f "$work/backup.list" "$work/backup.err"
+				return 1
+			fi
+			if grep -qi 'lone zero block' "$work/backup.err"; then
+				v "配置备份归档检测到孤立零块（可能截断用户配置），已中止升级。"
+				rm -f "$work/backup.list" "$work/backup.err"
+				return 1
+			fi
+			if ! awk '
+				{ gsub(/\/+/, "/"); sub(/^(\.\/|\/)+/, ""); gsub(/\/\.\//, "/") }
+				$0 == "" || $0 ~ /\/$/ { next }
+				$0 == "etc/uci-defaults/10_disable_services" { next }
+				$0 == "etc/backup/installed_packages.txt" { next }
+				$0 == "etc/backup/user_world_packages.txt" { next }
+				$0 == "etc/backup/upgrade-preserved-skipped.txt" { next }
+				$0 == "etc/backup/ferro-manifest.json" { next }
+				$0 == "etc/backup/pkg-restore-manifest.json" { next }
+				$0 ~ /^etc\/mihomo\/([cC]ountry\.mmdb|geoip\.metadb|geoip\.dat|geosite\.dat|ASN\.mmdb)$/ { next }
+				$0 ~ /^etc\/sing-box\/(geoip|geosite)\.db$/ { next }
+				$0 ~ /^etc\/xray\/(geoip|geosite)\.dat$/ { next }
+				$0 ~ /^etc\/(init\.d\/|rc\.d\/[SK][0-9]*)(mihomo|lucky)$/ { next }
+				$0 ~ /^usr\/s?bin\// { next }
+				{ found = 1; exit 0 }
+				END { exit !found }
+			' "$work/backup.list"; then
+				v "配置备份归档缺少有效配置文件（空归档或已被截断），已中止升级。"
+				rm -f "$work/backup.list" "$work/backup.err"
+				return 1
+			fi
+			rm -f "$work/backup.list" "$work/backup.err"
+			backup_size="$(wc -c <"$UPGRADE_BACKUP")" || return 1
+			uncompressed_size="$(gunzip -c "$UPGRADE_BACKUP" | wc -c)" || return 1
+			backup_size=$((backup_size))
+			uncompressed_size=$((uncompressed_size))
+			[ "$ubi_avail_bytes" -ge "$((rootfs_lebs * leb + backup_size + uncompressed_size + 24 * leb))" ] || return 1
+		fi
+	else
+		# Account for rounded-up rootfs LEBs and UBIFS overhead before erasing.
+		[ "$ubi_avail_bytes" -ge "$((rootfs_lebs * leb + 24 * leb))" ] || return 1
+	fi
 	if [ -n "$root" ] && [ -e "/dev/ubiblock${root#ubi}" ]; then
 		ubiblock -r "/dev/$root" || return 1
 	fi
@@ -183,12 +215,18 @@ g100_preflight() {
 }
 
 g100_readback() {
-	local source="$1" len="$2" expected="$3" actual
-	head -c "$len" "$source" >"$work/verify" || return 1
-	[ "$(wc -c <"$work/verify")" -eq "$len" ] || return 1
-	actual="$(g100_sha256 "$work/verify")" || return 1
-	rm -f "$work/verify"
-	[ "$actual" = "$expected" ]
+	local source="$1" len="$2" expected="$3" actual rc_file="$work/readback.rc"
+	rm -f "$rc_file"
+	actual="$(
+		( head -c "$len" "$source"; printf '%s\n' "$?" >"$rc_file" ) | sha256sum
+	)" || return 1
+	if [ "$(cat "$rc_file" 2>/dev/null)" != 0 ]; then
+		rm -f "$rc_file"
+		return 1
+	fi
+	rm -f "$rc_file"
+	actual="${actual%% *}"
+	[ "${#actual}" = 64 ] && [ "$actual" = "$expected" ]
 }
 
 g100_persist() {
@@ -229,12 +267,14 @@ g100_write_volumes() {
 }
 
 g100_write_kernel() {
-	local dev="/dev/mtd$kmtd"
+	local dev="/dev/mtd$kmtd" rc=0
 	flash_erase "$dev" 0 0 && nandwrite -p "$dev" "$work/kernel" && sync || return 1
 	# nanddump may pad to a page boundary. Check its own exit status first,
 	# then require exactly the expected payload bytes, excluding padding.
 	nanddump -q --bb=skipbad -l "$ksz" -f "$work/dump" "$dev" || return 1
-	g100_readback "$work/dump" "$ksz" "$ksha"
+	g100_readback "$work/dump" "$ksz" "$ksha" || rc=1
+	rm -f "$work/dump"
+	return "$rc"
 }
 
 g100_write_transaction() {

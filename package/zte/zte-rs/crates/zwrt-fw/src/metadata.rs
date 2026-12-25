@@ -3,16 +3,18 @@
 //!
 //! Formally decouples packet-level `meta mark` (policy routing / multi-WAN egress /
 //! proxy bypass / VPN exemption / flowtable admission gate / policy generation) from
-//! flow-level `ct mark` (exclusively owned by ZX279133 Patch 317 SQM `0x5351_xxxx`).
+//! flow-level `ct mark` (exclusively owned by ZX279133 Patch 317 SQM `0x5300_xxxx`).
 //!
 //! Kernel Patch 317 (`317-netfilter-flowtable-sqm-learn.patch:1319-1347`) occupies
 //! all 32 bits of `ct->mark`:
-//! - `[31:16]` (`0xFFFF_0000`): SQM signature prefix `0x5351_0000` (and legacy pin / L7 drop `0x5351_fffe`)
+//! - `[31:16]` (`0xFFFF_0000`): SQM signature prefix `0x5300_0000` (keeping bits `[23:16]`
+//!   `0x00FF_0000` strictly zero to avoid Tailscale `mangle PREROUTING` collisions;
+//!   legacy pin `0x5300_4d00..0x5300_4d07`, L7 drop `0x5300_fffe`)
 //! - `[15:8]`  (`0x0000_FF00`): observation packet counter / FIN_* / classification origin tag
 //! - `[7:3]`   (`0x0000_00F8`): EXEMPT | PINNED | BT | FAST | FINAL flags
 //! - `[2:0]`   (`0x0000_0007`): hardware queue Q0..Q7
 //!
-//! Because Patch 317 treats any non-zero, non-`0x5351` `ct->mark` as external interference
+//! Because Patch 317 treats any non-zero, non-`0x5300` `ct->mark` as external interference
 //! (`K/317:4607-4633`), no other subsystem (Multi-WAN, PBR, VPN) may claim or write any bit
 //! of `ct mark`. All routing, VPN, proxy, and generation state MUST live in disjoint bitfields
 //! of packet-level `meta mark` and be updated exclusively with masked read-modify-write rules.
@@ -26,10 +28,10 @@ use zte_sys::json::JsonWriter;
 
 pub const CT_MARK_FULL_MASK: u32 = 0xFFFF_FFFF;
 pub const SQM_CT_PREFIX_MASK: u32 = 0xFFFF_0000;
-pub const SQM_CT_PREFIX: u32 = 0x5351_0000;
+pub const SQM_CT_PREFIX: u32 = 0x5300_0000;
 pub const SQM_CT_LEGACY_MASK: u32 = 0xFFFF_FFF8;
-pub const SQM_CT_LEGACY_PREFIX: u32 = 0x5351_4D00;
-pub const SQM_CT_L7_APP_DROP: u32 = 0x5351_FFFE;
+pub const SQM_CT_LEGACY_PREFIX: u32 = 0x5300_4D00;
+pub const SQM_CT_L7_APP_DROP: u32 = 0x5300_FFFE;
 pub const SQM_CT_META_MASK: u32 = 0x0000_FF00;
 pub const SQM_CT_FLAGS_MASK: u32 = 0x0000_00F8;
 pub const SQM_CT_QUEUE_MASK: u32 = 0x0000_0007;
@@ -210,7 +212,7 @@ pub enum MetadataConflictError {
         owner: MetadataOwner,
         plane: MarkPlane,
     },
-    /// SQM `ct mark` is missing the mandatory `0x5351` upper-16 prefix.
+    /// SQM `ct mark` is missing the mandatory `0x5300` upper-16 prefix.
     InvalidSqmCtMark {
         value: u32,
         reason: String,
@@ -401,7 +403,7 @@ impl PolicyMetadataContract {
                 plane: MarkPlane::CtMark,
                 mask: CT_MARK_FULL_MASK,
                 description:
-                    "Patch 317 SQM exclusive 32-bit encoding ([31:16]=0x5351, [15:8]=meta, [7:3]=flags, [2:0]=Q0..Q7)"
+                    "Patch 317 SQM exclusive 32-bit encoding ([31:16]=0x5300, [15:8]=meta, [7:3]=flags, [2:0]=Q0..Q7)"
                         .to_string(),
             }],
         }
@@ -617,7 +619,7 @@ impl PolicyMetadataContract {
     }
 
     /// Validate and emit an nftables `ct mark set` expression.
-    /// Rejects ANY owner other than `MetadataOwner::SqmClassifier` and any non-`0x5351` value.
+    /// Rejects ANY owner other than `MetadataOwner::SqmClassifier` and any non-`0x5300` value.
     pub fn nft_set_ct_mark_expr(
         &self,
         owner: &MetadataOwner,
@@ -732,7 +734,7 @@ pub fn decode_and_validate_sqm_ct_mark(mark: u32) -> Result<SqmCtMarkDecoded, Me
     if (mark & SQM_CT_PREFIX_MASK) != SQM_CT_PREFIX {
         return Err(MetadataConflictError::InvalidSqmCtMark {
             value: mark,
-            reason: "upper 16 bits [31:16] must equal 0x5351 (Patch 317 SQM prefix)".to_string(),
+            reason: "upper 16 bits [31:16] must equal 0x5300 (Patch 317 SQM prefix)".to_string(),
         });
     }
     let is_l7_app_drop = mark == SQM_CT_L7_APP_DROP;
@@ -753,7 +755,7 @@ pub fn decode_and_validate_sqm_ct_mark(mark: u32) -> Result<SqmCtMarkDecoded, Me
 }
 
 /// Static audit of a compiled nftables ruleset verifying P0-04 metadata isolation:
-/// - Every `ct mark set 0x...` writes a valid `0x5351_xxxx` SQM value (never multi-WAN/VPN).
+/// - Every `ct mark set 0x...` writes a valid `0x5300_xxxx` SQM value (never multi-WAN/VPN).
 /// - Multi-WAN and VPN chains never write `ct mark`.
 /// - SQM/HQoS rules never write `meta mark`.
 pub fn audit_ruleset_metadata_isolation(ruleset: &str) -> Result<MetadataIsolationAudit, Vec<String>> {

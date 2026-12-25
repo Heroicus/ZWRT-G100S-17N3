@@ -8,6 +8,7 @@ use std::path::Path;
 use zte_sys::json::JsonWriter;
 
 use crate::http::{HttpRequest, HttpResponse};
+use crate::infra::tx::TxCommitResult;
 use crate::snapshot::BoardCapabilities;
 
 use super::downloads::{
@@ -21,7 +22,8 @@ use super::proxy::{
 };
 use super::shared::{
     any_path_exists, canonical_app_id, collect_app_logs, redact_sub_url, resolve_path,
-    scan_proc_for_names, JsonParser, UciDoc, DEFAULT_LUCKY_PORT, PROXY_ENGINES, TPROXY_SELF_MARK,
+    scan_proc_for_names, AppDetailReply, JsonParser, UciDoc, DEFAULT_LUCKY_PORT, PROXY_ENGINES,
+    TPROXY_SELF_MARK,
 };
 use super::tunnels::{
     handle_frpc_post, handle_tailscale_post, handle_zerotier_post, load_frpc_config,
@@ -470,6 +472,7 @@ fn render_app_detail_json_with_version(
         message,
         None,
         version,
+        None,
     )
 }
 
@@ -483,6 +486,7 @@ fn render_app_detail_json_ex(
     message: Option<&str>,
     tailscale_login_url_fallback: Option<&str>,
     version: Option<&str>,
+    tx_commit: Option<&TxCommitResult>,
 ) -> String {
     let proc_root = resolve_path(sysroot, "/proc");
     let mut w = JsonWriter::with_capacity(1024);
@@ -536,6 +540,7 @@ fn render_app_detail_json_ex(
             w.kv_bool("advertise_exit_node", pref.advertise_exit_node);
             w.kv_bool("accept_routes", pref.accept_routes);
             w.kv_bool("accept_dns", pref.accept_dns);
+            w.kv_str("netfilter_mode", pref.effective_netfilter_mode());
             w.kv_bool("has_auth_key", pref.has_auth_key);
             w.key_arr("peers");
             for p in &live.peers {
@@ -867,6 +872,9 @@ fn render_app_detail_json_ex(
     if let Some(msg) = message {
         w.kv_str("message", msg);
     }
+    if let Some(tx) = tx_commit {
+        tx.to_json_fields(&mut w);
+    }
     w.end_obj();
     w.into_string()
 }
@@ -1039,15 +1047,15 @@ pub fn handle_app_config_post(
         return HttpResponse::json(200, w.into_string());
     }
 
-    let result = match app {
-        "tailscale" => handle_tailscale_post(&root, &action, sysroot, req_id),
-        "zerotier" => handle_zerotier_post(&root, &action, sysroot, req_id),
-        "frpc" => handle_frpc_post(&root, &action, sysroot, req_id),
-        "aria2" => handle_aria2_post(&root, &action, sysroot, req_id),
+    let result: Result<(AppDetailReply, Option<TxCommitResult>), HttpResponse> = match app {
+        "tailscale" => handle_tailscale_post(&root, &action, sysroot, req_id).map(|r| (r, None)),
+        "zerotier" => handle_zerotier_post(&root, &action, sysroot, req_id).map(|r| (r, None)),
+        "frpc" => handle_frpc_post(&root, &action, sysroot, req_id).map(|r| (r, None)),
+        "aria2" => handle_aria2_post(&root, &action, sysroot, req_id).map(|r| (r, None)),
         "sing-box" | "xray-core" | "mihomo" => {
             handle_proxy_engine_post(app, &root, &action, sysroot, req_id)
         }
-        "lucky" => handle_lucky_post(&action, sysroot, req_id),
+        "lucky" => handle_lucky_post(&action, sysroot, req_id).map(|r| (r, None)),
         _ => {
             return HttpResponse::error_json(
                 400,
@@ -1058,7 +1066,7 @@ pub fn handle_app_config_post(
         }
     };
     match result {
-        Ok(reply) => HttpResponse::json(
+        Ok((reply, tx_commit)) => HttpResponse::json(
             200,
             render_app_detail_json_ex(
                 app,
@@ -1069,6 +1077,7 @@ pub fn handle_app_config_post(
                 Some(&reply.message),
                 reply.tailscale_login_url_fallback.as_deref(),
                 reply.version.as_deref(),
+                tx_commit.as_ref(),
             ),
         ),
         Err(resp) => resp,
@@ -1357,12 +1366,14 @@ mod tests {
             .unwrap()
             .contains("mixed-port: 7890"));
 
-        // Verify tproxy nft ruleset generation.
+        // Verify tproxy nft ruleset generation uses masked RMW preserving meta mark [31:8].
         let nft = render_tproxy_nft(7895, 1);
         assert!(nft.contains("table inet ferro_tproxy {"));
         assert!(nft.contains("meta mark 0xff return"));
-        assert!(nft.contains("tproxy ip to :7895 meta mark set 0x1 accept"));
-        assert!(nft.contains("tproxy ip6 to :7895 meta mark set 0x1 accept"));
+        assert!(nft.contains("tproxy ip to :7895 meta mark set meta mark & 0xffffff00 | 0x1 accept"));
+        assert!(nft.contains("tproxy ip6 to :7895 meta mark set meta mark & 0xffffff00 | 0x1 accept"));
+        assert!(!nft.contains("meta mark set 0x1 "));
+        assert!(zwrt_fw::audit_ruleset_metadata_isolation(&nft).is_ok());
 
         // Verify >512 KiB config rejection.
         let oversized = format!(
@@ -1440,10 +1451,15 @@ mod tests {
             advertise_exit_node: false,
             accept_routes: true,
             accept_dns: false,
+            netfilter_mode: "off".to_string(),
             has_auth_key: false,
         };
         let args_interactive = build_tailscale_up_args(&ts_pref, None);
         assert!(args_interactive.iter().any(|a| a == "--timeout=5s"), "{args_interactive:?}");
+        assert!(
+            args_interactive.iter().any(|a| a == "--netfilter-mode=off"),
+            "{args_interactive:?}"
+        );
         let args_with_key = build_tailscale_up_args(&ts_pref, Some("tskey-auth-abc"));
         assert!(args_with_key.iter().any(|a| a == "--accept-dns=false"));
         assert!(args_with_key.iter().any(|a| a == "--timeout=8s"), "{args_with_key:?}");

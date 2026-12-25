@@ -14,10 +14,19 @@ env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', GIT_OPTIONAL_LOCKS='0')
 env.pop('ZWRT_OTA_TEST_RELEASE', None)
 
 
+def diff_base():
+    for ref in ('302abdb480', 'HEAD'):
+        if subprocess.run(['git', 'rev-parse', '--verify', '--quiet', ref + '^{commit}'],
+                          cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            return ref
+    return 'HEAD'
+
+
 def changed_paths():
     # Works before commit as well as on the resulting feature branch.
+    base = diff_base()
     paths = set()
-    for args in (['diff', '--name-only', '--diff-filter=ACMR', '-z', '302abdb480', '--'],
+    for args in (['diff', '--name-only', '--diff-filter=ACMR', '-z', base, '--'],
                  ['ls-files', '--others', '--exclude-standard', '-z']):
         files = subprocess.check_output(['git', *args], cwd=ROOT, env=env)
         paths.update(Path(os.fsdecode(p)) for p in files.split(b'\0') if p)
@@ -44,9 +53,10 @@ def main():
 
     py = (sys.executable, '-B')
     for suite in ('ota', 'release', 'pon', 'accel', 'fault-injection', 'dataplane',
-                  'ksmbd', 'ui', 'woe', 'wifi7'):
+                  'ksmbd', 'ui', 'woe', 'wifi7', 'ferroos'):
         pattern = '*.py' if suite == 'wifi7' else 'test*.py'
         run(*py, '-m', 'unittest', 'discover', '-s', 'tests/' + suite, '-p', pattern, '-v')
+    run(*py, 'tools/g100s-17n3/verify-ferro40-gates.py', '--require-dist')
     for path in ('pon/verify.py', 'dataplane/replay.py'):
         run(*py, 'tests/' + path)
     uci = shutil.which('uci')
@@ -57,6 +67,7 @@ def main():
         run(*py, 'tests/wifi7/mlo.py', '--uci', uci)
     else:
         print('SKIP tests/wifi7/mlo.py: no offline host UCI; run --build-uci in CI')
+    run('node', '--test', 'tests/ferroos/test_ferro_web.mjs')
     for path in ('home/test_zte_home.js', 'accel/test_home_apps.js', 'accel/pon_runtime.js',
                  'accel/test_view.js', 'pon/pages.cjs', 'pon/olt_ui.cjs',
                  'ui/test_global_theme.js', 'ui/test_simplified_pages.cjs', 'wifi7/ui.js', 'wifi7/roam_ui.js'):
@@ -75,7 +86,7 @@ def main():
               or any(s in path for s in ('/lib/upgrade/', '/lib/preinit/', '/etc/hotplug.d/',
                                          '/etc/init.d/', '/etc/uci-defaults/'))):
             run('sh', '-n', rel)
-    run('git', 'diff', '--check', '302abdb480', '--')
+    run('git', 'diff', '--check', diff_base(), '--')
     print(f'Host checks: {ran} commands, {len(failed)} failed', flush=True)
     for item in failed:
         print('FAILED:', item)

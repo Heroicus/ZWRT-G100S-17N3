@@ -48,5 +48,5 @@ service_stopped() {
 }
 
 service_triggers() {
-	procd_add_reload_trigger "sqm-npu" "network" "firewall" "system"
+	procd_add_reload_trigger "sqm-npu" "network"
 }

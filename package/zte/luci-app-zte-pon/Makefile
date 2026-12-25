@@ -13,15 +13,11 @@ PKG_LICENSE:=GPL-2.0-only
 # P0-02: Strip headless runtime files from LuCI staging root so zte-pon-runtime
 # owns all non-UI configs, init scripts, uci-defaults, and CLI symlinks without overlap.
 define Build/Prepare/luci-app-zte-pon
-	rm -f $(PKG_BUILD_DIR)/root/usr/sbin/zte-pon-mgr \
-		$(PKG_BUILD_DIR)/root/etc/config/multidial \
+	rm -f $(PKG_BUILD_DIR)/root/etc/config/multidial \
 		$(PKG_BUILD_DIR)/root/etc/config/zwrt-olt \
-		$(PKG_BUILD_DIR)/root/etc/init.d/zwrt-olt \
-		$(PKG_BUILD_DIR)/root/etc/uci-defaults/99-zte-pon-wan-proto
-	rmdir $(PKG_BUILD_DIR)/root/usr/sbin \
-		$(PKG_BUILD_DIR)/root/etc/config \
+		$(PKG_BUILD_DIR)/root/etc/init.d/zwrt-olt
+	rmdir $(PKG_BUILD_DIR)/root/etc/config \
 		$(PKG_BUILD_DIR)/root/etc/init.d \
-		$(PKG_BUILD_DIR)/root/etc/uci-defaults \
 		$(PKG_BUILD_DIR)/root/etc 2>/dev/null || true
 endef
 
@@ -48,8 +44,8 @@ endef
 
 define Package/zte-pon-runtime/description
   Headless execution runtime decoupled from luci-app-zte-pon: owns /etc/config/multidial,
-  /etc/config/zwrt-olt, /etc/init.d/zwrt-olt, /etc/uci-defaults/99-zte-pon-wan-proto,
-  and /usr/sbin/zte-pon-mgr without requiring LuCI.
+  /etc/config/zwrt-olt, /etc/init.d/zwrt-olt, and /usr/sbin/zte-pon-mgr without
+  requiring LuCI.
 endef
 
 define Package/zte-pon-runtime/conffiles
@@ -58,11 +54,10 @@ define Package/zte-pon-runtime/conffiles
 endef
 
 define Package/zte-pon-runtime/install
-	$(INSTALL_DIR) $(1)/etc/config $(1)/etc/init.d $(1)/etc/uci-defaults $(1)/usr/sbin
+	$(INSTALL_DIR) $(1)/etc/config $(1)/etc/init.d $(1)/usr/sbin
 	$(INSTALL_CONF) ./root/etc/config/multidial $(1)/etc/config/multidial
 	$(INSTALL_CONF) ./root/etc/config/zwrt-olt $(1)/etc/config/zwrt-olt
 	$(INSTALL_BIN) ./root/etc/init.d/zwrt-olt $(1)/etc/init.d/zwrt-olt
-	$(INSTALL_BIN) ./root/etc/uci-defaults/99-zte-pon-wan-proto $(1)/etc/uci-defaults/99-zte-pon-wan-proto
 	$(LN) zte-core $(1)/usr/sbin/zte-pon-mgr
 endef
 

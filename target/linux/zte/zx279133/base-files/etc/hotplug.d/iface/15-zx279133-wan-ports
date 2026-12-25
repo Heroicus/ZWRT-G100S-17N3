@@ -1,8 +1,22 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Run BEFORE 20-firewall so NPPT/USCH/UOPC WAN port roles converge before fw4
 # binds flowtable devices on ifup/ifupdate/ifdown.
-case "$ACTION" in
-ifup|ifdown|ifupdate)
-	/usr/libexec/zx279133-wan-ports --hotplug "$INTERFACE" "$ACTION"
+case "${INTERFACE:-}" in
+""|loopback|lan|lan[0-9]*|lan_*|zte_iptv*) exit 0 ;;
+esac
+
+case "${ACTION:-}" in
+ifup|ifdown)
+	;;
+ifupdate)
+	[ "${IFUPDATE_ADDRESSES:-0}" = "1" ] || [ "${IFUPDATE_LINK:-0}" = "1" ] || exit 0
+	;;
+*)
+	exit 0
 	;;
 esac
+
+/usr/libexec/zx279133-wan-ports --hotplug "$INTERFACE" "$ACTION"
+if [ -x /usr/sbin/sqm-npu-ctl ]; then
+	/usr/sbin/sqm-npu-ctl hotplug-sync --kind iface --name "${INTERFACE:-}" --action "${ACTION:-}" </dev/null >/dev/null 2>&1 &
+fi

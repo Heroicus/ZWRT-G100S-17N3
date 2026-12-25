@@ -10,7 +10,7 @@
 //! - Strips `LD_PRELOAD` before spawning any OpenWrt init/CLI command.
 //! - Full `sysroot` isolation for deterministic offline unit testing.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(target_os = "linux")]
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
@@ -33,7 +33,8 @@ use crate::http::{
     extract_json_bool, extract_json_string, extract_json_u64, HttpRequest, HttpResponse,
     MAX_FILETRANSFER_BYTES,
 };
-use crate::infra::sys::{write_atomic_0644, write_atomic_mode};
+use crate::infra::sys::{has_control_chars as has_any_control_char, write_atomic_mode};
+use crate::infra::tx::{apply_sync_bundle, TxBundle, TxFileChange};
 use crate::infra::uci::{is_uci_truthy, UciDoc, UciDocSection as UciSection};
 use crate::live_hw::fs_avail_bytes;
 use crate::receipt::{
@@ -58,6 +59,224 @@ fn ensure_globals_mut(doc: &mut UciDoc) -> &mut UciSection {
 // Narrower than infra::sys::has_control_chars (only NUL/CR/LF); kept to preserve behavior.
 fn has_control_chars(s: &str) -> bool {
     s.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n'))
+}
+
+const KSMBD_PWDDB_PATH: &str = "/etc/ksmbd/ksmbdpwd.db";
+const MAX_SMB_USERS_PER_SHARE: usize = 16;
+
+/// Strict SMB username validation (`^[A-Za-z0-9_.-]{1,32}$`, rejecting leading `-`, `.`, `..`,
+/// whitespace, colons, control chars, and shell metacharacters).
+pub fn is_valid_smb_username(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && !s.starts_with('-')
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// Parse and strictly validate a comma-separated SMB `users` ACL string.
+pub fn parse_smb_users(raw: &str) -> Result<Vec<String>, &'static str> {
+    if raw.len() > 128 || has_any_control_char(raw) {
+        return Err("SMB users list must be <=128 bytes without control characters");
+    }
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for tok in raw.split(',') {
+        let u = tok.trim();
+        if u.is_empty() {
+            continue;
+        }
+        if !is_valid_smb_username(u) {
+            return Err("SMB username must match ^[A-Za-z0-9_.-]{1,32}$ without leading '-'");
+        }
+        if seen.insert(u.to_string()) {
+            out.push(u.to_string());
+            if out.len() > MAX_SMB_USERS_PER_SHARE {
+                return Err("too many SMB users on a single share (max 16)");
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Strictly validate an SMB password: empty means "keep existing password unchanged";
+/// non-empty must be 1..=128 UTF-8 bytes (`ksmbd-tools` `MAX_NT_PWD_LEN - 1`) without
+/// any ASCII control characters (NUL, CR, LF, TAB, ESC, DEL, etc.).
+pub fn validate_smb_password(password: &str) -> Result<(), &'static str> {
+    if password.is_empty() {
+        return Ok(());
+    }
+    if password.len() > 128 {
+        return Err("SMB password must be 1-128 bytes");
+    }
+    if has_any_control_char(password) {
+        return Err("SMB password must not contain control characters");
+    }
+    Ok(())
+}
+
+/// Pure-Rust RFC 1320 MD4 digest (matches `ksmbd-tools` `adduser/md4_hash.c`).
+fn md4_digest(data: &[u8]) -> [u8; 16] {
+    #[inline]
+    fn f(x: u32, y: u32, z: u32) -> u32 {
+        (x & y) | ((!x) & z)
+    }
+    #[inline]
+    fn g(x: u32, y: u32, z: u32) -> u32 {
+        (x & y) | (x & z) | (y & z)
+    }
+    #[inline]
+    fn h(x: u32, y: u32, z: u32) -> u32 {
+        x ^ y ^ z
+    }
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let mut state: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+    let mut w = [0u32; 16];
+
+    for chunk in msg.chunks_exact(64) {
+        for (i, slot) in w.iter_mut().enumerate() {
+            let o = i * 4;
+            *slot = u32::from_le_bytes([chunk[o], chunk[o + 1], chunk[o + 2], chunk[o + 3]]);
+        }
+        let [mut a, mut b, mut c, mut d] = state;
+
+        // Round 1
+        for i in (0..16).step_by(4) {
+            a = a.wrapping_add(f(b, c, d)).wrapping_add(w[i]).rotate_left(3);
+            d = d.wrapping_add(f(a, b, c)).wrapping_add(w[i + 1]).rotate_left(7);
+            c = c.wrapping_add(f(d, a, b)).wrapping_add(w[i + 2]).rotate_left(11);
+            b = b.wrapping_add(f(c, d, a)).wrapping_add(w[i + 3]).rotate_left(19);
+        }
+        // Round 2
+        for i in 0..4 {
+            a = a.wrapping_add(g(b, c, d)).wrapping_add(w[i]).wrapping_add(0x5a82_7999).rotate_left(3);
+            d = d.wrapping_add(g(a, b, c)).wrapping_add(w[i + 4]).wrapping_add(0x5a82_7999).rotate_left(5);
+            c = c.wrapping_add(g(d, a, b)).wrapping_add(w[i + 8]).wrapping_add(0x5a82_7999).rotate_left(9);
+            b = b.wrapping_add(g(c, d, a)).wrapping_add(w[i + 12]).wrapping_add(0x5a82_7999).rotate_left(13);
+        }
+        // Round 3
+        for &i in &[0usize, 2, 1, 3] {
+            a = a.wrapping_add(h(b, c, d)).wrapping_add(w[i]).wrapping_add(0x6ed9_eba1).rotate_left(3);
+            d = d.wrapping_add(h(a, b, c)).wrapping_add(w[i + 8]).wrapping_add(0x6ed9_eba1).rotate_left(9);
+            c = c.wrapping_add(h(d, a, b)).wrapping_add(w[i + 4]).wrapping_add(0x6ed9_eba1).rotate_left(11);
+            b = b.wrapping_add(h(c, d, a)).wrapping_add(w[i + 12]).wrapping_add(0x6ed9_eba1).rotate_left(15);
+        }
+
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+    }
+
+    let mut out = [0u8; 16];
+    for (i, word) in state.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    msg.fill(0);
+    w.fill(0);
+    state.fill(0);
+    out
+}
+
+/// Standard RFC 4648 Base64 encoder (matches GLib `g_base64_encode` used by `ksmbd-tools`).
+fn base64_encode_std(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Compute `base64(MD4(UTF-16LE(password)))` exactly as `ksmbd.adduser` writes to
+/// `/etc/ksmbd/ksmbdpwd.db`, zeroizing sensitive intermediates without exposing plaintext
+/// passwords in process argv or triggering `ksmbd-tools` non-TTY `termios` stdin UB.
+pub fn ksmbd_nt_hash_b64(password: &str) -> String {
+    let mut utf16le = Vec::with_capacity(password.len() * 2);
+    for unit in password.encode_utf16() {
+        utf16le.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut digest = md4_digest(&utf16le);
+    utf16le.fill(0);
+    let encoded = base64_encode_std(&digest);
+    digest.fill(0);
+    encoded
+}
+
+fn parse_ksmbd_pwddb(raw: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let Some((user, hash)) = t.split_once(':') else {
+            continue;
+        };
+        let u = user.trim();
+        let h = hash.trim();
+        if u.is_empty()
+            || u.contains(':')
+            || has_any_control_char(u)
+            || h.is_empty()
+            || !h
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        {
+            continue;
+        }
+        map.insert(u.to_string(), h.to_string());
+    }
+    map
+}
+
+fn render_ksmbd_pwddb(entries: &BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(entries.len() * 40);
+    for (u, h) in entries {
+        out.push_str(u);
+        out.push(':');
+        out.push_str(h);
+        out.push('\n');
+    }
+    out
+}
+
+fn ksmbd_should_restart(doc: &UciDoc, sysroot: Option<&Path>) -> bool {
+    doc.first_by_type("globals")
+        .and_then(|s| s.get_option("enabled"))
+        .map(|v| is_uci_truthy(Some(v)))
+        .unwrap_or_else(|| {
+            scan_ksmbd_pid(&resolve_in_sysroot(sysroot, "/proc")).is_some()
+                || is_ksmbd_rc_enabled(sysroot)
+        })
 }
 
 fn extract_bool_flexible(json: &str, key: &str) -> Option<bool> {
@@ -934,6 +1153,9 @@ fn render_storage_json(
     let ksmbd_cfg_path = resolve_in_sysroot(sysroot, "/etc/config/ksmbd");
     let ksmbd_raw = fs::read_to_string(&ksmbd_cfg_path).unwrap_or_default();
     let ksmbd_doc = UciDoc::parse(&ksmbd_raw);
+    let pwddb_raw =
+        fs::read_to_string(resolve_in_sysroot(sysroot, KSMBD_PWDDB_PATH)).unwrap_or_default();
+    let pwddb_users: BTreeSet<String> = parse_ksmbd_pwddb(&pwddb_raw).into_keys().collect();
     let cifs_supported = detect_cifs_supported(sysroot);
     let cifs_cfg_path = resolve_in_sysroot(sysroot, "/etc/config/cifs");
     let cifs_raw = fs::read_to_string(&cifs_cfg_path).unwrap_or_default();
@@ -1030,6 +1252,11 @@ fn render_storage_json(
     w.kv_str("name", server_name);
     w.kv_str("description", description);
     w.kv_str("interface", iface);
+    w.key_arr("pwddb_users");
+    for u in &pwddb_users {
+        w.val_str(u);
+    }
+    w.end_arr();
     w.end_obj();
 
     w.key_arr("shares");
@@ -1055,6 +1282,14 @@ fn render_storage_json(
             .get_option("browseable")
             .map(|v| is_uci_truthy(Some(v)))
             .unwrap_or(true);
+        let users_val = sec.get_option("users").unwrap_or("");
+        let share_users: Vec<&str> = users_val
+            .split(',')
+            .map(|u| u.trim())
+            .filter(|u| !u.is_empty())
+            .collect();
+        let has_password = !share_users.is_empty()
+            && share_users.iter().all(|u| pwddb_users.contains(*u));
         w.begin_obj();
         w.kv_str("id", sec.name.as_deref().unwrap_or(&format!("share_{idx}")));
         w.kv_str("name", sname);
@@ -1062,7 +1297,9 @@ fn render_storage_json(
         w.kv_bool("read_only", read_only);
         w.kv_bool("guest_ok", guest_ok);
         w.kv_bool("browseable", browseable);
-        w.kv_str("users", sec.get_option("users").unwrap_or(""));
+        w.kv_str("users", users_val);
+        w.kv_bool("has_password", has_password);
+        w.kv_bool("has_user", has_password);
         w.kv_str("comment", sec.get_option("comment").unwrap_or(""));
         w.end_obj();
     }
@@ -1333,16 +1570,14 @@ pub fn handle_services_storage_post(
                     }
                 }
             }
-            if let Err(e) = write_atomic_0644(&cfg_path, &doc.render()) {
-                return HttpResponse::error_json(500, "UCI_WRITE_ERROR", &e, request_id);
-            }
-
-            let applied_live = if sysroot.is_none() {
-                if let Err(e) = run_clean_status("uci", &["commit", "ksmbd"]) {
-                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
-                }
-                let init = Path::new("/etc/init.d/ksmbd");
-                if init.exists() {
+            let bundle = TxBundle::new("storage_ksmbd").with_file(TxFileChange::uci(
+                "ksmbd",
+                "/etc/config/ksmbd",
+                doc.render(),
+                0o644,
+            ));
+            if let Err(e) = apply_sync_bundle(sysroot, &bundle, |_| Ok(()), || {
+                if sysroot.is_none() && Path::new("/etc/init.d/ksmbd").exists() {
                     if enabled == Some(false) {
                         let _ = run_clean_status("/etc/init.d/ksmbd", &["disable"]);
                         let _ = run_clean_status("/etc/init.d/ksmbd", &["stop"]);
@@ -1350,20 +1585,14 @@ pub fn handle_services_storage_post(
                         if enabled == Some(true) {
                             let _ = run_clean_status("/etc/init.d/ksmbd", &["enable"]);
                         }
-                        if let Err(e) = run_clean_status("/etc/init.d/ksmbd", &["restart"]) {
-                            return HttpResponse::error_json(
-                                500,
-                                "SERVICE_CONTROL_ERROR",
-                                &e,
-                                request_id,
-                            );
-                        }
+                        run_clean_status("/etc/init.d/ksmbd", &["restart"])?;
                     }
                 }
-                true
-            } else {
-                false
-            };
+                Ok(())
+            }) {
+                return e.to_http_response(request_id);
+            }
+            let applied_live = sysroot.is_none();
 
             HttpResponse::json(
                 200,
@@ -1407,17 +1636,58 @@ pub fn handle_services_storage_post(
             let read_only = extract_bool_flexible(&body, "read_only").unwrap_or(false);
             let guest_ok = extract_bool_flexible(&body, "guest_ok").unwrap_or(true);
             let browseable = extract_bool_flexible(&body, "browseable").unwrap_or(true);
-            let users = extract_json_string(&body, "users")
+            let users_raw = extract_json_string(&body, "users")
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default();
-            if has_control_chars(&users) || users.len() > 128 {
+            let mut password_bytes = extract_json_string(&body, "password")
+                .unwrap_or_default()
+                .into_bytes();
+            let password_is_empty = password_bytes.is_empty();
+            if let Ok(pw_str) = std::str::from_utf8(&password_bytes) {
+                if let Err(msg) = validate_smb_password(pw_str) {
+                    password_bytes.fill(0);
+                    return HttpResponse::error_json(400, "VALIDATION_ERROR", msg, request_id);
+                }
+            } else {
+                password_bytes.fill(0);
                 return HttpResponse::error_json(
                     400,
                     "VALIDATION_ERROR",
-                    "invalid users value",
+                    "SMB password must be valid UTF-8",
                     request_id,
                 );
             }
+
+            let parsed_users = if guest_ok {
+                if !password_is_empty {
+                    password_bytes.fill(0);
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "关闭访客免密并指定允许用户后才可设置 SMB 密码",
+                        request_id,
+                    );
+                }
+                Vec::new()
+            } else {
+                match parse_smb_users(&users_raw) {
+                    Ok(list) => list,
+                    Err(msg) => {
+                        password_bytes.fill(0);
+                        return HttpResponse::error_json(400, "VALIDATION_ERROR", msg, request_id);
+                    }
+                }
+            };
+            if !password_is_empty && parsed_users.is_empty() {
+                password_bytes.fill(0);
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "设置 SMB 密码时必须指定至少一个允许用户",
+                    request_id,
+                );
+            }
+            let normalized_users = parsed_users.join(",");
 
             let raw = fs::read_to_string(&cfg_path).unwrap_or_default();
             let mut doc = UciDoc::parse(&raw);
@@ -1438,34 +1708,65 @@ pub fn handle_services_storage_post(
             sec.set_option("browseable", if browseable { "yes" } else { "no" });
             sec.set_option("create_mask", "0666");
             sec.set_option("dir_mask", "0777");
-            if guest_ok || users.is_empty() {
+            if guest_ok || normalized_users.is_empty() {
                 sec.delete_option("users");
             } else {
-                sec.set_option("users", &users);
+                sec.set_option("users", &normalized_users);
             }
 
-            let ksmbd_enabled = doc
-                .first_by_type("globals")
-                .and_then(|s| s.get_option("enabled"))
-                .map(|v| is_uci_truthy(Some(v)))
-                .unwrap_or(false);
+            let ksmbd_enabled = ksmbd_should_restart(&doc, sysroot);
 
-            if let Err(e) = write_atomic_0644(&cfg_path, &doc.render()) {
-                return HttpResponse::error_json(500, "UCI_WRITE_ERROR", &e, request_id);
-            }
+            let mut bundle = TxBundle::new("storage_ksmbd").with_file(TxFileChange::uci(
+                "ksmbd",
+                "/etc/config/ksmbd",
+                doc.render(),
+                0o644,
+            ));
 
-            let applied_live = if sysroot.is_none() {
-                if let Err(e) = run_clean_status("uci", &["commit", "ksmbd"]) {
-                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+            // Atomically upsert NT password hashes into `/etc/ksmbd/ksmbdpwd.db` (0600)
+            // within the same Wave 3 Class B transaction bundle (zero argv exposure, zero
+            // ksmbd.adduser `-a` EEXIST failure on updates, zero non-TTY termios UB).
+            let mut updated_users_count = 0usize;
+            if !password_is_empty {
+                let pwddb_path = resolve_in_sysroot(sysroot, KSMBD_PWDDB_PATH);
+                let existing_db = fs::read_to_string(&pwddb_path).unwrap_or_default();
+                let mut entries = parse_ksmbd_pwddb(&existing_db);
+                let nt_b64 = {
+                    let pw_str = std::str::from_utf8(&password_bytes).unwrap_or("");
+                    ksmbd_nt_hash_b64(pw_str)
+                };
+                password_bytes.fill(0);
+                for user in &parsed_users {
+                    entries.insert(user.clone(), nt_b64.clone());
+                    updated_users_count += 1;
                 }
-                if ksmbd_enabled && Path::new("/etc/init.d/ksmbd").exists() {
-                    let _ = run_clean_status("/etc/init.d/ksmbd", &["restart"]);
-                }
-                true
+                bundle = bundle.with_file(TxFileChange::file(
+                    KSMBD_PWDDB_PATH,
+                    render_ksmbd_pwddb(&entries).into_bytes(),
+                    0o600,
+                ));
             } else {
-                false
-            };
+                password_bytes.fill(0);
+            }
 
+            if let Err(e) = apply_sync_bundle(sysroot, &bundle, |_| Ok(()), || {
+                if sysroot.is_none() && ksmbd_enabled && Path::new("/etc/init.d/ksmbd").exists() {
+                    run_clean_status("/etc/init.d/ksmbd", &["restart"])?;
+                }
+                Ok(())
+            }) {
+                return e.to_http_response(request_id);
+            }
+            let applied_live = sysroot.is_none();
+
+            let msg = if updated_users_count > 0 {
+                format!(
+                    "共享目录「{name}」已保存，并已更新 {} 个 SMB 账号密码",
+                    updated_users_count
+                )
+            } else {
+                format!("共享目录「{name}」已保存")
+            };
             HttpResponse::json(
                 200,
                 render_storage_json(
@@ -1473,7 +1774,7 @@ pub fn handle_services_storage_post(
                     board,
                     Some("add_share"),
                     Some(applied_live),
-                    Some(&format!("共享目录「{name}」已保存")),
+                    Some(&msg),
                 ),
             )
         }
@@ -1515,27 +1816,23 @@ pub fn handle_services_storage_post(
                 );
             }
 
-            let ksmbd_enabled = doc
-                .first_by_type("globals")
-                .and_then(|s| s.get_option("enabled"))
-                .map(|v| is_uci_truthy(Some(v)))
-                .unwrap_or(false);
+            let ksmbd_enabled = ksmbd_should_restart(&doc, sysroot);
 
-            if let Err(e) = write_atomic_0644(&cfg_path, &doc.render()) {
-                return HttpResponse::error_json(500, "UCI_WRITE_ERROR", &e, request_id);
+            let bundle = TxBundle::new("storage_ksmbd").with_file(TxFileChange::uci(
+                "ksmbd",
+                "/etc/config/ksmbd",
+                doc.render(),
+                0o644,
+            ));
+            if let Err(e) = apply_sync_bundle(sysroot, &bundle, |_| Ok(()), || {
+                if sysroot.is_none() && ksmbd_enabled && Path::new("/etc/init.d/ksmbd").exists() {
+                    run_clean_status("/etc/init.d/ksmbd", &["restart"])?;
+                }
+                Ok(())
+            }) {
+                return e.to_http_response(request_id);
             }
-
-            let applied_live = if sysroot.is_none() {
-                if let Err(e) = run_clean_status("uci", &["commit", "ksmbd"]) {
-                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
-                }
-                if ksmbd_enabled && Path::new("/etc/init.d/ksmbd").exists() {
-                    let _ = run_clean_status("/etc/init.d/ksmbd", &["restart"]);
-                }
-                true
-            } else {
-                false
-            };
+            let applied_live = sysroot.is_none();
 
             HttpResponse::json(
                 200,
@@ -2957,6 +3254,217 @@ mod tests {
         let r_del = handle_services_filetransfer_post(&del_req, Some(&dir), &board, "ft5");
         assert_eq!(r_del.status, 200);
         assert!(!dir.join("tmp/upload/demo-tool.apk").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ksmbd_md4_and_nt_hash_match_rfc1320_and_ksmbd_tools_vectors() {
+        let hex = |bytes: [u8; 16]| -> String {
+            let mut s = String::with_capacity(32);
+            for b in bytes {
+                s.push_str(&format!("{b:02x}"));
+            }
+            s
+        };
+        // RFC 1320 MD4 official test suite
+        assert_eq!(hex(md4_digest(b"")), "31d6cfe0d16ae931b73c59d7e0c089c0");
+        assert_eq!(hex(md4_digest(b"a")), "bde52cb31de33e46245e05fbdbd6fb24");
+        assert_eq!(hex(md4_digest(b"abc")), "a448017aaf21d8525fc10ae87aa6729d");
+        assert_eq!(hex(md4_digest(b"message digest")), "d9130a8164549fe818874806e1c7014b");
+        assert_eq!(
+            hex(md4_digest(b"abcdefghijklmnopqrstuvwxyz")),
+            "d79e1c308aa5bbcdeea8ed63df412da9"
+        );
+        assert_eq!(
+            hex(md4_digest(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")),
+            "043f8582f241db351ce627e153e7f0e4"
+        );
+        assert_eq!(
+            hex(md4_digest(
+                b"12345678901234567890123456789012345678901234567890123456789012345678901234567890"
+            )),
+            "e33b4ddc9c38f2199c3e7b164fcc0536"
+        );
+
+        // NTLM / ksmbdpwd.db Base64(MD4(UTF-16LE(pw))) vectors
+        assert_eq!(ksmbd_nt_hash_b64(""), "MdbP4NFq6TG3PFnX4MCJwA==");
+        assert_eq!(ksmbd_nt_hash_b64("password"), "iEb36u6PsRetBr3YMLdYbA==");
+        assert_eq!(ksmbd_nt_hash_b64("SecREt01"), "zQbKfH4QyZsdM7dIWi7YCA==");
+        // Non-ASCII UTF-8 produces valid 24-char Base64 without panicking
+        let utf8_hash = ksmbd_nt_hash_b64("铁核密码#60");
+        assert_eq!(utf8_hash.len(), 24);
+        assert!(utf8_hash.ends_with("=="));
+    }
+
+    #[test]
+    fn ksmbd_smb_username_and_password_validation_guards() {
+        for ok in ["root", "alice", "bob_1", "user.name", "nas-01", "A0_.-z"] {
+            assert!(is_valid_smb_username(ok), "{ok} should be valid");
+        }
+        for bad in [
+            "",
+            "-evil",
+            ".",
+            "..",
+            "alice bob",
+            "alice:bob",
+            "alice;id",
+            "alice$(id)",
+            "alice`id`",
+            "alice/bob",
+            "alice\\bob",
+            "alice\nbob",
+            "alice\0bob",
+            "用户名",
+            &"a".repeat(33),
+        ] {
+            assert!(!is_valid_smb_username(bad), "{bad:?} must be rejected");
+        }
+
+        assert_eq!(
+            parse_smb_users("alice, bob_1, alice").unwrap(),
+            vec!["alice".to_string(), "bob_1".to_string()]
+        );
+        assert!(parse_smb_users("alice,-bad").is_err());
+        assert!(parse_smb_users("alice;rm -rf /").is_err());
+        assert!(parse_smb_users("alice bob").is_err());
+
+        assert!(validate_smb_password("").is_ok());
+        assert!(validate_smb_password("a").is_ok());
+        assert!(validate_smb_password("P@ss word 123!").is_ok());
+        assert!(validate_smb_password(&"x".repeat(128)).is_ok());
+        assert!(validate_smb_password(&"x".repeat(129)).is_err());
+        assert!(validate_smb_password("bad\0pw").is_err());
+        assert!(validate_smb_password("bad\npw").is_err());
+        assert!(validate_smb_password("bad\rpw").is_err());
+        assert!(validate_smb_password("bad\tpw").is_err());
+        assert!(validate_smb_password("bad\x1bpw").is_err());
+        assert!(validate_smb_password("bad\x7fpw").is_err());
+    }
+
+    #[test]
+    fn ksmbd_share_password_sysroot_roundtrip_and_zero_leak() {
+        let dir = PathBuf::from(format!("/tmp/ferro_ksmbd_pw_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("etc/config")).unwrap();
+        fs::create_dir_all(dir.join("etc/ksmbd")).unwrap();
+        fs::create_dir_all(dir.join("mnt/usb1")).unwrap();
+        fs::write(
+            dir.join("etc/config/ksmbd"),
+            "config globals\n\toption workgroup 'WORKGROUP'\n",
+        )
+        .unwrap();
+        // Pre-seed mock ksmbdpwd.db with one existing user & one corrupt empty-hash line.
+        fs::write(
+            dir.join("etc/ksmbd/ksmbdpwd.db"),
+            "existing:iEb36u6PsRetBr3YMLdYbA==\nbroken:\n",
+        )
+        .unwrap();
+
+        let board = BoardCapabilities::g100s_17n3();
+
+        // 1. Reject invalid username, control chars in password, password on guest share,
+        //    and password with empty users BEFORE writing anything.
+        for bad_body in [
+            r#"{"action":"add_share","name":"Priv","path":"/mnt/usb1","guest_ok":false,"users":"-evil","password":"GoodPass1"}"#,
+            r#"{"action":"add_share","name":"Priv","path":"/mnt/usb1","guest_ok":false,"users":"alice;id","password":"GoodPass1"}"#,
+            r#"{"action":"add_share","name":"Priv","path":"/mnt/usb1","guest_ok":false,"users":"alice","password":"bad\npass"}"#,
+            r#"{"action":"add_share","name":"Priv","path":"/mnt/usb1","guest_ok":true,"users":"alice","password":"GoodPass1"}"#,
+            r#"{"action":"add_share","name":"Priv","path":"/mnt/usb1","guest_ok":false,"users":"","password":"GoodPass1"}"#,
+        ] {
+            let r = handle_services_storage_post(&make_req(bad_body), Some(&dir), &board, "pw_bad");
+            assert_eq!(r.status, 400, "must reject {bad_body}");
+            let txt = String::from_utf8_lossy(&r.body);
+            assert!(!txt.contains("GoodPass1"), "error must never echo password");
+            assert!(!txt.contains("bad\npass"), "error must never echo password");
+        }
+
+        // 2. Create share referencing pre-seeded `existing` user without password -> has_password=true.
+        let r_pre = handle_services_storage_post(
+            &make_req(
+                r#"{"action":"add_share","name":"Pre","path":"/mnt/usb1","guest_ok":false,"users":"existing"}"#,
+            ),
+            Some(&dir),
+            &board,
+            "pw_pre",
+        );
+        assert_eq!(r_pre.status, 200);
+        let s_pre = String::from_utf8_lossy(&r_pre.body);
+        assert!(s_pre.contains("\"has_password\":true"), "{s_pre}");
+        assert!(s_pre.contains("\"has_user\":true"), "{s_pre}");
+        assert!(!s_pre.contains("iEb36u6PsRetBr3YMLdYbA=="), "hash must never leak in GET/POST JSON");
+
+        // 3. Create share with new users `alice, bob` and password -> writes ksmbdpwd.db (0600)
+        //    atomically alongside /etc/config/ksmbd and NEVER leaks plaintext or hash!
+        let r_set = handle_services_storage_post(
+            &make_req(
+                r#"{"action":"add_share","name":"Vault","path":"/mnt/usb1","guest_ok":false,"users":"alice, bob","password":"password"}"#,
+            ),
+            Some(&dir),
+            &board,
+            "pw_set",
+        );
+        assert_eq!(r_set.status, 200);
+        let s_set = String::from_utf8_lossy(&r_set.body);
+        assert!(s_set.contains("\"users\":\"alice,bob\""), "{s_set}");
+        assert!(s_set.contains("\"has_password\":true"), "{s_set}");
+        assert!(s_set.contains("\"pwddb_users\":[\"alice\",\"bob\",\"existing\"]"), "{s_set}");
+        assert!(!s_set.contains("\"password\""), "plaintext password key must not echo");
+        assert!(!s_set.contains("iEb36u6PsRetBr3YMLdYbA=="), "NT hash must never leak in JSON");
+
+        let db_path = dir.join("etc/ksmbd/ksmbdpwd.db");
+        assert_eq!(fs::metadata(&db_path).unwrap().permissions().mode() & 0o777, 0o600);
+        let db_content = fs::read_to_string(&db_path).unwrap();
+        assert!(db_content.contains("alice:iEb36u6PsRetBr3YMLdYbA==\n"));
+        assert!(db_content.contains("bob:iEb36u6PsRetBr3YMLdYbA==\n"));
+        assert!(db_content.contains("existing:iEb36u6PsRetBr3YMLdYbA==\n"));
+
+        // 4. Update existing user's password (verifying upsert works — PR #40 `-a` bug fixed!)
+        let r_upd = handle_services_storage_post(
+            &make_req(
+                r#"{"action":"add_share","name":"Vault","path":"/mnt/usb1","guest_ok":false,"users":"alice","password":"SecREt01"}"#,
+            ),
+            Some(&dir),
+            &board,
+            "pw_upd",
+        );
+        assert_eq!(r_upd.status, 200);
+        let db_after_upd = fs::read_to_string(&db_path).unwrap();
+        assert!(db_after_upd.contains("alice:zQbKfH4QyZsdM7dIWi7YCA==\n"));
+        assert!(!String::from_utf8_lossy(&r_upd.body).contains("SecREt01"));
+
+        // 5. Edit share with empty password preserves existing hash untouched.
+        let r_keep = handle_services_storage_post(
+            &make_req(
+                r#"{"action":"add_share","name":"Vault","path":"/mnt/usb1","read_only":true,"guest_ok":false,"users":"alice","password":""}"#,
+            ),
+            Some(&dir),
+            &board,
+            "pw_keep",
+        );
+        assert_eq!(r_keep.status, 200);
+        assert!(fs::read_to_string(&db_path)
+            .unwrap()
+            .contains("alice:zQbKfH4QyZsdM7dIWi7YCA==\n"));
+
+        // 6. GET /api/services/storage reports has_password=false when user is not in ksmbdpwd.db.
+        let r_miss = handle_services_storage_post(
+            &make_req(
+                r#"{"action":"add_share","name":"NoPwd","path":"/mnt/usb1","guest_ok":false,"users":"ghost"}"#,
+            ),
+            Some(&dir),
+            &board,
+            "pw_miss",
+        );
+        assert_eq!(r_miss.status, 200);
+        let g = handle_services_storage_get(Some(&dir), &board);
+        assert_eq!(g.status, 200);
+        let gs = String::from_utf8_lossy(&g.body);
+        assert!(gs.contains("\"name\":\"NoPwd\""));
+        assert!(gs.contains("\"users\":\"ghost\",\"has_password\":false,\"has_user\":false"));
+        assert!(!gs.contains("zQbKfH4QyZsdM7dIWi7YCA=="));
+        assert!(!gs.contains("SecREt01"));
 
         let _ = fs::remove_dir_all(&dir);
     }

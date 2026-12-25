@@ -6,7 +6,12 @@ version = 4
 name = "ferro-apid"
 version = "3.3.1"
 dependencies = [
+ "ferro-common",
+ "ferro-ipsec",
+ "ferro-pkg-restore",
+ "ferro-upgrade",
  "zte-hal",
+ "zte-iptv",
  "zte-npu-ctl",
  "zte-ota",
  "zte-pon-core",
@@ -20,10 +25,60 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferro-common"
+version = "3.3.1"
+
+[[package]]
+name = "ferro-ipsec"
+version = "3.3.1"
+dependencies = [
+ "ferro-common",
+ "zte-sys",
+]
+
+[[package]]
+name = "ferro-migrate"
+version = "3.3.1"
+dependencies = [
+ "ferro-common",
+ "zte-pon-core",
+ "zte-sys",
+]
+
+[[package]]
+name = "ferro-ops"
+version = "3.3.1"
+dependencies = [
+ "ferro-common",
+ "zte-sys",
+]
+
+[[package]]
+name = "ferro-pkg-restore"
+version = "3.3.1"
+dependencies = [
+ "ferro-common",
+ "zte-sys",
+]
+
+[[package]]
+name = "ferro-upgrade"
+version = "3.3.1"
+dependencies = [
+ "ferro-common",
+ "zte-sys",
+]
+
+[[package]]
 name = "zte-core-bin"
 version = "3.3.1"
 dependencies = [
  "ferro-apid",
+ "ferro-ipsec",
+ "ferro-migrate",
+ "ferro-ops",
+ "ferro-pkg-restore",
+ "ferro-upgrade",
  "zte-hal",
  "zte-hw-utils",
  "zte-iptv",
@@ -59,6 +114,7 @@ dependencies = [
 name = "zte-iptv"
 version = "3.3.1"
 dependencies = [
+ "ferro-common",
  "zte-sys",
 ]
 
@@ -66,6 +122,7 @@ dependencies = [
 name = "zte-npu-ctl"
 version = "3.3.1"
 dependencies = [
+ "ferro-common",
  "zte-sys",
 ]
 
@@ -73,6 +130,7 @@ dependencies = [
 name = "zte-ota"
 version = "3.3.1"
 dependencies = [
+ "ferro-common",
  "zte-sys",
 ]
 
@@ -87,6 +145,7 @@ dependencies = [
 name = "zte-pon-mgr"
 version = "3.3.1"
 dependencies = [
+ "ferro-common",
  "zte-sys",
 ]
 
@@ -94,6 +153,7 @@ dependencies = [
 name = "zte-pon-omci"
 version = "3.3.1"
 dependencies = [
+ "ferro-common",
  "zte-pon-core",
  "zte-sys",
 ]
@@ -102,6 +162,7 @@ dependencies = [
 name = "zte-sqm-ctl"
 version = "3.3.1"
 dependencies = [
+ "ferro-common",
  "zte-sqm-engine",
  "zte-sys",
 ]
@@ -148,3 +209,6 @@ dependencies = [
 [[package]]
 name = "zwrt-olt"
 version = "3.3.1"
+dependencies = [
+ "ferro-common",
+]

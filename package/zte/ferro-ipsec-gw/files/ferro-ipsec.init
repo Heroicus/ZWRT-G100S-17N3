@@ -1,0 +1,25 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+
+START=90
+STOP=15
+USE_PROCD=1
+
+start_service() {
+	[ -f /etc/ipsec-gw/enabled ] || return 0
+	[ -x /usr/sbin/ferro-ipsec ] || return 0
+	procd_open_instance
+	procd_set_param command /usr/sbin/ferro-ipsec watch
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+reload_service() {
+	if [ -f /etc/ipsec-gw/enabled ]; then
+		restart
+	else
+		stop
+	fi
+}

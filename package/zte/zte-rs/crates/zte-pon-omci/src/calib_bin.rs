@@ -6,7 +6,7 @@
 #![allow(dead_code)]
 
 use crate::ctx::BinCalibRes;
-use crate::os_ffi::{i2c_reg_read, i2c_write_reg, sleep_us};
+use crate::os_ffi::{i2c_reg_read, i2c_write_raw, i2c_write_reg, sleep_us};
 #[cfg(target_os = "linux")]
 use crate::os_ffi::{close, open_path, O_CLOEXEC, O_RDWR};
 use zte_pon_core::uci_cfg::find_pon_i2c_bus;
@@ -109,6 +109,25 @@ pub fn gn28l95_count_a2_writes() -> u32 {
     n
 }
 
+fn i2c_write_raw_delay(fd: c_int, addr: u16, data: &[u8], delay_us: u64) -> Result<(), i32> {
+    let mut last_err = -crate::os_ffi::EIO;
+    for _ in 0..3 {
+        match i2c_write_raw(fd, addr, data) {
+            Ok(()) => {
+                if delay_us > 0 {
+                    sleep_us(delay_us);
+                }
+                return Ok(());
+            }
+            Err(e) => {
+                last_err = e;
+                sleep_us(1000);
+            }
+        }
+    }
+    Err(last_err)
+}
+
 fn i2c_write_reg_delay(fd: c_int, addr: u16, reg: u8, val: u8, delay_us: u64) -> Result<(), i32> {
     let mut last_err = -crate::os_ffi::EIO;
     for _ in 0..3 {
@@ -126,6 +145,26 @@ fn i2c_write_reg_delay(fd: c_int, addr: u16, reg: u8, val: u8, delay_us: u64) ->
         }
     }
     Err(last_err)
+}
+
+#[cfg(target_os = "linux")]
+fn gn28l95_soft_reset(fd: c_int) -> Result<(), i32> {
+    const SOFT_RESET_CMD: [u8; 6] = [0x7b, 0x5d, 0x2c, 0x6a, 0xc9, 0x0b];
+    i2c_write_raw_delay(fd, 0x51, &SOFT_RESET_CMD, 200_000)?;
+    for r in 0x7bu8..=0x7e {
+        i2c_write_reg_delay(fd, 0x51, r, 0xff, 3000)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn gn28l95_ddm_sane(a2_60: &[u8; 10]) -> bool {
+    if (a2_60[0] | a2_60[1] | a2_60[2] | a2_60[3]) == 0 {
+        return false;
+    }
+    let temp_raw = i16::from_be_bytes([a2_60[0], a2_60[1]]);
+    let vcc_raw = u16::from_be_bytes([a2_60[2], a2_60[3]]);
+    (-10_240..=24_320).contains(&temp_raw) && (20_000..=45_000).contains(&vcc_raw)
 }
 
 fn select_page(fd: c_int, page: u8, settle_us: u64) -> Result<(), i32> {
@@ -290,6 +329,7 @@ fn program_gn28l95(
 ) -> Result<BinCalibRes, i32> {
     let mut wrote = 0u32;
     let mut a0_present = false;
+    let mut is_eeprom = false;
     let mut apd_head = [0u8; 4];
     let mut a2_60 = [0u8; 10];
 
@@ -297,26 +337,141 @@ fn program_gn28l95(
         for r in 0x7bu8..=0x7e {
             i2c_write_reg_delay(fd, 0x51, r, 0xff, 3000)?;
         }
-        let mut marker = [0u8; 1];
-        if !force
-            && select_page(fd, 0x02, 5000).is_ok()
-            && i2c_reg_read(fd, 0x51, 0x88, &mut marker).is_ok()
-            && marker[0] == 0x6a
-        {
+        select_page(fd, 0x02, 5000)?;
+
+        let mut cml_b6 = [0u8; 1];
+        let cml_healed = i2c_reg_read(fd, 0x51, 0xb6, &mut cml_b6).is_ok()
+            && (cml_b6[0] & 0x0f) != (blob[0x236] & 0x0f);
+        let mut reg_c7 = [0u8; 1];
+        if i2c_reg_read(fd, 0x51, 0xc7, &mut reg_c7).is_ok() {
+            is_eeprom = (reg_c7[0] & 0x01) != 0;
+        }
+
+        if !force && !cml_healed {
+            let mut already_ok = is_eeprom;
+            if !already_ok {
+                let mut marker = [0u8; 1];
+                if i2c_reg_read(fd, 0x51, 0x88, &mut marker).is_ok() && marker[0] == 0x6a {
+                    let mut mode_sig = [0u8; 12];
+                    let mut cfg_d8 = [0u8; 8];
+                    let mut lut5 = [0u8; 8];
+                    let mut lut6 = [0u8; 8];
+                    let mut chk_a2 = [0u8; 10];
+                    let mut static_ok = i2c_reg_read(fd, 0x51, 0xa8, &mut mode_sig).is_ok();
+                    if static_ok {
+                        for r in 0x28usize..=0x32 {
+                            let m = GN28L95_TABLE2_MASK[r];
+                            if m != 0 && (mode_sig[r - 0x28] & m) != (blob[0x200 + r] & m) {
+                                static_ok = false;
+                                break;
+                            }
+                        }
+                        if mode_sig[11] == 0xc0 {
+                            static_ok = false;
+                        }
+                    }
+                    if static_ok {
+                        if i2c_reg_read(fd, 0x51, 0xd8, &mut cfg_d8).is_ok() {
+                            for r in 0x58usize..=0x5f {
+                                let m = GN28L95_TABLE2_MASK[r];
+                                if m != 0 && (cfg_d8[r - 0x58] & m) != (blob[0x200 + r] & m) {
+                                    static_ok = false;
+                                    break;
+                                }
+                            }
+                        } else {
+                            static_ok = false;
+                        }
+                    }
+                    if static_ok
+                        && (select_page(fd, 0x05, 5000).is_err()
+                            || i2c_reg_read(fd, 0x51, 0x80, &mut lut5).is_err()
+                            || lut5 != blob[0x300..0x308]
+                            || select_page(fd, 0x06, 5000).is_err()
+                            || i2c_reg_read(fd, 0x51, 0xc0, &mut lut6).is_err()
+                            || lut6 != blob[0x3c0..0x3c8]
+                            || select_page(fd, 0x00, 5000).is_err()
+                            || i2c_reg_read(fd, 0x51, 0x60, &mut chk_a2).is_err()
+                            || !gn28l95_ddm_sane(&chk_a2))
+                    {
+                        static_ok = false;
+                    }
+                    already_ok = static_ok;
+                }
+            }
+
+            if already_ok {
+                let _ = select_page(fd, 0x02, 5000);
+                let mut cur_c2 = [0u8; 1];
+                let next_c2 = if i2c_reg_read(fd, 0x51, 0xc2, &mut cur_c2).is_ok() {
+                    cur_c2[0] | 0x01
+                } else {
+                    0x01
+                };
+                let _ = i2c_write_reg_delay(fd, 0x51, 0xc2, next_c2, 10_000);
+                if select_page(fd, 0x06, 5000).is_ok() {
+                    let _ = i2c_reg_read(fd, 0x51, 0xc0, &mut apd_head);
+                }
+                let _ = select_page(fd, 0x00, 5000);
+                let mut cur6e = [0u8; 1];
+                if i2c_reg_read(fd, 0x51, 0x6e, &mut cur6e).is_ok() && (cur6e[0] & 0x40) != 0 {
+                    let _ = i2c_write_reg_delay(fd, 0x51, 0x6e, cur6e[0] & !0x40, 3000);
+                }
+                let _ = i2c_reg_read(fd, 0x51, 0x60, &mut a2_60);
+                return Ok(true);
+            }
+        }
+
+        // OEM GN28L95.ko (init_module @ 0x22dc): EEPROM-backed GN28L95 (0xc7 BIT(0)=1)
+        // self-loads from internal EEPROM on 200ms soft-reset; never overwrite RAM tables.
+        if is_eeprom {
+            gn28l95_soft_reset(fd)?;
+            let _ = select_page(fd, 0x02, 5000);
+            let mut cur_c2 = [0u8; 1];
+            let next_c2 = if i2c_reg_read(fd, 0x51, 0xc2, &mut cur_c2).is_ok() {
+                cur_c2[0] | 0x01
+            } else {
+                0x01
+            };
+            let _ = i2c_write_reg_delay(fd, 0x51, 0xc2, next_c2, 10_000);
             if select_page(fd, 0x06, 5000).is_ok() {
                 let _ = i2c_reg_read(fd, 0x51, 0xc0, &mut apd_head);
             }
-            let _ = select_page(fd, 0x02, 5000);
+            select_page(fd, 0x00, 10_000)?;
+            let mut final6e = [0u8; 1];
+            if i2c_reg_read(fd, 0x51, 0x6e, &mut final6e).is_ok() && (final6e[0] & 0x40) != 0 {
+                let _ = i2c_write_reg_delay(fd, 0x51, 0x6e, final6e[0] & !0x40, 3000);
+            }
+            sleep_us(50_000);
             let _ = i2c_reg_read(fd, 0x51, 0x60, &mut a2_60);
-            return Ok(true);
+            return Ok(false);
+        }
+
+        // Issue OEM Semtech soft-reset whenever re-programming a warm/clamped/forced GN28L95.
+        select_page(fd, 0x02, 5000)?;
+        let mut cur_88 = [0u8; 1];
+        let mut cur_c2 = [0u8; 1];
+        let mut cur_b3 = [0u8; 1];
+        let _ = i2c_reg_read(fd, 0x51, 0x88, &mut cur_88);
+        let _ = i2c_reg_read(fd, 0x51, 0xc2, &mut cur_c2);
+        let _ = i2c_reg_read(fd, 0x51, 0xb3, &mut cur_b3);
+        if force || cml_healed || cur_88[0] == 0x6a || (cur_c2[0] & 0x01) != 0 || cur_b3[0] == 0xc0
+        {
+            gn28l95_soft_reset(fd)?;
         }
 
         let mut probe_a0 = [0u8; 1];
         if i2c_reg_read(fd, 0x50, 0x00, &mut probe_a0).is_ok() {
             a0_present = true;
-            for r in 0..256usize {
-                i2c_write_reg_delay(fd, 0x50, r as u8, blob[r], 10000)?;
-                wrote += 1;
+            let mut cur_a0 = [0u8; 256];
+            let need_a0 = force
+                || i2c_reg_read(fd, 0x50, 0x00, &mut cur_a0).is_err()
+                || cur_a0[..] != blob[..256];
+            if need_a0 {
+                for r in 0..256usize {
+                    i2c_write_reg_delay(fd, 0x50, r as u8, blob[r], 10000)?;
+                    wrote += 1;
+                }
             }
         }
 
@@ -372,7 +527,14 @@ fn program_gn28l95(
             if GN28L95_TABLE2_MASK[r] == 0 {
                 continue;
             }
-            i2c_write_reg_delay(fd, 0x51, (0x80 + r) as u8, blob[0x200 + r], 3000)?;
+            let mut v = blob[0x200 + r];
+            if r == 0x0f {
+                v &= !0x20;
+            }
+            if r == 0x42 {
+                v |= 0x01;
+            }
+            i2c_write_reg_delay(fd, 0x51, (0x80 + r) as u8, v, 3000)?;
             wrote += 1;
         }
 
@@ -383,14 +545,30 @@ fn program_gn28l95(
         sleep_us(200_000);
         i2c_write_reg_delay(fd, 0x51, 0x6e, cur6e[0] & !0x40, 3000)?;
         select_page(fd, 0x02, 5000)?;
-        i2c_write_reg_delay(fd, 0x51, 0x88, 0x6a, 50_000)?;
+        i2c_write_reg_delay(fd, 0x51, 0x88, 0x6a, 5000)?;
+        let mut post_c2 = [0u8; 1];
+        match i2c_reg_read(fd, 0x51, 0xc2, &mut post_c2) {
+            Ok(()) if (post_c2[0] & 0x01) != 0 => {}
+            Ok(()) => i2c_write_reg_delay(fd, 0x51, 0xc2, post_c2[0] | 0x01, 10_000)?,
+            Err(_) => i2c_write_reg_delay(fd, 0x51, 0xc2, 0x01, 10_000)?,
+        }
+        select_page(fd, 0x00, 10_000)?;
+        let mut final6e = [0u8; 1];
+        if i2c_reg_read(fd, 0x51, 0x6e, &mut final6e).is_ok() && (final6e[0] & 0x40) != 0 {
+            let _ = i2c_write_reg_delay(fd, 0x51, 0x6e, final6e[0] & !0x40, 3000);
+        }
+        sleep_us(50_000);
         let _ = i2c_reg_read(fd, 0x51, 0x60, &mut a2_60);
         Ok(false)
     })();
 
     match step {
         Ok(true) => {
-            let cnt = gn28l95_count_a2_writes();
+            let cnt = if is_eeprom {
+                0
+            } else {
+                gn28l95_count_a2_writes()
+            };
             print_calib_out(
                 "already_calibrated",
                 bus,
@@ -574,7 +752,12 @@ fn program_gn28l96(
         }
         select_page(fd, 0x81, 10000)?;
         i2c_write_reg_delay(fd, 0x51, 0x8d, 0x01, 10000)?;
-        let _ = select_page(fd, 0x00, 50000);
+        let _ = select_page(fd, 0x00, 10000);
+        let mut final6e = [0u8; 1];
+        if i2c_reg_read(fd, 0x51, 0x6e, &mut final6e).is_ok() && (final6e[0] & 0x40) != 0 {
+            let _ = i2c_write_reg_delay(fd, 0x51, 0x6e, final6e[0] & !0x40, 3000);
+        }
+        sleep_us(50_000);
         let _ = i2c_reg_read(fd, 0x51, 0x60, &mut a2_60);
         Ok(false)
     })();

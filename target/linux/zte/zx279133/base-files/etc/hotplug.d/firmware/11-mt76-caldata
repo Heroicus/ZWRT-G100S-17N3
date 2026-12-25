@@ -112,6 +112,24 @@ is_hex12() {
 	return 1
 }
 
+is_factory_mac12() {
+	is_hex12 "$1" || return 1
+	case "$1" in
+	000000000000|ffffffffffff|000c43*) return 1 ;;
+	?[13579bdf]*) return 1 ;;
+	esac
+	return 0
+}
+
+eeprom_has_factory_macs() {
+	local macs m0 m1
+	macs="$(hexdump -v -s 4 -n 12 -e '6/1 "%02x" " "' "$1" 2>/dev/null || true)"
+	set -- $macs
+	m0="${1:-}"
+	m1="${2:-}"
+	is_factory_mac12 "$m0" && is_factory_mac12 "$m1"
+}
+
 parse_paramtag_macs() {
 	hexdump -v -e '16/1 "%u " "\n"' "$1" 2>/dev/null | awk '
 function valid_hdr(p,    t, l, m) {
@@ -188,30 +206,32 @@ else
 fi
 
 if [ "$extracted" -eq 1 ]; then
-	ptag_src=""
-	if [ -r "$ptag" ]; then
-		ptag_src="$ptag"
-	elif [ -r "/tagparam/paramtag" ]; then
-		ptag_src="/tagparam/paramtag"
-	elif mount_jffs2_ro "parameter tags" "$mnt"; then
-		if [ -r "$mnt/paramtag" ]; then
-			cp "$mnt/paramtag" "$ptag" 2>/dev/null && ptag_src="$ptag"
-		elif [ -r "$mnt/tagparam/paramtag" ]; then
-			cp "$mnt/tagparam/paramtag" "$ptag" 2>/dev/null && ptag_src="$ptag"
+	if [ "$used_userspace" -ne 1 ] || ! eeprom_has_factory_macs "$out"; then
+		ptag_src=""
+		if [ -r "$ptag" ]; then
+			ptag_src="$ptag"
+		elif [ -r "/tagparam/paramtag" ]; then
+			ptag_src="/tagparam/paramtag"
+		elif mount_jffs2_ro "parameter tags" "$mnt"; then
+			if [ -r "$mnt/paramtag" ]; then
+				cp "$mnt/paramtag" "$ptag" 2>/dev/null && ptag_src="$ptag"
+			elif [ -r "$mnt/tagparam/paramtag" ]; then
+				cp "$mnt/tagparam/paramtag" "$ptag" 2>/dev/null && ptag_src="$ptag"
+			fi
+			umount "$mnt" 2>/dev/null || true
 		fi
-		umount "$mnt" 2>/dev/null || true
-	fi
 
-	if [ -n "$ptag_src" ] && [ -r "$ptag_src" ]; then
-		macs="$(parse_paramtag_macs "$ptag_src" 2>/dev/null || true)"
-		mac0="${macs%%:*}"
-		mac1="${macs#*:}"
-		[ "$macs" = "$mac0" ] && mac1=""
-		if is_hex12 "$mac0"; then
-			( caldata_patch_data "$mac0" 0x04 "" "$out" ) 2>/dev/null || true
-		fi
-		if is_hex12 "$mac1"; then
-			( caldata_patch_data "$mac1" 0x0a "" "$out" ) 2>/dev/null || true
+		if [ -n "$ptag_src" ] && [ -r "$ptag_src" ]; then
+			macs="$(parse_paramtag_macs "$ptag_src" 2>/dev/null || true)"
+			mac0="${macs%%:*}"
+			mac1="${macs#*:}"
+			[ "$macs" = "$mac0" ] && mac1=""
+			if is_hex12 "$mac0"; then
+				( caldata_patch_data "$mac0" 0x04 "" "$out" ) 2>/dev/null || true
+			fi
+			if is_hex12 "$mac1"; then
+				( caldata_patch_data "$mac1" 0x0a "" "$out" ) 2>/dev/null || true
+			fi
 		fi
 	fi
 

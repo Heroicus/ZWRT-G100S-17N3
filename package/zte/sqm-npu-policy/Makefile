@@ -42,11 +42,13 @@ endef
 
 define Package/sqm-npu-policy/install
 	$(INSTALL_DIR) $(1)/etc/config $(1)/etc/init.d $(1)/etc/sqm-npu \
-		$(1)/etc/hotplug.d/ntp $(1)/usr/sbin $(1)/usr/share/sqm-npu
+		$(1)/etc/hotplug.d/net $(1)/etc/hotplug.d/ntp $(1)/usr/sbin $(1)/usr/share/sqm-npu
 	$(INSTALL_CONF) ./files/sqm-npu.config $(1)/etc/config/sqm-npu
 	$(INSTALL_CONF) ./files/custom_oaf.cfg $(1)/etc/sqm-npu/custom_oaf.cfg
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/oaf.db $(1)/usr/share/sqm-npu/oaf.db
 	$(INSTALL_BIN) ./files/sqm-npu.init $(1)/etc/init.d/sqm-npu
+	$(INSTALL_DATA) ./files/etc/hotplug.d/net/95-sqm-npu \
+		$(1)/etc/hotplug.d/net/95-sqm-npu
 	$(INSTALL_DATA) ./files/etc/hotplug.d/ntp/30-sqm-npu-time-synced \
 		$(1)/etc/hotplug.d/ntp/30-sqm-npu-time-synced
 	$(LN) zte-core $(1)/usr/sbin/sqm-npu-ctl

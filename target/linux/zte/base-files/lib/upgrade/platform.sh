@@ -615,13 +615,19 @@ zte_ubi_reset_overlay() {
 		fi
 	fi
 
+	local rc=0
 	rm -rf "$mnt"/* "$mnt"/.[!.]* "$mnt"/..?* 2>/dev/null || true
-	[ -n "$UPGRADE_BACKUP" ] && [ -f "$UPGRADE_BACKUP" ] &&
-		cp "$UPGRADE_BACKUP" "$mnt/${BACKUP_FILE:-sysupgrade.tgz}"
+	if [ -n "$UPGRADE_BACKUP" ] && [ -f "$UPGRADE_BACKUP" ]; then
+		if ! cp "$UPGRADE_BACKUP" "$mnt/${BACKUP_FILE:-sysupgrade.tgz}"; then
+			v "failed to copy configuration backup to rootfs_data"
+			rc=1
+		fi
+	fi
 
-	sync
-	umount "$mnt"
+	sync || rc=1
+	umount "$mnt" || rc=1
 	rmdir "$mnt" 2>/dev/null || true
+	return "$rc"
 }
 
 zte_onu_do_upgrade() {
@@ -672,14 +678,20 @@ zte_plugin_reset_overlay() {
 		return 0
 	}
 
+	local rc=0
 	rm -rf "$mnt/.owrt"
-	mkdir "$mnt/.owrt"
-	[ -n "$UPGRADE_BACKUP" ] && [ -f "$UPGRADE_BACKUP" ] &&
-		cp "$UPGRADE_BACKUP" "$mnt/.owrt/${BACKUP_FILE:-sysupgrade.tgz}"
+	mkdir "$mnt/.owrt" || rc=1
+	if [ "$rc" -eq 0 ] && [ -n "$UPGRADE_BACKUP" ] && [ -f "$UPGRADE_BACKUP" ]; then
+		if ! cp "$UPGRADE_BACKUP" "$mnt/.owrt/${BACKUP_FILE:-sysupgrade.tgz}"; then
+			v "failed to copy configuration backup to Plugin overlay"
+			rc=1
+		fi
+	fi
 
-	sync
-	umount "$mnt"
-	rmdir "$mnt"
+	sync || rc=1
+	umount "$mnt" || rc=1
+	rmdir "$mnt" 2>/dev/null || true
+	return "$rc"
 }
 
 # Map the running G100 board to its OpenWrt device (sysupgrade tar dir suffix).

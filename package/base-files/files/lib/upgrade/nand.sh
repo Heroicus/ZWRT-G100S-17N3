@@ -88,19 +88,24 @@ nand_restore_config() {
 			return 1
 		fi
 	fi
-	mkdir /tmp/new_root
+	mkdir -p /tmp/new_root
 	if ! mount -t ubifs /dev/$ubivol /tmp/new_root; then
 		echo "cannot mount ubifs volume $ubivol"
 		rmdir /tmp/new_root
 		return 1
 	fi
-	if mv "$1" "/tmp/new_root/$BACKUP_FILE"; then
+	if cp "$1" "/tmp/new_root/${BACKUP_FILE}.tmp" &&
+	   mv -f "/tmp/new_root/${BACKUP_FILE}.tmp" "/tmp/new_root/$BACKUP_FILE" &&
+	   sync &&
+	   cmp "$1" "/tmp/new_root/$BACKUP_FILE" >/dev/null; then
 		if umount /tmp/new_root; then
+			rm -f "$1"
 			echo "configuration saved"
 			rmdir /tmp/new_root
 			return 0
 		fi
 	else
+		rm -f "/tmp/new_root/${BACKUP_FILE}.tmp"
 		umount /tmp/new_root
 	fi
 	echo "could not save configuration to ubifs volume $ubivol"
@@ -430,7 +435,7 @@ nand_do_flash_file() {
 }
 
 nand_do_restore_config() {
-	local conf_tar="/tmp/sysupgrade.tgz"
+	local conf_tar="${UPGRADE_BACKUP:-/tmp/sysupgrade.tgz}"
 	[ ! -f "$conf_tar" ] || nand_restore_config "$conf_tar"
 }
 

@@ -134,7 +134,7 @@ pub fn collect_uci_app_rules(doc: &UciDoc) -> Vec<ParsedAppRule> {
 
 /// Compile `config app_rule` overrides (`block`, `prioritize`/`rate_limit` queue overrides, `ignore`)
 /// against `oaf.db` into kernel OAF `@1:` override commands, dnsmasq nftset targets, and
-/// L4 port rules for `mac_guard` (`ct mark set 0x5351fffe`).
+/// L4 port rules for `mac_guard` (`ct mark set 0x5300fffe`).
 pub fn build_app_rule_oaf_overrides(doc: &UciDoc, db: Option<&ZoafDb>) -> AppRuleOafOverrides {
     let rules = collect_uci_app_rules(doc);
     let mut ov = AppRuleOafOverrides::default();
@@ -959,27 +959,27 @@ fn append_nft_addr_match(nb: &mut String, is_v6: bool, dir_kw: &str, val: &str) 
 
 pub fn rule_target_ctmark(tgt: &str) -> u32 {
     if tgt.is_empty() {
-        return 0x5351_00d1;
+        return 0x5300_00d1;
     }
     if tgt.eq_ignore_ascii_case("exempt") {
-        return 0x5351_00c8;
+        return 0x5300_00c8;
     }
     if tgt.eq_ignore_ascii_case("game") {
-        return 0x5351_28d1;
+        return 0x5300_28d1;
     }
     if tgt.eq_ignore_ascii_case("bt") {
-        return 0x5351_38e7;
+        return 0x5300_38e7;
     }
     if tgt.eq_ignore_ascii_case("bulk") {
-        return 0x5351_3ce6;
+        return 0x5300_3ce6;
     }
     let b = tgt.as_bytes();
     if b.len() == 2 && (b[0] == b'q' || b[0] == b'Q') && (b'0'..=b'7').contains(&b[1]) {
         let q = (b[1] - b'0') as u32;
         let meta = if q == 6 { 0x0400 } else { 0 };
-        return 0x5351_00d0 | meta | q;
+        return 0x5300_00d0 | meta | q;
     }
-    0x5351_00d1
+    0x5300_00d1
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1013,8 +1013,8 @@ pub fn build_nft_table_with_app_blocks(
         "zte_bt",
     ];
     const STEM_MARKS: [u32; 9] = [
-        0x5351_18c0, 0x5351_18c1, 0x5351_18c2, 0x5351_18c3, 0x5351_18c4, 0x5351_18c5,
-        0x5351_1ac1, 0x5351_1cc6, 0x5351_18e7,
+        0x5300_18c0, 0x5300_18c1, 0x5300_18c2, 0x5300_18c3, 0x5300_18c4, 0x5300_18c5,
+        0x5300_1ac1, 0x5300_1cc6, 0x5300_18e7,
     ];
     let has_app_block = !blocked_app_ports.is_empty()
         || doc
@@ -1054,8 +1054,8 @@ pub fn build_nft_table_with_app_blocks(
     );
     if has_app_block {
         nb.push_str(
-            "\t\tip daddr @zte_app_block4 counter ct mark set 0x5351fffe comment \"SQM_RULE:L7_App_Policy_Drop\"\n\
-             \t\tip6 daddr @zte_app_block6 counter ct mark set 0x5351fffe comment \"SQM_RULE:L7_App_Policy_Drop\"\n",
+            "\t\tip daddr @zte_app_block4 counter ct mark set 0x5300fffe comment \"SQM_RULE:L7_App_Policy_Drop\"\n\
+             \t\tip6 daddr @zte_app_block6 counter ct mark set 0x5300fffe comment \"SQM_RULE:L7_App_Policy_Drop\"\n",
         );
         for bp in blocked_app_ports {
             let protos: &[&str] = match bp.proto {
@@ -1085,14 +1085,14 @@ pub fn build_nft_table_with_app_blocks(
                 };
                 let _ = writeln!(
                     nb,
-                    "\t\tiifname \"br-lan\" oifname != \"br-lan\" {p}{sp_full} dport {dp_s} counter ct mark set 0x5351fffe comment \"SQM_RULE:L7_App_Policy_Drop\""
+                    "\t\tiifname \"br-lan\" oifname != \"br-lan\" {p}{sp_full} dport {dp_s} counter ct mark set 0x5300fffe comment \"SQM_RULE:L7_App_Policy_Drop\""
                 );
             }
         }
     }
     nb.push_str(
-        "\t\tct mark 0x5351fffe meta l4proto tcp counter reject with tcp reset comment \"SQM_RULE:L7_App_Policy_Drop\"\n\
-         \t\tct mark 0x5351fffe counter drop comment \"SQM_RULE:L7_App_Policy_Drop\"\n\
+        "\t\tct mark 0x5300fffe meta l4proto tcp counter reject with tcp reset comment \"SQM_RULE:L7_App_Policy_Drop\"\n\
+         \t\tct mark 0x5300fffe counter drop comment \"SQM_RULE:L7_App_Policy_Drop\"\n\
          \t\tether saddr @zte_mac_block counter drop comment \"SQM_RULE:MAC_Time_Block\"\n\
          \t\tip saddr @zte_block_ip4 counter drop comment \"SQM_RULE:MAC_Time_Block\"\n\
          \t\tip daddr @zte_block_ip4 counter drop comment \"SQM_RULE:MAC_Time_Block\"\n\
@@ -1112,22 +1112,22 @@ pub fn build_nft_table_with_app_blocks(
     nb.push_str(
         "\tchain classify {\n\
          \t\ttype filter hook forward priority mangle - 5; policy accept;\n\
-         \t\tether saddr @zte_mac_vip counter ct mark set 0x535138d9 comment \"SQM_RULE:MAC_VIP_Priority\"\n",
+         \t\tether saddr @zte_mac_vip counter ct mark set 0x530038d9 comment \"SQM_RULE:MAC_VIP_Priority\"\n",
     );
 
     if wan_sec
         .map(|w| w.get_bool("preset_wifi_calling", true))
         .unwrap_or(true)
     {
-        nb.push_str("\t\tudp dport { 500, 4500 } ct mark == 0 counter ct mark set 0x535108d0 comment \"SQM_RULE:WiFi_Calling\"\n");
+        nb.push_str("\t\tudp dport { 500, 4500 } ct mark == 0 counter ct mark set 0x530008d0 comment \"SQM_RULE:WiFi_Calling\"\n");
     }
     if wan_sec
         .map(|w| w.get_bool("preset_cloud_gaming", true))
         .unwrap_or(true)
     {
         nb.push_str(
-            "\t\tudp dport { 8000-8010, 47998-48010, 49003-49006 } ct mark == 0 counter ct mark set 0x535128d1 comment \"SQM_RULE:Cloud_Gaming\"\n\
-             \t\ttcp dport { 47984, 47989, 48010 } ct mark == 0 counter ct mark set 0x535128d1 comment \"SQM_RULE:Cloud_Gaming\"\n",
+            "\t\tudp dport { 8000-8010, 47998-48010, 49003-49006 } ct mark == 0 counter ct mark set 0x530028d1 comment \"SQM_RULE:Cloud_Gaming\"\n\
+             \t\ttcp dport { 47984, 47989, 48010 } ct mark == 0 counter ct mark set 0x530028d1 comment \"SQM_RULE:Cloud_Gaming\"\n",
         );
     }
 
@@ -1832,9 +1832,12 @@ pub fn build_autorate_args_content_v6_with_caps(
 // P0-04 Patch 317 `ct mark` Ownership Contract Verification
 // ---------------------------------------------------------------------------
 
-/// Patch 317 SQM `ct mark` upper 16-bit signature prefix (`[31:16] = 0x5351`).
+/// Patch 317 SQM `ct mark` upper 16-bit signature prefix (`[31:16] = 0x5300`, keeping
+/// bits `[23:16]` (`0x00FF_0000`, Tailscale `mangle PREROUTING` mask) strictly ZERO!).
 pub const PATCH317_CT_PREFIX_MASK: u32 = 0xFFFF_0000;
-pub const PATCH317_CT_PREFIX: u32 = 0x5351_0000;
+pub const PATCH317_CT_PREFIX: u32 = 0x5300_0000;
+/// Tailscale `mangle PREROUTING` conntrack mark mask (`ct mark & 0x00ff0000 != 0`).
+pub const TAILSCALE_CT_MARK_MASK: u32 = 0x00FF_0000;
 /// Patch 317 metadata byte `[15:8]` (obs_pkts / FIN_* / classification origin tag).
 pub const PATCH317_CT_META_MASK: u32 = 0x0000_FF00;
 /// Patch 317 flags `[7:3]` (EXEMPT | PINNED | BT | FAST | FINAL).
@@ -1842,8 +1845,11 @@ pub const PATCH317_CT_FLAGS_MASK: u32 = 0x0000_00F8;
 /// Patch 317 hardware queue index `[2:0]` (Q0..Q7).
 pub const PATCH317_CT_QUEUE_MASK: u32 = 0x0000_0007;
 
-/// Audit summary confirming `table inet zte_sqm` strictly writes only Patch 317 `0x5351_xxxx`
-/// values onto `ct mark` and NEVER mutates packet-level `meta mark` (owned by routing/VPN/proxy).
+const _: () = assert!((PATCH317_CT_PREFIX & TAILSCALE_CT_MARK_MASK) == 0);
+
+/// Audit summary confirming `table inet zte_sqm` strictly writes only Patch 317 `0x5300_xxxx`
+/// values onto `ct mark` (with `(mark & 0x00ff_0000) == 0`) and NEVER mutates packet-level
+/// `meta mark` (owned by routing/VPN/proxy).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SqmCtMarkAudit {
     pub ct_mark_writes: usize,
@@ -1851,13 +1857,15 @@ pub struct SqmCtMarkAudit {
     pub queues_referenced_mask: u8,
 }
 
-/// Validate that a raw 32-bit `ct mark` carries the Patch 317 `0x5351` signature prefix.
+/// Validate that a raw 32-bit `ct mark` carries the Patch 317 `0x5300` signature prefix
+/// and leaves Tailscale's `0x00FF_0000` mask strictly zero.
 pub fn is_valid_patch317_sqm_ctmark(mark: u32) -> bool {
     (mark & PATCH317_CT_PREFIX_MASK) == PATCH317_CT_PREFIX
+        && (mark & TAILSCALE_CT_MARK_MASK) == 0
 }
 
 /// Statically audit generated `table inet zte_sqm` nftables output for P0-04 metadata isolation:
-/// 1. Every `ct mark set 0x...` writes a valid Patch 317 `0x5351_xxxx` mark.
+/// 1. Every `ct mark set 0x...` writes a valid Patch 317 `0x5300_xxxx` mark (`& 0x00ff_0000 == 0`).
 /// 2. Zero `meta mark set` statements exist (multi-WAN/VPN/proxy `meta mark` is never clobbered).
 pub fn audit_sqm_nft_ct_mark_isolation(nft_text: &str) -> Result<SqmCtMarkAudit, Vec<String>> {
     let mut errs = Vec::new();
@@ -1883,7 +1891,7 @@ pub fn audit_sqm_nft_ct_mark_isolation(nft_text: &str) -> Result<SqmCtMarkAudit,
                     Ok(v) => {
                         if !is_valid_patch317_sqm_ctmark(v) {
                             errs.push(format!(
-                                "line {line_no}: non-Patch-317 ct mark 0x{v:08x} (missing 0x5351 prefix)"
+                                "line {line_no}: non-Patch-317 ct mark 0x{v:08x} (missing 0x5300 prefix)"
                             ));
                         } else {
                             queues_referenced_mask |= 1u8 << ((v & PATCH317_CT_QUEUE_MASK) as u8);
@@ -1964,9 +1972,9 @@ mod pass3_policy_tests {
             &mut |_| {},
         );
         assert!(nft.contains("set zte_app_block4"));
-        assert!(nft.contains("ip daddr @zte_app_block4 counter ct mark set 0x5351fffe"));
+        assert!(nft.contains("ip daddr @zte_app_block4 counter ct mark set 0x5300fffe"));
         assert!(nft.contains(
-            "iifname \"br-lan\" oifname != \"br-lan\" udp dport 1935-1936 counter ct mark set 0x5351fffe"
+            "iifname \"br-lan\" oifname != \"br-lan\" udp dport 1935-1936 counter ct mark set 0x5300fffe"
         ));
         assert!(audit_sqm_nft_ct_mark_isolation(&nft).is_ok());
     }

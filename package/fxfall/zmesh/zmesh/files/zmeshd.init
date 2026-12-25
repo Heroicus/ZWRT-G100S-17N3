@@ -13,7 +13,61 @@ EXTRA_COMMANDS="refresh_fttr"
 EXTRA_HELP="	refresh_fttr	Regenerate zmeshd.json and SIGHUP zmeshd after zte_fttr change"
 
 json_escape() {
-	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+	printf '%s' "$1" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+# Radio settings of single nodes for zmeshd.json, only the options that are set
+_zmesh_append_node_radio() {
+	local _sec="$1" _m _b _v _e
+	config_get _m "$_sec" al_mac
+	[ -n "$_m" ] || config_get _m "$_sec" node_id
+	case "$_m" in
+		*[!0-9A-Fa-f:]*) return 0 ;;
+		??:??:??:??:??:??) ;;
+		*) return 0 ;;
+	esac
+	for _b in 2g 5g 5gh 6g; do
+		_e=""
+		config_get _v "$_sec" "band_${_b}_channel"
+		[ "$_v" = "auto" ] && _v=0
+		case "$_v" in
+			""|*[!0-9]*|????*) ;;
+			*) _e="${_e}, \"channel\": \"$_v\"" ;;
+		esac
+		config_get _v "$_sec" "band_${_b}_htmode"
+		case "$_v" in
+			*[!A-Z0-9]*) ;;
+			HT[1-9]*|VHT[1-9]*|HE[1-9]*|EHT[1-9]*)
+				_e="${_e}, \"htmode\": \"$_v\"" ;;
+		esac
+		config_get _v "$_sec" "band_${_b}_txpower"
+		case "$_v" in
+			""|0|*[!0-9]*|???*) ;;
+			*) _e="${_e}, \"txpower\": \"$_v\"" ;;
+		esac
+		config_get _v "$_sec" "band_${_b}_power_level"
+		case "$_v" in
+			high|middle|low) _e="${_e}, \"power_level\": \"$_v\"" ;;
+		esac
+		config_get _v "$_sec" "band_${_b}_disabled"
+		[ "$_v" = "1" ] && _e="${_e}, \"disabled\": true"
+		[ -n "$_e" ] || continue
+		node_radio_json="${node_radio_json:+$node_radio_json, }{\"al_mac\": \"$_m\", \"band\": \"$_b\"$_e}"
+	done
+	return 0
+}
+
+node_radio_cfg_json() {
+	local node_radio_json="" _b _v
+
+	# Bands switched off for the whole mesh
+	for _b in 2g 5g; do
+		config_get _v global "band_${_b}_disabled"
+		[ "$_v" = "1" ] || continue
+		node_radio_json="${node_radio_json:+$node_radio_json, }{\"al_mac\": \"*\", \"band\": \"$_b\", \"disabled\": true}"
+	done
+	config_foreach _zmesh_append_node_radio node
+	printf '%s' "$node_radio_json"
 }
 
 generate_json_config() {
@@ -237,7 +291,8 @@ generate_json_config() {
   "mesh_key": "$(json_escape "$mesh_key")",
   "mod_dir": "$(json_escape "$mod_dir")",
   "profile_dir": "$(json_escape "$profile_dir")",
-  "hook_dir": "$(json_escape "$hook_dir")"
+  "hook_dir": "$(json_escape "$hook_dir")",
+  "node_radio_cfg": [$(node_radio_cfg_json)]
 }
 EOF
 		chmod 600 "${CONF_JSON}.tmp.$$" 2>/dev/null || true
@@ -250,6 +305,9 @@ seed_enroll_file() {
 	local efile="${state_dir}/enrolled"
 	local tmp="${efile}.seed.$$"
 
+	# ${tmp}.in below goes into it already
+	mkdir -p "$state_dir"
+	chmod 700 "$state_dir" 2>/dev/null || true
 	(
 		config_load zmesh 2>/dev/null || exit 0
 		_z_node() { local _a; config_get _a "$1" al_mac ''; [ -n "$_a" ] && printf '%s\n' "$_a"; }
@@ -263,8 +321,6 @@ seed_enroll_file() {
 		) >> "${tmp}.in" 2>/dev/null || true
 	fi
 	[ -s "${tmp}.in" ] || { rm -f "${tmp}.in"; return 0; }
-	mkdir -p "$state_dir"
-	chmod 700 "$state_dir" 2>/dev/null || true
 	(
 		umask 077
 		{
@@ -296,7 +352,11 @@ should_auto_sync_local_wifi() {
 }
 
 restore_local_wifi_if_disabled() {
-	local en slave rl
+	local en slave rl orig_json
+	orig_json="${ZMESH_ORIG_JSON:-/etc/zmesh/local_wifi_orig.json}"
+	if [ ! -f "$orig_json" ] && ! grep -qE 'zmesh_(orig|guest|iot)_' /etc/config/wireless 2>/dev/null; then
+		return 0
+	fi
 	en="$(uci -q get zmesh.global.enabled 2>/dev/null || echo 0)"
 	slave="$(uci -q get zmesh.global.fttr_slave 2>/dev/null || echo 0)"
 	rl="$(uci -q get zmesh.global.role 2>/dev/null || echo controller)"

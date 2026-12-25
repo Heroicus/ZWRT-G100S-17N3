@@ -1,0 +1,25 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Wake ferro-pkg-restore once NTP achieves stratum lock if restoration was
+# deferred due to invalid wall-clock / TLS certificate validity errors.
+
+[ "${ACTION:-}" = "stratum" ] || exit 0
+
+[ -x /usr/sbin/ferro-pkg-restore ] || exit 0
+
+[ -f /etc/backup/pkg-restore-state.json ] || exit 0
+grep -Eq '"state"[[:space:]]*:[[:space:]]*"waiting_ntp"' /etc/backup/pkg-restore-state.json 2>/dev/null || exit 0
+
+(
+	err="$(/usr/sbin/ferro-pkg-restore run --reason ntp </dev/null 2>&1 >/dev/null)"
+	rc=$?
+	if [ -n "$err" ]; then
+		printf '%s\n' "$err" | logger -t ferro-pkg-restore -p daemon.warn
+	fi
+	if [ "$rc" -ne 0 ]; then
+		logger -t ferro-pkg-restore -p daemon.warn "hotplug ntp(${ACTION:-stratum}) failed (rc=$rc)"
+	fi
+) </dev/null >/dev/null 2>&1 &
+
+exit 0

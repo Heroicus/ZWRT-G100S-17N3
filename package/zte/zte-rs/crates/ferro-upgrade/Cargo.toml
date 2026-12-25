@@ -1,0 +1,18 @@
+[package]
+name = "ferro-upgrade"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FerroOS 6.0 sysupgrade backup/verify/unpack engine (multicall library + standalone transit.itb binary)"
+
+[lib]
+name = "ferro_upgrade"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ferro-upgrade"
+path = "src/main.rs"
+
+[dependencies]
+ferro-common = { path = "../ferro-common" }
+zte-sys = { path = "../zte-sys" }

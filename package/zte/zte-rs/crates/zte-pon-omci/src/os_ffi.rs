@@ -18,10 +18,14 @@ pub const POLLNVAL: i16 = 0x0020;
 
 pub const MSG_NOSIGNAL: c_int = 0x4000;
 
+pub const SIOCGIFFLAGS: c_ulong = 0x8913;
+pub const SIOCSIFFLAGS: c_ulong = 0x8914;
 pub const SIOCGIFHWADDR: c_ulong = 0x8927;
 pub const SIOCSIFHWADDR: c_ulong = 0x8924;
 pub const ARPHRD_ETHER: u16 = 1;
+pub const IFF_UP: i16 = 0x1;
 
+pub const EBUSY: c_int = 16;
 pub const EBADMSG: c_int = 74;
 
 /// 64-bit Linux `struct ifreq` (40 bytes: 16B name + 24B data).
@@ -60,6 +64,17 @@ impl ifreq_buf {
         self.data[0] = fb[0];
         self.data[1] = fb[1];
         self.data[2..8].copy_from_slice(mac);
+    }
+
+    pub fn flags(&self) -> i16 {
+        i16::from_ne_bytes([self.data[0], self.data[1]])
+    }
+
+    pub fn set_flags(&mut self, flags: i16) {
+        self.data.fill(0);
+        let fb = flags.to_ne_bytes();
+        self.data[0] = fb[0];
+        self.data[1] = fb[1];
     }
 }
 
@@ -133,31 +148,36 @@ pub fn realtime_ms() -> u64 {
 
 #[cfg(target_os = "linux")]
 pub fn i2c_reg_read(fd: c_int, addr: u16, reg: u8, out: &mut [u8]) -> Result<(), i32> {
-    let mut reg_byte = reg;
-    let mut msgs = [
-        i2c_msg {
-            addr,
-            flags: 0,
-            len: 1,
-            buf: &mut reg_byte as *mut u8,
-        },
-        i2c_msg {
-            addr,
-            flags: I2C_M_RD,
-            len: out.len() as u16,
-            buf: out.as_mut_ptr(),
-        },
-    ];
-    let mut rdwr = i2c_rdwr_ioctl_data {
-        msgs: msgs.as_mut_ptr(),
-        nmsgs: 2,
-    };
-    let rc = unsafe { ioctl(fd, I2C_RDWR, &mut rdwr as *mut i2c_rdwr_ioctl_data) };
-    if rc < 0 {
-        Err(-io::Error::last_os_error().raw_os_error().unwrap_or(EIO))
-    } else {
-        Ok(())
+    const I2C_READ_CHUNK: usize = 16;
+    let mut off = 0usize;
+    while off < out.len() {
+        let chunk = (out.len() - off).min(I2C_READ_CHUNK);
+        let mut reg_byte = reg.wrapping_add(off as u8);
+        let mut msgs = [
+            i2c_msg {
+                addr,
+                flags: 0,
+                len: 1,
+                buf: &mut reg_byte as *mut u8,
+            },
+            i2c_msg {
+                addr,
+                flags: I2C_M_RD,
+                len: chunk as u16,
+                buf: out[off..off + chunk].as_mut_ptr(),
+            },
+        ];
+        let mut rdwr = i2c_rdwr_ioctl_data {
+            msgs: msgs.as_mut_ptr(),
+            nmsgs: 2,
+        };
+        let rc = unsafe { ioctl(fd, I2C_RDWR, &mut rdwr as *mut i2c_rdwr_ioctl_data) };
+        if rc < 0 {
+            return Err(-io::Error::last_os_error().raw_os_error().unwrap_or(EIO));
+        }
+        off += chunk;
     }
+    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -166,12 +186,15 @@ pub fn i2c_reg_read(_fd: c_int, _addr: u16, _reg: u8, _out: &mut [u8]) -> Result
 }
 
 #[cfg(target_os = "linux")]
-pub fn i2c_write_reg(fd: c_int, addr: u16, reg: u8, val: u8) -> Result<(), i32> {
-    let mut buf = [reg, val];
+pub fn i2c_write_raw(fd: c_int, addr: u16, data: &[u8]) -> Result<(), i32> {
+    if data.is_empty() || data.len() > u16::MAX as usize {
+        return Err(-EINVAL);
+    }
+    let mut buf = data.to_vec();
     let mut msg = i2c_msg {
         addr,
         flags: 0,
-        len: 2,
+        len: buf.len() as u16,
         buf: buf.as_mut_ptr(),
     };
     let mut rdwr = i2c_rdwr_ioctl_data {
@@ -184,6 +207,16 @@ pub fn i2c_write_reg(fd: c_int, addr: u16, reg: u8, val: u8) -> Result<(), i32> 
     } else {
         Ok(())
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn i2c_write_raw(_fd: c_int, _addr: u16, _data: &[u8]) -> Result<(), i32> {
+    Err(-EOPNOTSUPP)
+}
+
+#[cfg(target_os = "linux")]
+pub fn i2c_write_reg(fd: c_int, addr: u16, reg: u8, val: u8) -> Result<(), i32> {
+    i2c_write_raw(fd, addr, &[reg, val])
 }
 
 #[cfg(not(target_os = "linux"))]

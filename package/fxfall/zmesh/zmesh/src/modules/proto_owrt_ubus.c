@@ -48,9 +48,12 @@
 #define OWRT_RPC_TIMEOUT_MS   3000ULL
 #define OWRT_POLL_PERIOD_MS   5000ULL
 #define OWRT_RETRY_BACKOFF_MS 5000ULL
+#define OWRT_CHANS_RETRY_MS   30000ULL
+#define OWRT_CHANS_PERIOD_MS  300000ULL
 #define OWRT_BODY_CAP         2560U
 #define OWRT_TX_CAP           3072U
 #define OWRT_RX_CAP           65536U
+#define OWRT_WRITE_TRIES      3U
 
 enum owrt_rpc_step {
 	OWRT_STEP_IDLE = 0,
@@ -84,7 +87,22 @@ enum owrt_rpc_step {
 	OWRT_STEP_HOSTAPD_NR_SET,
 	OWRT_STEP_HOSTAPD_CLI_NR_RM,
 	OWRT_STEP_HOSTAPD_CLI_NR_SET,
-	OWRT_STEP_REBOOT
+	OWRT_STEP_REBOOT,
+	OWRT_STEP_UCI_SET_RADIO_2G,
+	OWRT_STEP_UCI_SET_RADIO_5G,
+	OWRT_STEP_CHANS_2G,
+	OWRT_STEP_CHANS_5G
+};
+
+/* Settings of one wifi-device; only the fields in set are written */
+struct owrt_radio_set {
+	uint8_t set;                 /* ZMESH_SET_*, 0 = nothing waits */
+	uint8_t channel;             /* 0 = auto */
+	char    htmode[12];
+	int8_t  txpower;
+	bool    disabled;
+	uint8_t rev;                 /* counts the requests */
+	uint8_t sent_rev;            /* rev in the last uci.set */
 };
 
 struct owrt_peer {
@@ -116,6 +134,10 @@ struct owrt_peer {
 
 	char               uci_sec_2g[32];
 	char               uci_sec_5g[32];
+	char               uci_dev[2][32]; /* wifi-device of the 2.4G and of the (first) 5G radio */
+	bool               uci_shared[2]; /* another wifi-device has the same phy and band */
+	uint8_t            ask_chans;     /* channel lists to ask for in this round, bit = band */
+	uint64_t           next_chans_ms[2];
 	char               ap_if_2g[16];
 	char               ap_if_5g[16];
 
@@ -124,6 +146,9 @@ struct owrt_peer {
 	bool               sync_uci_fresh;
 	bool               del_compat_2g;
 	bool               del_compat_5g;
+	struct owrt_radio_set pending_radio[2];
+	uint8_t            write_tries;
+	uint64_t           denied_steps;   /* refused with a fresh login, bit = step */
 	bool               ft_state_known;
 	bool               ft_enabled;
 	uint16_t           ft_mdid;
@@ -531,6 +556,7 @@ static zmesh_err_t owrt_ubus_decode(const struct zmesh_rx_frame *rx,
 	ev->node.hops = 1U;
 	ev->node.light_state = -1;
 	ev->node.online = true;
+	/* RADIO_OVERRIDE: channel, htmode, txpower in dBm and disabled */
 	ev->node.caps_mask = ZMESH_CAP_REBOOT | ZMESH_CAP_RADIO_OVERRIDE |
 			     ZMESH_CAP_STEER | ZMESH_CAP_KICK | ZMESH_CAP_11R_FT;
 	(void)snprintf(ev->summary, sizeof(ev->summary),
@@ -780,8 +806,11 @@ static bool owrt_entry_matches_band(const struct owrt_peer *p,
 				    uint8_t band,
 				    const struct zmesh_nr_entry_ir *e)
 {
-	const char *want_ssid = (band < 2U && p->nr_vap_ssid[band][0]) ?
-				p->nr_vap_ssid[band] : (host ? host->ssid : "");
+	const char *band_ssid = "";
+	const char *want_ssid;
+
+	zmesh_host_band_cred(host, band, &band_ssid, NULL, NULL);
+	want_ssid = (band < 2U && p->nr_vap_ssid[band][0]) ? p->nr_vap_ssid[band] : band_ssid;
 	if (!e || !e->nr_hex26[0] || !e->ssid[0])
 		return false;
 	if (band < 2U && !zmesh_mac_is_zero(p->nr_vap_bssid[band]) &&
@@ -987,6 +1016,20 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 				(unsigned)id, sid, eif);
 		break;
 	}
+	case OWRT_STEP_CHANS_2G:
+	case OWRT_STEP_CHANS_5G: {
+		uint8_t b = (step == OWRT_STEP_CHANS_2G) ? 0U : 1U;
+		const char *ifn = (b == 0U) ? p->ap_if_2g : p->ap_if_5g;
+		char eif[64];
+
+		/* iwinfo also takes the wifi-device, of a radio that is off */
+		zmesh_json_escape(eif, sizeof(eif), ifn[0] ? ifn : p->uci_dev[b]);
+		blen = snprintf(body, sizeof(body),
+				"{\"jsonrpc\":\"2.0\",\"id\":%u,\"method\":\"call\","
+				"\"params\":[\"%s\",\"iwinfo\",\"freqlist\",{\"device\":\"%s\"}]}",
+				(unsigned)id, sid, eif);
+		break;
+	}
 	case OWRT_STEP_NETDEV_STATUS:
 		blen = snprintf(body, sizeof(body),
 				"{\"jsonrpc\":\"2.0\",\"id\":%u,\"method\":\"call\","
@@ -1091,6 +1134,9 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 				eff_pass = host->passphrase_5g;
 			if (host->akm_mask_5g != 0U)
 				eff_akm = host->akm_mask_5g;
+			/* An open 5G never gets the 2.4G passphrase */
+			if ((eff_akm & ZMESH_AKM_OPEN) != 0U)
+				eff_pass = "";
 		}
 		enc = akm_to_uci_encryption(eff_akm, eff_pass);
 		if (step == OWRT_STEP_UCI_SET_2G)
@@ -1146,20 +1192,16 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 	case OWRT_STEP_UCI_DEL_FT_2G:
 	case OWRT_STEP_UCI_DEL_FT_5G: {
 		const char *sec = (step == OWRT_STEP_UCI_DEL_FT_2G) ? p->uci_sec_2g : p->uci_sec_5g;
-		const char *eff_pass = host->passphrase;
-		uint8_t eff_akm = host->akm_mask;
+		const char *b_key;
+		uint8_t b_akm;
 		const char *enc;
 		bool need_del_ft, keep_psk_gen;
 		char esec[64], opts[192];
 		size_t opos = 0U;
 
-		if (step == OWRT_STEP_UCI_DEL_FT_5G && host->split_band) {
-			if (host->passphrase_5g[0] || (host->akm_mask_5g & ZMESH_AKM_OPEN) != 0U)
-				eff_pass = host->passphrase_5g;
-			if (host->akm_mask_5g != 0U)
-				eff_akm = host->akm_mask_5g;
-		}
-		enc = akm_to_uci_encryption(eff_akm, eff_pass);
+		zmesh_host_band_cred(host, (step == OWRT_STEP_UCI_DEL_FT_2G) ? 0U : 1U,
+				     NULL, &b_key, &b_akm);
+		enc = akm_to_uci_encryption(b_akm, b_key);
 		need_del_ft = p->ft_state_known && !p->ft_enabled;
 		keep_psk_gen = p->ft_enabled && strcmp(enc, "none") != 0 &&
 			       strcmp(enc, "sae") != 0 && strcmp(enc, "sae-mixed") != 0 &&
@@ -1195,6 +1237,51 @@ static bool build_ubus_http_req(struct owrt_peer *p,
 				"{\"config\":\"wireless\",\"section\":\"%s\","
 				"\"options\":[%s]}]}",
 				(unsigned)id, sid, esec, opts);
+		break;
+	}
+	case OWRT_STEP_UCI_SET_RADIO_2G:
+	case OWRT_STEP_UCI_SET_RADIO_5G: {
+		uint8_t b = (step == OWRT_STEP_UCI_SET_RADIO_2G) ? 0U : 1U;
+		struct owrt_radio_set *rs = &p->pending_radio[b];
+		char esec[64], eht[32], ch_s[8], vals[192] = "";
+		size_t pos = 0U;
+		int w;
+
+		if ((rs->set & ZMESH_SET_CHANNEL) != 0U) {
+			(void)snprintf(ch_s, sizeof(ch_s), "%u", (unsigned)rs->channel);
+			w = snprintf(vals + pos, sizeof(vals) - pos, ",\"channel\":\"%s\"",
+				     rs->channel ? ch_s : "auto");
+			if (w > 0 && (size_t)w < sizeof(vals) - pos)
+				pos += (size_t)w;
+		}
+		if ((rs->set & ZMESH_SET_HTMODE) != 0U) {
+			zmesh_json_escape(eht, sizeof(eht), rs->htmode);
+			w = snprintf(vals + pos, sizeof(vals) - pos,
+				     ",\"htmode\":\"%s\"", eht);
+			if (w > 0 && (size_t)w < sizeof(vals) - pos)
+				pos += (size_t)w;
+		}
+		if ((rs->set & ZMESH_SET_TXPOWER) != 0U) {
+			w = snprintf(vals + pos, sizeof(vals) - pos,
+				     ",\"txpower\":\"%d\"", (int)rs->txpower);
+			if (w > 0 && (size_t)w < sizeof(vals) - pos)
+				pos += (size_t)w;
+		}
+		if ((rs->set & ZMESH_SET_DISABLED) != 0U) {
+			w = snprintf(vals + pos, sizeof(vals) - pos,
+				     ",\"disabled\":\"%u\"", rs->disabled ? 1U : 0U);
+			if (w > 0 && (size_t)w < sizeof(vals) - pos)
+				pos += (size_t)w;
+		}
+		if (pos == 0U || !p->uci_dev[b][0])
+			return false;
+		zmesh_json_escape(esec, sizeof(esec), p->uci_dev[b]);
+		blen = snprintf(body, sizeof(body),
+				"{\"jsonrpc\":\"2.0\",\"id\":%u,\"method\":\"call\","
+				"\"params\":[\"%s\",\"uci\",\"set\","
+				"{\"config\":\"wireless\",\"section\":\"%s\",\"values\":{%s}}]}",
+				(unsigned)id, sid, esec, vals + 1);
+		rs->sent_rev = rs->rev;
 		break;
 	}
 	case OWRT_STEP_UCI_APPLY:
@@ -1444,10 +1531,38 @@ static struct zmesh_radio_ir *ensure_band_radio(struct zmesh_node_ir *nd, uint8_
 	memset(&nd->radios[i], 0, sizeof(nd->radios[i]));
 	nd->radios[i].band = band;
 	nd->radios[i].present = true;
-	nd->radios[i].bw_mhz = (band == 0U) ? 20U : 80U;
-	(void)snprintf(nd->radios[i].htmode, sizeof(nd->radios[i].htmode),
-		       "%s", (band == 0U) ? "HE20" : "HE80");
 	return &nd->radios[i];
+}
+
+/* What iwinfo measures; without an answer nothing of it is known */
+static void clear_live_radio(struct zmesh_radio_ir *r)
+{
+	if (!r)
+		return;
+	r->channel = 0U;
+	r->bw_mhz = 0U;
+	r->htmode[0] = '\0';
+	r->txpower = 0;
+	r->sta_count = 0U;
+	r->valid &= ZMESH_RV_STATE;
+}
+
+static uint16_t htmode_to_mhz(const char *s)
+{
+	return strstr(s, "320") ? 320U : strstr(s, "160") ? 160U : strstr(s, "80") ? 80U :
+	       strstr(s, "40") ? 40U : strstr(s, "20") ? 20U : 0U;
+}
+
+/* Before 21.02 a wifi-device has hwmode instead of band: 11a, 11g, 11axa, 11ng ... */
+static const char *hwmode_to_band(const char *hw)
+{
+	size_t l = strlen(hw);
+
+	if (l == 0U)
+		return "";
+	if (strcasecmp(hw, "11ac") == 0 || hw[l - 1U] == 'a')
+		return "5g";
+	return (hw[l - 1U] == 'g' || hw[l - 1U] == 'b') ? "2g" : "";
 }
 
 static uint8_t infer_band_hint(const char *band_s, int ch, const char *dev, const char *ifn)
@@ -1472,6 +1587,39 @@ static uint8_t infer_band_hint(const char *band_s, int ch, const char *dev, cons
 		    strcmp(dev, "radio1") == 0))
 		return 1U;
 	return 0U;
+}
+
+/* Band and settings of a wifi-device section (uci or network.wireless) */
+static void read_device_cfg(const char *b, const char *e, const char *dev,
+			    uint8_t *band, struct zmesh_radio_ir *cfg)
+{
+	char band_s[16] = "", hw[16] = "", ht[16] = "";
+	int ch = 0, pwr = 0;
+
+	(void)j_get_str(b, e, "band", band_s, sizeof(band_s));
+	(void)j_get_str(b, e, "hwmode", hw, sizeof(hw));
+	(void)j_get_str(b, e, "htmode", ht, sizeof(ht));
+	(void)j_get_int(b, e, "channel", &ch);
+	(void)j_get_int(b, e, "txpower", &pwr);
+	if (!band_s[0])
+		(void)snprintf(band_s, sizeof(band_s), "%s", hwmode_to_band(hw));
+	if (!band_s[0] && ch <= 0 && strncasecmp(ht, "VHT", 3U) == 0)
+		(void)snprintf(band_s, sizeof(band_s), "5g");
+	*band = infer_band_hint(band_s, ch, dev, NULL);
+
+	memset(cfg, 0, sizeof(*cfg));
+	cfg->cfg_channel = (ch > 0 && ch <= 255) ? (uint8_t)ch : 0U;
+	cfg->cfg_txpower = (pwr > 0 && pwr <= 36) ? (int8_t)pwr : 0;
+	(void)snprintf(cfg->cfg_htmode, sizeof(cfg->cfg_htmode), "%.11s", ht);
+}
+
+static void take_device_cfg(struct zmesh_radio_ir *r, const struct zmesh_radio_ir *cfg)
+{
+	r->cfg_known = true;
+	r->cfg_channel = cfg->cfg_channel;
+	/* mtwifi takes per cent here */
+	r->cfg_txpower = (r->dialect == ZMESH_DIALECT_MTWIFI_LOGAN) ? 0 : cfg->cfg_txpower;
+	(void)snprintf(r->cfg_htmode, sizeof(r->cfg_htmode), "%s", cfg->cfg_htmode);
 }
 
 static void parse_sys_board(struct zmesh_node_ir *nd, const char *pb, const char *pe)
@@ -1622,9 +1770,10 @@ static bool parse_uci_wireless(struct owrt_peer *p, struct zmesh_node_ir *nd,
 	char sec[48];
 	struct {
 		char    name[32];
+		char    path[96];
 		uint8_t band;
 	} devs[8];
-	size_t dev_cnt = 0U;
+	size_t dev_cnt = 0U, d, k;
 
 	if (!j_find_field(pb, pe, "values", &vb, &ve))
 		return false;
@@ -1638,30 +1787,31 @@ static bool parse_uci_wireless(struct owrt_peer *p, struct zmesh_node_ir *nd,
 	/* Pass 1: wifi-device sections -> radio band map */
 	nd->caps_mask |= ZMESH_CAP_11R_FT;
 	while (j_next_member(vb, ve, &cur, sec, sizeof(sec), &sb, &se)) {
-		char stype[24] = "", dev_type[24] = "", band_s[16] = "", ht[16] = "";
-		int ch = 0;
+		char stype[24] = "", dev_type[24] = "";
 		uint8_t b;
-		struct zmesh_radio_ir *r;
+		struct zmesh_radio_ir *r, cfg;
 
 		if (!j_get_str(sb, se, ".type", stype, sizeof(stype)) ||
 		    strcmp(stype, "wifi-device") != 0)
 			continue;
 		(void)j_get_str(sb, se, "type", dev_type, sizeof(dev_type));
-		(void)j_get_str(sb, se, "band", band_s, sizeof(band_s));
-		(void)j_get_str(sb, se, "htmode", ht, sizeof(ht));
-		(void)j_get_int(sb, se, "channel", &ch);
-		b = infer_band_hint(band_s, ch, sec, NULL);
+		read_device_cfg(sb, se, sec, &b, &cfg);
 		if (dev_cnt < 8U) {
 			(void)snprintf(devs[dev_cnt].name, sizeof(devs[dev_cnt].name), "%.31s", sec);
 			devs[dev_cnt].band = b;
+			devs[dev_cnt].path[0] = '\0';
+			if (!j_get_str(sb, se, "path", devs[dev_cnt].path, sizeof(devs[dev_cnt].path)))
+				(void)j_get_str(sb, se, "phy", devs[dev_cnt].path,
+						sizeof(devs[dev_cnt].path));
 			dev_cnt++;
 		}
+		/* One radio of a band is handled, the first one */
+		if (b < 2U && !p->uci_dev[b][0])
+			(void)snprintf(p->uci_dev[b], sizeof(p->uci_dev[b]), "%.31s", sec);
+		if (b < 2U && strcmp(p->uci_dev[b], sec) != 0)
+			continue;
 		r = ensure_band_radio(nd, b);
 		if (r) {
-			if (ch > 0)
-				r->channel = (uint8_t)ch;
-			if (ht[0])
-				(void)snprintf(r->htmode, sizeof(r->htmode), "%.11s", ht);
 			if (strcasecmp(dev_type, "mtwifi") == 0 ||
 			    strcasecmp(dev_type, "rtwifi") == 0 ||
 			    strncasecmp(sec, "mt", 2U) == 0)
@@ -1670,6 +1820,16 @@ static bool parse_uci_wireless(struct owrt_peer *p, struct zmesh_node_ir *nd,
 				r->dialect = ZMESH_DIALECT_QCAWIFI_CFG80211;
 			else
 				r->dialect = ZMESH_DIALECT_NL80211;
+			take_device_cfg(r, &cfg);
+		}
+	}
+
+	p->uci_shared[0] = p->uci_shared[1] = false;
+	for (d = 0U; d < dev_cnt; ++d) {
+		for (k = 0U; k < d; ++k) {
+			if (devs[d].band < 2U && devs[k].band == devs[d].band && devs[d].path[0] &&
+			    strcmp(devs[k].path, devs[d].path) == 0)
+				p->uci_shared[devs[d].band] = true;
 		}
 	}
 
@@ -1706,16 +1866,21 @@ static bool parse_uci_wireless(struct owrt_peer *p, struct zmesh_node_ir *nd,
 			if (!found_b)
 				b = infer_band_hint(NULL, 0, dev, eff_ifn);
 
+			if (b < 2U && p->uci_dev[b][0] && strcmp(p->uci_dev[b], dev) != 0)
+				continue;
 			if (b == 0U && !p->uci_sec_2g[0]) {
 				(void)snprintf(p->uci_sec_2g, sizeof(p->uci_sec_2g), "%.31s", sec);
 				if (eff_ifn[0])
 					(void)snprintf(p->ap_if_2g, sizeof(p->ap_if_2g), "%.15s", eff_ifn);
-			} else if (b >= 1U && !p->uci_sec_5g[0]) {
+			} else if (b == 1U && !p->uci_sec_5g[0]) {
 				(void)snprintf(p->uci_sec_5g, sizeof(p->uci_sec_5g), "%.31s", sec);
 				if (eff_ifn[0])
 					(void)snprintf(p->ap_if_5g, sizeof(p->ap_if_5g), "%.15s", eff_ifn);
 			}
-			r = ensure_band_radio(nd, b == 2U ? 2U : b);
+			/* The other networks of the radio are guests and the like */
+			if (b < 2U && strcmp(sec, (b == 0U) ? p->uci_sec_2g : p->uci_sec_5g) != 0)
+				continue;
+			r = ensure_band_radio(nd, b);
 			if (r) {
 				if (ssid[0])
 					(void)snprintf(r->ssid, sizeof(r->ssid), "%s", ssid);
@@ -1732,139 +1897,81 @@ static void parse_wifi_status(struct owrt_peer *p, struct zmesh_node_ir *nd,
 			      const char *pb, const char *pe)
 {
 	const char *cur = NULL, *rb, *re;
-	char rname[32];
-	char prev_sec_2g[32], prev_sec_5g[32];
-	char prev_if_2g[16], prev_if_5g[16];
-	bool saw_ifs_2g = false, saw_ifs_5g = false;
-	bool kept_2g = false, kept_5g = false;
-	bool mlo_hit_2g = false, mlo_hit_5g = false;
+	char rname[32], old_if[2][16];
 
-	(void)snprintf(prev_sec_2g, sizeof(prev_sec_2g), "%s", p->uci_sec_2g);
-	(void)snprintf(prev_sec_5g, sizeof(prev_sec_5g), "%s", p->uci_sec_5g);
-	(void)snprintf(prev_if_2g, sizeof(prev_if_2g), "%s", p->ap_if_2g);
-	(void)snprintf(prev_if_5g, sizeof(prev_if_5g), "%s", p->ap_if_5g);
+	/* An interface that is gone must not be asked for any more */
+	memcpy(old_if[0], p->ap_if_2g, sizeof(old_if[0]));
+	memcpy(old_if[1], p->ap_if_5g, sizeof(old_if[1]));
+	p->ap_if_2g[0] = '\0';
+	p->ap_if_5g[0] = '\0';
 
 	while (j_next_member(pb, pe, &cur, rname, sizeof(rname), &rb, &re)) {
-		const char *cb, *ce, *ib, *ie, *icur = NULL, *eb, *ee;
-		char band_s[16] = "", ht[16] = "";
-		int ch = 0;
+		const char *cb = rb, *ce = rb, *ib, *ie, *icur = NULL, *eb, *ee;
+		char best_if[16] = "", best_ssid[33] = "", best_sec[32] = "";
+		char *uci_sec = NULL, *ap_if = NULL;
+		bool dis = false, up = true, has_cfg, best = false;
+		struct zmesh_radio_ir *r, cfg;
 		uint8_t b;
-		struct zmesh_radio_ir *r;
 
-		bool dis = false;
-		if (j_find_field(rb, re, "config", &cb, &ce)) {
-			(void)j_get_str(cb, ce, "band", band_s, sizeof(band_s));
-			(void)j_get_str(cb, ce, "htmode", ht, sizeof(ht));
-			(void)j_get_int(cb, ce, "channel", &ch);
-		}
+		has_cfg = j_find_field(rb, re, "config", &cb, &ce);
+		read_device_cfg(cb, ce, rname, &b, &cfg);
 		(void)j_get_bool(rb, re, "disabled", &dis);
-		b = infer_band_hint(band_s, ch, rname, NULL);
+		(void)j_get_bool(rb, re, "up", &up);
+		if (b < 2U) {
+			if (!p->uci_dev[b][0])
+				(void)snprintf(p->uci_dev[b], sizeof(p->uci_dev[b]), "%s", rname);
+			if (strcmp(p->uci_dev[b], rname) != 0)
+				continue;
+			uci_sec = (b == 0U) ? p->uci_sec_2g : p->uci_sec_5g;
+			ap_if = (b == 0U) ? p->ap_if_2g : p->ap_if_5g;
+		}
 		r = ensure_band_radio(nd, b);
 		if (r) {
+			if (has_cfg)
+				take_device_cfg(r, &cfg);
 			r->disabled = dis;
-			if (ch > 0)
-				r->channel = (uint8_t)ch;
-			if (ht[0]) {
-				(void)snprintf(r->htmode, sizeof(r->htmode), "%.11s", ht);
-				if (strstr(ht, "160"))
-					r->bw_mhz = 160U;
-				else if (strstr(ht, "80"))
-					r->bw_mhz = 80U;
-				else if (strstr(ht, "40"))
-					r->bw_mhz = 40U;
-				else if (strstr(ht, "20"))
-					r->bw_mhz = 20U;
-			}
+			r->up = up && !dis;
+			r->valid |= ZMESH_RV_STATE;
+			if (!r->up)
+				clear_live_radio(r);
 		}
 
-		if (j_find_field(rb, re, "interfaces", &ib, &ie)) {
-			if (b == 0U && !saw_ifs_2g) {
-				p->uci_sec_2g[0] = '\0';
-				p->ap_if_2g[0] = '\0';
-				saw_ifs_2g = true;
-			} else if (b >= 1U && !saw_ifs_5g) {
-				p->uci_sec_5g[0] = '\0';
-				p->ap_if_5g[0] = '\0';
-				saw_ifs_5g = true;
-			}
-			while (j_next_elem(ib, ie, &icur, &eb, &ee)) {
-				char sec[32] = "", ifn[16] = "", mode[16] = "", ssid[33] = "";
-				const char *icb = NULL, *ice = NULL;
+		/* The network that is written too, or else the first one */
+		if (!j_find_field(rb, re, "interfaces", &ib, &ie))
+			continue;
+		while (!best && j_next_elem(ib, ie, &icur, &eb, &ee)) {
+			char sec[32] = "", ifn[16] = "", mode[16] = "", ssid[33] = "";
+			const char *icb = NULL, *ice = NULL;
 
-				(void)j_get_str(eb, ee, "section", sec, sizeof(sec));
-				(void)j_get_str(eb, ee, "ifname", ifn, sizeof(ifn));
-				if (j_find_field(eb, ee, "config", &icb, &ice)) {
-					(void)j_get_str(icb, ice, "mode", mode, sizeof(mode));
-					(void)j_get_str(icb, ice, "ssid", ssid, sizeof(ssid));
-				}
-				if (mode[0] && strcmp(mode, "ap") != 0)
-					continue;
-				if (owrt_is_mlo_iface(sec, ifn, icb, ice) ||
-				    owrt_is_mlo_iface(sec, ifn, eb, ee)) {
-					if ((sec[0] && strcmp(sec, prev_sec_2g) == 0) ||
-					    (ifn[0] && strcmp(ifn, prev_if_2g) == 0))
-						mlo_hit_2g = true;
-					if ((sec[0] && strcmp(sec, prev_sec_5g) == 0) ||
-					    (ifn[0] && strcmp(ifn, prev_if_5g) == 0))
-						mlo_hit_5g = true;
-					continue;
-				}
-				bool sec_ok;
-				if (b == 0U) {
-					sec_ok = !p->uci_wireless_done ||
-						 (prev_sec_2g[0] && sec[0] &&
-						  strcmp(sec, prev_sec_2g) == 0);
-					if (sec_ok) {
-						kept_2g = true;
-						if (ifn[0])
-							(void)snprintf(p->ap_if_2g, sizeof(p->ap_if_2g), "%s", ifn);
-						else if (!p->ap_if_2g[0] && prev_if_2g[0] &&
-							 prev_sec_2g[0] && strcmp(sec, prev_sec_2g) == 0)
-							(void)snprintf(p->ap_if_2g, sizeof(p->ap_if_2g), "%s", prev_if_2g);
-						else if (!p->ap_if_2g[0] && is_plausible_wifi_ifname(sec))
-							(void)snprintf(p->ap_if_2g, sizeof(p->ap_if_2g), "%.15s", sec);
-						if (sec[0] && !p->uci_sec_2g[0])
-							(void)snprintf(p->uci_sec_2g, sizeof(p->uci_sec_2g), "%s", sec);
-					}
-				} else {
-					sec_ok = !p->uci_wireless_done ||
-						 (prev_sec_5g[0] && sec[0] &&
-						  strcmp(sec, prev_sec_5g) == 0);
-					if (sec_ok) {
-						kept_5g = true;
-						if (ifn[0])
-							(void)snprintf(p->ap_if_5g, sizeof(p->ap_if_5g), "%s", ifn);
-						else if (!p->ap_if_5g[0] && prev_if_5g[0] &&
-							 prev_sec_5g[0] && strcmp(sec, prev_sec_5g) == 0)
-							(void)snprintf(p->ap_if_5g, sizeof(p->ap_if_5g), "%s", prev_if_5g);
-						else if (!p->ap_if_5g[0] && is_plausible_wifi_ifname(sec))
-							(void)snprintf(p->ap_if_5g, sizeof(p->ap_if_5g), "%.15s", sec);
-						if (sec[0] && !p->uci_sec_5g[0])
-							(void)snprintf(p->uci_sec_5g, sizeof(p->uci_sec_5g), "%s", sec);
-					}
-				}
-				if (r && sec_ok) {
-					if (ifn[0])
-						(void)snprintf(r->ifname, sizeof(r->ifname), "%s", ifn);
-					else if (!r->ifname[0] && is_plausible_wifi_ifname(sec))
-						(void)snprintf(r->ifname, sizeof(r->ifname), "%.15s", sec);
-					if (ssid[0])
-						(void)snprintf(r->ssid, sizeof(r->ssid), "%s", ssid);
-				}
+			(void)j_get_str(eb, ee, "section", sec, sizeof(sec));
+			(void)j_get_str(eb, ee, "ifname", ifn, sizeof(ifn));
+			if (j_find_field(eb, ee, "config", &icb, &ice)) {
+				(void)j_get_str(icb, ice, "mode", mode, sizeof(mode));
+				(void)j_get_str(icb, ice, "ssid", ssid, sizeof(ssid));
 			}
+			if (mode[0] && strcmp(mode, "ap") != 0)
+				continue;
+			if (owrt_is_mlo_iface(sec, ifn, icb, ice) ||
+			    owrt_is_mlo_iface(sec, ifn, eb, ee))
+				continue;
+			best = uci_sec && sec[0] && strcmp(sec, uci_sec) == 0;
+			if (!best && (best_if[0] || best_sec[0] || best_ssid[0]))
+				continue;
+			(void)snprintf(best_sec, sizeof(best_sec), "%s", sec);
+			(void)snprintf(best_ssid, sizeof(best_ssid), "%s", ssid);
+			(void)snprintf(best_if, sizeof(best_if), "%.15s",
+				       ifn[0] ? ifn : (is_plausible_wifi_ifname(sec) ? sec : ""));
+			if (best && !best_if[0])
+				(void)snprintf(best_if, sizeof(best_if), "%s", old_if[b]);
 		}
-	}
-	if (saw_ifs_2g && kept_2g && !p->uci_sec_2g[0] && !mlo_hit_2g && prev_sec_2g[0])
-		(void)snprintf(p->uci_sec_2g, sizeof(p->uci_sec_2g), "%s", prev_sec_2g);
-	if (saw_ifs_5g && kept_5g && !p->uci_sec_5g[0] && !mlo_hit_5g && prev_sec_5g[0])
-		(void)snprintf(p->uci_sec_5g, sizeof(p->uci_sec_5g), "%s", prev_sec_5g);
-	if (mlo_hit_2g && prev_sec_2g[0] && strcmp(p->uci_sec_2g, prev_sec_2g) == 0) {
-		p->uci_sec_2g[0] = '\0';
-		p->ap_if_2g[0] = '\0';
-	}
-	if (mlo_hit_5g && prev_sec_5g[0] && strcmp(p->uci_sec_5g, prev_sec_5g) == 0) {
-		p->uci_sec_5g[0] = '\0';
-		p->ap_if_5g[0] = '\0';
+		if (uci_sec && !uci_sec[0])
+			(void)snprintf(uci_sec, sizeof(p->uci_sec_2g), "%s", best_sec);
+		if (ap_if && up && !dis)
+			(void)snprintf(ap_if, sizeof(p->ap_if_2g), "%s", best_if);
+		if (r && best_if[0])
+			(void)snprintf(r->ifname, sizeof(r->ifname), "%s", best_if);
+		if (r && best_ssid[0])
+			(void)snprintf(r->ssid, sizeof(r->ssid), "%s", best_ssid);
 	}
 }
 
@@ -1873,6 +1980,10 @@ static void parse_iwinfo_info(struct zmesh_node_ir *nd, uint8_t band,
 			      const char *pb, const char *pe)
 {
 	struct zmesh_radio_ir *r = ensure_band_radio(nd, band);
+	const char *hb, *he, *cur = NULL, *eb, *ee;
+	uint32_t modes = 0U;
+	uint16_t width;
+	uint8_t gen, i;
 	char s[48];
 	int iv = 0;
 
@@ -1888,21 +1999,61 @@ static void parse_iwinfo_info(struct zmesh_node_ir *nd, uint8_t band,
 	}
 	if (j_get_str(pb, pe, "ssid", s, sizeof(s)) && s[0])
 		(void)snprintf(r->ssid, sizeof(r->ssid), "%.32s", s);
-	if (j_get_int(pb, pe, "channel", &iv) && iv > 0 && iv <= 255)
+	r->channel = 0U;
+	r->txpower = 0;
+	r->bw_mhz = 0U;
+	r->htmode[0] = '\0';
+	r->valid &= (uint16_t)~(ZMESH_RV_CHANNEL | ZMESH_RV_TXPOWER | ZMESH_RV_BW);
+	if (j_get_int(pb, pe, "channel", &iv) && iv > 0 && iv <= 255) {
 		r->channel = (uint8_t)iv;
-	if (j_get_int(pb, pe, "txpower", &iv) && iv > 0 && iv <= 36)
-		r->txpower = (int8_t)iv;
-	if (j_get_str(pb, pe, "htmode", s, sizeof(s)) && s[0]) {
-		(void)snprintf(r->htmode, sizeof(r->htmode), "%.11s", s);
-		if (strstr(s, "160"))
-			r->bw_mhz = 160U;
-		else if (strstr(s, "80"))
-			r->bw_mhz = 80U;
-		else if (strstr(s, "40"))
-			r->bw_mhz = 40U;
-		else if (strstr(s, "20"))
-			r->bw_mhz = 20U;
+		r->valid |= ZMESH_RV_CHANNEL;
 	}
+	if (j_get_int(pb, pe, "txpower", &iv) && iv > 0 && iv <= 36) {
+		r->txpower = (int8_t)iv;
+		r->valid |= ZMESH_RV_TXPOWER;
+	}
+	if (j_get_str(pb, pe, "htmode", s, sizeof(s)) && htmode_to_mhz(s) > 0U) {
+		(void)snprintf(r->htmode, sizeof(r->htmode), "%.11s", s);
+		r->bw_mhz = htmode_to_mhz(s);
+		r->valid |= ZMESH_RV_BW;
+	}
+	if (j_find_field(pb, pe, "htmodes", &hb, &he)) {
+		while (j_next_elem(hb, he, &cur, &eb, &ee)) {
+			if (!j_val_str(eb, ee, s, sizeof(s)) || !zmesh_htmode_parse(s, &gen, &width))
+				continue;
+			for (i = 0U; width > (20U << i); ++i)
+				;
+			modes |= (uint32_t)ZMESH_MODE_BIT(gen, i);
+		}
+	}
+	if (modes != 0U)
+		r->modes = modes;
+}
+
+/* Channels an AP may use on the radio of the band, from iwinfo freqlist */
+static void parse_iwinfo_chans(struct zmesh_node_ir *nd, uint8_t band,
+			       const char *pb, const char *pe)
+{
+	struct zmesh_radio_ir *r = ensure_band_radio(nd, band);
+	const char *rb, *re, *cur = NULL, *eb, *ee;
+	uint64_t chans = 0ULL;
+
+	if (!r || !j_find_field(pb, pe, "results", &rb, &re))
+		return;
+	while (j_next_elem(rb, re, &cur, &eb, &ee)) {
+		int ch = 0, mhz = 0, bit;
+		bool no_ir = false;
+
+		(void)j_get_bool(eb, ee, "restricted", &no_ir);
+		if (no_ir || !j_get_int(eb, ee, "channel", &ch) || ch < 1 || ch > 255 ||
+		    !j_get_int(eb, ee, "mhz", &mhz) ||
+		    (band == 0U ? mhz >= 3000 : (mhz < 5000 || mhz >= 5950)))
+			continue;
+		bit = zmesh_chan_bit(band, (uint8_t)ch);
+		if (bit >= 0)
+			chans |= 1ULL << bit;
+	}
+	r->chans = chans;
 }
 
 static void parse_iwinfo_assoc(const struct zmesh_mod_host_api *host,
@@ -1951,8 +2102,10 @@ static void parse_iwinfo_assoc(const struct zmesh_mod_host_api *host,
 			host->report_client(host->host_ctx, nd->al_mac, &cli);
 		cnt++;
 	}
-	if (r)
+	if (r) {
 		r->sta_count = cnt;
+		r->valid |= ZMESH_RV_STA;
+	}
 }
 
 static bool is_wired_port_ifname(const char *name, int *group_out, int *num_out)
@@ -2198,6 +2351,77 @@ static void parse_uci_ap_dev(struct owrt_peer *p, const char *pb, const char *pe
 
 /* ---- Next-Step Scheduler & HTTP Response Completion ---- */
 
+static bool is_write_step(enum owrt_rpc_step s);
+
+/*
+ * uci.set steps in their order, then one uci.apply for all of them. IDLE when
+ * nothing waits. Unapplied settings are sent again from the start.
+ */
+static enum owrt_rpc_step next_write_step(const struct owrt_peer *p, enum owrt_rpc_step finished)
+{
+	static const enum owrt_rpc_step order[] = {
+		OWRT_STEP_UCI_SET_2G, OWRT_STEP_UCI_DEL_FT_2G,
+		OWRT_STEP_UCI_SET_5G, OWRT_STEP_UCI_DEL_FT_5G,
+		OWRT_STEP_UCI_SET_RADIO_2G, OWRT_STEP_UCI_SET_RADIO_5G
+	};
+	const size_t n = sizeof(order) / sizeof(order[0]);
+	bool need_del_ft = p->ft_state_known && !p->ft_enabled;
+	bool started = false;
+	size_t i, from = 0U;
+
+	if (finished == OWRT_STEP_UCI_APPLY)
+		return OWRT_STEP_IDLE;
+	for (i = 0U; i < n; ++i) {
+		if (order[i] == finished) {
+			from = i + 1U;
+			started = true;
+		}
+	}
+	for (i = from; i < n; ++i) {
+		bool due = false;
+
+		switch (order[i]) {
+		case OWRT_STEP_UCI_SET_2G:
+			due = p->pending_sync && p->uci_sec_2g[0];
+			break;
+		case OWRT_STEP_UCI_DEL_FT_2G:
+			due = p->pending_sync && p->uci_sec_2g[0] &&
+			      (need_del_ft || p->del_compat_2g);
+			break;
+		case OWRT_STEP_UCI_SET_5G:
+			due = p->pending_sync && p->uci_sec_5g[0];
+			break;
+		case OWRT_STEP_UCI_DEL_FT_5G:
+			due = p->pending_sync && p->uci_sec_5g[0] &&
+			      (need_del_ft || p->del_compat_5g);
+			break;
+		case OWRT_STEP_UCI_SET_RADIO_2G:
+			due = p->pending_radio[0].set != 0U && p->uci_dev[0][0];
+			break;
+		default:
+			due = p->pending_radio[1].set != 0U && p->uci_dev[1][0];
+			break;
+		}
+		if (due)
+			return order[i];
+	}
+	return started ? OWRT_STEP_UCI_APPLY : OWRT_STEP_IDLE;
+}
+
+/* The end of a telemetry round: channel lists that are due, then the ports */
+static enum owrt_rpc_step next_chans_step(struct owrt_peer *p)
+{
+	uint8_t b;
+
+	for (b = 0U; b < 2U; ++b) {
+		if ((p->ask_chans & (1U << b)) == 0U)
+			continue;
+		p->ask_chans &= (uint8_t)~(1U << b);
+		return (b == 0U) ? OWRT_STEP_CHANS_2G : OWRT_STEP_CHANS_5G;
+	}
+	return OWRT_STEP_NETDEV_STATUS;
+}
+
 static enum owrt_rpc_step pick_next_step(struct owrt_peer *p, enum owrt_rpc_step finished)
 {
 	if (!p->sid[0])
@@ -2217,6 +2441,10 @@ static enum owrt_rpc_step pick_next_step(struct owrt_peer *p, enum owrt_rpc_step
 	    finished != OWRT_STEP_UCI_APPLY &&
 	    finished != OWRT_STEP_UCI_CONFIRM)
 		return OWRT_STEP_UCI_CONFIRM;
+
+	/* Nothing before the confirm, which waits for next_allowed_ms */
+	if (p->pending_confirm && finished == OWRT_STEP_UCI_APPLY)
+		return OWRT_STEP_IDLE;
 
 	if (p->pending_reboot) {
 		p->pending_reboot = false;
@@ -2239,7 +2467,11 @@ static enum owrt_rpc_step pick_next_step(struct owrt_peer *p, enum owrt_rpc_step
 		return OWRT_STEP_IDLE;
 	}
 	if (p->pending_nr_sync && (p->ap_if_2g[0] || p->ap_if_5g[0])) {
-		return OWRT_STEP_HOSTAPD_NR_SET;
+		if (p->nr_band_idx == 0U && !p->ap_if_2g[0])
+			p->nr_band_idx = 1U;
+		if (p->nr_band_idx == 0U || p->ap_if_5g[0])
+			return OWRT_STEP_HOSTAPD_NR_SET;
+		p->pending_nr_sync = false;
 	}
 
 	if (!p->board_done && finished != OWRT_STEP_SYS_BOARD)
@@ -2260,41 +2492,16 @@ static enum owrt_rpc_step pick_next_step(struct owrt_peer *p, enum owrt_rpc_step
 		p->uci_sec_5g[0] = '\0';
 		p->ap_if_5g[0] = '\0';
 	}
-	if (p->pending_sync &&
-	    !(finished >= OWRT_STEP_AP_SET_DHCP &&
-	      finished <= OWRT_STEP_AP_ADD_WAN_PORT)) {
-		bool in_wireless_tx = (finished >= OWRT_STEP_UCI_SET_2G &&
-				       finished <= OWRT_STEP_UCI_DEL_FT_5G);
-		if (!p->sync_uci_fresh && finished != OWRT_STEP_UCI_APPLY &&
-		    !in_wireless_tx)
-			return OWRT_STEP_UCI_GET_WIRELESS;
-		if (p->uci_sec_2g[0] || p->uci_sec_5g[0]) {
-			bool need_del_ft = p->ft_state_known && !p->ft_enabled;
-			if (!in_wireless_tx && finished != OWRT_STEP_UCI_APPLY) {
-				if (p->uci_sec_2g[0])
-					return OWRT_STEP_UCI_SET_2G;
-				return OWRT_STEP_UCI_SET_5G;
-			}
-			if (finished == OWRT_STEP_UCI_SET_2G) {
-				if (need_del_ft || p->del_compat_2g)
-					return OWRT_STEP_UCI_DEL_FT_2G;
-				if (p->uci_sec_5g[0])
-					return OWRT_STEP_UCI_SET_5G;
-				return OWRT_STEP_UCI_APPLY;
-			}
-			if (finished == OWRT_STEP_UCI_DEL_FT_2G) {
-				if (p->uci_sec_5g[0])
-					return OWRT_STEP_UCI_SET_5G;
-				return OWRT_STEP_UCI_APPLY;
-			}
-			if (finished == OWRT_STEP_UCI_SET_5G) {
-				if (need_del_ft || p->del_compat_5g)
-					return OWRT_STEP_UCI_DEL_FT_5G;
-				return OWRT_STEP_UCI_APPLY;
-			}
-			if (finished == OWRT_STEP_UCI_DEL_FT_5G)
-				return OWRT_STEP_UCI_APPLY;
-		}
+	if (p->pending_sync && !p->sync_uci_fresh &&
+	    finished != OWRT_STEP_UCI_APPLY && !is_write_step(finished) &&
+	    !(finished >= OWRT_STEP_AP_SET_DHCP && finished <= OWRT_STEP_AP_ADD_WAN_PORT))
+		return OWRT_STEP_UCI_GET_WIRELESS;
+
+	{
+		enum owrt_rpc_step ws = next_write_step(p, finished);
+
+		if (ws != OWRT_STEP_IDLE)
+			return ws;
 	}
 
 	if (finished == OWRT_STEP_WIFI_STATUS) {
@@ -2302,7 +2509,7 @@ static enum owrt_rpc_step pick_next_step(struct owrt_peer *p, enum owrt_rpc_step
 			return OWRT_STEP_IWINFO_2G;
 		if (p->ap_if_5g[0])
 			return OWRT_STEP_IWINFO_5G;
-		return OWRT_STEP_NETDEV_STATUS;
+		return next_chans_step(p);
 	}
 	if (finished == OWRT_STEP_IWINFO_2G) {
 		if (p->ap_if_5g[0])
@@ -2319,10 +2526,11 @@ static enum owrt_rpc_step pick_next_step(struct owrt_peer *p, enum owrt_rpc_step
 	if (finished == OWRT_STEP_ASSOC_2G) {
 		if (p->ap_if_5g[0])
 			return OWRT_STEP_ASSOC_5G;
-		return OWRT_STEP_NETDEV_STATUS;
+		return next_chans_step(p);
 	}
-	if (finished == OWRT_STEP_ASSOC_5G)
-		return OWRT_STEP_NETDEV_STATUS;
+	if (finished == OWRT_STEP_ASSOC_5G || finished == OWRT_STEP_CHANS_2G ||
+	    finished == OWRT_STEP_CHANS_5G)
+		return next_chans_step(p);
 	if (finished == OWRT_STEP_NETDEV_STATUS) {
 		if (p->is_real_host && !p->ap_checked)
 			return OWRT_STEP_UCI_GET_AP_NET;
@@ -2536,6 +2744,198 @@ static int check_http_complete(char *buf, size_t len, bool eof_seen,
 	return 1;
 }
 
+static bool is_write_step(enum owrt_rpc_step s)
+{
+	return (s >= OWRT_STEP_UCI_SET_2G && s <= OWRT_STEP_UCI_APPLY) ||
+	       s == OWRT_STEP_UCI_SET_RADIO_2G || s == OWRT_STEP_UCI_SET_RADIO_5G;
+}
+
+static void drop_writes(struct owrt_peer *p, struct zmesh_node_ir *nd, const char *status)
+{
+	p->pending_sync = false;
+	p->pending_radio[0].set = 0U;
+	p->pending_radio[1].set = 0U;
+	p->write_tries = 0U;
+	if (status)
+		(void)snprintf(nd->tx_status, sizeof(nd->tx_status), "%s", status);
+}
+
+/*
+ * uci.set or uci.apply was refused. The sections may have other names now
+ * (factory reset): read them again, and give up after a few times, telemetry
+ * waits behind a pending write.
+ */
+static void write_failed(struct owrt_peer *p, const struct zmesh_mod_host_api *host,
+			 struct zmesh_node_ir *nd)
+{
+	if (p->ap_applying) {
+		p->ap_applying = false;
+		p->pending_ap_mode = false;
+	}
+	p->uci_sec_2g[0] = '\0';
+	p->uci_sec_5g[0] = '\0';
+	p->uci_dev[0][0] = '\0';
+	p->uci_dev[1][0] = '\0';
+	if (++p->write_tries >= OWRT_WRITE_TRIES)
+		drop_writes(p, nd, "apply_failed");
+	else
+		p->next_allowed_ms = host->now_ms + OWRT_RETRY_BACKOFF_MS;
+}
+
+/* After a write failure the sections were read again, but are not there */
+static void drop_writes_without_section(struct owrt_peer *p, struct zmesh_node_ir *nd)
+{
+	if (p->write_tries > 0U &&
+	    ((p->pending_sync && !p->uci_sec_2g[0] && !p->uci_sec_5g[0]) ||
+	     (p->pending_radio[0].set != 0U && !p->uci_dev[0][0]) ||
+	     (p->pending_radio[1].set != 0U && !p->uci_dev[1][0])))
+		drop_writes(p, nd, "apply_failed");
+}
+
+static void start_next_step(struct owrt_peer *p, const struct zmesh_mod_host_api *host,
+			    const struct zmesh_node_cred *cred, enum owrt_rpc_step finished)
+{
+	enum owrt_rpc_step next = pick_next_step(p, finished);
+
+	if (next != OWRT_STEP_IDLE)
+		(void)start_rpc_step(p, host, cred, next);
+	else
+		p->last_poll_ms = host->now_ms;
+}
+
+static void owrt_radio_applied(struct owrt_peer *p)
+{
+	uint8_t b;
+
+	/* A request that came after the uci.set still waits */
+	for (b = 0U; b < 2U; ++b) {
+		if (p->pending_radio[b].sent_rev == p->pending_radio[b].rev)
+			p->pending_radio[b].set = 0U;
+	}
+	p->write_tries = 0U;
+}
+
+/* The node refused a step: go on with the others, no step may stop the round */
+ZMESH_NOINLINE
+static void step_failed(struct owrt_peer *p,
+			const struct zmesh_mod_host_api *host,
+			const struct zmesh_node_cred *cred,
+			struct zmesh_node_ir *nd,
+			enum owrt_rpc_step step, int ubus_rc)
+{
+	switch (step) {
+	case OWRT_STEP_LOGIN:
+		p->next_allowed_ms = host->now_ms + OWRT_RETRY_BACKOFF_MS;
+		return;
+
+	case OWRT_STEP_HOSTAPD_ACT:
+		(void)start_rpc_step(p, host, cred, OWRT_STEP_HOSTAPD_CLI_ACT);
+		return;
+
+	case OWRT_STEP_HOSTAPD_NR_SET:
+		p->nr_rm_idx = 0U;
+		p->nr_cli_idx = 0U;
+		if (!start_rpc_step(p, host, cred, OWRT_STEP_HOSTAPD_CLI_NR_RM)) {
+			if (!start_rpc_step(p, host, cred, OWRT_STEP_HOSTAPD_CLI_NR_SET)) {
+				owrt_record_band_nr_snapshot(p, host, p->nr_band_idx);
+				owrt_advance_nr_band(p);
+				if (p->pending_nr_sync)
+					(void)start_rpc_step(p, host, cred, OWRT_STEP_HOSTAPD_NR_SET);
+			}
+		}
+		return;
+
+	case OWRT_STEP_HOSTAPD_CLI_NR_RM:
+	case OWRT_STEP_HOSTAPD_CLI_NR_SET:
+		owrt_record_band_nr_snapshot(p, host, p->nr_band_idx);
+		owrt_advance_nr_band(p);
+		p->last_poll_ms = host->now_ms;
+		return;
+
+	case OWRT_STEP_SYS_BOARD:
+		/* Only the model name is missing */
+		p->board_done = true;
+		break;
+
+	case OWRT_STEP_UCI_GET_WIRELESS:
+		drop_writes_without_section(p, nd);
+		break;
+
+	case OWRT_STEP_IWINFO_2G:
+	case OWRT_STEP_IWINFO_5G:
+		clear_live_radio(ensure_band_radio(nd, (step == OWRT_STEP_IWINFO_2G) ? 0U : 1U));
+		break;
+
+	case OWRT_STEP_ASSOC_2G:
+	case OWRT_STEP_ASSOC_5G: {
+		struct zmesh_radio_ir *r =
+			ensure_band_radio(nd, (step == OWRT_STEP_ASSOC_2G) ? 0U : 1U);
+
+		if (r) {
+			r->sta_count = 0U;
+			r->valid &= (uint16_t)~ZMESH_RV_STA;
+		}
+		/* An incomplete round removes no stations */
+		p->sweep_start_ms = 0ULL;
+		break;
+	}
+
+	case OWRT_STEP_UCI_GET_AP_NET:
+	case OWRT_STEP_UCI_GET_AP_DHCP:
+		p->ap_checked = true;
+		p->last_poll_ms = host->now_ms;
+		return;
+
+	case OWRT_STEP_NETDEV_STATUS:
+		p->last_poll_ms = host->now_ms;
+		return;
+
+	case OWRT_STEP_UCI_DEL_FT_2G:
+	case OWRT_STEP_UCI_DEL_FT_5G:
+		/* The options were not there */
+		break;
+
+	case OWRT_STEP_UCI_APPLY:
+		if (ubus_rc == 5) {
+			/* UBUS_STATUS_NO_DATA: the settings were there already */
+			p->pending_sync = false;
+			owrt_radio_applied(p);
+			p->pending_ap_mode = false;
+			p->ap_applying = false;
+			(void)snprintf(nd->tx_status, sizeof(nd->tx_status), "synced");
+			break;
+		}
+		write_failed(p, host, nd);
+		return;
+
+	case OWRT_STEP_UCI_SET_2G:
+	case OWRT_STEP_UCI_SET_5G:
+	case OWRT_STEP_UCI_SET_RADIO_2G:
+	case OWRT_STEP_UCI_SET_RADIO_5G:
+		write_failed(p, host, nd);
+		return;
+
+	case OWRT_STEP_UCI_CONFIRM:
+		/*
+		 * Confirmed before and only the answer lost, or rolled back. Read
+		 * what the node has now; the next round says if it is in sync.
+		 */
+		p->pending_confirm = false;
+		p->ap_applying = false;
+		p->uci_sec_2g[0] = '\0';
+		p->uci_sec_5g[0] = '\0';
+		p->uci_dev[0][0] = '\0';
+		p->uci_dev[1][0] = '\0';
+		(void)snprintf(nd->tx_status, sizeof(nd->tx_status), "%s",
+			       ubus_rc == 5 ? "authenticated" : "apply_failed");
+		break;
+
+	default:
+		break;
+	}
+	start_next_step(p, host, cred, step);
+}
+
 ZMESH_NOINLINE
 static void handle_rpc_response(struct owrt_peer *p,
 				const struct zmesh_mod_host_api *host,
@@ -2546,8 +2946,8 @@ static void handle_rpc_response(struct owrt_peer *p,
 	const char *jb = body, *je = body + body_len;
 	const char *eb, *ee, *rb, *re;
 	enum owrt_rpc_step done_step = p->step;
-	enum owrt_rpc_step next_step;
 	int err_code = 0, ubus_rc = -1;
+	uint8_t b;
 	const char *rcur = NULL, *v0b = NULL, *v0e = NULL, *v1b = NULL, *v1e = NULL;
 
 	close_peer_fd(p);
@@ -2556,103 +2956,57 @@ static void handle_rpc_response(struct owrt_peer *p,
 	nd->last_seen_ms = host->now_ms;
 	nd->rx_packets++;
 
-	/* 1. JSON-RPC top-level error (e.g. -32002 Access denied, -32000 Object not found) */
+	/*
+	 * 1. JSON-RPC top-level error (e.g. -32002 Access denied, -32000 Object not found)
+	 * 2. ubus result tuple: "result": [ <ubus_rc>, { ... } ]
+	 */
 	if (j_find_field(jb, je, "error", &eb, &ee)) {
 		(void)j_get_int(eb, ee, "code", &err_code);
-		if (err_code == -32002 && done_step != OWRT_STEP_LOGIN && !p->relogin_tried) {
+	} else if (!j_find_field(jb, je, "result", &rb, &re) ||
+		   !j_next_elem(rb, re, &rcur, &v0b, &v0e) ||
+		   !j_val_int(v0b, v0e, &ubus_rc)) {
+		step_failed(p, host, cred, nd, done_step, -1);
+		return;
+	}
+
+	if (err_code == -32002 || ubus_rc == 6) {
+		/* FG-ZIR-08: Permission denied -> lock if login itself failed, else re-login once */
+		if (done_step == OWRT_STEP_LOGIN) {
 			p->sid[0] = '\0';
-			p->relogin_tried = true;
-			p->resume_step = done_step;
-			(void)start_rpc_step(p, host, cred, OWRT_STEP_LOGIN);
-			return;
-		}
-		if (err_code == -32000 && done_step == OWRT_STEP_HOSTAPD_ACT) {
-			(void)start_rpc_step(p, host, cred, OWRT_STEP_HOSTAPD_CLI_ACT);
-			return;
-		}
-		if (err_code == -32000 && done_step == OWRT_STEP_HOSTAPD_NR_SET) {
-			p->nr_rm_idx = 0U;
-			p->nr_cli_idx = 0U;
-			if (!start_rpc_step(p, host, cred, OWRT_STEP_HOSTAPD_CLI_NR_RM)) {
-				if (!start_rpc_step(p, host, cred, OWRT_STEP_HOSTAPD_CLI_NR_SET)) {
-					owrt_record_band_nr_snapshot(p, host, p->nr_band_idx);
-					owrt_advance_nr_band(p);
-					if (p->pending_nr_sync)
-						(void)start_rpc_step(p, host, cred, OWRT_STEP_HOSTAPD_NR_SET);
-				}
-			}
-			return;
-		}
-		if (err_code == -32002) {
 			p->auth_locked = true;
 			nd->need_re_pair = true;
 			nd->encrypted_ready = false;
 			(void)snprintf(nd->tx_status, sizeof(nd->tx_status), "auth_failed");
-		} else if (done_step == OWRT_STEP_NETDEV_STATUS) {
-			p->last_poll_ms = host->now_ms;
+			return;
 		}
+		if (!p->relogin_tried && (unsigned)done_step < 64U &&
+		    (p->denied_steps & (1ULL << (unsigned)done_step)) == 0ULL) {
+			p->sid[0] = '\0';
+			p->relogin_tried = true;
+			/* What was set is lost with the session: set it again */
+			p->resume_step = (is_write_step(done_step) && !p->ap_applying) ?
+					 OWRT_STEP_IDLE : done_step;
+			(void)start_rpc_step(p, host, cred, OWRT_STEP_LOGIN);
+			return;
+		}
+		/* The login is good: this account may not do this step */
+		p->relogin_tried = false;
+		if ((unsigned)done_step < 64U)
+			p->denied_steps |= 1ULL << (unsigned)done_step;
+		step_failed(p, host, cred, nd, done_step, 6);
 		return;
 	}
-
-	/* 2. ubus result tuple: "result": [ <ubus_rc>, { ... } ] */
-	if (!j_find_field(jb, je, "result", &rb, &re) ||
-	    !j_next_elem(rb, re, &rcur, &v0b, &v0e) ||
-	    !j_val_int(v0b, v0e, &ubus_rc)) {
+	if (ubus_rc != 0) {
+		step_failed(p, host, cred, nd, done_step, ubus_rc);
 		return;
 	}
 	(void)j_next_elem(rb, re, &rcur, &v1b, &v1e);
 
-	if (ubus_rc == 6) {
-		/* FG-ZIR-08: Permission denied -> lock if login itself failed, else re-login once */
-		if (done_step == OWRT_STEP_LOGIN || p->relogin_tried) {
-			p->sid[0] = '\0';
-			p->auth_locked = true;
-			nd->need_re_pair = true;
-			nd->encrypted_ready = false;
-			(void)snprintf(nd->tx_status, sizeof(nd->tx_status), "auth_failed");
-			return;
-		}
-		p->sid[0] = '\0';
-		p->relogin_tried = true;
-		p->resume_step = done_step;
-		(void)start_rpc_step(p, host, cred, OWRT_STEP_LOGIN);
-		return;
+	/* Not after a login: the refused step comes only now */
+	if (done_step != OWRT_STEP_LOGIN && (unsigned)done_step < 64U) {
+		p->relogin_tried = false;
+		p->denied_steps &= ~(1ULL << (unsigned)done_step);
 	}
-
-	if (ubus_rc != 0) {
-		if (done_step == OWRT_STEP_HOSTAPD_ACT) {
-			(void)start_rpc_step(p, host, cred, OWRT_STEP_HOSTAPD_CLI_ACT);
-		} else if (done_step == OWRT_STEP_HOSTAPD_NR_SET) {
-			p->nr_rm_idx = 0U;
-			p->nr_cli_idx = 0U;
-			if (!start_rpc_step(p, host, cred, OWRT_STEP_HOSTAPD_CLI_NR_RM)) {
-				if (!start_rpc_step(p, host, cred, OWRT_STEP_HOSTAPD_CLI_NR_SET)) {
-					owrt_record_band_nr_snapshot(p, host, p->nr_band_idx);
-					owrt_advance_nr_band(p);
-					if (p->pending_nr_sync)
-						(void)start_rpc_step(p, host, cred, OWRT_STEP_HOSTAPD_NR_SET);
-				}
-			}
-		} else if (done_step == OWRT_STEP_NETDEV_STATUS) {
-			p->last_poll_ms = host->now_ms;
-		} else if (done_step >= OWRT_STEP_UCI_GET_AP_NET &&
-			   done_step <= OWRT_STEP_AP_ADD_WAN_PORT) {
-			if (done_step == OWRT_STEP_UCI_GET_AP_NET ||
-			    done_step == OWRT_STEP_UCI_GET_AP_DHCP) {
-				p->ap_checked = true;
-				p->last_poll_ms = host->now_ms;
-				return;
-			}
-			next_step = pick_next_step(p, done_step);
-			if (next_step != OWRT_STEP_IDLE)
-				(void)start_rpc_step(p, host, cred, next_step);
-			else
-				p->last_poll_ms = host->now_ms;
-		}
-		return;
-	}
-
-	p->relogin_tried = false;
 
 	switch (done_step) {
 	case OWRT_STEP_LOGIN:
@@ -2688,17 +3042,36 @@ static void handle_rpc_response(struct owrt_peer *p,
 			p->next_allowed_ms = host->now_ms + OWRT_RETRY_BACKOFF_MS;
 			return;
 		}
+		drop_writes_without_section(p, nd);
 		break;
 
 	case OWRT_STEP_WIFI_STATUS:
 		if (v1b)
 			parse_wifi_status(p, nd, v1b, v1e);
+		for (b = 0U; b < 2U; ++b) {
+			/* iwinfo has the channels of the phy, not which of its radios has them */
+			if (!p->uci_dev[b][0] || p->uci_shared[b] ||
+			    host->now_ms < p->next_chans_ms[b])
+				continue;
+			p->ask_chans |= (uint8_t)(1U << b);
+			p->next_chans_ms[b] = host->now_ms + OWRT_CHANS_RETRY_MS;
+		}
+		/* No network is up, so nobody is connected */
+		if (v1b && !p->ap_if_2g[0] && !p->ap_if_5g[0] && host->prune_node_clients)
+			host->prune_node_clients(host->host_ctx, nd->al_mac,
+						 ZMESH_CLI_SRC_OEM_WIFI, zmesh_mono_ms());
 		if (p->used_default_pass && !p->auto_synced && host->ssid[0] &&
 		    (p->uci_sec_2g[0] || p->uci_sec_5g[0])) {
 			bool need_sync = false;
 			size_t ri;
 			for (ri = 0U; ri < nd->radio_count && ri < ZMESH_MAX_RADIOS; ++ri) {
-				if (strcmp(nd->radios[ri].ssid, host->ssid) != 0) {
+				const char *want = "";
+
+				/* 6G is only shown, not written */
+				if (nd->radios[ri].band > 1U)
+					continue;
+				zmesh_host_band_cred(host, nd->radios[ri].band, &want, NULL, NULL);
+				if (strcmp(nd->radios[ri].ssid, want) != 0) {
 					need_sync = true;
 					break;
 				}
@@ -2737,6 +3110,15 @@ static void handle_rpc_response(struct owrt_peer *p,
 						 ZMESH_CLI_SRC_OEM_WIFI, p->sweep_start_ms);
 		break;
 
+	case OWRT_STEP_CHANS_2G:
+	case OWRT_STEP_CHANS_5G:
+		b = (done_step == OWRT_STEP_CHANS_2G) ? 0U : 1U;
+		if (v1b)
+			parse_iwinfo_chans(nd, b, v1b, v1e);
+		if (ensure_band_radio(nd, b) && ensure_band_radio(nd, b)->chans != 0U)
+			p->next_chans_ms[b] = host->now_ms + OWRT_CHANS_PERIOD_MS;
+		break;
+
 	case OWRT_STEP_NETDEV_STATUS:
 		if (v1b)
 			parse_netdev_status(nd, v1b, v1e);
@@ -2758,7 +3140,13 @@ static void handle_rpc_response(struct owrt_peer *p,
 			bool all_match = (host->ssid[0] != '\0' && nd->radio_count > 0U);
 			size_t ri;
 			for (ri = 0U; ri < nd->radio_count && ri < ZMESH_MAX_RADIOS; ++ri) {
-				if (strcmp(nd->radios[ri].ssid, host->ssid) != 0) {
+				const char *want = "";
+
+				/* 6G is only shown, not written */
+				if (nd->radios[ri].band > 1U)
+					continue;
+				zmesh_host_band_cred(host, nd->radios[ri].band, &want, NULL, NULL);
+				if (strcmp(nd->radios[ri].ssid, want) != 0) {
 					all_match = false;
 					break;
 				}
@@ -2798,9 +3186,15 @@ static void handle_rpc_response(struct owrt_peer *p,
 	case OWRT_STEP_UCI_DEL_FT_2G:
 	case OWRT_STEP_UCI_SET_5G:
 	case OWRT_STEP_UCI_DEL_FT_5G:
+	case OWRT_STEP_UCI_SET_RADIO_2G:
+	case OWRT_STEP_UCI_SET_RADIO_5G:
 		break;
 
 	case OWRT_STEP_UCI_APPLY:
+		/* The radio may carry this very connection: confirm once it is back */
+		if (p->pending_radio[0].set != 0U || p->pending_radio[1].set != 0U)
+			p->next_allowed_ms = host->now_ms + 2500ULL;
+		owrt_radio_applied(p);
 		p->pending_sync = false;
 		p->sync_uci_fresh = false;
 		p->pending_ap_mode = false;
@@ -2813,6 +3207,8 @@ static void handle_rpc_response(struct owrt_peer *p,
 	case OWRT_STEP_UCI_CONFIRM:
 		p->pending_confirm = false;
 		p->last_poll_ms = 0ULL;
+		/* Also a country may have changed */
+		p->next_chans_ms[0] = p->next_chans_ms[1] = 0ULL;
 		if (p->ap_applying) {
 			p->ap_applying = false;
 			p->next_allowed_ms = host->now_ms + 2000ULL;
@@ -2855,11 +3251,7 @@ static void handle_rpc_response(struct owrt_peer *p,
 		break;
 	}
 
-	next_step = pick_next_step(p, done_step);
-	if (next_step != OWRT_STEP_IDLE)
-		(void)start_rpc_step(p, host, cred, next_step);
-	else
-		p->last_poll_ms = host->now_ms;
+	start_next_step(p, host, cred, done_step);
 }
 
 static bool lookup_arp_ipv4(const uint8_t mac[6], char *out, size_t cap)
@@ -3127,6 +3519,7 @@ static void drive_peer(const struct zmesh_mod_host_api *host, struct zmesh_node_
 		memcpy(p->cred_hash, chash, sizeof(chash));
 		p->has_cred_hash = true;
 		p->auth_locked = false;
+		p->denied_steps = 0ULL;
 		p->sid[0] = '\0';
 		nd->need_re_pair = false;
 	}
@@ -3140,7 +3533,8 @@ static void drive_peer(const struct zmesh_mod_host_api *host, struct zmesh_node_
 	/* If idle, check if periodic poll or pending action is due */
 	if (p->fd < 0 && host->now_ms >= p->next_allowed_ms) {
 		bool explicit_action = p->pending_confirm || p->pending_sync ||
-				       p->pending_act || p->pending_reboot;
+				       p->pending_radio[0].set != 0U ||
+				       p->pending_radio[1].set != 0U || p->pending_act || p->pending_reboot;
 		bool urgent = explicit_action || !p->board_done;
 		bool poll_due = (p->last_poll_ms == 0ULL) ||
 				(host->now_ms - p->last_poll_ms >= OWRT_POLL_PERIOD_MS);
@@ -3229,6 +3623,92 @@ static const char *resolve_peer_ap_if(const struct owrt_peer *p,
 	return pick_peer_ap_if(p, fallback_band);
 }
 
+/* htmode as uci has it, HT20 to EHT160, and possible in the band */
+static bool htmode_ok(const char *s, uint8_t band)
+{
+	static const char *const w5[] = { "20", "40", "80", "160", NULL };
+	size_t i, skip = (strncmp(s, "HT", 2U) == 0 || strncmp(s, "HE", 2U) == 0) ? 2U :
+			 (strncmp(s, "VHT", 3U) == 0 || strncmp(s, "EHT", 3U) == 0) ? 3U : 0U;
+
+	if (skip == 0U)
+		return false;
+	for (i = 0U; w5[i] && (band != 0U || i < 2U); ++i) {
+		if (strcmp(s + skip, w5[i]) == 0)
+			return !(strncmp(s, "HT", 2U) == 0 && i > 1U);
+	}
+	return false;
+}
+
+/* Written to the wifi-device section with the next uci.apply */
+static zmesh_err_t queue_radio_set(struct owrt_peer *p, const struct zmesh_node_ir *target,
+				   const struct zmesh_action_ir *act)
+{
+	const uint8_t can = ZMESH_SET_CHANNEL | ZMESH_SET_HTMODE | ZMESH_SET_TXPOWER |
+			    ZMESH_SET_DISABLED;
+	const uint8_t tune = act->set & (ZMESH_SET_CHANNEL | ZMESH_SET_HTMODE);
+	const struct zmesh_radio_ir *r = NULL;
+	struct owrt_radio_set *rs;
+	zmesh_err_t rc;
+	uint8_t i;
+
+	/* Levels need the maximum of the radio; 6G and a second 5G are not told apart */
+	if ((act->set & (uint8_t)~can) != 0U || act->band > 1U || act->subband != 0U)
+		return ZMESH_ERR_UNSUPPORTED;
+	if (act->set == 0U)
+		return ZMESH_ERR_INVAL;
+	/* The defaults are options that are not there, and nothing is deleted here */
+	if (((act->set & ZMESH_SET_HTMODE) != 0U && strcasecmp(act->htmode, "auto") == 0) ||
+	    ((act->set & ZMESH_SET_TXPOWER) != 0U && act->txpower_dbm == 0))
+		return ZMESH_ERR_UNSUPPORTED;
+	if ((act->set & ZMESH_SET_CHANNEL) != 0U && act->channel != 0U &&
+	    zmesh_chan_bit(act->band, act->channel) < 0)
+		return ZMESH_ERR_INVAL;
+	if ((act->set & ZMESH_SET_HTMODE) != 0U && !htmode_ok(act->htmode, act->band))
+		return ZMESH_ERR_INVAL;
+	for (i = 0U; !r && i < target->radio_count && i < ZMESH_MAX_RADIOS; ++i) {
+		if (target->radios[i].band == act->band)
+			r = &target->radios[i];
+	}
+	if ((act->set & ZMESH_SET_TXPOWER) != 0U) {
+		if (act->txpower_dbm < 1 || act->txpower_dbm > 30)
+			return ZMESH_ERR_INVAL;
+		/* mtwifi takes per cent there */
+		if (r && r->dialect == ZMESH_DIALECT_MTWIFI_LOGAN)
+			return ZMESH_ERR_UNSUPPORTED;
+	}
+	if (!p->uci_dev[act->band][0] || !r)
+		return ZMESH_ERR_NOENT;
+	if ((act->set & ZMESH_SET_DISABLED) != 0U && act->disabled &&
+	    target->backhaul != ZMESH_LINK_WIRED)
+		return ZMESH_ERR_UNSUPPORTED;
+
+	rs = &p->pending_radio[act->band];
+	if (tune != 0U) {
+		/* With the half that is not given: as it waits, or as configured */
+		uint8_t ch = (tune & ZMESH_SET_CHANNEL) != 0U ? act->channel :
+			     (rs->set & ZMESH_SET_CHANNEL) != 0U ? rs->channel : r->cfg_channel;
+		const char *ht = (tune & ZMESH_SET_HTMODE) != 0U ? act->htmode :
+				 (rs->set & ZMESH_SET_HTMODE) != 0U ? rs->htmode : r->cfg_htmode;
+
+		if (ch != 0U && p->uci_shared[act->band])
+			return ZMESH_ERR_UNSUPPORTED;
+		rc = zmesh_radio_cfg_check(r, tune, ch, ht);
+		if (rc != ZMESH_OK)
+			return rc;
+	}
+	if ((act->set & ZMESH_SET_CHANNEL) != 0U)
+		rs->channel = act->channel;
+	if ((act->set & ZMESH_SET_HTMODE) != 0U)
+		(void)snprintf(rs->htmode, sizeof(rs->htmode), "%.11s", act->htmode);
+	if ((act->set & ZMESH_SET_TXPOWER) != 0U)
+		rs->txpower = act->txpower_dbm;
+	if ((act->set & ZMESH_SET_DISABLED) != 0U)
+		rs->disabled = act->disabled;
+	rs->set |= act->set;
+	rs->rev++;
+	return ZMESH_OK;
+}
+
 static zmesh_err_t owrt_ubus_exec_action(const struct zmesh_mod_host_api *host,
 					 struct zmesh_node_ir *target,
 					 const struct zmesh_action_ir *act)
@@ -3259,9 +3739,23 @@ static zmesh_err_t owrt_ubus_exec_action(const struct zmesh_mod_host_api *host,
 	case ZMESH_ACT_WIRELESS_SYNC:
 		p->pending_sync = true;
 		p->sync_uci_fresh = false;
+		p->write_tries = 0U;
 		p->next_allowed_ms = 0ULL;
 		drive_peer(host, target);
 		return ZMESH_OK;
+
+	case ZMESH_ACT_RADIO_CFG:
+	case ZMESH_ACT_TXPOWER: {
+		zmesh_err_t rc = queue_radio_set(p, target, act);
+
+		if (rc != ZMESH_OK)
+			return rc;
+		p->write_tries = 0U;
+		if (!p->pending_confirm)
+			p->next_allowed_ms = 0ULL;
+		drive_peer(host, target);
+		return ZMESH_OK;
+	}
 
 	case ZMESH_ACT_STEER:
 	case ZMESH_ACT_KICK: {
@@ -3323,6 +3817,7 @@ static zmesh_err_t owrt_ubus_exec_action(const struct zmesh_mod_host_api *host,
 		p->ft_mdid = act->mdid ? act->mdid : 0x5A4DU;
 		p->pending_sync = true;
 		p->sync_uci_fresh = false;
+		p->write_tries = 0U;
 		p->next_allowed_ms = 0ULL;
 		drive_peer(host, target);
 		return ZMESH_OK;

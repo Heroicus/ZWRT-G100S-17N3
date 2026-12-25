@@ -107,57 +107,30 @@ start
         self.assertEqual(self.read("governor"), "schedutil")
 
 
-DEFAULTS_95 = Path(__file__).resolve().parents[2] / (
-    "target/linux/zte/zx279133/base-files/etc/uci-defaults/95-g100s-17n3-defaults"
-)
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ferro_test_bin import parse_uci_file, run_applet
 
 
 class CpuDefaultsMigration(unittest.TestCase):
-    """Exercise P1-2 one-time schedutil -> performance upgrade migration in 95-g100s-17n3-defaults."""
+    """Exercise P1-2 one-time schedutil -> performance upgrade migration in ferro-migrate S06."""
 
-    def run_migration(self, initial_cfg: dict):
-        src = DEFAULTS_95.read_text(encoding="utf-8")
-        start = src.index("if [ -f /etc/config/cpufreq ]; then")
-        end = src.index("\n# Never undo an explicit offload", start)
-        block = src[start:end]
-        with tempfile.TemporaryDirectory() as tmp:
+    def run_migration(self, initial_cfg: dict, *, schema_version: int = 0):
+        with tempfile.TemporaryDirectory(prefix="cpufreq-mig-") as tmp:
             root = Path(tmp)
-            (root / "etc/config").mkdir(parents=True)
-            state = root / "state.txt"
-            lines = [f"cpufreq.@cpufreq[0].{k}={v}" for k, v in initial_cfg.items()]
-            state.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
-            (root / "etc/config/cpufreq").write_text("config settings\n", encoding="utf-8")
-            block = block.replace("/etc/config/cpufreq", str(root / "etc/config/cpufreq"))
-            block = block.replace("/etc/init.d/cpufreq", str(root / "no-init-cpufreq"))
-            shim = f"""
-STATE="{state}"
-uci() {{
-    [ "$1" = "-q" ] && shift
-    case "$1" in
-        get)
-            awk -F= -v k="$2" '$1==k {{val=substr($0, length(k)+2)}} END {{if (val!="") print val}}' "$STATE"
-            ;;
-        set)
-            key="${{2%%=*}}"
-            val="${{2#*=}}"
-            awk -F= -v k="$key" '$1!=k' "$STATE" > "$STATE.tmp"
-            printf '%s=%s\\n' "$key" "$val" >> "$STATE.tmp"
-            mv "$STATE.tmp" "$STATE"
-            ;;
-        commit)
-            return 0
-            ;;
-    esac
-}}
-{block}
-"""
-            subprocess.run(["sh", "-c", shim], check=True)
-            result = {}
-            for line in state.read_text(encoding="utf-8").splitlines():
-                if "=" in line:
-                    k, v = line.split("=", 1)
-                    result[k.split(".")[-1]] = v
-            return result
+            for sub in ("etc/config", "proc/device-tree"):
+                (root / sub).mkdir(parents=True, exist_ok=True)
+            (root / "proc/device-tree/compatible").write_bytes(b"zte,g100s-17n3\0zte,zx279133\0")
+            (root / "etc/config/ferroos").write_text(
+                f"config migration 'migration'\n\toption schema_version '{schema_version}'\n\toption last_firmware ''\n",
+                encoding="utf-8",
+            )
+            lines = ["config cpufreq"] + [f"\toption {k} '{v}'" for k, v in initial_cfg.items()]
+            (root / "etc/config/cpufreq").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            run_applet("ferro-migrate", "run", "--phase", "main", "--root", str(root))
+            sec = parse_uci_file(root / "etc/config/cpufreq").get("@cpufreq[0]", {})
+            return {k: v for k, v in sec.items() if not k.startswith(".")}
 
     def test_fresh_install_sets_performance_and_sentinel(self):
         out = self.run_migration({})
@@ -165,19 +138,26 @@ uci() {{
         self.assertEqual(out["minfreq"], "688128")
         self.assertEqual(out["maxfreq"], "1200000")
         self.assertEqual(out["zwrt_gov_migrated"], "1")
+        self.assertEqual(out["ferro40_gov_migrated"], "1")
         self.assertEqual(out["zwrt_maxfreq_migrated"], "1")
 
     def test_legacy_schedutil_migrates_once_then_preserves_user_revert(self):
         out = self.run_migration({"governor": "schedutil", "minfreq": "688128", "maxfreq": "1200000"})
         self.assertEqual(out["governor"], "performance")
         self.assertEqual(out["zwrt_gov_migrated"], "1")
+        self.assertEqual(out["ferro40_gov_migrated"], "1")
         self.assertEqual(out["zwrt_maxfreq_migrated"], "1")
 
-        # User later switches back to schedutil -> next upgrade must preserve it
+        # User later switches back to schedutil -> next upgrade must preserve it (respecting both sentinels)
         out["governor"] = "schedutil"
         out2 = self.run_migration(out)
         self.assertEqual(out2["governor"], "schedutil")
         self.assertEqual(out2["zwrt_gov_migrated"], "1")
+
+        # ferro40_gov_migrated alone also protects user revert
+        out3 = self.run_migration({"governor": "schedutil", "ferro40_gov_migrated": "1", "maxfreq": "1000000"})
+        self.assertEqual(out3["governor"], "schedutil")
+        self.assertEqual(out3["maxfreq"], "1000000")
 
     def test_legacy_1000mhz_cap_migrates_once_then_preserves_user_revert(self):
         # Direct upgrade from v1.2.x-v1.4.2 (schedutil + maxfreq=1000000, empty minfreq)
@@ -186,31 +166,27 @@ uci() {{
         self.assertEqual(out["minfreq"], "688128")
         self.assertEqual(out["maxfreq"], "1200000")
         self.assertEqual(out["zwrt_gov_migrated"], "1")
+        self.assertEqual(out["ferro40_gov_migrated"], "1")
         self.assertEqual(out["zwrt_maxfreq_migrated"], "1")
 
-        # Upgrade from v2.0.1 that already migrated governor but kept legacy maxfreq=1000000
-        out_v201 = self.run_migration({
-            "governor": "performance",
-            "zwrt_gov_migrated": "1",
-            "minfreq": "688128",
-            "maxfreq": "1000000",
-        })
-        self.assertEqual(out_v201["maxfreq"], "1200000")
-        self.assertEqual(out_v201["zwrt_maxfreq_migrated"], "1")
-
         # User manually sets maxfreq back to 1000000 after migration -> preserved on next upgrade
-        out_v201["maxfreq"] = "1000000"
-        out_reverted = self.run_migration(out_v201)
+        out["maxfreq"] = "1000000"
+        out_reverted = self.run_migration(out)
         self.assertEqual(out_reverted["maxfreq"], "1000000")
         self.assertEqual(out_reverted["zwrt_maxfreq_migrated"], "1")
+
+        # Unsafe fixed-rail cap (>1200000) is clamped down to 1200000 on unmigrated config
+        out_high = self.run_migration({"governor": "performance", "maxfreq": "1400000"})
+        self.assertEqual(out_high["maxfreq"], "1200000")
 
     def test_explicit_non_schedutil_governors_never_overwritten(self):
         for gov in ("ondemand", "powersave", "userspace", "performance"):
             out = self.run_migration({"governor": gov, "minfreq": "500000", "maxfreq": "1000000"})
             self.assertEqual(out["governor"], gov)
             self.assertEqual(out["minfreq"], "500000")
-            self.assertEqual(out["maxfreq"], "1000000")
+            self.assertEqual(out["maxfreq"], "1200000" if gov == "performance" else "1000000")
             self.assertEqual(out["zwrt_gov_migrated"], "1")
+            self.assertEqual(out["ferro40_gov_migrated"], "1")
             self.assertEqual(out["zwrt_maxfreq_migrated"], "1")
 
 

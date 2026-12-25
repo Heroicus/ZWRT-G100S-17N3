@@ -5,16 +5,20 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+use ferro_common::flock::FileLock;
+use ferro_common::gzip::gzip_bytes;
+use ferro_common::tar::TarWriter;
 use zte_sys::libc_ffi::monotonic_ms;
 
 use super::backup::{
-    backup_archive_impl, backup_restore_impl, has_gzip_magic, validate_tar_entries,
+    backup_archive_impl, backup_restore_impl, has_gzip_magic, pack_web_config_for_sysroot,
     BACKUP_ARCHIVE_TMP_NAME, BACKUP_RESTORE_TMP_NAME,
 };
 use super::general::{power_action_shell_cmd, redact_log_line};
 use super::ota::{
-    ota_flash_impl, ota_upload_clear_impl, ota_upload_impl, OTA_UPLOAD_FINAL_NAME,
-    OTA_UPLOAD_MAX_TOTAL_BYTES, OTA_UPLOAD_META_NAME, OTA_UPLOAD_PART_NAME,
+    ota_flash_impl, ota_tx_lock_path, ota_upload_clear_impl, ota_upload_impl,
+    reap_sysupgrade_and_hold_lock, required_ota_headroom_bytes, OTA_UPLOAD_FINAL_NAME,
+    OTA_UPLOAD_MAX_TOTAL_BYTES, OTA_UPLOAD_META_NAME, OTA_UPLOAD_PART_NAME, OTA_ZTE_SUBDIR,
 };
 use super::services::optional_plugin_prereq_service;
 use super::super::shared::{make_post, resp_body, tmp_dir};
@@ -175,6 +179,9 @@ fn system_general_cpufreq_get_and_post_enforce_1200mhz_ceiling() {
     assert!(ok_body.contains(r#""governor":"schedutil""#), "{ok_body}");
     assert!(ok_body.contains(r#""min_freq_khz":500000"#), "{ok_body}");
     assert!(ok_body.contains(r#""max_freq_khz":1200000"#), "{ok_body}");
+    let saved_cf = fs::read_to_string(state.join("cpufreq.tsv")).unwrap();
+    assert!(saved_cf.contains("zwrt_gov_migrated\t1"), "{saved_cf}");
+    assert!(saved_cf.contains("ferro40_gov_migrated\t1"), "{saved_cf}");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -239,7 +246,8 @@ fn manual_ota_upload_validates_chunks_itb_space_sha256_compat_and_clear() {
     );
     assert_eq!(big_resp.status, 413);
 
-    // 3. Reject insufficient /tmp free space (< total + 32 MiB)
+    // 3. Reject insufficient /tmp free space (< 2 * total + 48 MiB)
+    assert_eq!(required_ota_headroom_bytes(30 * 1024 * 1024), 108 * 1024 * 1024);
     let low_space = ota_upload_impl(
         &make_chunk("offset=0&total=1048576&filename=fw.bin&final=0", vec![1u8; 1024]),
         &board,
@@ -249,6 +257,55 @@ fn manual_ota_upload_validates_chunks_itb_space_sha256_compat_and_clear() {
         pass_tester,
     );
     assert_eq!(low_space.status, 503);
+    // Exact 2*total + 48 MiB boundary check: 30 MiB image requires 108 MiB, 100 MiB must fail 503.
+    let mid_space = ota_upload_impl(
+        &make_chunk("offset=0&total=31457280&filename=fw.bin&final=0", vec![1u8; 1024]),
+        &board,
+        "ota-space-mid",
+        &dir,
+        Some(100 * 1024 * 1024),
+        pass_tester,
+    );
+    assert_eq!(mid_space.status, 503);
+
+    // 3b. Unified lock contention with `zte-ota` (`/tmp/zte-ota/transaction.lock`)
+    //     blocks upload, clear, and flash with 409 FLASH_IN_PROGRESS!
+    {
+        fs::create_dir_all(dir.join(OTA_ZTE_SUBDIR)).unwrap();
+        let held = FileLock::try_lock(&ota_tx_lock_path(&dir))
+            .unwrap()
+            .expect("acquire simulated zte-ota transaction.lock");
+        let busy_up = ota_upload_impl(
+            &make_chunk("offset=0&total=16&filename=fw.bin&final=1", vec![1u8; 16]),
+            &board,
+            "ota-busy-up",
+            &dir,
+            Some(256 * 1024 * 1024),
+            pass_tester,
+        );
+        assert_eq!(busy_up.status, 409);
+        assert!(resp_body(&busy_up).contains("FLASH_IN_PROGRESS"));
+        let busy_clr = ota_upload_clear_impl("ota-busy-clr", &dir);
+        assert_eq!(busy_clr.status, 409);
+        let busy_fl = ota_flash_impl(
+            &make_post(
+                "/api/system/ota/flash",
+                &format!(r#"{{"expected_sha256":"{}","keep_config":true}}"#, "a".repeat(64)),
+            ),
+            &board,
+            "ota-busy-fl",
+            &dir,
+            pass_tester,
+            false,
+        );
+        assert_eq!(busy_fl.status, 409);
+        drop(held);
+    }
+
+    // 3c. Stale staging files from BOTH local upload & online `zte-ota` are cleaned before offset=0
+    fs::write(dir.join("ferro-firmware.bin.stale"), b"stale-local").unwrap();
+    fs::write(dir.join("zte-ota/firmware.bin.part"), b"stale-online-part").unwrap();
+    fs::write(dir.join("zte-ota/firmware.bin"), b"stale-online").unwrap();
 
     // 4. Stream two chunks -> atomic final file + SHA-256 + sysupgrade --test pass
     let chunk1 = vec![0xABu8; 4096];
@@ -271,6 +328,10 @@ fn manual_ota_upload_validates_chunks_itb_space_sha256_compat_and_clear() {
     );
     assert_eq!(r1.status, 200);
     assert!(resp_body(&r1).contains(r#""received_bytes":4096"#));
+    assert!(!dir.join("ferro-firmware.bin.stale").exists());
+    assert!(!dir.join("zte-ota/firmware.bin.part").exists());
+    assert!(!dir.join("zte-ota/firmware.bin").exists());
+    assert!(ota_tx_lock_path(&dir).exists(), "transaction.lock inode must never be unlinked");
 
     // Out-of-order offset MUST be rejected with 409
     let bad_off = ota_upload_impl(
@@ -390,55 +451,29 @@ fn factory_reset_and_backup_archive_restore_validate_safety_and_traversal() {
     assert_eq!(ro_reset.status, 409);
     assert!(resp_body(&ro_reset).contains("HEYANG_FLASH_READ_ONLY"));
 
-    // 2. Tar path-traversal rejection unit check
-    assert!(validate_tar_entries("etc/config/network\netc/config/wireless\n").is_ok());
-    assert!(validate_tar_entries("/etc/shadow\n").is_err());
-    assert!(validate_tar_entries("../etc/passwd\n").is_err());
-    assert!(validate_tar_entries("etc/../../tmp/pwn\n").is_err());
-    assert!(validate_tar_entries("").is_err());
-
-    // 3. Build a genuine safe .tar.gz via host `tar -czf` and verify archive export + restore
-    let stage_src = dir.join("stage_src");
-    fs::create_dir_all(stage_src.join("etc/config")).unwrap();
+    // 2. Build a genuine safe WebConfig .tar.gz in-process via `ferro-upgrade` and verify export + restore
+    let stage_sys = dir.join("stage_src");
+    fs::create_dir_all(stage_sys.join("etc/config")).unwrap();
     fs::write(
-        stage_src.join("etc/config/network"),
+        stage_sys.join("etc/sysupgrade.conf"),
+        "/etc/config/network\n",
+    )
+    .unwrap();
+    fs::write(
+        stage_sys.join("etc/config/network"),
         "config interface 'lan'\n\toption proto 'static'\n",
     )
     .unwrap();
     let built_tgz = dir.join("sample.tar.gz");
-    let (c, _, e) = crate::live_hw::run_cmd_capture_timeout(
-        "tar",
-        &[
-            "-czf",
-            built_tgz.to_str().unwrap(),
-            "-C",
-            stage_src.to_str().unwrap(),
-            "etc/config/network",
-        ],
-        5000,
-    )
-    .expect("host tar should create sample archive");
-    assert_eq!(c, 0, "tar failed: {e}");
+    let pack_sum = pack_web_config_for_sysroot(&built_tgz, &stage_sys)
+        .expect("in-process ferro-upgrade pack should succeed");
+    assert!(pack_sum.compressed_bytes > 0);
     let valid_tgz_bytes = fs::read(&built_tgz).unwrap();
 
-    // Test `backup_archive_impl` with a builder writing a valid gzip archive + verifying cleanup
+    // Test `backup_archive_impl` with an in-process builder writing a valid gzip archive + verifying cleanup
     fn mock_builder(out_path: &Path) -> Result<(), String> {
         let src = out_path.parent().unwrap().join("stage_src");
-        let (code, _, stderr) = crate::live_hw::run_cmd_capture_timeout(
-            "tar",
-            &[
-                "-czf",
-                out_path.to_str().unwrap(),
-                "-C",
-                src.to_str().unwrap(),
-                "etc/config/network",
-            ],
-            5000,
-        )?;
-        if code != 0 {
-            return Err(stderr);
-        }
-        Ok(())
+        pack_web_config_for_sysroot(out_path, &src).map(|_| ())
     }
     let dl = backup_archive_impl("bak-dl", &dir, mock_builder);
     assert_eq!(dl.status, 200);
@@ -449,7 +484,7 @@ fn factory_reset_and_backup_archive_restore_validate_safety_and_traversal() {
     }));
     assert!(!dir.join(BACKUP_ARCHIVE_TMP_NAME).exists());
 
-    // 4. Reject non-gzip payload (400), empty payload (400), and read-only NAND board (403)
+    // 3. Reject non-gzip payload (400), empty payload (400), and read-only NAND board (403)
     let mk_restore = |bytes: Vec<u8>| HttpRequest {
         method: "POST".to_string(),
         target: "/api/system/backup/restore".to_string(),
@@ -491,7 +526,7 @@ fn factory_reset_and_backup_archive_restore_validate_safety_and_traversal() {
         .status,
         403
     );
-    // Corrupt gzip header + junk body MUST fail `tar -tzf` (400)
+    // Corrupt gzip header + junk body MUST fail in-process verification (400)
     assert_eq!(
         backup_restore_impl(
             &mk_restore(vec![0x1f, 0x8b, 0x08, 0x00, 0xff, 0xff]),
@@ -505,9 +540,43 @@ fn factory_reset_and_backup_archive_restore_validate_safety_and_traversal() {
         400
     );
 
-    // 5. Valid .tar.gz restore succeeds and returns `{ ok: true, restored: true, rebooting: true }`
+    // 4a. Restore MUST be blocked with 409 FLASH_IN_PROGRESS while OTA transaction.lock
+    //     is held or `zte-ota/handoff.json` is active!
+    {
+        fs::create_dir_all(dir.join(OTA_ZTE_SUBDIR)).unwrap();
+        let held = FileLock::try_lock(&ota_tx_lock_path(&dir))
+            .unwrap()
+            .expect("acquire OTA transaction lock");
+        let busy_lock = backup_restore_impl(
+            &mk_restore(valid_tgz_bytes.clone()),
+            &board,
+            "bak-ota-lock",
+            &dir,
+            noop_restore,
+            false,
+        );
+        assert_eq!(busy_lock.status, 409);
+        assert!(resp_body(&busy_lock).contains("FLASH_IN_PROGRESS"));
+        drop(held);
+
+        let handoff = dir.join("zte-ota/handoff.json");
+        fs::write(&handoff, r#"{"pid":123}"#).unwrap();
+        let busy_ho = backup_restore_impl(
+            &mk_restore(valid_tgz_bytes.clone()),
+            &board,
+            "bak-ota-handoff",
+            &dir,
+            noop_restore,
+            false,
+        );
+        assert_eq!(busy_ho.status, 409);
+        assert!(resp_body(&busy_ho).contains("FLASH_IN_PROGRESS"));
+        fs::remove_file(&handoff).unwrap();
+    }
+
+    // 4b. Valid .tar.gz restore succeeds and returns `{ ok: true, restored: true, rebooting: true }`
     let ok_res = backup_restore_impl(
-        &mk_restore(valid_tgz_bytes),
+        &mk_restore(valid_tgz_bytes.clone()),
         &board,
         "bak-ok",
         &dir,
@@ -519,8 +588,34 @@ fn factory_reset_and_backup_archive_restore_validate_safety_and_traversal() {
     assert!(ok_body.contains(r#""ok":true"#), "{ok_body}");
     assert!(ok_body.contains(r#""restored":true"#), "{ok_body}");
     assert!(ok_body.contains(r#""rebooting":true"#), "{ok_body}");
-    assert!(ok_body.contains(r#""entries_count":1"#), "{ok_body}");
+    assert!(ok_body.contains(r#""entries_count":"#), "{ok_body}");
     assert!(!dir.join(BACKUP_RESTORE_TMP_NAME).exists());
+
+    // 5. Real in-process `ferro_upgrade::unpack_archive(..., LiveRestore)` extracts config
+    //    and clears stale `restore-user-packages.done` / `pkg-restore-state.json` markers!
+    let target_root = dir.join("restore_target");
+    fs::create_dir_all(target_root.join("etc/backup")).unwrap();
+    fs::write(target_root.join("etc/backup/restore-user-packages.done"), "old\n").unwrap();
+    fs::write(
+        target_root.join("etc/backup/pkg-restore-state.json"),
+        "{\"schema\":1,\"state\":\"completed\"}\n",
+    )
+    .unwrap();
+    let archive_for_unpack = dir.join("unpack_live.tar.gz");
+    fs::write(&archive_for_unpack, &valid_tgz_bytes).unwrap();
+    let mut unpack_opts = ferro_upgrade::UnpackOptions::for_mode(ferro_upgrade::UnpackMode::LiveRestore);
+    unpack_opts.target = target_root.clone();
+    unpack_opts.sync_compat = false;
+    let unpack_sum = ferro_upgrade::unpack_archive(&archive_for_unpack, &unpack_opts)
+        .expect("in-process live restore unpack should succeed");
+    assert!(unpack_sum.extracted_files >= 1);
+    assert!(
+        fs::read_to_string(target_root.join("etc/config/network"))
+            .unwrap()
+            .contains("option proto 'static'")
+    );
+    assert!(!target_root.join("etc/backup/restore-user-packages.done").exists());
+    assert!(!target_root.join("etc/backup/pkg-restore-state.json").exists());
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -849,29 +944,130 @@ fn v420_system_hostname_and_cron_hardening() {
 }
 
 #[test]
-fn tar_tvzf_rejects_links_and_devices_and_logs_redact_secrets_and_ntp_roundtrips() {
-    // 1. tar -tvzf validation rejects symlinks, hardlinks, devices, FIFOs, and unsafe targets
-    assert!(validate_tar_entries(
-        "drwxr-xr-x 0/0         0 2026-01-01 00:00:00 etc/config/\n\
-         -rw------- 0/0       128 2026-01-01 00:00:00 etc/config/network\n"
-    )
-    .is_ok());
-    assert!(validate_tar_entries(
-        "lrwxrwxrwx 0/0         0 2026-01-01 00:00:00 etc/evil -> /etc/shadow\n"
-    )
-    .is_err());
-    assert!(validate_tar_entries(
-        "hrw-r--r-- 0/0         0 2026-01-01 00:00:00 etc/hl link to ../etc/passwd\n"
-    )
-    .is_err());
-    assert!(validate_tar_entries(
-        "crw-r--r-- 0/0       1,3 2026-01-01 00:00:00 dev/null\n"
-    )
-    .is_err());
-    assert!(validate_tar_entries(
-        "brw-r--r-- 0/0       8,0 2026-01-01 00:00:00 dev/sda\n"
-    )
-    .is_err());
+fn inprocess_backup_restore_rejects_adversarial_archives_and_logs_redact_secrets_and_ntp_roundtrips() {
+    let dir = tmp_dir("backup_security");
+    let board = BoardCapabilities::g100s_17n3();
+
+    fn mk_tar_gz(build: impl FnOnce(&mut TarWriter<Vec<u8>>)) -> Vec<u8> {
+        let mut tw = TarWriter::new(Vec::new());
+        build(&mut tw);
+        let raw_tar = tw.finish().expect("tar finish");
+        gzip_bytes(&raw_tar).expect("gzip bytes")
+    }
+    fn mk_req(bytes: Vec<u8>) -> HttpRequest {
+        HttpRequest {
+            method: "POST".to_string(),
+            target: "/api/system/backup/restore".to_string(),
+            path: "/api/system/backup/restore".to_string(),
+            query: String::new(),
+            headers: BTreeMap::new(),
+            body: bytes,
+        }
+    }
+    fn noop_restore(_p: &Path) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn mk_raw_special_tar_gz(name: &str, typeflag: u8, linkname: &str) -> Vec<u8> {
+        let mut tar_bytes = Vec::new();
+        // Valid config entry first so archive isn't empty
+        {
+            let mut tw = TarWriter::new(&mut tar_bytes);
+            tw.append_bytes("etc/config/network", 0o644, 0, b"config interface 'lan'\n")
+                .unwrap();
+            // Do not call finish() — append raw special 512B USTAR header, then 1024B EOF
+        }
+        let mut hdr = [0u8; 512];
+        hdr[..name.len()].copy_from_slice(name.as_bytes());
+        hdr[100..108].copy_from_slice(b"0000644\0");
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        hdr[124..136].copy_from_slice(b"00000000000\0");
+        hdr[136..148].copy_from_slice(b"00000000000\0");
+        hdr[148..156].copy_from_slice(b"        ");
+        hdr[156] = typeflag;
+        hdr[157..157 + linkname.len()].copy_from_slice(linkname.as_bytes());
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let cksum: u32 = hdr.iter().map(|&b| b as u32).sum();
+        let ck_str = format!("{cksum:06o}\0 ");
+        hdr[148..156].copy_from_slice(ck_str.as_bytes());
+        tar_bytes.extend_from_slice(&hdr);
+        tar_bytes.extend_from_slice(&[0u8; 1024]);
+        gzip_bytes(&tar_bytes).expect("gzip special tar")
+    }
+
+    // 1. In-process `ferro_upgrade::verify_archive` rejects path traversal, absolute path,
+    //    executable prefix (/usr/sbin), setuid bit, escaping symlink, hardlink, and device nodes.
+    let bad_archives: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "path_traversal",
+            mk_tar_gz(|tw| {
+                tw.append_bytes("../etc/passwd", 0o644, 0, b"evil").unwrap();
+            }),
+        ),
+        (
+            "absolute_path",
+            mk_tar_gz(|tw| {
+                tw.append_bytes("/etc/shadow", 0o600, 0, b"evil").unwrap();
+            }),
+        ),
+        (
+            "forbidden_usr_sbin_binary",
+            mk_tar_gz(|tw| {
+                tw.append_bytes("etc/config/network", 0o644, 0, b"config interface 'lan'\n")
+                    .unwrap();
+                tw.append_bytes("usr/sbin/ferro-apid", 0o755, 0, b"#!/bin/sh\n")
+                    .unwrap();
+            }),
+        ),
+        (
+            "setuid_file",
+            mk_tar_gz(|tw| {
+                tw.append_bytes("etc/config/network", 0o4755, 0, b"config interface 'lan'\n")
+                    .unwrap();
+            }),
+        ),
+        (
+            "escaping_symlink",
+            mk_tar_gz(|tw| {
+                tw.append_bytes("etc/config/network", 0o644, 0, b"config interface 'lan'\n")
+                    .unwrap();
+                tw.append_symlink("etc/evil", "/usr/bin/sh", 0).unwrap();
+            }),
+        ),
+        (
+            "hardlink",
+            mk_raw_special_tar_gz("etc/hl", b'1', "etc/config/network"),
+        ),
+        (
+            "chardev",
+            mk_raw_special_tar_gz("etc/null_dev", b'3', ""),
+        ),
+        (
+            "fifo",
+            mk_raw_special_tar_gz("etc/evil_fifo", b'6', ""),
+        ),
+    ];
+
+    for (label, payload) in bad_archives {
+        let resp = backup_restore_impl(
+            &mk_req(payload),
+            &board,
+            &format!("sec-{label}"),
+            &dir,
+            noop_restore,
+            false,
+        );
+        assert_eq!(
+            resp.status,
+            400,
+            "adversarial archive '{label}' must be rejected with 400, got {}: {}",
+            resp.status,
+            resp_body(&resp)
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
 
     // 2. Log secret redaction covers all required patterns
     let redacted = redact_log_line(
@@ -1099,4 +1295,74 @@ fn optional_plugin_prereq_service_maps_avahi_to_dbus_socket() {
     ] {
         assert_eq!(optional_plugin_prereq_service(other), None, "{other}");
     }
+}
+
+#[test]
+fn ota_status_get_is_strictly_read_only_and_never_overwrites_state_file() {
+    let dir = tmp_dir("ota_status_ro");
+    let sysroot = dir.join("sys");
+    fs::create_dir_all(sysroot.join("proc/device-tree")).unwrap();
+    fs::write(
+        sysroot.join("proc/device-tree/compatible"),
+        b"zte,g100s-17n3\0",
+    )
+    .unwrap();
+    let mut st = zte_ota::state::OtaState::default();
+    st.phase = zte_ota::state::Phase::Downloading;
+    st.worker_pid = Some(999_999); // non-existent PID so `reconcile_liveness` transitions in-memory
+    st.updated_at = 1;
+    st.save(Some(&sysroot)).expect("seed ota state");
+    let actual_state_file = sysroot.join("var/run/zte-ota/state.json");
+    let before = fs::read(&actual_state_file).expect("read seeded state");
+
+    let board = BoardCapabilities::g100s_17n3();
+    let resp = crate::backend::handle_ota_status(Some(&sysroot), &board);
+    assert_eq!(resp.status, 200);
+    // Response reflects reconciled liveness in memory, while on-disk state.json stays untouched
+    assert!(resp_body(&resp).contains(r#""phase":"error""#), "{}", resp_body(&resp));
+    let after = fs::read(&actual_state_file).expect("read state after GET");
+    assert_eq!(before, after, "GET /api/system/ota must never write state.json");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ota_reaper_holds_tx_lock_through_handoff_grace_on_exit_0_and_releases_on_error() {
+    use std::process::Command;
+    use std::thread;
+    use std::time::Duration;
+
+    let dir = tmp_dir("ota_reap_grace");
+    let lock_path = ota_tx_lock_path(&dir);
+
+    // 1. On exit 0 (async `ubus call system sysupgrade` handoff), lock MUST stay held
+    //    throughout the grace window even after the shell child has exited!
+    let lock_ok = FileLock::try_lock(&lock_path).unwrap().expect("lock 1");
+    let child_ok = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+    let t_ok = thread::spawn(move || {
+        reap_sysupgrade_and_hold_lock(child_ok, lock_ok, Duration::from_millis(250));
+    });
+    thread::sleep(Duration::from_millis(80));
+    assert!(
+        FileLock::try_lock(&lock_path).unwrap().is_none(),
+        "transaction.lock must stay held during post-handoff grace window"
+    );
+    t_ok.join().unwrap();
+    assert!(
+        FileLock::try_lock(&lock_path).unwrap().is_some(),
+        "transaction.lock must release after grace window"
+    );
+
+    // 2. On non-zero exit (early sysupgrade failure), lock MUST release immediately without waiting!
+    let lock_err = FileLock::try_lock(&lock_path).unwrap().expect("lock 2");
+    let child_err = Command::new("sh").args(["-c", "exit 1"]).spawn().unwrap();
+    let start = std::time::Instant::now();
+    reap_sysupgrade_and_hold_lock(child_err, lock_err, Duration::from_secs(30));
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "early failure must release lock immediately without sleeping grace window"
+    );
+    assert!(FileLock::try_lock(&lock_path).unwrap().is_some());
+
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -1,0 +1,5 @@
+# FerroOS Socat IPv4/IPv6 Port Forward configuration
+# Managed by ferro-apid (/api/services/socat)
+
+config global 'global'
+	option enabled '1'

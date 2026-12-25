@@ -364,9 +364,10 @@ pub fn lookup_oui(mac_bytes: &[u8; 6]) -> Option<(&'static str, &'static str)> {
 pub fn load_dhcp_fingerprints(sysroot: Option<&Path>) -> HashMap<String, DhcpFingerprintRecord> {
     let mut out = HashMap::new();
     let path = resolve_in_sysroot(sysroot, DHCP_FP_REL_PATH);
-    let Ok(raw) = fs::read_to_string(&path) else {
+    let Ok(bytes) = fs::read(&path) else {
         return out;
     };
+    let raw = String::from_utf8_lossy(&bytes);
     for line in raw.lines() {
         let cols: Vec<&str> = line.split('\t').collect();
         if cols.len() < 4 {
@@ -1517,5 +1518,38 @@ mod tests {
         assert_eq!(id.vendor, "小米 Xiaomi");
         assert_eq!(id.best_name, "小米 智能设备");
         assert_eq!(id.name_source, "oui");
+    }
+
+    #[test]
+    fn load_dhcp_fingerprints_survives_invalid_utf8_bytes() {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/ferro_dhcp_fp_utf8_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("tmp")).unwrap();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"aa:bb:cc:dd:ee:01\tMSFT 5.0\t1,3,6\tWin11-PC\n");
+        // Single device with invalid UTF-8 / Latin-1 bytes in hostname & vendor class
+        raw.extend_from_slice(b"aa:bb:cc:dd:ee:02\tandroid-dhcp-\xff\xfe\t1,3,6,15\tCaf\xe9-Phone\n");
+        raw.extend_from_slice(b"aa:bb:cc:dd:ee:03\tudhcp 1.36.1\t1,3,6\tIoT-Plug\n");
+        fs::write(dir.join("tmp/ferro-dhcp-fp.tsv"), &raw).unwrap();
+
+        let fps = load_dhcp_fingerprints(Some(&dir));
+        assert_eq!(fps.len(), 3, "malformed UTF-8 byte must never wipe valid fingerprints");
+        assert_eq!(fps.get("aa:bb:cc:dd:ee:01").unwrap().vendor_class, "MSFT 5.0");
+        assert_eq!(fps.get("aa:bb:cc:dd:ee:01").unwrap().supplied_host, "Win11-PC");
+        assert!(fps
+            .get("aa:bb:cc:dd:ee:02")
+            .unwrap()
+            .vendor_class
+            .starts_with("android-dhcp-"));
+        assert!(fps
+            .get("aa:bb:cc:dd:ee:02")
+            .unwrap()
+            .supplied_host
+            .contains('\u{FFFD}'));
+        assert_eq!(fps.get("aa:bb:cc:dd:ee:03").unwrap().supplied_host, "IoT-Plug");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

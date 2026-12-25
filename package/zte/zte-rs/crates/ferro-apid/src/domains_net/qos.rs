@@ -5,19 +5,20 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+use ferro_common::uci::UciPackage;
 use zte_sqm_ctl::oaf::{ZoafDb, ZTE_OAF_DB_DEFAULT_PATH};
 use zte_sys::json::JsonWriter;
 
 use crate::http::{extract_json_bool, extract_json_string, HttpRequest, HttpResponse};
+use crate::infra::tx::{apply_sync_bundle, TxBundle, TxFileChange};
 use crate::receipt::HwProgrammed;
 use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 
 use super::shared::{
     build_read_receipt, build_write_receipt, clean_tsv_cell, extract_json_str_flex,
     extract_json_u64_flex, fnv1a_64_hex, is_live_openwrt_host, is_valid_uci_section,
-    is_valid_uci_value, load_tsv_map, load_tsv_rows, parse_uci_file, read_sys_str, run_uci,
-    run_uci_quiet, run_uci_set_kv, save_tsv_map, save_tsv_rows, spawn_detached,
-    write_board_header, UciSection,
+    is_valid_uci_value, load_tsv_map, load_tsv_rows, parse_uci_file, read_sys_str, save_tsv_map,
+    save_tsv_rows, spawn_detached, write_board_header, UciSection,
 };
 
 // ============================================================================
@@ -587,29 +588,54 @@ pub fn handle_traffic_qos_set(
             ));
         }
         if !sets.is_empty() {
-            if let Err(e) = run_uci_set_kv("sqm-npu.wan", "wan") {
-                let _ = run_uci_quiet(&["revert", "sqm-npu"]);
-                return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
-            }
-            if live_has_strict_q0 {
-                if !run_uci_quiet(&["delete", "sqm-npu.wan.strict_q0"]) {
-                    let _ = run_uci_quiet(&["revert", "sqm-npu"]);
+            let mut pkg = match UciPackage::load_or_empty(Path::new("/"), "sqm-npu") {
+                Ok(p) => p,
+                Err(e) => {
                     return HttpResponse::error_json(
                         500,
-                        "UCI_APPLY_ERROR",
-                        "failed to delete legacy sqm-npu.wan.strict_q0",
+                        "UCI_READ_ERROR",
+                        &format!("failed loading /etc/config/sqm-npu: {e}"),
                         request_id,
                     );
                 }
-            }
-            let reload = if enabled_opt == Some(false) {
-                Some(("/usr/sbin/sqm-npu-ctl", &["stop"][..]))
-            } else {
-                Some(("/usr/sbin/sqm-npu-ctl", &["apply"][..]))
             };
-            if let Err(e) = crate::live_hw::apply_uci_live(None, "sqm-npu", &sets, reload) {
-                let _ = run_uci_quiet(&["revert", "sqm-npu"]);
-                return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+            pkg.ensure_named_section("wan", "wan");
+            if live_has_strict_q0 {
+                pkg.delete_option("wan", "strict_q0");
+            }
+            for (k, v) in &sets {
+                if let Some(opt) = k.strip_prefix("sqm-npu.wan.") {
+                    pkg.set("wan", opt, v);
+                }
+            }
+            let new_raw = pkg.render();
+            let bundle = TxBundle::new("qos").with_file(TxFileChange::uci(
+                "sqm-npu",
+                "/etc/config/sqm-npu",
+                new_raw,
+                0,
+            ));
+            let reload_arg = if enabled_opt == Some(false) { "stop" } else { "apply" };
+            if let Err(err) = apply_sync_bundle(None, &bundle, |_| Ok(()), || {
+                if Path::new("/usr/sbin/sqm-npu-ctl").exists() {
+                    let (code, _, stderr) = crate::live_hw::run_cmd_capture_timeout(
+                        "/usr/sbin/sqm-npu-ctl",
+                        &[reload_arg],
+                        10_000,
+                    )?;
+                    if code != 0 {
+                        let detail = stderr.trim();
+                        return Err(if detail.is_empty() {
+                            format!("sqm-npu-ctl {reload_arg} exited {code}")
+                        } else {
+                            format!("sqm-npu-ctl {reload_arg} exited {code}: {detail}")
+                        });
+                    }
+                }
+                crate::live_hw::invalidate_live_caches_for_pkg("sqm-npu");
+                Ok(())
+            }) {
+                return err.to_http_response(request_id);
             }
         }
         if let Some(ref aql) = canonical_aql_opt {
@@ -992,98 +1018,124 @@ fn apply_live_traffic_app_override(
     let dn_kbps = (dn_bit_s.saturating_add(999)) / 1000;
     let label = if display_name.is_empty() { app_id } else { display_name };
 
+    let mut pkg = UciPackage::load_or_empty(Path::new("/"), "sqm-npu")
+        .map_err(|e| format!("load /etc/config/sqm-npu: {e}"))?;
+
     if action == "clear" {
-        let _ = run_uci_quiet(&["delete", &format!("sqm-npu.{sec}")]);
+        pkg.delete_section(&sec);
         if let Some(aid) = numeric_aid {
             for key in app_limit_uci_sections(aid) {
-                let _ = run_uci_quiet(&["delete", &key]);
+                if let Some(sname) = key.strip_prefix("sqm-npu.") {
+                    pkg.delete_section(sname);
+                }
             }
         }
-        run_uci(&["commit", "sqm-npu"])?;
+        let new_raw = pkg.render();
+        let bundle = TxBundle::new("qos").with_file(TxFileChange::uci(
+            "sqm-npu",
+            "/etc/config/sqm-npu",
+            new_raw,
+            0,
+        ));
         let mut exit_code = 0i32;
+        apply_sync_bundle(None, &bundle, |_| Ok(()), || {
+            if let Some(aid) = numeric_aid {
+                if Path::new("/usr/sbin/sqm-npu-ctl").exists() {
+                    let target = format!("app:{aid}");
+                    let (code, _, stderr) = crate::live_hw::run_cmd_capture_timeout(
+                        "/usr/sbin/sqm-npu-ctl",
+                        &["app-limit", "del", &target, "any"],
+                        3000,
+                    )?;
+                    exit_code = code;
+                    if code != 0 {
+                        return Err(format!(
+                            "sqm-npu-ctl app-limit del {target} exited {code}: {}",
+                            stderr.trim()
+                        ));
+                    }
+                }
+            }
+            spawn_detached("/usr/sbin/sqm-npu-ctl", &["apply"]);
+            Ok(())
+        })
+        .map_err(|e| e.message)?;
+        return Ok(exit_code);
+    }
+
+    let eff_queue = normalize_qos_queue(queue, action);
+    pkg.ensure_named_section("app_rule", &sec);
+    pkg.set(&sec, "enabled", "1");
+    pkg.set(&sec, "app_id", app_id);
+    pkg.set(&sec, "name", label);
+    pkg.set(&sec, "action", action);
+    pkg.set(&sec, "queue", &eff_queue);
+    pkg.set(&sec, "upload_bit_s", &up_bit_s.to_string());
+    pkg.set(&sec, "download_bit_s", &dn_bit_s.to_string());
+    pkg.set(&sec, "reason", reason);
+
+    if let Some(aid) = numeric_aid {
+        let [lsec_key, legacy_key] = app_limit_uci_sections(aid);
+        let lsec = lsec_key.strip_prefix("sqm-npu.").unwrap_or(&lsec_key);
+        let legacy = legacy_key.strip_prefix("sqm-npu.").unwrap_or(&legacy_key);
+        if matches!(action, "rate_limit" | "limit") && (up_kbps > 0 || dn_kbps > 0) {
+            pkg.delete_section(legacy);
+            pkg.ensure_named_section("app_limit", lsec);
+            pkg.set(lsec, "enabled", "1");
+            pkg.set(lsec, "app_id", &aid.to_string());
+            pkg.set(lsec, "cat_id", "0");
+            pkg.set(lsec, "mac", "");
+            pkg.set(lsec, "up_kbps", &up_kbps.to_string());
+            pkg.set(lsec, "down_kbps", &dn_kbps.to_string());
+            pkg.set(lsec, "name", label);
+        } else {
+            pkg.delete_section(lsec);
+            pkg.delete_section(legacy);
+        }
+    }
+
+    let new_raw = pkg.render();
+    let bundle = TxBundle::new("qos").with_file(TxFileChange::uci(
+        "sqm-npu",
+        "/etc/config/sqm-npu",
+        new_raw,
+        0,
+    ));
+    let mut exit_code = 0i32;
+    apply_sync_bundle(None, &bundle, |_| Ok(()), || {
         if let Some(aid) = numeric_aid {
             if Path::new("/usr/sbin/sqm-npu-ctl").exists() {
                 let target = format!("app:{aid}");
-                let (code, _, stderr) = crate::live_hw::run_cmd_capture_timeout(
-                    "/usr/sbin/sqm-npu-ctl",
-                    &["app-limit", "del", &target, "any"],
-                    3000,
-                )?;
+                let (code, _, stderr) =
+                    if matches!(action, "rate_limit" | "limit") && (up_kbps > 0 || dn_kbps > 0) {
+                        let up_s = up_kbps.to_string();
+                        let dn_s = dn_kbps.to_string();
+                        crate::live_hw::run_cmd_capture_timeout(
+                            "/usr/sbin/sqm-npu-ctl",
+                            &["app-limit", "set", &target, "any", &up_s, &dn_s, label],
+                            3000,
+                        )?
+                    } else {
+                        crate::live_hw::run_cmd_capture_timeout(
+                            "/usr/sbin/sqm-npu-ctl",
+                            &["app-limit", "del", &target, "any"],
+                            3000,
+                        )?
+                    };
                 exit_code = code;
                 if code != 0 {
                     return Err(format!(
-                        "sqm-npu-ctl app-limit del {target} exited {code}: {}",
+                        "sqm-npu-ctl app-limit ({target}) exited {code}: {}",
                         stderr.trim()
                     ));
                 }
             }
         }
+        // Always re-apply SQM/nft rules (including when switching block -> ignore).
         spawn_detached("/usr/sbin/sqm-npu-ctl", &["apply"]);
-        return Ok(exit_code);
-    }
-
-    let eff_queue = normalize_qos_queue(queue, action);
-    run_uci_set_kv(&format!("sqm-npu.{sec}"), "app_rule")?;
-    run_uci_set_kv(&format!("sqm-npu.{sec}.enabled"), "1")?;
-    run_uci_set_kv(&format!("sqm-npu.{sec}.app_id"), app_id)?;
-    run_uci_set_kv(&format!("sqm-npu.{sec}.name"), label)?;
-    run_uci_set_kv(&format!("sqm-npu.{sec}.action"), action)?;
-    run_uci_set_kv(&format!("sqm-npu.{sec}.queue"), &eff_queue)?;
-    run_uci_set_kv(&format!("sqm-npu.{sec}.upload_bit_s"), &up_bit_s.to_string())?;
-    run_uci_set_kv(&format!("sqm-npu.{sec}.download_bit_s"), &dn_bit_s.to_string())?;
-    run_uci_set_kv(&format!("sqm-npu.{sec}.reason"), reason)?;
-
-    if let Some(aid) = numeric_aid {
-        let [lsec_key, legacy_key] = app_limit_uci_sections(aid);
-        if matches!(action, "rate_limit" | "limit") && (up_kbps > 0 || dn_kbps > 0) {
-            let _ = run_uci_quiet(&["delete", &legacy_key]);
-            let _ = run_uci_set_kv(&lsec_key, "app_limit");
-            let _ = run_uci_set_kv(&format!("{lsec_key}.enabled"), "1");
-            let _ = run_uci_set_kv(&format!("{lsec_key}.app_id"), &aid.to_string());
-            let _ = run_uci_set_kv(&format!("{lsec_key}.cat_id"), "0");
-            let _ = run_uci_set_kv(&format!("{lsec_key}.mac"), "");
-            let _ = run_uci_set_kv(&format!("{lsec_key}.up_kbps"), &up_kbps.to_string());
-            let _ = run_uci_set_kv(&format!("{lsec_key}.down_kbps"), &dn_kbps.to_string());
-            let _ = run_uci_set_kv(&format!("{lsec_key}.name"), label);
-        } else {
-            let _ = run_uci_quiet(&["delete", &lsec_key]);
-            let _ = run_uci_quiet(&["delete", &legacy_key]);
-        }
-    }
-
-    run_uci(&["commit", "sqm-npu"])?;
-
-    let mut exit_code = 0i32;
-    if let Some(aid) = numeric_aid {
-        if Path::new("/usr/sbin/sqm-npu-ctl").exists() {
-            let target = format!("app:{aid}");
-            let (code, _, stderr) =
-                if matches!(action, "rate_limit" | "limit") && (up_kbps > 0 || dn_kbps > 0) {
-                    let up_s = up_kbps.to_string();
-                    let dn_s = dn_kbps.to_string();
-                    crate::live_hw::run_cmd_capture_timeout(
-                        "/usr/sbin/sqm-npu-ctl",
-                        &["app-limit", "set", &target, "any", &up_s, &dn_s, label],
-                        3000,
-                    )?
-                } else {
-                    crate::live_hw::run_cmd_capture_timeout(
-                        "/usr/sbin/sqm-npu-ctl",
-                        &["app-limit", "del", &target, "any"],
-                        3000,
-                    )?
-                };
-            exit_code = code;
-            if code != 0 {
-                return Err(format!(
-                    "sqm-npu-ctl app-limit ({target}) exited {code}: {}",
-                    stderr.trim()
-                ));
-            }
-        }
-    }
-    // Always re-apply SQM/nft rules (including when switching block -> ignore).
-    spawn_detached("/usr/sbin/sqm-npu-ctl", &["apply"]);
+        Ok(())
+    })
+    .map_err(|e| e.message)?;
     Ok(exit_code)
 }
 

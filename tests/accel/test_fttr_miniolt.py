@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -853,6 +854,15 @@ int main(void)
         fake_logger = fake_bin / 'logger'
         fake_logger.write_text(f'#!/bin/sh\nprintf "%s\\n" "${{LD_PRELOAD:-UNSET}}" > "{seen_preload}"\n')
         fake_logger.chmod(0o755)
+        if not shutil.which('flock'):
+            fake_flock = fake_bin / 'flock'
+            fake_flock.write_text(
+                f'#!{sys.executable}\n'
+                'import fcntl, sys\n'
+                'fd = int(sys.argv[-1])\n'
+                'fcntl.flock(fd, fcntl.LOCK_EX)\n'
+            )
+            fake_flock.chmod(0o755)
 
         env = dict(
             os.environ,
@@ -863,6 +873,7 @@ int main(void)
             ZTE_MINIOLT_OEM_DIR=str(self.root / 'empty-oem'),
             ZTE_MINIOLT_WORKDIR=str(self.root / 'run'),
             ZTE_MINIOLT_OSSTMP=str(self.root / 'osstmp'),
+            OLT_OWNER_LOCK=str(self.root / 'olt-owner.lock'),
         )
         res = subprocess.run(['sh', MINIOLT / 'files/run-miniolt.sh'],
                              env=env, capture_output=True, text=True, timeout=10)
@@ -979,7 +990,7 @@ int main(void)
         txt = PON_ONUS.read_text()
         s_block = txt.split('define Device/zte_g100s-17n3\n', 1)[1].split('endef\n', 1)[0]
         p_block = txt.split('define Device/zte_g100p-17n3-256m\n', 1)[1].split('endef\n', 1)[0]
-        for pkg in ('kmod-zte-zx279201', 'zte-miniolt', 'luci-app-zte-roam'):
+        for pkg in ('kmod-zte-zx279201', 'zte-miniolt', 'zte-roam-runtime'):
             self.assertIn(pkg, s_block)
             self.assertIn(pkg, p_block)
 

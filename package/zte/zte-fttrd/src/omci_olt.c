@@ -225,6 +225,8 @@ void omci_olt_free_onu(struct fttr_onu *onu)
 	onu->mib_cap = 0U;
 	onu->mib_vendor_count = 0U;
 	onu->mib_snapshot_path[0] = '\0';
+	onu->mib_check = false;
+	onu->mib_zero_logged = false;
 }
 
 void omci_olt_cleanup(struct fttr_ctx *ctx)
@@ -1280,8 +1282,10 @@ static void omci_prov_send(struct fttr_ctx *ctx, struct fttr_onu *onu, bool rese
 		bool ok = onu->prov_phase == OMCI_PROV_CONFIG && !onu->prov_failed;
 
 		onu->prov_phase = OMCI_PROV_IDLE;
+		onu->omci_timeouts = 0U;
 		if (ok && onu->state == ONU_STATE_O5_OPERATION) {
 			onu->state = ONU_STATE_OMCI_SYNCED;
+			onu->omci_relocks = 0U;
 			fttr_log_info("onu=%u SN=%s provisioned over OMCI (uni=%u veip=%d tcont=0x%x mib=%u vendor=%u)\n",
 				      onu->onu_id, onu->sn, onu->omci_uni_cnt,
 				      onu->omci_has_veip, onu->omci_tcont,
@@ -1321,6 +1325,7 @@ int omci_olt_provision_onu(struct fttr_ctx *ctx, struct fttr_onu *onu)
 		onu->prov_tries++;
 	onu->prov_failed = false;
 	onu->mib_counts = false;
+	onu->mib_check = false;
 	onu->telemetry_turn = 0U;
 	onu->omci_uni_cnt = 0U;
 	onu->omci_has_veip = false;
@@ -1638,6 +1643,8 @@ bool omci_olt_provision_tick(struct fttr_ctx *ctx)
 			fttr_log_err("onu=%u SN=%s OMCI timeout in phase %u step %u\n",
 				     o->onu_id, o->sn, o->prov_phase, o->prov_step);
 			o->prov_phase = OMCI_PROV_IDLE;
+			if (o->omci_timeouts < 255U)
+				o->omci_timeouts++;
 			omci_ctrl_kick(ctx, o);
 		}
 
@@ -2070,9 +2077,18 @@ int omci_olt_poll_onu_telemetry(struct fttr_ctx *ctx, struct fttr_onu *onu)
 			     onu->omci_anig ? onu->omci_anig : OMCI_DEF_ANIG, c);
 }
 
+static void omci_mib_lost(struct fttr_ctx *ctx, struct fttr_onu *onu)
+{
+	fttr_log_err("onu=%u SN=%s lost its MIB, provisioning again\n",
+		     onu->onu_id, onu->sn);
+	onu->state = ONU_STATE_O5_OPERATION;
+	(void)omci_olt_provision_onu(ctx, onu);
+}
+
 /* The sync counter is 0 only in a MIB that nobody has configured: the ONU lost
  * its service model, for example because its OMCI stack restarted, while the
- * PLOAM state stayed O5.
+ * PLOAM state stayed O5. Some ONUs (G1612 V1.0.6P2T7) never count, though: one
+ * that has not counted since it was provisioned is asked for its data GEM port.
  */
 static void omci_audit(struct fttr_ctx *ctx, struct fttr_onu *onu, uint8_t sync)
 {
@@ -2082,14 +2098,38 @@ static void omci_audit(struct fttr_ctx *ctx, struct fttr_onu *onu, uint8_t sync)
 		onu->mib_counts = true;
 		return;
 	}
-	if (onu->mib_counts)
+	if (onu->mib_counts) {
 		onu->prov_tries = 0U;
-	else if (onu->prov_tries >= FTTR_OMCI_MAX_TRIES)
-		return; /* an ONU that never counts */
-	fttr_log_err("onu=%u SN=%s lost its MIB, provisioning again\n",
-		     onu->onu_id, onu->sn);
-	onu->state = ONU_STATE_O5_OPERATION;
-	(void)omci_olt_provision_onu(ctx, onu);
+		omci_mib_lost(ctx, onu);
+		return;
+	}
+	uint8_t c[32] = { 0x80U };	/* attribute 1, the port ID */
+
+	onu->mib_check = omci_send_pdu(ctx, onu->omci_gem, OMCI_ACT_GET, 268U,
+				       onu->data_gem, c) == 0;
+}
+
+/* Its data GEM port. Only "unknown ME" or "unknown instance" says it is gone */
+static void omci_audit_gem(struct fttr_ctx *ctx, struct fttr_onu *onu, uint8_t result)
+{
+	if (!onu->mib_check)
+		return;
+	onu->mib_check = false;
+	if (onu->prov_phase != OMCI_PROV_IDLE || onu->state != ONU_STATE_OMCI_SYNCED)
+		return;
+	if (result == 4U || result == 5U) {
+		if (onu->prov_tries < FTTR_OMCI_MAX_TRIES)
+			omci_mib_lost(ctx, onu);
+		return;
+	}
+	if (result == 0U)
+		onu->prov_tries = 0U;
+	if (!onu->mib_zero_logged) {
+		onu->mib_zero_logged = true;
+		fttr_log_info("onu=%u SN=%s keeps MIB data sync at 0, GEM port 0x%x asked: %s (result %u)\n",
+			      onu->onu_id, onu->sn, onu->data_gem,
+			      result ? "no usable answer, left alone" : "still there", result);
+	}
 }
 
 static void omci_handle_pm_reply(struct fttr_ctx *ctx, struct fttr_onu *o,
@@ -2298,6 +2338,8 @@ void omci_olt_handle_rx(struct fttr_ctx *ctx)
 		omci_ctrl_handle_reply(ctx, o, &f);
 		if (action == 9U && me_class == 2U && f.content[0] == 0U)
 			omci_audit(ctx, o, f.content[3]);
+		else if (action == 9U && me_class == 268U && me_inst == o->data_gem)
+			omci_audit_gem(ctx, o, f.content[0]);
 	}
 }
 

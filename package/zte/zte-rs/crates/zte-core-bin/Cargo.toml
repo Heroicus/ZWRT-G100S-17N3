@@ -18,6 +18,11 @@ zwrt-flight = { optional = true, path = "../zwrt-flight" }
 zwrt-netd = { optional = true, path = "../zwrt-netd" }
 zwrt-fw = { optional = true, path = "../zwrt-fw" }
 ferro-apid = { optional = true, path = "../ferro-apid" }
+ferro-upgrade = { path = "../ferro-upgrade" }
+ferro-migrate = { path = "../ferro-migrate" }
+ferro-pkg-restore = { path = "../ferro-pkg-restore" }
+ferro-ipsec = { path = "../ferro-ipsec" }
+ferro-ops = { path = "../ferro-ops" }
 zte-ota = { path = "../zte-ota" }
 zwrt-olt = { path = "../zwrt-olt" }
 

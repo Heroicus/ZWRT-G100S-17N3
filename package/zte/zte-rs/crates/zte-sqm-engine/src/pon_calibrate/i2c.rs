@@ -29,6 +29,9 @@ const UX3326S_I2C_READ_CHUNK: usize = 16;
 pub trait BosaI2c {
     fn read(&mut self, addr: u8, reg: u8, out: &mut [u8]) -> io::Result<()>;
     fn write_byte(&mut self, addr: u8, reg: u8, val: u8) -> io::Result<()>;
+    /// Sends a single atomic multi-byte I2C write message (required for Semtech GN28L95
+    /// 5-byte hardware soft-reset `[0x7b, 0x5d, 0x2c, 0x6a, 0xc9, 0x0b]`).
+    fn write_raw(&mut self, addr: u8, data: &[u8]) -> io::Result<()>;
     fn delay_us(&mut self, us: u64);
 }
 
@@ -90,11 +93,21 @@ impl BosaI2c for LinuxI2cDev {
     }
 
     fn write_byte(&mut self, addr: u8, reg: u8, val: u8) -> io::Result<()> {
-        let mut buf = [reg, val];
+        self.write_raw(addr, &[reg, val])
+    }
+
+    fn write_raw(&mut self, addr: u8, data: &[u8]) -> io::Result<()> {
+        if data.is_empty() || data.len() > u16::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid I2C write length",
+            ));
+        }
+        let mut buf = data.to_vec();
         let mut msg = libc_ffi::i2c_msg {
             addr: addr as u16,
             flags: 0,
-            len: 2,
+            len: buf.len() as u16,
             buf: buf.as_mut_ptr(),
         };
         let mut rdwr = libc_ffi::i2c_rdwr_ioctl_data {
@@ -433,6 +446,30 @@ pub fn program_gn28l95_ascii(i2c: &mut dyn BosaI2c, base_dir: &Path) -> io::Resu
 
 /* --- 4. Semtech GN28L95 Binary 1028B/1024B Programmer --- */
 
+/// Semtech GN28L95 hardware soft-reset sequence (OEM `GN28L95.ko`
+/// `func_write_regs @ 0x2ad4 .rodata+0x2d0`): atomic 5-byte register write
+/// `0x7b..0x7f = {0x5d, 0x2c, 0x6a, 0xc9, 0x0b}` + 200 ms settle, restoring
+/// clean POR state (`0x6e=0x40`, `0x88=0x00`, `0xc2=0x00`, `0xb3=0x00`) even
+/// when `I2c_mod` (`0xc2=1`) is active or APD is clamped (`0xb3=0xc0`).
+pub const GN28L95_SOFT_RESET_CMD: [u8; 6] = [0x7b, 0x5d, 0x2c, 0x6a, 0xc9, 0x0b];
+
+fn gn28l95_soft_reset(i2c: &mut dyn BosaI2c) -> io::Result<()> {
+    i2c.write_raw(BOSA_I2C_ADDR_A2, &GN28L95_SOFT_RESET_CMD)?;
+    i2c.delay_us(200_000);
+    unlock_ff(i2c)
+}
+
+/// Validates live SFF-8472 Temp/Vcc in `0x60..0x63` so a previously corrupted
+/// GN28L95 (e.g. ~113 °C / 6.2 V or dead 0x0000) is never skipped as calibrated.
+pub(crate) fn gn28l95_ddm_sane(a2_60: &[u8; 10]) -> bool {
+    if (a2_60[0] | a2_60[1] | a2_60[2] | a2_60[3]) == 0 {
+        return false;
+    }
+    let temp_raw = i16::from_be_bytes([a2_60[0], a2_60[1]]);
+    let vcc_raw = u16::from_be_bytes([a2_60[2], a2_60[3]]);
+    (-10_240..=24_320).contains(&temp_raw) && (20_000..=45_000).contains(&vcc_raw)
+}
+
 pub fn program_gn28l95_bin(
     i2c: &mut dyn BosaI2c,
     blob: &[u8],
@@ -449,30 +486,162 @@ pub fn program_gn28l95_bin(
     };
 
     unlock_ff(i2c)?;
+    select_page_51(i2c, 0x02, 5000)?;
 
-    if !force {
-        let mut marker = [0u8; 1];
-        if select_page_51(i2c, 0x02, 5000).is_ok()
-            && i2c.read(BOSA_I2C_ADDR_A2, 0x88, &mut marker).is_ok()
-            && marker[0] == 0x6a
-        {
+    // Detect TX+RX CML output stage (0x02:0xb6) left in optpower deep-sleep;
+    // force clean soft-reset + full reprogram instead of clearing 0xc2=0 live.
+    let mut cml_b6 = [0u8; 1];
+    let cml_healed = i2c.read(BOSA_I2C_ADDR_A2, 0xb6, &mut cml_b6).is_ok()
+        && (cml_b6[0] & 0x0f) != (blob[0x236] & 0x0f);
+
+    let mut reg_c7 = [0u8; 1];
+    let is_eeprom = i2c.read(BOSA_I2C_ADDR_A2, 0xc7, &mut reg_c7).is_ok()
+        && (reg_c7[0] & 0x01) != 0;
+
+    // Mode-, clamp-, and DDM-aware idempotency guard (OEM GN28L95.ko + rev 0xa1):
+    // Skip RAM writes when 0x02:0xc7 BIT(0) (is_with_eeprom) is set. In RAM mode,
+    // require 0x02:0x88 == 0x6a, static burst/CDR/APD slices (0xa8..0xb2, 0xd8..0xdf),
+    // unclamped APD DAC (0xb3 != 0xc0), Page 0x05/0x06 LUT heads, and sane Temp/Vcc.
+    if !force && !cml_healed {
+        let mut already_ok = is_eeprom;
+        if !already_ok {
+            let mut marker = [0u8; 1];
+            if i2c.read(BOSA_I2C_ADDR_A2, 0x88, &mut marker).is_ok() && marker[0] == 0x6a {
+                let mut mode_sig = [0u8; 12];
+                let mut cfg_d8 = [0u8; 8];
+                let mut lut5 = [0u8; 8];
+                let mut lut6 = [0u8; 8];
+                let mut chk_a2 = [0u8; 10];
+                let mut static_ok = i2c.read(BOSA_I2C_ADDR_A2, 0xa8, &mut mode_sig).is_ok();
+                if static_ok {
+                    for r in 0x28usize..=0x32 {
+                        let m = GN28L95_TABLE2_MASK[r];
+                        if m != 0 && (mode_sig[r - 0x28] & m) != (blob[0x200 + r] & m) {
+                            static_ok = false;
+                            break;
+                        }
+                    }
+                    if mode_sig[11] == 0xc0 {
+                        static_ok = false;
+                    }
+                }
+                if static_ok {
+                    if i2c.read(BOSA_I2C_ADDR_A2, 0xd8, &mut cfg_d8).is_ok() {
+                        for r in 0x58usize..=0x5f {
+                            let m = GN28L95_TABLE2_MASK[r];
+                            if m != 0 && (cfg_d8[r - 0x58] & m) != (blob[0x200 + r] & m) {
+                                static_ok = false;
+                                break;
+                            }
+                        }
+                    } else {
+                        static_ok = false;
+                    }
+                }
+                if static_ok
+                    && (select_page_51(i2c, 0x05, 5000).is_err()
+                        || i2c.read(BOSA_I2C_ADDR_A2, 0x80, &mut lut5).is_err()
+                        || lut5 != blob[0x300..0x308]
+                        || select_page_51(i2c, 0x06, 5000).is_err()
+                        || i2c.read(BOSA_I2C_ADDR_A2, 0xc0, &mut lut6).is_err()
+                        || lut6 != blob[0x3c0..0x3c8]
+                        || select_page_51(i2c, 0x00, 5000).is_err()
+                        || i2c.read(BOSA_I2C_ADDR_A2, 0x60, &mut chk_a2).is_err()
+                        || !gn28l95_ddm_sane(&chk_a2))
+                {
+                    static_ok = false;
+                }
+                already_ok = static_ok;
+            }
+        }
+
+        if already_ok {
+            let _ = select_page_51(i2c, 0x02, 5000);
+            let mut cur_c2 = [0u8; 1];
+            let next_c2 = if i2c.read(BOSA_I2C_ADDR_A2, 0xc2, &mut cur_c2).is_ok() {
+                cur_c2[0] | 0x01
+            } else {
+                0x01
+            };
+            let _ = write_delay(i2c, BOSA_I2C_ADDR_A2, 0xc2, next_c2, 10_000, None);
             if select_page_51(i2c, 0x06, 5000).is_ok() {
                 let _ = i2c.read(BOSA_I2C_ADDR_A2, 0xc0, &mut out.apd_head);
             }
-            let _ = select_page_51(i2c, 0x02, 5000);
+            let _ = select_page_51(i2c, 0x00, 5000);
+            let mut cur6e = [0u8; 1];
+            if i2c.read(BOSA_I2C_ADDR_A2, 0x6e, &mut cur6e).is_ok() && (cur6e[0] & 0x40) != 0 {
+                let _ = write_delay(i2c, BOSA_I2C_ADDR_A2, 0x6e, cur6e[0] & !0x40, 3000, None);
+            }
             let _ = i2c.read(BOSA_I2C_ADDR_A2, 0x60, &mut out.a2_60);
             out.already_calibrated = true;
-            out.wrote = gn28l95_count_a2_writes();
+            out.wrote = if is_eeprom {
+                0
+            } else {
+                gn28l95_count_a2_writes()
+            };
             return Ok(out);
         }
     }
 
-    // 1. Optional A0h (0x50:0x00..0xff)
+    // OEM GN28L95.ko (init_module @ 0x22dc): EEPROM-backed GN28L95 (0xc7 BIT(0)=1)
+    // self-loads from internal EEPROM on 200ms soft-reset and never runs host RAM
+    // table programming (init_GN25L95).
+    if is_eeprom {
+        gn28l95_soft_reset(i2c)?;
+        let _ = select_page_51(i2c, 0x02, 5000);
+        let mut cur_c2 = [0u8; 1];
+        let next_c2 = if i2c.read(BOSA_I2C_ADDR_A2, 0xc2, &mut cur_c2).is_ok() {
+            cur_c2[0] | 0x01
+        } else {
+            0x01
+        };
+        let _ = write_delay(i2c, BOSA_I2C_ADDR_A2, 0xc2, next_c2, 10_000, None);
+        if select_page_51(i2c, 0x06, 5000).is_ok() {
+            let _ = i2c.read(BOSA_I2C_ADDR_A2, 0xc0, &mut out.apd_head);
+        }
+        select_page_51(i2c, 0x00, 10_000)?;
+        let mut final6e = [0u8; 1];
+        if i2c.read(BOSA_I2C_ADDR_A2, 0x6e, &mut final6e).is_ok() && (final6e[0] & 0x40) != 0 {
+            let _ = write_delay(i2c, BOSA_I2C_ADDR_A2, 0x6e, final6e[0] & !0x40, 3000, None);
+        }
+        i2c.delay_us(50_000);
+        let _ = i2c.read(BOSA_I2C_ADDR_A2, 0x60, &mut out.a2_60);
+        return Ok(out);
+    }
+
+    // NEVER clear I2c_mod (0x02:0xc2 = 0x00) or overwrite tables on a live/warm
+    // GN28L95 (rev 0xa1): doing so while 0x88==0x6a corrupts analog/ADC DDM and
+    // latches APD at 0xb3=0xc0. Always issue Semtech soft-reset to clean POR first.
+    select_page_51(i2c, 0x02, 5000)?;
+    let mut cur_88 = [0u8; 1];
+    let mut cur_c2 = [0u8; 1];
+    let mut cur_b3 = [0u8; 1];
+    let _ = i2c.read(BOSA_I2C_ADDR_A2, 0x88, &mut cur_88);
+    let _ = i2c.read(BOSA_I2C_ADDR_A2, 0xc2, &mut cur_c2);
+    let _ = i2c.read(BOSA_I2C_ADDR_A2, 0xb3, &mut cur_b3);
+    if force || cml_healed || cur_88[0] == 0x6a || (cur_c2[0] & 0x01) != 0 || cur_b3[0] == 0xc0 {
+        gn28l95_soft_reset(i2c)?;
+    }
+
+    // 1. Optional A0h (0x50:0x00..0xff); skip NACK or identical 256B EEPROM
     let mut probe_a0 = [0u8; 1];
     if i2c.read(BOSA_I2C_ADDR_A0, 0x00, &mut probe_a0).is_ok() {
         out.a0_present = true;
-        for r in 0..256usize {
-            write_delay(i2c, BOSA_I2C_ADDR_A0, r as u8, blob[r], 10_000, Some(&mut out.wrote))?;
+        let mut cur_a0 = [0u8; 256];
+        let need_a0 = force
+            || i2c.read(BOSA_I2C_ADDR_A0, 0x00, &mut cur_a0).is_err()
+            || cur_a0[..] != blob[..256];
+        if need_a0 {
+            for r in 0..256usize {
+                write_delay(
+                    i2c,
+                    BOSA_I2C_ADDR_A0,
+                    r as u8,
+                    blob[r],
+                    10_000,
+                    Some(&mut out.wrote),
+                )?;
+            }
         }
     }
 
@@ -497,25 +666,53 @@ pub fn program_gn28l95_bin(
     // 5. Table 0x07 (64 odd B <- blob[0x300 + r])
     select_page_51(i2c, 0x07, 5000)?;
     for r in (1..128usize).step_by(2) {
-        write_delay(i2c, BOSA_I2C_ADDR_A2, (0x80 + r) as u8, blob[0x300 + r], 3000, Some(&mut out.wrote))?;
+        write_delay(
+            i2c,
+            BOSA_I2C_ADDR_A2,
+            (0x80 + r) as u8,
+            blob[0x300 + r],
+            3000,
+            Some(&mut out.wrote),
+        )?;
     }
 
     // 6. Table 0x08 (64 odd B <- blob[0x280 + r])
     select_page_51(i2c, 0x08, 5000)?;
     for r in (1..128usize).step_by(2) {
-        write_delay(i2c, BOSA_I2C_ADDR_A2, (0x80 + r) as u8, blob[0x280 + r], 3000, Some(&mut out.wrote))?;
+        write_delay(
+            i2c,
+            BOSA_I2C_ADDR_A2,
+            (0x80 + r) as u8,
+            blob[0x280 + r],
+            3000,
+            Some(&mut out.wrote),
+        )?;
     }
 
     // 7. Table 0x09 (6 B <- blob[0x238..0x23d])
     select_page_51(i2c, 0x09, 5000)?;
     for r in 0..6usize {
-        write_delay(i2c, BOSA_I2C_ADDR_A2, (0x80 + r) as u8, blob[0x238 + r], 3000, Some(&mut out.wrote))?;
+        write_delay(
+            i2c,
+            BOSA_I2C_ADDR_A2,
+            (0x80 + r) as u8,
+            blob[0x238 + r],
+            3000,
+            Some(&mut out.wrote),
+        )?;
     }
 
     // 8. Table 0x0a (32 odd B at 0xc1..0xff <- blob[0x380 + r])
     select_page_51(i2c, 0x0a, 5000)?;
     for r in (65..128usize).step_by(2) {
-        write_delay(i2c, BOSA_I2C_ADDR_A2, (0x80 + r) as u8, blob[0x380 + r], 3000, Some(&mut out.wrote))?;
+        write_delay(
+            i2c,
+            BOSA_I2C_ADDR_A2,
+            (0x80 + r) as u8,
+            blob[0x380 + r],
+            3000,
+            Some(&mut out.wrote),
+        )?;
     }
 
     // 9. A2 Lower (Page 0x02, save/clear/restore 0xc4, 104B)
@@ -536,16 +733,35 @@ pub fn program_gn28l95_bin(
     }
     write_delay(i2c, BOSA_I2C_ADDR_A2, 0xc4, saved_c4[0], 3000, None)?;
 
-    // 10. Table 0x02 (102B)
+    // 10. Table 0x02 (102B): assert I2c_mod (0xc2 BIT(0)) BEFORE Step 11 writes
+    // 0x88=0x6a (even when factory blob[0x242]==0x00, e.g. G100S-17N3 epon.bin),
+    // and clear RAM-mode Flash-sync BIT(5) in 0x8f upfront so we NEVER clear
+    // 0xc2=0 on a live chip after 0x88=0x6a.
     select_page_51(i2c, 0x02, 5000)?;
     for r in 0..128usize {
         if GN28L95_TABLE2_MASK[r] == 0 {
             continue;
         }
-        write_delay(i2c, BOSA_I2C_ADDR_A2, (0x80 + r) as u8, blob[0x200 + r], 3000, Some(&mut out.wrote))?;
+        let mut v = blob[0x200 + r];
+        if r == 0x0f {
+            v &= !0x20;
+        }
+        if r == 0x42 {
+            v |= 0x01;
+        }
+        write_delay(
+            i2c,
+            BOSA_I2C_ADDR_A2,
+            (0x80 + r) as u8,
+            v,
+            3000,
+            Some(&mut out.wrote),
+        )?;
     }
 
-    // 11. OEM commit: 0x94=0x45, 200ms 0x6e BIT(6) pulse, 0x02:0x88=0x6a
+    // 11. OEM commit: 0x94=0x45, 200ms 0x6e BIT(6) pulse, 0x02:0x88=0x6a,
+    // verify 0xc2 BIT(0) stays set (never clearing 0xc2=0 live), park Page 0x00,
+    // and clear 0x6e BIT(6).
     write_delay(i2c, BOSA_I2C_ADDR_A2, 0x94, 0x45, 3000, None)?;
     let mut cur6e = [0u8; 1];
     let _ = i2c.read(BOSA_I2C_ADDR_A2, 0x6e, &mut cur6e);
@@ -553,7 +769,19 @@ pub fn program_gn28l95_bin(
     i2c.delay_us(200_000);
     write_delay(i2c, BOSA_I2C_ADDR_A2, 0x6e, cur6e[0] & !0x40, 3000, None)?;
     select_page_51(i2c, 0x02, 5000)?;
-    write_delay(i2c, BOSA_I2C_ADDR_A2, 0x88, 0x6a, 50_000, None)?;
+    write_delay(i2c, BOSA_I2C_ADDR_A2, 0x88, 0x6a, 5000, None)?;
+    let mut post_c2 = [0u8; 1];
+    match i2c.read(BOSA_I2C_ADDR_A2, 0xc2, &mut post_c2) {
+        Ok(()) if (post_c2[0] & 0x01) != 0 => {}
+        Ok(()) => write_delay(i2c, BOSA_I2C_ADDR_A2, 0xc2, post_c2[0] | 0x01, 10_000, None)?,
+        Err(_) => write_delay(i2c, BOSA_I2C_ADDR_A2, 0xc2, 0x01, 10_000, None)?,
+    }
+    select_page_51(i2c, 0x00, 10_000)?;
+    let mut final6e = [0u8; 1];
+    if i2c.read(BOSA_I2C_ADDR_A2, 0x6e, &mut final6e).is_ok() && (final6e[0] & 0x40) != 0 {
+        let _ = write_delay(i2c, BOSA_I2C_ADDR_A2, 0x6e, final6e[0] & !0x40, 3000, None);
+    }
+    i2c.delay_us(50_000);
     let _ = i2c.read(BOSA_I2C_ADDR_A2, 0x60, &mut out.a2_60);
     Ok(out)
 }
@@ -718,7 +946,12 @@ pub fn program_gn28l96_bin(
     unlock_ff(i2c)?;
     select_page_51(i2c, 0x81, 10_000)?;
     write_delay(i2c, BOSA_I2C_ADDR_A2, 0x8d, 0x01, 10_000, None)?;
-    let _ = select_page_51(i2c, 0x00, 50_000);
+    let _ = select_page_51(i2c, 0x00, 10_000);
+    let mut final6e = [0u8; 1];
+    if i2c.read(BOSA_I2C_ADDR_A2, 0x6e, &mut final6e).is_ok() && (final6e[0] & 0x40) != 0 {
+        let _ = write_delay(i2c, BOSA_I2C_ADDR_A2, 0x6e, final6e[0] & !0x40, 3000, None);
+    }
+    i2c.delay_us(50_000);
     let _ = i2c.read(BOSA_I2C_ADDR_A2, 0x60, &mut out.a2_60);
     Ok(out)
 }

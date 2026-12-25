@@ -19,9 +19,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::thread;
-use std::time::Duration;
 
+use ferro_common::tx::ReloadHook;
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::monotonic_ms;
 
@@ -29,7 +28,11 @@ use crate::crypto::{random_bytes_32, random_hex_token};
 use crate::http::{
     extract_json_bool, extract_json_string, extract_json_u64, HttpRequest, HttpResponse,
 };
-use crate::infra::sys::write_atomic_mode;
+use crate::infra::tx::{
+    apply_sync_bundle, commit_timed_tx, rollback_tx, TxBundle, TxCommitResult, TxError,
+    TxFileChange,
+};
+use crate::infra::tx_schema::{validate_firewall_uci, validate_network_uci};
 use crate::infra::uci::{is_uci_truthy, UciDoc, UciDocSection as UciSection};
 use crate::receipt::{
     EvidenceLevel, ExecutionStage, Freshness, HealthStatus, HwProgrammed, Receipt5D, SupportLevel,
@@ -263,46 +266,43 @@ fn generate_wg_keypair(sysroot: Option<&Path>) -> Result<(String, String), Strin
     Ok((priv_key, pub_key))
 }
 
-fn write_atomic_preserve_mode(path: &Path, content: &str) -> Result<(), String> {
-    let mode = fs::metadata(path)
+fn existing_file_mode(path: &Path, default_mode: u32) -> u32 {
+    fs::metadata(path)
+        .ok()
         .map(|m| m.permissions().mode() & 0o777)
-        .unwrap_or(0o600);
-    write_atomic_mode(path, content.as_bytes(), mode)
+        .filter(|&m| m != 0)
+        .unwrap_or(default_mode)
 }
 
-fn apply_firewall_live() -> Result<(), String> {
-    let out = Command::new("uci")
-        .args(["commit", "firewall"])
-        .env_remove("LD_PRELOAD")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("failed to run uci commit firewall: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "uci commit firewall failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    let _ = thread::Builder::new()
-        .name("ferro-wg-fwreload".to_string())
-        .spawn(|| {
-            let _ = Command::new("/etc/init.d/firewall")
-                .arg("reload")
-                .env_remove("LD_PRELOAD")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        });
-    Ok(())
+fn is_default_route_peer(route_allowed_ips: bool, allowed_ips: &[String]) -> bool {
+    route_allowed_ips
+        && allowed_ips
+            .iter()
+            .any(|ip| matches!(ip.trim(), "0.0.0.0/0" | "::/0"))
 }
 
-fn sync_wg_firewall_up(sysroot: Option<&Path>, iface: &str, listen_port: u64) -> Result<bool, String> {
+fn doc_has_br_lan(doc: &UciDoc) -> bool {
+    doc.sections
+        .iter()
+        .any(|s| s.stype == "device" && s.get_option("name") == Some("br-lan"))
+}
+
+fn doc_has_lan_zone(doc: &UciDoc) -> bool {
+    doc.sections
+        .iter()
+        .any(|s| s.stype == "zone" && s.get_option("name") == Some("lan"))
+}
+
+fn stage_wg_firewall_up(
+    sysroot: Option<&Path>,
+    iface: &str,
+    listen_port: u64,
+) -> (Option<String>, bool, u32) {
     let fw_path = resolve_in_sysroot(sysroot, "/etc/config/firewall");
+    let mode = existing_file_mode(&fw_path, 0o644);
     let raw = fs::read_to_string(&fw_path).unwrap_or_default();
     let mut doc = UciDoc::parse(&raw);
+    let has_lan = doc_has_lan_zone(&doc);
     let mut changed = false;
 
     let attached = doc
@@ -376,18 +376,17 @@ fn sync_wg_firewall_up(sysroot: Option<&Path>, iface: &str, listen_port: u64) ->
         }
     }
 
-    if changed {
-        write_atomic_preserve_mode(&fw_path, &doc.render())?;
-    }
-    Ok(changed)
+    (changed.then(|| doc.render()), has_lan, mode)
 }
 
-fn sync_wg_firewall_down(sysroot: Option<&Path>, iface: &str) -> Result<bool, String> {
+fn stage_wg_firewall_down(sysroot: Option<&Path>, iface: &str) -> (Option<String>, bool, u32) {
     let fw_path = resolve_in_sysroot(sysroot, "/etc/config/firewall");
+    let mode = existing_file_mode(&fw_path, 0o644);
     let Ok(raw) = fs::read_to_string(&fw_path) else {
-        return Ok(false);
+        return (None, false, mode);
     };
     let mut doc = UciDoc::parse(&raw);
+    let has_lan = doc_has_lan_zone(&doc);
     let mut changed = false;
     for sec in doc.sections.iter_mut().filter(|s| s.stype == "zone") {
         let nets = sec.get_list("network");
@@ -404,40 +403,24 @@ fn sync_wg_firewall_down(sysroot: Option<&Path>, iface: &str) -> Result<bool, St
     if doc.sections.len() != before {
         changed = true;
     }
-    if changed {
-        write_atomic_preserve_mode(&fw_path, &doc.render())?;
-    }
-    Ok(changed)
+    (changed.then(|| doc.render()), has_lan, mode)
 }
 
-fn apply_network_live() -> Result<(), String> {
-    let out = Command::new("uci")
-        .args(["commit", "network"])
-        .env_remove("LD_PRELOAD")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("failed to run uci commit network: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "uci commit network failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+fn reload_wg_live(reload_fw: bool) -> Result<(), String> {
+    let mut cmds: Vec<(&str, &[&str])> = vec![("/etc/init.d/network", &["reload"])];
+    if reload_fw {
+        cmds.push(("/etc/init.d/firewall", &["reload"]));
     }
-    let _ = thread::Builder::new()
-        .name("ferro-wg-netreload".to_string())
-        .spawn(|| {
-            thread::sleep(Duration::from_millis(200));
-            let _ = Command::new("/etc/init.d/network")
-                .arg("reload")
-                .env_remove("LD_PRELOAD")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        });
+    crate::domains_ops::shared::run_reload_cmds_live(&cmds)?;
+    crate::live_hw::invalidate_live_caches_for_pkg("network");
+    if reload_fw {
+        crate::live_hw::invalidate_live_caches_for_pkg("firewall");
+    }
     Ok(())
+}
+
+fn tx_err_to_http(err: TxError, request_id: &str) -> HttpResponse {
+    HttpResponse::error_json(err.status, err.code, &err.message, request_id)
 }
 
 fn render_wireguard_json(
@@ -446,6 +429,7 @@ fn render_wireguard_json(
     extra_action: Option<&str>,
     applied_live: Option<bool>,
     message: Option<&str>,
+    tx_commit: Option<&TxCommitResult>,
 ) -> String {
     let net_path = resolve_in_sysroot(sysroot, "/etc/config/network");
     let raw = fs::read_to_string(&net_path).unwrap_or_default();
@@ -609,6 +593,9 @@ fn render_wireguard_json(
     if let Some(msg) = message {
         w.kv_str("message", msg);
     }
+    if let Some(tx) = tx_commit {
+        tx.to_json_fields(&mut w);
+    }
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
@@ -620,7 +607,10 @@ pub fn handle_security_wireguard_get(
     sysroot: Option<&Path>,
     board: &BoardCapabilities,
 ) -> HttpResponse {
-    HttpResponse::json(200, render_wireguard_json(sysroot, board, None, None, None))
+    HttpResponse::json(
+        200,
+        render_wireguard_json(sysroot, board, None, None, None, None),
+    )
 }
 
 /// `POST /api/security/wireguard` — `genkey`, `save_interface`, `delete_interface`,
@@ -657,8 +647,10 @@ pub fn handle_security_wireguard_post(
 
     let _guard = WG_LOCK.lock().unwrap();
     let net_path = resolve_in_sysroot(sysroot, "/etc/config/network");
+    let net_mode = existing_file_mode(&net_path, 0o600);
     let raw = fs::read_to_string(&net_path).unwrap_or_default();
     let mut doc = UciDoc::parse(&raw);
+    let check_net_schema = sysroot.is_none() || doc_has_br_lan(&doc);
 
     match action.as_str() {
         "save_interface" => {
@@ -756,26 +748,49 @@ pub fn handle_security_wireguard_post(
                 sec.set_option("disabled", if dis { "1" } else { "0" });
             }
 
-            if let Err(e) = write_atomic_preserve_mode(&net_path, &doc.render()) {
-                return HttpResponse::error_json(500, "UCI_WRITE_ERROR", &e, request_id);
+            let (fw_opt, fw_has_lan, fw_mode) = stage_wg_firewall_up(sysroot, &name, listen_port);
+            let fw_changed = fw_opt.is_some();
+            let check_fw_schema = fw_changed && (sysroot.is_none() || fw_has_lan);
+            let mut bundle = TxBundle::new("network_core")
+                .with_file(TxFileChange::uci(
+                    "network",
+                    "/etc/config/network",
+                    doc.render(),
+                    net_mode,
+                ))
+                .with_hook(ReloadHook::Network);
+            if let Some(fw_rendered) = fw_opt {
+                bundle = bundle
+                    .with_file(TxFileChange::uci(
+                        "firewall",
+                        "/etc/config/firewall",
+                        fw_rendered,
+                        fw_mode,
+                    ))
+                    .with_hook(ReloadHook::Firewall);
             }
-            let fw_changed = match sync_wg_firewall_up(sysroot, &name, listen_port) {
-                Ok(c) => c,
-                Err(e) => return HttpResponse::error_json(500, "UCI_WRITE_ERROR", &e, request_id),
-            };
-            let applied_live = if sysroot.is_none() {
-                if let Err(e) = apply_network_live() {
-                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
-                }
-                if fw_changed {
-                    if let Err(e) = apply_firewall_live() {
-                        return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+            if let Err(err) = apply_sync_bundle(
+                sysroot,
+                &bundle,
+                |files| {
+                    if check_net_schema {
+                        validate_network_uci(files, sysroot)?;
                     }
-                }
-                true
-            } else {
-                false
-            };
+                    if check_fw_schema {
+                        validate_firewall_uci(files, sysroot)?;
+                    }
+                    Ok(())
+                },
+                || {
+                    if sysroot.is_none() {
+                        reload_wg_live(fw_changed)?;
+                    }
+                    Ok(())
+                },
+            ) {
+                return tx_err_to_http(err, request_id);
+            }
+            let applied_live = sysroot.is_none();
 
             HttpResponse::json(
                 200,
@@ -785,6 +800,7 @@ pub fn handle_security_wireguard_post(
                     Some("save_interface"),
                     Some(applied_live),
                     Some(&format!("WireGuard 接口 {name} 已保存")),
+                    None,
                 ),
             )
         }
@@ -822,26 +838,49 @@ pub fn handle_security_wireguard_post(
                     && s.stype != peer_stype
             });
 
-            if let Err(e) = write_atomic_preserve_mode(&net_path, &doc.render()) {
-                return HttpResponse::error_json(500, "UCI_WRITE_ERROR", &e, request_id);
+            let (fw_opt, fw_has_lan, fw_mode) = stage_wg_firewall_down(sysroot, &name);
+            let fw_changed = fw_opt.is_some();
+            let check_fw_schema = fw_changed && (sysroot.is_none() || fw_has_lan);
+            let mut bundle = TxBundle::new("network_core")
+                .with_file(TxFileChange::uci(
+                    "network",
+                    "/etc/config/network",
+                    doc.render(),
+                    net_mode,
+                ))
+                .with_hook(ReloadHook::Network);
+            if let Some(fw_rendered) = fw_opt {
+                bundle = bundle
+                    .with_file(TxFileChange::uci(
+                        "firewall",
+                        "/etc/config/firewall",
+                        fw_rendered,
+                        fw_mode,
+                    ))
+                    .with_hook(ReloadHook::Firewall);
             }
-            let fw_changed = match sync_wg_firewall_down(sysroot, &name) {
-                Ok(c) => c,
-                Err(e) => return HttpResponse::error_json(500, "UCI_WRITE_ERROR", &e, request_id),
-            };
-            let applied_live = if sysroot.is_none() {
-                if let Err(e) = apply_network_live() {
-                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
-                }
-                if fw_changed {
-                    if let Err(e) = apply_firewall_live() {
-                        return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+            if let Err(err) = apply_sync_bundle(
+                sysroot,
+                &bundle,
+                |files| {
+                    if check_net_schema {
+                        validate_network_uci(files, sysroot)?;
                     }
-                }
-                true
-            } else {
-                false
-            };
+                    if check_fw_schema {
+                        validate_firewall_uci(files, sysroot)?;
+                    }
+                    Ok(())
+                },
+                || {
+                    if sysroot.is_none() {
+                        reload_wg_live(fw_changed)?;
+                    }
+                    Ok(())
+                },
+            ) {
+                return tx_err_to_http(err, request_id);
+            }
+            let applied_live = sysroot.is_none();
             HttpResponse::json(
                 200,
                 render_wireguard_json(
@@ -850,6 +889,7 @@ pub fn handle_security_wireguard_post(
                     Some("delete_interface"),
                     Some(applied_live),
                     Some(&format!("WireGuard 接口 {name} 及关联节点已删除")),
+                    None,
                 ),
             )
         }
@@ -1015,17 +1055,87 @@ pub fn handle_security_wireguard_post(
                 sec.set_option("preshared_key", psk);
             }
 
-            if let Err(e) = write_atomic_preserve_mode(&net_path, &doc.render()) {
-                return HttpResponse::error_json(500, "UCI_WRITE_ERROR", &e, request_id);
-            }
-            let applied_live = if sysroot.is_none() {
-                if let Err(e) = apply_network_live() {
-                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
+            let is_class_a = is_default_route_peer(route_allowed_ips, &allowed_ips);
+            let mut bundle = TxBundle::new("network_core")
+                .with_file(TxFileChange::uci(
+                    "network",
+                    "/etc/config/network",
+                    doc.render(),
+                    net_mode,
+                ))
+                .with_hook(ReloadHook::Network);
+            let mut check_fw_schema = false;
+            if is_class_a {
+                let fw_path = resolve_in_sysroot(sysroot, "/etc/config/firewall");
+                if let Ok(fw_raw) = fs::read_to_string(&fw_path) {
+                    let fw_mode = existing_file_mode(&fw_path, 0o644);
+                    let fw_doc = UciDoc::parse(&fw_raw);
+                    check_fw_schema = sysroot.is_none() || doc_has_lan_zone(&fw_doc);
+                    bundle = bundle.with_file(TxFileChange::uci(
+                        "firewall",
+                        "/etc/config/firewall",
+                        fw_raw,
+                        fw_mode,
+                    ));
                 }
-                true
+                bundle = bundle.with_hook(ReloadHook::Firewall);
+            }
+
+            let tx_commit = if is_class_a {
+                let tx = match commit_timed_tx(
+                    sysroot,
+                    &bundle,
+                    |files| {
+                        if check_net_schema {
+                            validate_network_uci(files, sysroot)?;
+                        }
+                        if check_fw_schema {
+                            validate_firewall_uci(files, sysroot)?;
+                        }
+                        Ok(())
+                    },
+                    || {
+                        if sysroot.is_none() {
+                            reload_wg_live(true)?;
+                        }
+                        Ok(())
+                    },
+                ) {
+                    Ok(tx) => tx,
+                    Err(err) => return tx_err_to_http(err, request_id),
+                };
+                if let Some(ref reload_err) = tx.reload_error {
+                    let _ = rollback_tx(sysroot, Some(&tx.tx_id), None);
+                    return HttpResponse::error_json(
+                        500,
+                        "UCI_APPLY_ERROR",
+                        &format!("WireGuard 默认路由应用失败，已自动回滚: {reload_err}"),
+                        request_id,
+                    );
+                }
+                Some(tx)
             } else {
-                false
+                if let Err(err) = apply_sync_bundle(
+                    sysroot,
+                    &bundle,
+                    |files| {
+                        if check_net_schema {
+                            validate_network_uci(files, sysroot)?;
+                        }
+                        Ok(())
+                    },
+                    || {
+                        if sysroot.is_none() {
+                            reload_wg_live(false)?;
+                        }
+                        Ok(())
+                    },
+                ) {
+                    return tx_err_to_http(err, request_id);
+                }
+                None
             };
+            let applied_live = sysroot.is_none();
 
             HttpResponse::json(
                 200,
@@ -1034,7 +1144,12 @@ pub fn handle_security_wireguard_post(
                     board,
                     Some("save_peer"),
                     Some(applied_live),
-                    Some("WireGuard 对端节点已保存"),
+                    Some(if is_class_a {
+                        "WireGuard 默认路由对端已应用，请在倒计时内确认（超时将自动回滚）"
+                    } else {
+                        "WireGuard 对端节点已保存"
+                    }),
+                    tx_commit.as_ref(),
                 ),
             )
         }
@@ -1090,17 +1205,33 @@ pub fn handle_security_wireguard_post(
                 );
             }
 
-            if let Err(e) = write_atomic_preserve_mode(&net_path, &doc.render()) {
-                return HttpResponse::error_json(500, "UCI_WRITE_ERROR", &e, request_id);
+            let bundle = TxBundle::new("network_core")
+                .with_file(TxFileChange::uci(
+                    "network",
+                    "/etc/config/network",
+                    doc.render(),
+                    net_mode,
+                ))
+                .with_hook(ReloadHook::Network);
+            if let Err(err) = apply_sync_bundle(
+                sysroot,
+                &bundle,
+                |files| {
+                    if check_net_schema {
+                        validate_network_uci(files, sysroot)?;
+                    }
+                    Ok(())
+                },
+                || {
+                    if sysroot.is_none() {
+                        reload_wg_live(false)?;
+                    }
+                    Ok(())
+                },
+            ) {
+                return tx_err_to_http(err, request_id);
             }
-            let applied_live = if sysroot.is_none() {
-                if let Err(e) = apply_network_live() {
-                    return HttpResponse::error_json(500, "UCI_APPLY_ERROR", &e, request_id);
-                }
-                true
-            } else {
-                false
-            };
+            let applied_live = sysroot.is_none();
 
             HttpResponse::json(
                 200,
@@ -1110,6 +1241,7 @@ pub fn handle_security_wireguard_post(
                     Some("delete_peer"),
                     Some(applied_live),
                     Some("WireGuard 对端节点已删除"),
+                    None,
                 ),
             )
         }
@@ -1356,6 +1488,116 @@ mod tests {
         let fw_after = fs::read_to_string(dir.join("etc/config/firewall")).unwrap();
         assert!(!fw_after.contains("wg_allow_wg0"), "{fw_after}");
         assert!(!fw_after.contains("list network 'wg0'"), "{fw_after}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave3_wireguard_default_route_class_a_vs_normal_class_b_and_schema_reject() {
+        let dir = PathBuf::from(format!("/tmp/ferro_wg_w3_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("etc/config")).unwrap();
+        let base_net = "\
+config device
+\toption name 'br-lan'
+\toption type 'bridge'
+\tlist ports 'lan1'
+\tlist ports 'lan2'
+
+config interface 'lan'
+\toption device 'br-lan'
+\toption proto 'static'
+\toption ipaddr '192.168.10.1'
+\toption netmask '255.255.255.0'
+";
+        let base_fw = "\
+config zone 'lan'
+\toption name 'lan'
+\tlist network 'lan'
+\toption input 'ACCEPT'
+\toption output 'ACCEPT'
+\toption forward 'ACCEPT'
+
+config zone 'wan'
+\toption name 'wan'
+\tlist network 'wan'
+\toption input 'REJECT'
+\toption output 'ACCEPT'
+\toption forward 'REJECT'
+";
+        fs::write(dir.join("etc/config/network"), base_net).unwrap();
+        fs::write(dir.join("etc/config/firewall"), base_fw).unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+        let tx_manifest = dir.join("tmp/ferro-net-tx/manifest.json");
+
+        // 1. save_interface + non-default peer -> Class B (zero /tmp/ferro-net-tx)
+        let r_if = handle_security_wireguard_post(
+            &make_req(r#"{"action":"save_interface","name":"wg0","listen_port":51820}"#),
+            Some(&dir),
+            &board,
+            "w3-wg-if",
+        );
+        assert_eq!(r_if.status, 200, "{}", String::from_utf8_lossy(&r_if.body));
+        assert!(!String::from_utf8_lossy(&r_if.body).contains(r#""tx_id""#));
+        assert!(!tx_manifest.exists());
+
+        let r_peer_b = handle_security_wireguard_post(
+            &make_req(
+                r#"{"action":"save_peer","interface":"wg0","public_key":"PK_SPEC","allowed_ips":["10.88.0.2/32"],"route_allowed_ips":true}"#,
+            ),
+            Some(&dir),
+            &board,
+            "w3-wg-pb",
+        );
+        assert_eq!(r_peer_b.status, 200);
+        assert!(!String::from_utf8_lossy(&r_peer_b.body).contains(r#""tx_id""#));
+        assert!(!tx_manifest.exists());
+
+        // 2. Default-route peer with route_allowed_ips=false -> Class B
+        let r_peer_noroute = handle_security_wireguard_post(
+            &make_req(
+                r#"{"action":"save_peer","interface":"wg0","public_key":"PK_DEF_OFF","allowed_ips":["0.0.0.0/0"],"route_allowed_ips":false}"#,
+            ),
+            Some(&dir),
+            &board,
+            "w3-wg-nr",
+        );
+        assert_eq!(r_peer_noroute.status, 200);
+        assert!(!String::from_utf8_lossy(&r_peer_noroute.body).contains(r#""tx_id""#));
+        assert!(!tx_manifest.exists());
+
+        // 3. Default-route peer (0.0.0.0/0 + route_allowed_ips=true) -> Class A bundling network+firewall
+        let r_peer_a = handle_security_wireguard_post(
+            &make_req(
+                r#"{"action":"save_peer","interface":"wg0","public_key":"PK_DEF_ON","allowed_ips":["0.0.0.0/0","::/0"],"route_allowed_ips":true}"#,
+            ),
+            Some(&dir),
+            &board,
+            "w3-wg-pa",
+        );
+        assert_eq!(r_peer_a.status, 200, "{}", String::from_utf8_lossy(&r_peer_a.body));
+        let pa_body = String::from_utf8_lossy(&r_peer_a.body);
+        assert!(pa_body.contains(r#""tx_id":"tx-"#), "{pa_body}");
+        assert!(pa_body.contains(r#""tx":{"#), "{pa_body}");
+        assert!(pa_body.contains(r#""network_core""#), "{pa_body}");
+        assert!(tx_manifest.exists());
+        let manifest_raw = fs::read_to_string(&tx_manifest).unwrap();
+        assert!(manifest_raw.contains("/etc/config/network"), "{manifest_raw}");
+        assert!(manifest_raw.contains("/etc/config/firewall"), "{manifest_raw}");
+        crate::infra::tx::rollback_tx(Some(&dir), None, None).unwrap();
+
+        // 4. Pre-commit schema rejection: empty br-lan ports -> 0 disk writes & no tx dir
+        let bad_net = "config device\n\toption name 'br-lan'\n\toption type 'bridge'\nconfig interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '192.168.10.1'\n";
+        fs::write(dir.join("etc/config/network"), bad_net).unwrap();
+        let r_bad = handle_security_wireguard_post(
+            &make_req(r#"{"action":"save_interface","name":"wg1","listen_port":51825}"#),
+            Some(&dir),
+            &board,
+            "w3-wg-bad",
+        );
+        assert!(r_bad.status >= 400, "{}", String::from_utf8_lossy(&r_bad.body));
+        assert_eq!(fs::read_to_string(dir.join("etc/config/network")).unwrap(), bad_net);
+        assert!(!tx_manifest.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

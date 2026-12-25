@@ -6,16 +6,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
+use ferro_common::uci::UciPackage;
 use zte_sys::json::JsonWriter;
 
 use crate::http::{extract_json_bool, extract_json_string, HttpResponse};
+use crate::infra::tx::{
+    apply_sync_bundle, commit_timed_tx, ReloadHook, TxBundle, TxCommitResult, TxFileChange,
+    DEFAULT_MIN_CONFIRM_MS,
+};
+use crate::infra::tx_schema::validate_wireless_uci;
 use crate::receipt::HwProgrammed;
 use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 
 use super::super::shared::{
     build_read_receipt, canonical_uci_ref, is_valid_netdev_name, is_valid_uci_section,
-    is_valid_uci_value, parse_uci_file, run_uci, run_uci_quiet, run_uci_set_kv, write_board_header,
-    UciSection,
+    is_valid_uci_value, parse_uci_file, write_board_header, UciSection,
 };
 use super::lock::{spawn_full_wifi_restart, try_lock_wifi_write, WIFI7_LOCK_PATH};
 use super::mlo::{classify_wifi_iface_roles, is_managed_mlo_iface, section_is_mlo_iface};
@@ -368,15 +373,49 @@ pub(super) fn resolve_wifi_iface_in_uci(
     None
 }
 
-pub(super) fn apply_live_wireless_ssids(body: &str, action: &str) -> Result<bool, (u16, &'static str, String)> {
-    let _wifi_lock = try_lock_wifi_write(Path::new(WIFI7_LOCK_PATH), 250)
-        .map_err(|e| (409, "WIFI_BUSY", e))?;
+fn is_ssid_class_a(w_uci: &[UciSection], target_idx: usize, body: &str) -> bool {
+    let roles = classify_wifi_iface_roles(w_uci);
+    let (role, is_primary) = roles.get(target_idx).copied().unwrap_or(("extra", false));
+    if is_primary || role == "primary" {
+        return true;
+    }
+    let sec = &w_uci[target_idx];
+    if matches!(role, "guest" | "iot" | "backhaul" | "extra")
+        || sec.opt_bool("guest", false)
+        || sec.opt_bool("isolate", false)
+    {
+        return false;
+    }
+    if sec.opt("mode").unwrap_or("ap") != "ap" {
+        return false;
+    }
+    if sec.opt("network").unwrap_or("lan") == "lan" {
+        return true;
+    }
+    extract_json_string(body, "network").as_deref() == Some("lan")
+}
+
+pub(super) fn apply_wireless_ssids_tx(
+    body: &str,
+    action: &str,
+    sysroot: Option<&Path>,
+    live: bool,
+) -> Result<(bool, Option<TxCommitResult>), (u16, &'static str, String)> {
+    let lock_path = resolve_in_sysroot(sysroot, WIFI7_LOCK_PATH);
+    let _wifi_lock =
+        try_lock_wifi_write(&lock_path, 250).map_err(|e| (409, "WIFI_BUSY", e))?;
     let name_opt = extract_json_string(body, "uci_section")
         .or_else(|| extract_json_string(body, "section"))
         .or_else(|| extract_json_string(body, "name"));
     let ssid_opt = extract_json_string(body, "ssid");
+    let skip_reload = extract_json_bool(body, "skip_reload").unwrap_or(false);
 
-    let w_uci = parse_uci_file(Path::new("/etc/config/wireless"));
+    let root = sysroot.unwrap_or_else(|| Path::new("/"));
+    let wireless_path = resolve_in_sysroot(sysroot, "/etc/config/wireless");
+    let w_uci = parse_uci_file(&wireless_path);
+    let mut pkg = UciPackage::load(root, "wireless")
+        .map_err(|e| (500, "UCI_READ_ERROR", format!("读取 /etc/config/wireless 失败: {e}")))?;
+
     if action == "delete" {
         let (target_idx, sec_ref) =
             resolve_wifi_iface_in_uci(&w_uci, name_opt.as_deref(), ssid_opt.as_deref())
@@ -393,11 +432,38 @@ pub(super) fn apply_live_wireless_ssids(body: &str, action: &str) -> Result<bool
                     .to_string(),
             ));
         }
-        run_uci(&["delete", &format!("wireless.{sec_ref}")])
-            .map_err(|e| (500, "UCI_APPLY_ERROR", e))?;
-        run_uci(&["commit", "wireless"]).map_err(|e| (500, "UCI_APPLY_ERROR", e))?;
-        spawn_full_wifi_restart();
-        return Ok(true);
+        let class_a = is_ssid_class_a(&w_uci, target_idx, body);
+        pkg.delete_section(&sec_ref);
+
+        let bundle = TxBundle::new("wireless_core")
+            .with_file(TxFileChange::uci(
+                "wireless",
+                "/etc/config/wireless",
+                pkg.render(),
+                0,
+            ))
+            .with_hook(ReloadHook::Wireless)
+            .with_min_confirm_ms(if live { DEFAULT_MIN_CONFIRM_MS } else { 0 });
+
+        let reload_fn = || -> Result<(), String> {
+            if live {
+                crate::live_hw::invalidate_live_caches_for_pkg("wireless");
+                if !skip_reload {
+                    spawn_full_wifi_restart();
+                }
+            }
+            Ok(())
+        };
+
+        return if class_a {
+            let tx_res = commit_timed_tx(sysroot, &bundle, validate_wireless_uci, reload_fn)
+                .map_err(|e| e.into_tuple())?;
+            Ok((false, Some(tx_res)))
+        } else {
+            apply_sync_bundle(sysroot, &bundle, validate_wireless_uci, reload_fn)
+                .map_err(|e| e.into_tuple())?;
+            Ok((live, None))
+        };
     }
 
     if action == "create"
@@ -410,7 +476,8 @@ pub(super) fn apply_live_wireless_ssids(body: &str, action: &str) -> Result<bool
             "通用热点 CRUD 禁止创建 MLD/zte-mld0 接口，请通过 MLO 开关操作".to_string(),
         ));
     }
-    let (existing_idx, sec_ref) = if action == "create" {
+
+    let (existing_idx, sec_ref_planned, create_named) = if action == "create" {
         let custom = name_opt
             .as_deref()
             .filter(|s| is_valid_uci_section(s))
@@ -437,23 +504,20 @@ pub(super) fn apply_live_wireless_ssids(body: &str, action: &str) -> Result<bool
                     format!("目标配置节 '{sec_name}' 已存在，请使用 save 修改或更换名称"),
                 ));
             }
-            run_uci_set_kv(&format!("wireless.{sec_name}"), "wifi-iface")
-                .map_err(|e| (500, "UCI_APPLY_ERROR", e))?;
-            (None, sec_name)
+            (None, Some(sec_name), true)
         } else {
-            run_uci(&["add", "wireless", "wifi-iface"])
-                .map_err(|e| (500, "UCI_APPLY_ERROR", e))?;
-            (None, "@wifi-iface[-1]".to_string())
+            (None, None, false)
         }
     } else {
         let (idx, uref) =
             resolve_wifi_iface_in_uci(&w_uci, name_opt.as_deref(), ssid_opt.as_deref())
                 .ok_or_else(|| (404, "SSID_NOT_FOUND", "target wifi-iface not found".to_string()))?;
-        (Some(idx), uref)
+        (Some(idx), Some(uref), false)
     };
 
     let existing_sec = existing_idx.map(|idx| &w_uci[idx]);
-    let existing_is_mlo = existing_sec.is_some_and(|s| is_managed_mlo_iface(s) || section_is_mlo_iface(s));
+    let existing_is_mlo =
+        existing_sec.is_some_and(|s| is_managed_mlo_iface(s) || section_is_mlo_iface(s));
     if existing_is_mlo {
         return Err((
             409,
@@ -504,6 +568,18 @@ pub(super) fn apply_live_wireless_ssids(body: &str, action: &str) -> Result<bool
             ));
         }
     }
+    if let Some(ref enc) = enc_opt {
+        if !matches!(
+            enc.as_str(),
+            "sae" | "sae-compat" | "sae-mixed" | "psk2" | "psk-mixed" | "psk2+ccmp" | "none" | "owe"
+        ) {
+            return Err((
+                400,
+                "VALIDATION_ERROR",
+                format!("不支持的 Wi-Fi 加密模式 '{enc}'"),
+            ));
+        }
+    }
 
     // P0 Empty password guard when enabling/switching to encryption without an existing key
     if !matches!(eff_enc, "none" | "owe") {
@@ -526,9 +602,26 @@ pub(super) fn apply_live_wireless_ssids(body: &str, action: &str) -> Result<bool
         }
     }
 
+    let class_a = match existing_idx {
+        Some(idx) => is_ssid_class_a(&w_uci, idx, body),
+        None => false,
+    };
+
+    let sec_ref = if action == "create" {
+        if create_named {
+            let name = sec_ref_planned.unwrap_or_default();
+            pkg.ensure_named_section("wifi-iface", &name);
+            name
+        } else {
+            let idx = pkg.add_unnamed_section("wifi-iface");
+            format!("@wifi-iface[{idx}]")
+        }
+    } else {
+        sec_ref_planned.unwrap_or_default()
+    };
+
     if action == "create" {
-        run_uci_set_kv(&format!("wireless.{sec_ref}.mode"), "ap")
-            .map_err(|e| (500, "UCI_APPLY_ERROR", e))?;
+        pkg.set(&sec_ref, "mode", "ap");
     }
     if let Some(dev_raw) = extract_json_string(body, "device") {
         if let Some(d) = dev_raw
@@ -536,109 +629,102 @@ pub(super) fn apply_live_wireless_ssids(body: &str, action: &str) -> Result<bool
             .map(str::trim)
             .find(|s| !s.is_empty() && is_valid_uci_section(s))
         {
-            run_uci_set_kv(&format!("wireless.{sec_ref}.device"), d)
-                .map_err(|e| (500, "UCI_APPLY_ERROR", e))?;
+            pkg.set(&sec_ref, "device", d);
         }
     } else if action == "create" {
         let band = extract_json_string(body, "band").unwrap_or_default();
         let default_radio = if band == "2g" { "radio0" } else { "radio1" };
-        run_uci_set_kv(&format!("wireless.{sec_ref}.device"), default_radio)
-            .map_err(|e| (500, "UCI_APPLY_ERROR", e))?;
+        pkg.set(&sec_ref, "device", default_radio);
     }
 
     if let Some(ref ssid) = ssid_opt {
         if !ssid.is_empty() && is_valid_uci_value(ssid) {
-            run_uci_set_kv(&format!("wireless.{sec_ref}.ssid"), ssid)
-                .map_err(|e| (500, "UCI_APPLY_ERROR", e))?;
+            pkg.set(&sec_ref, "ssid", ssid);
         }
     }
     if let Some(ref enc) = enc_opt {
-        if matches!(
-            enc.as_str(),
-            "sae" | "sae-compat" | "sae-mixed" | "psk2" | "psk-mixed" | "psk2+ccmp" | "none" | "owe"
-        ) {
-            run_uci_set_kv(&format!("wireless.{sec_ref}.encryption"), enc)
-                .map_err(|e| (500, "UCI_APPLY_ERROR", e))?;
-            if enc == "sae-compat" {
-                run_uci_set_kv(&format!("wireless.{sec_ref}.ieee80211w"), "0")
-                    .map_err(|e| (500, "UCI_APPLY_ERROR", e))?;
-            } else if enc == "sae" {
-                run_uci_set_kv(&format!("wireless.{sec_ref}.ieee80211w"), "2")
-                    .map_err(|e| (500, "UCI_APPLY_ERROR", e))?;
-                let _ = run_uci_quiet(&["delete", &format!("wireless.{sec_ref}.gcmp256")]);
-                let _ = run_uci_quiet(&["delete", &format!("wireless.{sec_ref}.sae_ext_key")]);
-            } else {
-                let _ = run_uci_quiet(&["delete", &format!("wireless.{sec_ref}.ieee80211w")]);
-                let _ = run_uci_quiet(&["delete", &format!("wireless.{sec_ref}.gcmp256")]);
-                let _ = run_uci_quiet(&["delete", &format!("wireless.{sec_ref}.sae_ext_key")]);
-            }
-            if enc == "none" || enc == "owe" {
-                let _ = run_uci_quiet(&["delete", &format!("wireless.{sec_ref}.key")]);
-            }
+        pkg.set(&sec_ref, "encryption", enc);
+        if enc == "sae-compat" {
+            pkg.set(&sec_ref, "ieee80211w", "0");
+        } else if enc == "sae" {
+            pkg.set(&sec_ref, "ieee80211w", "2");
+            pkg.delete_option(&sec_ref, "gcmp256");
+            pkg.delete_option(&sec_ref, "sae_ext_key");
+        } else {
+            pkg.delete_option(&sec_ref, "ieee80211w");
+            pkg.delete_option(&sec_ref, "gcmp256");
+            pkg.delete_option(&sec_ref, "sae_ext_key");
+        }
+        if enc == "none" || enc == "owe" {
+            pkg.delete_option(&sec_ref, "key");
         }
     } else if action == "create" {
-        run_uci_set_kv(
-            &format!("wireless.{sec_ref}.encryption"),
+        pkg.set(
+            &sec_ref,
+            "encryption",
             if req_mlo { "sae" } else { "sae-mixed" },
-        )
-        .map_err(|e| (500, "UCI_APPLY_ERROR", e))?;
+        );
     }
     if let Some(ref key) = key_opt {
         if !key.is_empty() && is_valid_uci_value(key) && enc_opt.as_deref() != Some("none") {
-            run_uci_set_kv(&format!("wireless.{sec_ref}.key"), key)
-                .map_err(|e| (500, "UCI_APPLY_ERROR", e))?;
+            pkg.set(&sec_ref, "key", key);
         }
     }
     if let Some(net) = extract_json_string(body, "network") {
         if is_valid_uci_section(&net) {
-            run_uci_set_kv(&format!("wireless.{sec_ref}.network"), &net)
-                .map_err(|e| (500, "UCI_APPLY_ERROR", e))?;
+            pkg.set(&sec_ref, "network", &net);
         }
     } else if action == "create" {
-        run_uci_set_kv(&format!("wireless.{sec_ref}.network"), "lan")
-            .map_err(|e| (500, "UCI_APPLY_ERROR", e))?;
+        pkg.set(&sec_ref, "network", "lan");
     }
     if let Some(hid) = extract_json_bool(body, "hidden") {
-        run_uci_set_kv(
-            &format!("wireless.{sec_ref}.hidden"),
-            if hid { "1" } else { "0" },
-        )
-        .map_err(|e| (500, "UCI_APPLY_ERROR", e))?;
+        pkg.set(&sec_ref, "hidden", if hid { "1" } else { "0" });
     }
     let isolate_opt = extract_json_bool(body, "isolate")
         .or_else(|| extract_json_bool(body, "guest").filter(|&g| g));
     if let Some(iso) = isolate_opt {
-        run_uci_set_kv(
-            &format!("wireless.{sec_ref}.isolate"),
-            if iso { "1" } else { "0" },
-        )
-        .map_err(|e| (500, "UCI_APPLY_ERROR", e))?;
+        pkg.set(&sec_ref, "isolate", if iso { "1" } else { "0" });
     }
     let disabled_opt = extract_json_bool(body, "disabled")
         .or_else(|| extract_json_bool(body, "enabled").map(|en| !en));
     if let Some(dis) = disabled_opt {
-        run_uci_set_kv(
-            &format!("wireless.{sec_ref}.disabled"),
-            if dis { "1" } else { "0" },
-        )
-        .map_err(|e| (500, "UCI_APPLY_ERROR", e))?;
+        pkg.set(&sec_ref, "disabled", if dis { "1" } else { "0" });
     }
     if let Some(mlo) = extract_json_bool(body, "mlo") {
-        run_uci_set_kv(
-            &format!("wireless.{sec_ref}.mlo"),
-            if mlo { "1" } else { "0" },
-        )
-        .map_err(|e| (500, "UCI_APPLY_ERROR", e))?;
+        pkg.set(&sec_ref, "mlo", if mlo { "1" } else { "0" });
     }
     // NEVER write spurious `option mld` on OpenWrt 25.12 mt7996e (only clean up stale `mld` if present on MLO edit)
     if existing_is_mlo && existing_sec.and_then(|s| s.opt("mld")).is_some() {
-        let _ = run_uci_quiet(&["delete", &format!("wireless.{sec_ref}.mld")]);
+        pkg.delete_option(&sec_ref, "mld");
     }
 
-    run_uci(&["commit", "wireless"]).map_err(|e| (500, "UCI_APPLY_ERROR", e))?;
-    crate::live_hw::invalidate_live_caches_for_pkg("wireless");
-    if !extract_json_bool(body, "skip_reload").unwrap_or(false) {
-        spawn_full_wifi_restart();
+    let bundle = TxBundle::new("wireless_core")
+        .with_file(TxFileChange::uci(
+            "wireless",
+            "/etc/config/wireless",
+            pkg.render(),
+            0,
+        ))
+        .with_hook(ReloadHook::Wireless)
+        .with_min_confirm_ms(if live { DEFAULT_MIN_CONFIRM_MS } else { 0 });
+
+    let reload_fn = || -> Result<(), String> {
+        if live {
+            crate::live_hw::invalidate_live_caches_for_pkg("wireless");
+            if !skip_reload {
+                spawn_full_wifi_restart();
+            }
+        }
+        Ok(())
+    };
+
+    if class_a {
+        let tx_res = commit_timed_tx(sysroot, &bundle, validate_wireless_uci, reload_fn)
+            .map_err(|e| e.into_tuple())?;
+        Ok((false, Some(tx_res)))
+    } else {
+        apply_sync_bundle(sysroot, &bundle, validate_wireless_uci, reload_fn)
+            .map_err(|e| e.into_tuple())?;
+        Ok((live, None))
     }
-    Ok(true)
 }

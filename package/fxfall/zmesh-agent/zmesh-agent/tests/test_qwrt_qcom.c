@@ -271,6 +271,8 @@ static void build_jdcloud_ax6600_twin(void)
 		  "    echo \"\t\t* 5220 MHz [44] (23.0 dBm)\"\n"
 		  "    echo \"\t\t* 5745 MHz [149] (disabled)\"\n"
 		  "  fi\n"
+		  "elif [ \"$1\" = \"dev\" ] && [ \"$3\" = \"info\" ]; then\n"
+		  "  cat \"$ZMESH_QWRT_ROOT/tmp/iw_$2\" 2>/dev/null\n"
 		  "fi\n"
 		  "exit 0\n",
 		  0755);
@@ -372,6 +374,20 @@ static void test_board_and_triband_probe(void)
 	assert(radios[2].bw_mhz == 80U);
 	assert(radios[2].max_nss == 2U);
 
+	/* Live values win over the configuration; not on the air: unknown */
+	assert(radios[0].txpower_dbm == 0);
+	write_rel("/tmp/iw_ath0", "Interface ath0\n\ttype AP\n"
+		  "\tchannel 157 (5785 MHz), width: 80 MHz, center1: 5775 MHz\n"
+		  "\ttxpower 26.00 dBm\n", 0644);
+	write_rel("/tmp/iw_ath1", "Interface ath1\n\ttype AP\n", 0644);
+	assert(ops->probe_radios(radios, ZMESH_MAX_RADIOS, &rcnt,
+				 vendor, sizeof(vendor), model, sizeof(model)) == ZMESH_OK);
+	assert(radios[0].channel == 157U && radios[0].bw_mhz == 80U && radios[0].txpower_dbm == 26);
+	assert(radios[1].channel == 0U && radios[1].bw_mhz == 0U);
+	assert(radios[2].channel == 36U);
+	write_rel("/tmp/iw_ath0", "", 0644);
+	write_rel("/tmp/iw_ath1", "", 0644);
+
 	/* Verify rich JSON probe output */
 	assert(zmesh_qwrt_probe_json(g_json_buf, sizeof(g_json_buf)) > 120U);
 	assert(strstr(g_json_buf, "\"subband\":\"5g_high\"") != NULL);
@@ -387,6 +403,15 @@ static void test_board_and_triband_probe(void)
 	write_rel("/tmp/sysinfo/qca_board_name", "\n", 0644);
 
 	printf("[PASS] T1: QWRT jdcloud_ax6600 tri-band 5GH/2G/5GL probe & sdxpinn varrun verified\n");
+}
+
+/* A file of the working directory, which lies below g_root */
+static const char *read_wdir(const char *name)
+{
+	char rel[96];
+
+	(void)snprintf(rel, sizeof(rel), "%s/%s", g_wdir + strlen(g_root), name);
+	return read_rel_static(rel);
 }
 
 static void test_sta_telemetry_parser(void)
@@ -508,6 +533,20 @@ static void test_triband_lowering_subband_csa_and_uci(void)
 	cmds = read_rel_static("/tmp/cmd.log");
 	assert(cmds[0] == '\0');
 
+	/* 3b. Channel 0 keeps what is there: nothing to do either */
+	intent.channel_2g = 0U;
+	intent.channel_5g = 0U;
+	assert(ops->apply_intent(&intent, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(strstr(log_buf, "idempotent skip") != NULL);
+	intent.channel_2g = 11U;
+
+	/* The rollback sets back the channels that were changed, and only those */
+	cmds = read_wdir("tx_101/restore.sh");
+	assert(strstr(cmds, "\"ath1\" doth_chanswitch 6 3") != NULL);
+	assert(strstr(cmds, "\"ath2\" doth_chanswitch 36 3") != NULL);
+	assert(strstr(cmds, "\"ath0\" doth_chanswitch") == NULL);
+	assert(strstr(cmds, "\"ath0\" maccmd 0") != NULL);
+
 	/* 4. Apply pure WPA3-SAE on 5GH ch157 with --persist-uci opt-in (FG-QWRT-003) */
 	zmesh_qwrt_set_options(false, true, ZMESH_QWRT_DEADMAN_DISABLE, "br-lan");
 	intent.tx_id      = 102U;
@@ -551,7 +590,9 @@ static void test_hostapd_fail_self_healing(void)
 	intent.akm_mask = ZMESH_AKM_PSK2_SAE;
 
 	assert(ops->apply_intent(&intent, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(strstr(read_wdir("tx_103/restore.sh"), "doth_chanswitch") == NULL);
 	cmds = read_rel_static("/tmp/cmd.log");
+	assert(strstr(cmds, "doth_chanswitch") == NULL);
 	assert(strstr(cmds, "raw REMOVE ath0") != NULL);
 	assert(strstr(cmds, "raw ADD bss_config=ath0:") != NULL);
 	assert(strstr(cmds, "ip link set dev ath0 master br-lan") != NULL);
@@ -611,6 +652,54 @@ static void test_real_detached_2pc_deadman(void)
 
 	zmesh_qwrt_set_options(false, false, ZMESH_QWRT_DEADMAN_DISABLE, "br-lan");
 	printf("[PASS] T6: FG-QWRT-004 real detached setsid() 2PC dead-man rollback & commit survivorship verified\n");
+}
+
+/* A failed apply ends its own dead-man timer: a retry may have worked before it fires */
+static void test_failed_apply_then_retry(void)
+{
+	const struct zmesh_agent_backend_ops *ops = zmesh_agent_backend_qwrt_qcom_ops();
+	struct zmesh_intent_ir in;
+	char log_buf[160], block[256];
+
+	zmesh_qwrt_set_options(false, false, 2U, "br-lan");
+	memset(&in, 0, sizeof(in));
+	(void)snprintf(in.passphrase, sizeof(in.passphrase), "RetryPass88");
+	in.akm_mask = ZMESH_AKM_PSK2_SAE;
+	in.tx_id = 211U;
+	(void)snprintf(in.ssid, sizeof(in.ssid), "ZMesh-Before");
+	assert(ops->apply_intent(&in, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(ops->confirm_2pc(211U, log_buf, sizeof(log_buf)) == ZMESH_OK);
+
+	/* The config of ath1 (2.4G) cannot be written */
+	(void)snprintf(block, sizeof(block), "%s/var/run/hostapd-ath1.conf.zmesh.tmp", g_root);
+	assert(mkdir(block, 0755) == 0);
+	(void)snprintf(in.ssid, sizeof(in.ssid), "ZMesh-After");
+
+	/* Only 2.4G: nothing was changed, so Wi-Fi is left alone */
+	clear_cmd_log();
+	in.tx_id = 212U;
+	in.band_mask = 0x01U;
+	assert(ops->apply_intent(&in, log_buf, sizeof(log_buf)) == ZMESH_ERR_IO);
+	assert(strstr(read_rel_static("/tmp/cmd.log"), "reload") == NULL);
+
+	/* All bands: ath0 had the new config already and gets the old one back */
+	in.tx_id = 213U;
+	in.band_mask = 0U;
+	assert(ops->apply_intent(&in, log_buf, sizeof(log_buf)) == ZMESH_ERR_IO);
+	assert(strstr(read_rel_static("/var/run/hostapd-ath0.conf"), "ssid=ZMesh-Before\n") != NULL);
+	assert(strstr(read_rel_static("/var/run/hostapd-ath1.conf"), "ssid=ZMesh-Before\n") != NULL);
+
+	/* The retry works and stays past the deadline of the two that failed */
+	assert(rmdir(block) == 0);
+	in.tx_id = 214U;
+	assert(ops->apply_intent(&in, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(ops->confirm_2pc(214U, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	(void)usleep(3500000U);
+	assert(strstr(read_rel_static("/var/run/hostapd-ath0.conf"), "ssid=ZMesh-After\n") != NULL);
+	assert(strstr(read_rel_static("/var/run/hostapd-ath1.conf"), "ssid=ZMesh-After\n") != NULL);
+
+	zmesh_qwrt_set_options(false, false, ZMESH_QWRT_DEADMAN_DISABLE, "br-lan");
+	printf("[PASS] T6b: a failed apply does not undo the retry that worked\n");
 }
 
 static void test_btm_acl_ecm_flush_and_4addr_bsta(void)
@@ -692,6 +781,7 @@ int main(void)
 	test_triband_lowering_subband_csa_and_uci();
 	test_hostapd_fail_self_healing();
 	test_real_detached_2pc_deadman();
+	test_failed_apply_then_retry();
 	test_btm_acl_ecm_flush_and_4addr_bsta();
 
 	/* Clean temporary twin root */

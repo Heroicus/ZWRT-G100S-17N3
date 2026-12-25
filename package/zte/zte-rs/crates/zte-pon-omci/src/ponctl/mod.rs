@@ -28,13 +28,16 @@ use crate::ponctl::format::{
 };
 use crate::ponctl::io::{
     apply_pon_netdev_mac, collect_lan_and_extra_netdevs, collect_pon_vlan_stats,
-    find_pon_netdev_name, load_sysfs_extra, notify_pond_reload, open_pon_rdonly,
-    persist_uci_pon_opt, query_kernel_datapath_json, query_pond_ipc, read_diag_snap,
-    read_epon_info, read_first_line, read_l2br_status, read_netdev_stat, read_omci_cap,
-    read_optical_telemetry, run_calib_script, send_kernel_cfg, set_iface_mac,
+    find_pon_netdev_name, load_sysfs_extra, modprobe_npu_pon_if_missing, notify_pond_reload,
+    open_pon_rdonly, persist_uci_pon_opt, query_kernel_datapath_json, query_pond_ipc,
+    read_diag_snap, read_epon_info, read_first_line, read_l2br_status, read_netdev_stat,
+    read_omci_cap, read_optical_telemetry, run_calib_script, send_kernel_cfg, set_iface_mac,
 };
+use ferro_common::{atomic_io, json::JsonValue, locks, uci::UciPackage};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use zte_sys::sysfs::resolve_path;
 use zte_sys::uapi_pon::{
     zte_pon_config, zte_pon_diag_snap, zte_pon_info, zte_pon_l2br_status, ZTE_PON_CFG_F_FORCE_REINIT,
@@ -248,7 +251,12 @@ fn cmd_apply(
         return rc;
     }
 
-    let _ = apply_pon_netdev_mac(Some(&fac), Some(&ucfg), true);
+    if let Err(e) = apply_pon_netdev_mac(Some(&fac), Some(&ucfg), true) {
+        eprintln!(
+            "zte-ponctl: apply PON netdev MAC warning: {}",
+            std::io::Error::from_raw_os_error(-e)
+        );
+    }
 
     kcfg.pon_mode = match override_mode {
         Some(m) => mode_from_str(m),
@@ -469,7 +477,173 @@ fn cmd_factory(refresh: bool) -> i32 {
     0
 }
 
-fn cmd_apply_mac(pon_cfg_path: &str, refresh: bool) -> i32 {
+fn sysroot_or_slash() -> PathBuf {
+    std::env::var("ZTE_SYSROOT")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+pub(crate) fn has_pon_hardware_in(root: &Path) -> bool {
+    let checks = [
+        "sys/firmware/devicetree/base/soc/ethernet@19000000/pon",
+        "sys/firmware/devicetree/base/soc/nppt@19000000/pon",
+        "proc/device-tree/soc/ethernet@19000000/pon",
+        "proc/device-tree/soc/nppt@19000000/pon",
+        "dev/zte-pon",
+        "sys/bus/platform/drivers/zx279133-pon",
+    ];
+    checks.iter().any(|rel| root.join(rel).exists())
+}
+
+fn is_lan_or_eth_dev(name: &str) -> bool {
+    name.strip_prefix("lan")
+        .or_else(|| name.strip_prefix("eth"))
+        .is_some_and(|rest| rest.bytes().next().is_some_and(|b| b.is_ascii_digit()))
+}
+
+fn upsert_json_obj_entry<'a>(
+    pairs: &'a mut Vec<(String, JsonValue)>,
+    key: &str,
+) -> &'a mut JsonValue {
+    if let Some(pos) = pairs.iter().position(|(k, _)| k == key) {
+        return &mut pairs[pos].1;
+    }
+    pairs.push((key.to_string(), JsonValue::Object(Vec::new())));
+    &mut pairs.last_mut().expect("pushed entry").1
+}
+
+/// Update `<root>/etc/board.json` `.network_device["br-lan"].macaddr` atomically (`0644`).
+/// Returns `true` if `/etc/board.json` now holds `br_mac`, `false` if missing or invalid JSON.
+fn update_board_json_br_lan_mac(root: &Path, br_mac: &str) -> bool {
+    let board_path = root.join("etc/board.json");
+    let Ok(raw) = std::fs::read_to_string(&board_path) else {
+        return false;
+    };
+    let Ok(mut doc) = JsonValue::parse(&raw) else {
+        return false;
+    };
+    if doc
+        .get("network_device")
+        .and_then(|nd| nd.get("br-lan"))
+        .and_then(|br| br.get_str("macaddr"))
+        == Some(br_mac)
+    {
+        return true;
+    }
+
+    let Some(top_pairs) = doc.as_obj_mut() else {
+        return false;
+    };
+    let nd_val = upsert_json_obj_entry(top_pairs, "network_device");
+    if nd_val.as_obj_mut().is_none() {
+        *nd_val = JsonValue::Object(Vec::new());
+    }
+    let br_val = upsert_json_obj_entry(nd_val.as_obj_mut().expect("object"), "br-lan");
+    if br_val.as_obj_mut().is_none() {
+        *br_val = JsonValue::Object(Vec::new());
+    }
+    let br_pairs = br_val.as_obj_mut().expect("object");
+    if let Some((_, v)) = br_pairs.iter_mut().find(|(k, _)| k == "macaddr") {
+        *v = JsonValue::Str(br_mac.to_string());
+    } else {
+        br_pairs.push(("macaddr".to_string(), JsonValue::Str(br_mac.to_string())));
+    }
+
+    let rendered = format!("{}\n", doc.to_json_pretty());
+    atomic_io::write_atomic_str(&board_path, &rendered, 0o644).is_ok()
+}
+
+/// Synchronize `/etc/board.json` (`br-lan` default MAC) and `/etc/config/network`
+/// (`br-lan` legacy/collision cleanup + duplicate slave MAC cleanup) atomically under
+/// `FERRO_NET_TX_LOCK` with zero `jq` or `uci` subprocess forks.
+pub(crate) fn sync_board_and_br_lan_uci(
+    root: &Path,
+    br_mac: &str,
+    legacy_mac: Option<&str>,
+    applied_port_macs: &[String],
+) -> Result<(), String> {
+    if br_mac.is_empty() {
+        return Ok(());
+    }
+    let net_path = root.join("etc/config/network");
+    if !net_path.is_file() {
+        return Ok(());
+    }
+
+    let _net_tx_lock = locks::acquire_under(root, locks::FERRO_NET_TX_LOCK)
+        .map_err(|e| format!("failed acquiring {}: {e}", locks::FERRO_NET_TX_LOCK))?;
+
+    let br_mac_l = br_mac.to_ascii_lowercase();
+    let legacy_l = legacy_mac
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    let bridge_ok = update_board_json_br_lan_mac(root, &br_mac_l);
+
+    let mut pkg = UciPackage::load(root, "network")
+        .map_err(|e| format!("failed loading /etc/config/network: {e}"))?;
+
+    let mut port_macs: HashSet<String> = applied_port_macs
+        .iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut dup_macs: HashSet<String> = HashSet::new();
+
+    // Pass 1: collect lan*/eth* UCI device MACs and identify duplicate slave MACs.
+    for sec in pkg.sections_of_type("device") {
+        let name = sec.get("name").unwrap_or("");
+        if is_lan_or_eth_dev(name) {
+            if let Some(m) = sec.get("macaddr").filter(|s| !s.is_empty()) {
+                let ml = m.to_ascii_lowercase();
+                port_macs.insert(ml.clone());
+                if !seen.insert(ml.clone()) {
+                    dup_macs.insert(ml);
+                }
+            }
+        }
+    }
+
+    // Pass 2: collect @device[idx] sections needing macaddr deletion (preserving custom br-lan MACs).
+    let mut to_clear: Vec<String> = Vec::new();
+    for (idx, sec) in pkg.sections_of_type("device").iter().enumerate() {
+        let name = sec.get("name").unwrap_or("");
+        let Some(m) = sec.get("macaddr").filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let ml = m.to_ascii_lowercase();
+        if name == "br-lan" {
+            let collides = ml == br_mac_l
+                || legacy_l.as_deref() == Some(ml.as_str())
+                || port_macs.contains(&ml);
+            if collides && bridge_ok {
+                to_clear.push(format!("@device[{idx}]"));
+            }
+        } else if is_lan_or_eth_dev(name) && dup_macs.contains(&ml) {
+            to_clear.push(format!("@device[{idx}]"));
+        }
+    }
+
+    for spec in to_clear {
+        pkg.delete_option(&spec, "macaddr");
+    }
+
+    pkg.save_if_dirty()
+        .map_err(|e| format!("failed saving /etc/config/network: {e}"))?;
+    Ok(())
+}
+
+fn cmd_apply_mac(pon_cfg_path: &str, refresh: bool, sync_board: bool) -> i32 {
+    let root = sysroot_or_slash();
+    if sync_board {
+        if !has_pon_hardware_in(&root) {
+            return 0;
+        }
+        modprobe_npu_pon_if_missing();
+    }
+
     let fac_res = load_factory_info(refresh);
     let (mut fac, base_opt, fac_err) = match fac_res {
         Ok(f) => {
@@ -522,6 +696,7 @@ fn cmd_apply_mac(pon_cfg_path: &str, refresh: bool) -> i32 {
     }
 
     let mut used_macs: Vec<[u8; 6]> = Vec::new();
+    let mut applied_port_macs: Vec<String> = Vec::new();
     let mut applied = 0usize;
     let mut errors = 0usize;
 
@@ -534,16 +709,12 @@ fn cmd_apply_mac(pon_cfg_path: &str, refresh: bool) -> i32 {
         used_macs.push(mac);
         match set_iface_mac(sock, pname, &mac) {
             Ok(_) => {
-                print!(
-                    " {pname}={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}{}",
-                    mac[0],
-                    mac[1],
-                    mac[2],
-                    mac[3],
-                    mac[4],
-                    mac[5],
-                    if custom_pon { "(custom)" } else { "" }
+                let mac_s = format!(
+                    "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
                 );
+                print!(" {pname}={mac_s}{}", if custom_pon { "(custom)" } else { "" });
+                applied_port_macs.push(mac_s);
                 applied += 1;
             }
             Err(e) => {
@@ -557,6 +728,9 @@ fn cmd_apply_mac(pon_cfg_path: &str, refresh: bool) -> i32 {
     } else if ucfg.pon_mac_set {
         used_macs.push(ucfg.pon_mac_bytes);
     }
+
+    let mut br_mac_str: Option<String> = None;
+    let mut legacy_br_str: Option<String> = None;
 
     if let Some(base) = base_opt {
         let (lan_names, extra_names, max_lan_idx) =
@@ -578,10 +752,12 @@ fn cmd_apply_mac(pon_cfg_path: &str, refresh: bool) -> i32 {
             used_macs.push(mac);
             match set_iface_mac(sock, lname, &mac) {
                 Ok(_) => {
-                    print!(
-                        " {lname}={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                    let mac_s = format!(
+                        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
                     );
+                    print!(" {lname}={mac_s}");
+                    applied_port_macs.push(mac_s);
                     applied += 1;
                 }
                 Err(e) => {
@@ -604,10 +780,12 @@ fn cmd_apply_mac(pon_cfg_path: &str, refresh: bool) -> i32 {
             used_macs.push(mac);
             match set_iface_mac(sock, ename, &mac) {
                 Ok(_) => {
-                    print!(
-                        " {ename}={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                    let mac_s = format!(
+                        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
                     );
+                    print!(" {ename}={mac_s}");
+                    applied_port_macs.push(mac_s);
                     applied += 1;
                 }
                 Err(e) => {
@@ -635,17 +813,21 @@ fn cmd_apply_mac(pon_cfg_path: &str, refresh: bool) -> i32 {
                 }
             };
         }
-        print!(
-            " br_lan_la={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        let br_s = format!(
+            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
             br_mac[0], br_mac[1], br_mac[2], br_mac[3], br_mac[4], br_mac[5]
         );
+        print!(" br_lan_la={br_s}");
         let mut legacy_br = mac_add_offset(&base, 8);
         legacy_br[0] = (legacy_br[0] | 0x02) & 0xfe;
-        print!(
-            " br_lan_legacy={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        let legacy_s = format!(
+            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
             legacy_br[0], legacy_br[1], legacy_br[2],
             legacy_br[3], legacy_br[4], legacy_br[5]
         );
+        print!(" br_lan_legacy={legacy_s}");
+        br_mac_str = Some(br_s);
+        legacy_br_str = Some(legacy_s);
     }
 
     println!();
@@ -657,7 +839,19 @@ fn cmd_apply_mac(pon_cfg_path: &str, refresh: bool) -> i32 {
         eprintln!("zte-ponctl: no PON/LAN interfaces found");
         return 1;
     }
-    if errors > 0 { 1 } else { 0 }
+    if errors > 0 {
+        return 1;
+    }
+    if sync_board {
+        if let Some(ref br_s) = br_mac_str {
+            if let Err(e) =
+                sync_board_and_br_lan_uci(&root, br_s, legacy_br_str.as_deref(), &applied_port_macs)
+            {
+                eprintln!("zte-ponctl: sync-board warning: {e}");
+            }
+        }
+    }
+    0
 }
 
 fn cmd_cred_update(
@@ -889,7 +1083,7 @@ Commands:\n\
   epon [--json|-j]          Show EPON / 10G-EPON MPCP, FEC, and OAM churning stats\n\
   ddm | i2c | optical       Read Semtech GN28L96/GN28L97 optical DDM telemetry\n\
   factory [--refresh]       Read parameter tags TAGH0201 factory identity\n\
-  apply-mac [--refresh]     Apply PON MAC (+0), lan1..lanN (+1..+N), extra GE (+N+1), br-lan LA\n\
+  apply-mac [--refresh] [--sync-board]  Apply PON/LAN MACs and optionally sync /etc/board.json + network UCI\n\
   calibrate | recalibrate   Program GN28L96/GN28L97 BOSA LUTs\n\
   calibrate-bin [--force] <blob> [bus]  Program 1028B/1024B binary BOSA image\n\
   flows | datapath | gemport  Show active OMCI T-CONT/GEM/VLAN flows\n\
@@ -912,6 +1106,7 @@ pub fn main_zte_ponctl(args: &[String]) -> i32 {
     let mut json_flag = false;
     let mut reinit_flag = false;
     let mut refresh_flag = false;
+    let mut sync_board_flag = false;
     let mut auto_mtd3_flag = false;
     let mut raw_flag = false;
     let mut pos = 0usize;
@@ -923,6 +1118,7 @@ pub fn main_zte_ponctl(args: &[String]) -> i32 {
             "-j" | "--json" => json_flag = true,
             "--reinit" | "--force" => reinit_flag = true,
             "--refresh" => refresh_flag = true,
+            "--sync-board" => sync_board_flag = true,
             "--auto-mtd3" => auto_mtd3_flag = true,
             "--raw" => raw_flag = true,
             "--boot" => {}
@@ -1012,7 +1208,7 @@ pub fn main_zte_ponctl(args: &[String]) -> i32 {
         "epon" => cmd_epon(dev_path, sock_path, json_flag),
         "ddm" | "i2c" | "optical" | "unlock" => cmd_ddm(pon_cfg_path),
         "factory" => cmd_factory(refresh_flag),
-        "apply-mac" | "apply_mac" => cmd_apply_mac(pon_cfg_path, refresh_flag),
+        "apply-mac" | "apply_mac" => cmd_apply_mac(pon_cfg_path, refresh_flag, sync_board_flag),
         "calibrate" => run_calib_script(reinit_flag),
         "recalibrate" => run_calib_script(true),
         "calibrate-bin" => {

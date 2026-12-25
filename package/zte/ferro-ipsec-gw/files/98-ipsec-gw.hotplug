@@ -1,7 +1,4 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-2.0-only
-[ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifupdate" ] || exit 0
-[ "$INTERFACE" = "wan" ] || [ "$INTERFACE" = "wan6" ] || exit 0
-[ -f /etc/ipsec-gw/enabled ] || exit 0
-[ -x /usr/sbin/ipsec-gw-ctl ] || exit 0
-/usr/sbin/ipsec-gw-ctl boot >/dev/null 2>&1 &
+[ "${ACTION:-}" = "ifup" ] || [ "${ACTION:-}" = "ifupdate" ] || [ "${ACTION:-}" = "ifdown" ] || exit 0
+case "${INTERFACE:-}" in ""|lo|loopback|lan|lan*|zte_iptv*) exit 0 ;; esac
+[ -f /etc/ipsec-gw/enabled ] && [ -x /usr/sbin/ferro-ipsec ] && /usr/sbin/ferro-ipsec event --action "${ACTION:-}" --iface "${INTERFACE:-}" </dev/null >/dev/null 2>&1 &

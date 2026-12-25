@@ -239,11 +239,12 @@ static void test_radio_tlv_and_metrics_pipeline(void)
 	assert(st->nodes[idx].radios[0].band == 0U);
 	assert(st->nodes[idx].radios[0].bw_mhz == 20U);
 	assert(strcmp(st->nodes[idx].radios[0].htmode, "HT20") == 0);
-	assert(st->nodes[idx].radios[0].txpower == 20);
+	/* 0x85 AP Basic Capabilities reports regulatory max power, not live txpower (PR #543) */
+	assert(st->nodes[idx].radios[0].txpower == 0);
 	assert(st->nodes[idx].radios[1].band == 1U);
 	assert(st->nodes[idx].radios[1].bw_mhz == 160U);
 	assert(strcmp(st->nodes[idx].radios[1].htmode, "HE160") == 0);
-	assert(st->nodes[idx].radios[1].txpower == 23);
+	assert(st->nodes[idx].radios[1].txpower == 0);
 
 	/* 3) Feed 0x8008 Operating Channel Report: 80MHz center ch 42 BEFORE 20MHz primary ch 36 */
 	zmesh_cmdu_init(&w, frame, sizeof(frame), ZMESH_CMDU_OPER_CHAN_REPORT, 12U,

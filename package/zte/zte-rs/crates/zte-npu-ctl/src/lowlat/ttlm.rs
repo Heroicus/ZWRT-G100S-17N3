@@ -6,6 +6,7 @@ use std::os::unix::{fs::MetadataExt, net::UnixDatagram};
 
 const CTRL: &str = "/var/run/hostapd/zte-mld0";
 const WINDOW: u64 = 25_000;
+const PENDING_TIMEOUT: u64 = 3_500;
 
 pub(super) fn config(text: &str) -> (bool, bool) {
     let uci = zte_sys::uci::UciPackage::parse(text);
@@ -85,15 +86,25 @@ impl Peer {
             || (retries >= 3 && retries * 4 >= tx);
         // AP states: idle, awaiting response, peer + WM confirmed, blocked.
         self.unsupported |= s.state == 3;
-        if s.state == 2 {
+        if s.state == 2 || s.state == 3 {
             self.requested = None;
         }
         if let Some(at) = self.requested {
-            if s.state == 0 || now - at >= 1500 {
+            if s.state == 0 || now - at >= PENDING_TIMEOUT {
                 self.unsupported = true;
             }
         }
-        if s.state == 1 || s.state == 2 {
+        if s.state == 1 {
+            if self.unsupported {
+                self.until = now + 30_000;
+                self.requested = None;
+                self.bad = 0;
+                self.peak = 0;
+                return Some(Action::Teardown);
+            }
+            return None;
+        }
+        if s.state == 2 {
             self.bad = if unhealthy { self.bad.saturating_add(1) } else { 0 };
             if stale || s.rssi < -70 || self.bad >= 2 || self.unsupported {
                 self.until = now + 30_000;
@@ -307,16 +318,22 @@ mod tests {
                 p.step(t * 1000, sample(-50, 0));
             }
             assert!(p.requested.is_some());
-            assert_eq!(p.step(26_600, sample(-50, state)), (state == 1).then_some(Action::Teardown));
+            // Transient stale/bad/RSSI during PENDING must not abort with bogus Teardown.
+            if state == 1 {
+                assert_eq!(p.step(25_200, sample(0, 1)), None);
+                assert_eq!(p.step(26_600, sample(-75, 1)), None);
+                assert!(!p.unsupported);
+            }
+            assert_eq!(p.step(28_600, sample(-50, state)), (state == 1).then_some(Action::Teardown));
             assert!(p.unsupported);
-            for t in 27..60 {
+            for t in 29..65 {
                 assert_eq!(p.step(t * 1000, sample(-50, 0)), None);
             }
             let new = Sample { generation: 10, ..sample(-50, 0) };
-            for t in 60..85 {
+            for t in 65..90 {
                 assert_eq!(p.step(t * 1000, new), None);
             }
-            assert_eq!(p.step(85_000, new), Some(Action::Request));
+            assert_eq!(p.step(90_000, new), Some(Action::Request));
         }
     }
 

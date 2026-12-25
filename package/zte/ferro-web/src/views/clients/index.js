@@ -23,6 +23,7 @@ import {
   renderSwitchRow as swRow,
   renderTabs as tabs,
 } from '../../lib/ui-kit.js';
+import { svgEl } from '../../lib/dom.js';
 import { accessLabel, clientAccess, hasSignal, isMlo, isWifi, isWired, offlineHint } from '../../lib/client-access.js';
 import { renderDeviceIconSvg as devIcon, renderTopoNodeSvg } from '../../lib/icons.js';
 
@@ -104,6 +105,110 @@ const idMeta = (c) => {
 };
 const cliDot = (c) => dot(c.blocked ? 'danger' : c.online === false ? '' : 'ok');
 const isMg = (c) => Boolean(c.blocked || isLim(c) || c.conn_limit_rule || c.schedule_count > 0);
+const isVipGrp = (g) => Boolean(g && (g.id === 'ferro_vip' || String(g.name || '').trim().toUpperCase() === 'VIP'));
+const isVip = (c) => arr(c?.member_groups).some(isVipGrp);
+const sigQual = (dbm) => { const n = Number(dbm); return n >= -55 ? ['ok', '极佳'] : n >= -66 ? ['ok', '良好'] : n >= -76 ? ['warn', '一般'] : ['danger', '偏弱']; };
+const renderLiveRate = (c) => {
+  const rx = +c.rx_bit_s || 0, tx = +c.tx_bit_s || 0;
+  if (c.online !== false && (rx > 0 || tx > 0)) {
+    return h('div', { class: 'mono', style: { fontWeight: '600', color: 'var(--ink)' } },
+      h('span', { style: { color: 'var(--chart-down)' } }, '↓'), fmtBitRate(rx),
+      ' / ',
+      h('span', { style: { color: 'var(--chart-up)' } }, '↑'), fmtBitRate(tx));
+  }
+  return h('div', { class: 'mono', style: { color: 'var(--muted)' } }, fmtLive(c));
+};
+function readClientQuery(ctx, subRoute) {
+  const fromQs = (raw) => {
+    const s = String(raw || '');
+    const i = s.indexOf('?');
+    if (i < 0) return '';
+    try { return String(new URLSearchParams(s.slice(i + 1)).get('q') || '').trim(); } catch (_) { return ''; }
+  };
+  const direct = fromQs(subRoute) || fromQs(ctx?.store?.getState?.()?.route?.hash) || fromQs(globalThis.location?.hash) || fromQs(globalThis.location?.search);
+  if (direct) {
+    try { if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem('ferro_client_search'); } catch (_) {}
+    return direct;
+  }
+  if (ctx?.viewState?.clientQuery) {
+    const q = String(ctx.viewState.clientQuery).trim();
+    delete ctx.viewState.clientQuery;
+    if (q) return q;
+  }
+  const stQ = String(ctx?.store?.getState?.()?.clientSearch || '').trim();
+  if (stQ) return stQ;
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      for (const k of ['ferro_client_search', 'ferro_client_q', 'ferro_cmdk_client']) {
+        const v = String(sessionStorage.getItem(k) || '').trim();
+        if (v) { sessionStorage.removeItem(k); return v; }
+      }
+    }
+  } catch (_) {}
+  return '';
+}
+function renderClientSparkline(hist, c) {
+  const rxArr = arr(hist?.rx).length ? hist.rx : [c.online === false ? 0 : Math.max(0, +c.rx_bit_s || 0)];
+  const txArr = arr(hist?.tx).length ? hist.tx : [c.online === false ? 0 : Math.max(0, +c.tx_bit_s || 0)];
+  const n = Math.max(rxArr.length, txArr.length);
+  const W = 240, H = 52, P = 4;
+  const peak = Math.max(1000, ...rxArr, ...txArr);
+  const ptStr = (vals) => {
+    const m = vals.length;
+    if (m <= 1) {
+      const y = +(H - P - (Math.max(0, vals[0] || 0) / peak) * (H - P * 2)).toFixed(1);
+      return `0,${y} ${W},${y}`;
+    }
+    return vals.map((v, i) => `${+((i / (m - 1)) * W).toFixed(1)},${+(H - P - (Math.max(0, v || 0) / peak) * (H - P * 2)).toFixed(1)}`).join(' ');
+  };
+  const rxPts = ptStr(rxArr), txPts = ptStr(txArr);
+  const lastRx = rxArr[rxArr.length - 1] || 0, lastTx = txArr[txArr.length - 1] || 0;
+  const lastRxY = +(H - P - (lastRx / peak) * (H - P * 2)).toFixed(1);
+  const lastTxY = +(H - P - (lastTx / peak) * (H - P * 2)).toFixed(1);
+  const svg = svgEl('svg', {
+    viewBox: `0 0 ${W} ${H}`,
+    preserveAspectRatio: 'none',
+    style: 'width:100%;height:52px;display:block;overflow:visible',
+    'aria-hidden': 'true',
+  },
+    svgEl('line', { x1: 0, y1: H - P, x2: W, y2: H - P, stroke: 'var(--line)', 'stroke-width': 1 }),
+    svgEl('line', { x1: 0, y1: +(H / 2).toFixed(1), x2: W, y2: +(H / 2).toFixed(1), stroke: 'var(--line)', 'stroke-width': 1, 'stroke-dasharray': '3 3' }),
+    svgEl('polygon', { points: `0,${H} ${rxPts} ${W},${H}`, fill: 'var(--chart-down)', 'fill-opacity': '0.12' }),
+    svgEl('polyline', { points: txPts, fill: 'none', stroke: 'var(--chart-up)', 'stroke-width': 1.6, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }),
+    svgEl('polyline', { points: rxPts, fill: 'none', stroke: 'var(--chart-down)', 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }),
+    lastTx > 0 ? svgEl('circle', { cx: W - 1.5, cy: lastTxY, r: 2.4, fill: 'var(--chart-up)' }) : null,
+    lastRx > 0 ? svgEl('circle', { cx: W - 1.5, cy: lastRxY, r: 2.8, fill: 'var(--chart-down)' }) : null
+  );
+  return h('div', { class: 'stack', style: { gap: '6px', padding: '10px 12px', borderRadius: '10px', background: 'var(--paper)', border: '1px solid var(--line)' } },
+    el('div', 'spread',
+      h('span', { class: 'hint', style: { fontSize: '11.5px', fontWeight: '600' } }, `实时吞吐趋势 (${n}/24)`),
+      h('div', { class: 'row mono', style: { gap: '10px', fontSize: '11.5px' } },
+        h('span', { style: { color: 'var(--chart-down)', fontWeight: '600' } }, `↓ ${fmtBitRate(lastRx)}`),
+        h('span', { style: { color: 'var(--chart-up)', fontWeight: '600' } }, `↑ ${fmtBitRate(lastTx)}`),
+        peak > 1000 ? h('span', { class: 'hint' }, `峰值 ${fmtBitRate(peak)}`) : null
+      )
+    ),
+    svg
+  );
+}
+function renderOffloadBar(c) {
+  const tot = Math.max(0, +c.active_conns || 0);
+  const hw = Math.min(tot, Math.max(0, +c.hw_offload_conns || 0));
+  const norm = Math.max(0, tot - hw);
+  const hwPct = tot > 0 ? Math.round((hw / tot) * 100) : 0;
+  const normPct = tot > 0 ? 100 - hwPct : 0;
+  return h('div', { class: 'stack', style: { gap: '5px', padding: '9px 12px', borderRadius: '10px', background: 'var(--paper)', border: '1px solid var(--line)' } },
+    el('div', 'spread',
+      h('span', { class: 'hint', style: { fontSize: '11.5px', fontWeight: '600' } }, '连接卸载分布'),
+      h('span', { class: 'mono', style: { fontSize: '11.5px', color: tot > 0 ? 'var(--ink-2)' : 'var(--muted)' } },
+        tot > 0 ? `硬件卸载 ${hw} (${hwPct}%) · 普通 ${norm}` : '暂无活跃连接')
+    ),
+    h('div', { class: 'res-segbar', style: { height: '7px' } },
+      hwPct > 0 ? h('i', { style: { width: `${hwPct}%`, background: 'var(--green-dot)' }, title: `硬件卸载 ${hw}` }) : null,
+      normPct > 0 ? h('i', { style: { width: `${normPct}%`, background: 'var(--blue)', opacity: '0.45' }, title: `普通连接 ${norm}` }) : null
+    )
+  );
+}
 const badGrpSc = (x) => Boolean((x.group_id || x.group_name) && x.target_mac === 'all' && !arr(x.target_macs).length);
 const cliOpts = (cs, ph, pfx = '', off = false) => [
   ...(ph ? [['', ph]] : []),
@@ -206,14 +311,43 @@ function mergeClients(raws, lims, notes, groups, conns, scheds) {
   });
 }
 
-function confirmBtn(idle, conf, fn, isDis, cls = 'btn btn-sm btn-danger') {
+const hasArmedConfirm = (root) => {
+  if (!root) return false;
+  if (typeof root.querySelector === 'function') return Boolean(root.querySelector('button[data-armed="1"]'));
+  const st = [root];
+  while (st.length) {
+    const n = st.pop();
+    if (n?.dataset?.armed === '1') return true;
+    if (Array.isArray(n?.children)) st.push(...n.children);
+  }
+  return false;
+};
+
+function confirmBtn(idle, conf, fn, isDis, cls = 'btn btn-sm btn-danger', onDisarm = null) {
   const b = h('button', { type: 'button', class: cls, disabled: Boolean(isDis()) }, idle);
   let arm = false, t = null;
+  const disarm = () => {
+    arm = false;
+    delete b.dataset.armed;
+    b.removeAttribute?.('data-armed');
+    b.textContent = idle;
+  };
   b.addEventListener('click', async (ev) => {
     ev?.stopPropagation?.();
     if (b.disabled) return;
-    if (!arm) { arm = true; b.textContent = conf; t = setTimeout(() => { arm = false; b.textContent = idle; }, 3500); return; }
-    clearTimeout(t); arm = false; b.disabled = true; b.textContent = '执行中…';
+    if (!arm) {
+      arm = true;
+      b.dataset.armed = '1';
+      b.setAttribute?.('data-armed', '1');
+      b.textContent = conf;
+      t = setTimeout(() => {
+        const connected = !('isConnected' in b) || b.isConnected !== false;
+        disarm();
+        if (connected) onDisarm?.();
+      }, 3500);
+      return;
+    }
+    clearTimeout(t); disarm(); b.disabled = true; b.textContent = '执行中…';
     try { await fn(); } finally { b.textContent = idle; b.disabled = Boolean(isDis()); }
   });
   return b;
@@ -267,7 +401,7 @@ const postIkuai = (ctx, body, okMsg, onDone, elBtn) => runAct(ctx, async () => {
 }, null, onDone, elBtn);
 
 const swCol = (en, rep, fn, badge) => el('div', 'row', h('input', { type: 'checkbox', class: 'apple-switch', checked: en, disabled: rep, onChange: async (ev) => { if (!(await fn(ev.target.checked))) ev.target.checked = !ev.target.checked; } }), badge);
-const editDel = (onEd, onDel, rep, isRep, delLbl = '删除') => rOps(B('编辑', 'btn-sm', onEd, rep), confirmBtn(delLbl, '确认?', onDel, isRep));
+const editDel = (onEd, onDel, rep, isRep, delLbl = '删除', onDisarm = null) => rOps(B('编辑', 'btn-sm', onEd, rep), confirmBtn(delLbl, '确认?', onDel, isRep, 'btn btn-sm btn-danger', onDisarm));
 
 function rateEditor(u0, d0, rep) {
   const mx = Math.max(+u0 || 0, +d0 || 0);
@@ -499,15 +633,17 @@ function openClientDrawer(ctx, s, mac, initTab, onRef, onClose) {
       el('div', 'spread',
         el('div', 'row',
           cliIco(c),
-          el('div', 0, el('div', 'row', cliDot(c), el('strong', 0, c.display_name), c.static_bound ? bdg('info', '静态') : null), el('div', 'row', c.ip ? cp(c.ip) : el('span', 'mono hint', '--'), cp(c.mac)))
+          el('div', 0, el('div', 'row', cliDot(c), el('strong', 0, c.display_name), isVip(c) ? bdg('warn', 'VIP') : null, c.static_bound ? bdg('info', '静态') : null), el('div', 'row', c.ip ? cp(c.ip) : el('span', 'mono hint', '--'), cp(c.mac)))
         ),
         el('div', 'row', c.blocked ? bdg('danger', '已拉黑') : bdg(c.online === false ? 'muted' : 'ok', c.online === false ? '离线' : '在线'), limBdg(c))
       ),
       el('div', 'grid-3',
         el('div', 'res-pill', el('span', 0, '接入'), el('strong', 0, accLbl(c)), hint ? el('div', 'mono hint', hint) : null),
-        el('div', 'res-pill', el('span', 0, '实时流量'), el('strong', 'mono', fmtLive(c)), hasSignal(c) ? renderSignalBars(c.signal_dbm) : null),
+        el('div', 'res-pill', el('span', 0, '实时流量'), el('strong', 'mono', fmtLive(c)), hasSignal(c) ? el('div', 'row', renderSignalBars(c.signal_dbm), bdg(...sigQual(c.signal_dbm))) : null),
         el('div', 'res-pill', el('span', 0, '连接 / 加速'), el('strong', 'mono', `${c.active_conns || 0} / ${c.hw_offload_conns || 0}`), c.conn_limit_rule ? el('div', 'mono hint', `上限 ${c.conn_limit_rule.max_conns}`) : null)
-      )
+      ),
+      renderClientSparkline(s.rateHist?.get(c.mac), c),
+      renderOffloadBar(c)
     ));
   }
 
@@ -637,20 +773,47 @@ function openClientDrawer(ctx, s, mac, initTab, onRef, onClose) {
 }
 
 export async function renderView(ctx, subRoute) {
-  const isPol = subRoute === 'policy', wrap = el('div', 'stack'), repFn = () => isRep(ctx);
+  const cleanSub = String(subRoute || '').split('?')[0];
+  const isPol = cleanSub === 'policy', wrap = el('div', 'stack'), repFn = () => isRep(ctx);
   wrap._handlesSse = true;
   const s = {
-    raw: [], counts: {}, clients: [], lastByMac: new Map(),
+    raw: [], counts: {}, clients: [], lastByMac: new Map(), rateHist: new Map(),
     limits: [], limitsUsed: 0, limitsMax: 32, limitsOff: 0, limitsProg: 0,
     groups: [], notes: new Map(), connLimits: [], schedules: [], policies: [],
     kmodReady: false, nftActive: false, ikuaiReady: false, loadErr: '', seq: 0,
   };
-  let drawer = null, paint;
+  let drawer = null, paint, applySearch = null, pendingPaint = false;
   const eHost = el('div'), stHost = el('div', 'stat-grid');
+  const isArmed = () => hasArmedConfirm(wrap);
+  const flushPendingPaint = () => {
+    if (!pendingPaint || isArmed()) return;
+    if (typeof window !== 'undefined' && 'isConnected' in wrap && wrap.isConnected === false) return;
+    pendingPaint = false;
+    preserveUiState(wrap, paint);
+  };
 
-  const rebuild = () => {
+  const recordRates = (list) => {
+    for (const c of list) {
+      if (!c.mac) continue;
+      let h0 = s.rateHist.get(c.mac);
+      if (!h0) { h0 = { rx: [], tx: [] }; s.rateHist.set(c.mac, h0); }
+      h0.rx.push(c.online === false ? 0 : Math.max(0, +c.rx_bit_s || 0));
+      h0.tx.push(c.online === false ? 0 : Math.max(0, +c.tx_bit_s || 0));
+      if (h0.rx.length > 24) h0.rx.shift();
+      if (h0.tx.length > 24) h0.tx.shift();
+    }
+    if (s.rateHist.size > 256) {
+      const live = new Set(list.map((c) => c.mac));
+      for (const k of s.rateHist.keys()) {
+        if (!live.has(k)) { s.rateHist.delete(k); if (s.rateHist.size <= 200) break; }
+      }
+    }
+  };
+
+  const rebuild = (sample = false) => {
     s.clients = mergeClients(s.raw, s.limits, s.notes, s.groups, s.connLimits, s.schedules);
     for (const c of s.clients) s.lastByMac.set(c.mac, c);
+    if (sample) recordRates(s.clients);
   };
 
   async function fetchAll() {
@@ -679,12 +842,12 @@ export async function renderView(ctx, subRoute) {
       s.kmodReady = Boolean(ik.connlimit_kmod_ready); s.nftActive = Boolean(ik.nft_active);
     }
     if (pol) s.policies = arr(pol.policies);
-    rebuild();
+    rebuild(Boolean(cli));
     drawer?.refreshH();
     return true;
   }
 
-  const reload = async () => { if (await fetchAll()) paint(); };
+  const reload = async () => { if (await fetchAll()) { pendingPaint = false; paint(); } };
   const putTiles = (a) => { clearEl(stHost); a.forEach((x) => stHost.appendChild(tile(...x))); };
 
   if (isPol) {
@@ -757,7 +920,7 @@ export async function renderView(ctx, subRoute) {
                 }, chk ? '已启用' : '已停用', reload);
               }, !en ? bdg('muted', '停用') : r.active_now ? bdg(s.nftActive ? 'ok' : 'warn', s.nftActive ? '生效中' : '待同步') : bdg('muted', '等待'));
             }),
-            col('ops', '操作', (r) => editDel(() => openScheduleModal(ctx, s.clients, s.groups, r, reload), () => postIkuai(ctx, { action: 'delete_schedule', id: r.id }, '已删除', reload), rep, repFn), { align: 'right' }),
+            col('ops', '操作', (r) => editDel(() => openScheduleModal(ctx, s.clients, s.groups, r, reload), () => postIkuai(ctx, { action: 'delete_schedule', id: r.id }, '已删除', reload), rep, repFn, '删除', flushPendingPaint), { align: 'right' }),
           ], s.schedules, '暂无时段规则')
         ));
       } else if (tab === 'groups') {
@@ -769,7 +932,7 @@ export async function renderView(ctx, subRoute) {
             col('ops', '操作', (g) => rOps(
               B('批量限速', 'btn-sm', () => openLimitModal(ctx, s.clients, null, reload, g, cMap), rep || !g.members.length),
               B('编辑', 'btn-sm', () => openGroupModal(ctx, s.clients, g, reload), rep),
-              confirmBtn('删除', '确认?', () => runAct(ctx, () => postGrp(ctx, { action: 'delete', id: g.id, name: g.name }), `已删除「${g.name}」`, reload), repFn)
+              confirmBtn('删除', '确认?', () => runAct(ctx, () => postGrp(ctx, { action: 'delete', id: g.id, name: g.name }), `已删除「${g.name}」`, reload), repFn, 'btn btn-sm btn-danger', flushPendingPaint)
             ), { align: 'right' }),
           ], s.groups, '暂无分组')
         ));
@@ -795,7 +958,7 @@ export async function renderView(ctx, subRoute) {
               const en = r.enabled !== false;
               return swCol(en, rep, (chk) => postIkuai(ctx, { action: 'save_conn_limit', id: r.id, mac: r.mac || '', ip: r.ip || '', hostname: r.hostname || '', max_conns: +r.max_conns || 200, enabled: chk }, chk ? '已启用' : '已停用', reload), !en ? bdg('muted', '停用') : !s.kmodReady ? bdg('warn', '待安装') : s.nftActive ? bdg('ok', '生效') : bdg('info', '待同步'));
             }),
-            col('ops', '操作', (r) => editDel(() => openConnLimitModal(ctx, s.clients, r, reload), () => postIkuai(ctx, { action: 'delete_conn_limit', id: r.id }, '已删除', reload), rep, repFn), { align: 'right' }),
+            col('ops', '操作', (r) => editDel(() => openConnLimitModal(ctx, s.clients, r, reload), () => postIkuai(ctx, { action: 'delete_conn_limit', id: r.id }, '已删除', reload), rep, repFn, '删除', flushPendingPaint), { align: 'right' }),
           ], s.connLimits, '暂无连接数限制')
         ));
       } else {
@@ -818,23 +981,60 @@ export async function renderView(ctx, subRoute) {
               const hw = isHwCleared(res);
               ctx.store.toast(hw ? '已释放槽位' : '记录已移除（硬件槽位待同步）', hw ? 'ok' : 'warn');
               await reload();
-            }), rep, repFn, '释放'), { align: 'right' }),
+            }), rep, repFn, '释放', flushPendingPaint), { align: 'right' }),
           ], s.limits, '暂无硬件限速')
         ));
       }
     };
   } else {
-    let flt = 'all', sort = 'smart', kw = '';
+    let flt = 'all', sort = 'smart', kw = readClientQuery(ctx, subRoute);
     const fHost = el('div'), tHost = el('div');
     const sIn = h('input', { class: 'input filter-input', type: 'search', placeholder: '搜索名称、IP、MAC…', value: kw, onInput: (ev) => { kw = ev.target.value; paintTbl(); } });
+    sIn.value = kw;
     const sortSel = selEl([['smart', '在线与速率'], ['conns', '连接数'], ['name', '名称'], ['ip', 'IP'], ['signal', '信号']], sort, { style: { width: '124px', height: '34px' }, onChange: (ev) => { sort = ev.target.value; paintTbl(); } });
     const refBtn = B('刷新', 'btn-sm', async () => { refBtn.disabled = true; try { await reload(); } finally { refBtn.disabled = false; } });
-    createAutoRefresh({ root: wrap, ctx, event: 'clients.delta', onData: () => {}, intervalMs: 5000, onTick: reload });
+    createAutoRefresh({ root: wrap, ctx, event: 'clients.delta', onData: () => {}, intervalMs: 5000, onTick: reload, shouldPause: isArmed });
 
     [eHost, stHost, crd(el('div', 'spread', fHost, el('div', 'row', sIn, sortSel, refBtn)), tHost)].forEach((x) => wrap.appendChild(x));
     const openIns = (c, tab = 'info') => { drawer = openClientDrawer(ctx, s, c.mac, tab, reload, () => { drawer = null; }); };
+    const toggleVip = (r, vipBtn) => {
+      const vg = s.groups.find(isVipGrp);
+      const has = Boolean(vg && vg.members.includes(r.mac));
+      const members = has ? vg.members.filter((m) => m !== r.mac) : [...new Set([...(vg?.members || []), r.mac])];
+      return runAct(ctx, () => postGrp(ctx, {
+        action: 'save',
+        id: vg?.id || 'ferro_vip',
+        name: vg?.name || 'VIP',
+        note: vg?.note || 'VIP 优先设备分组',
+        members,
+      }), has ? `已取消「${r.display_name}」VIP` : `已将「${r.display_name}」设为 VIP`, reload, vipBtn);
+    };
+    applySearch = (nextQ) => {
+      const q = String(nextQ || '').trim();
+      if (!q) return;
+      if (flt !== 'all') { flt = 'all'; kw = q; sIn.value = kw; paint(); return; }
+      if (q === kw) return;
+      kw = q;
+      sIn.value = kw;
+      paintTbl();
+    };
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      const onCmdkClient = (ev) => {
+        const q = String(ev?.detail?.q || '').trim();
+        if (!q) return;
+        try { if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem('ferro_client_search'); } catch (_) {}
+        applySearch(q);
+      };
+      window.addEventListener('ferro:client-search', onCmdkClient);
+      const prevClean = wrap._cleanup;
+      wrap._cleanup = () => {
+        try { window.removeEventListener('ferro:client-search', onCmdkClient); } catch (_) {}
+        prevClean?.();
+      };
+    }
 
     const paintTbl = () => {
+      const rep = repFn();
       const q = kw.trim().toLowerCase();
       const cmp = {
         name: (a, b) => String(a.display_name || 'zzz').localeCompare(String(b.display_name || 'zzz'), 'zh-CN'),
@@ -854,16 +1054,18 @@ export async function renderView(ctx, subRoute) {
       tHost.appendChild(tbl([
         col('name', '终端设备', (r) => {
           const im = idMeta(r);
+          const vip = isVip(r);
+          const otherGrp = r.member_groups.find((g) => !isVipGrp(g));
           return h('div', { class: 'row', style: { cursor: 'pointer' }, onClick: () => openIns(r, 'info') },
             cliIco(r),
-            two(el('div', 'row', cliDot(r), el('span', 0, r.display_name), r.static_bound ? bdg('info', '静态') : null, r.member_groups.length ? bdg('muted', r.member_groups[0].name) : null), [r.ip || '--', r.mac, im].filter(Boolean).join(' · '))
+            two(el('div', 'row', cliDot(r), el('span', 0, r.display_name), vip ? bdg('warn', 'VIP') : null, r.static_bound ? bdg('info', '静态') : null, otherGrp ? bdg('muted', otherGrp.name) : null), [r.ip || '--', r.mac, im].filter(Boolean).join(' · '))
           );
         }),
         col('access', '接入与信号', (r) => {
           const sub = accessHint(r);
           return el('div', 'stack', el('div', 'row', bdg(accTone(r), accLbl(r)), hasSignal(r) ? renderSignalBars(r.signal_dbm) : null), sub ? el('div', 'mono hint', sub) : null);
         }),
-        col('rate', '实时速率 / 连接', (r) => h('div', { style: { cursor: 'pointer' }, onClick: () => openIns(r, 'conns') }, el('div', 'mono', fmtLive(r)), el('div', 'mono hint', `${r.active_conns || 0} 连接 · ${r.hw_offload_conns || 0} 加速`))),
+        col('rate', '实时速率 / 连接', (r) => h('div', { style: { cursor: 'pointer' }, onClick: () => openIns(r, 'conns') }, renderLiveRate(r), el('div', 'mono hint', `${r.active_conns || 0} 连接 · ${r.hw_offload_conns || 0} 加速`))),
         col('status', '管控状态', (r) => {
           const ps = [];
           if (r.blocked) ps.push(bdg('danger', '已拉黑'));
@@ -872,7 +1074,37 @@ export async function renderView(ctx, subRoute) {
           if (r.schedule_count > 0) ps.push(bdg('muted', `定时 ${r.schedule_count}`));
           return h('div', { style: { cursor: 'pointer' }, onClick: () => openIns(r, r.blocked || r.schedule_count > 0 ? 'control' : isLim(r) || r.conn_limit_rule ? 'limit' : 'info') }, ps.length ? el('div', 'row', ...ps) : el('span', 'hint', r.online === false ? '离线' : '正常'));
         }),
-        col('ops', '操作', (r) => B('管理', 'btn-sm', () => openIns(r, 'info')), { align: 'right' }),
+        col('ops', '操作', (r) => {
+          const vip = isVip(r), lim = isLim(r), blk = Boolean(r.blocked);
+          const vipBtn = h('button', {
+            type: 'button',
+            class: `btn btn-sm${vip ? '' : ' btn-ghost'}`,
+            disabled: rep,
+            title: vip ? '取消 VIP 分组标记' : '设为 VIP 优先分组',
+            style: vip
+              ? { padding: '0 8px', background: 'var(--amber-soft)', borderColor: 'var(--amber-border)', color: 'var(--amber)', fontWeight: '620' }
+              : { padding: '0 8px', color: 'var(--muted)' },
+            onClick: (ev) => { ev.stopPropagation(); toggleVip(r, vipBtn); },
+          }, 'VIP');
+          const limBtn = h('button', {
+            type: 'button',
+            class: 'btn btn-sm btn-ghost',
+            title: lim ? '调整或解除硬件限速' : '快捷设置单机硬件限速',
+            style: { padding: '0 8px', color: lim ? 'var(--amber)' : 'var(--muted)', fontWeight: lim ? '620' : '' },
+            onClick: (ev) => { ev.stopPropagation(); openIns(r, 'limit'); },
+          }, '限速');
+          const blkBtn = confirmBtn(
+            blk ? '解封' : '拉黑',
+            blk ? '确认解封?' : '确认拉黑?',
+            () => runAct(ctx, () => cliAct(ctx, r.mac, { action: blk ? 'unblock' : 'block' }), blk ? '已解除拉黑' : '已加入黑名单', reload),
+            repFn,
+            `btn btn-sm ${blk ? 'btn-primary' : 'btn-ghost'}`,
+            flushPendingPaint
+          );
+          blkBtn.style.padding = '0 8px';
+          if (!blk) blkBtn.style.color = 'var(--red)';
+          return rOps(vipBtn, limBtn, blkBtn, B('管理', 'btn-sm', () => openIns(r, 'info')));
+        }, { align: 'right' }),
       ], list, q ? '未找到匹配终端' : '暂无终端'));
     };
 
@@ -922,6 +1154,7 @@ export async function renderView(ctx, subRoute) {
       },
       intervalMs: 8000,
       onTick: reload,
+      shouldPause: isArmed,
     });
   }
   await reload();
@@ -929,15 +1162,26 @@ export async function renderView(ctx, subRoute) {
     let conn = Boolean(wrap.isConnected);
     const targetSub = isPol ? 'policy' : 'list';
     const unsub = ctx.store.subscribe((st, ch) => {
-      const left = st.route && (st.route.domain !== 'clients' || (st.route.subRoute && st.route.subRoute !== targetSub));
+      const subClean = String(st.route?.subRoute || '').split('?')[0];
+      const left = st.route && (st.route.domain !== 'clients' || (subClean && subClean !== targetSub));
       const out = Boolean(st.auth?.checked && st.auth?.authenticated === false);
       if (wrap.isConnected) conn = true;
       else if (conn || left || out) return unsub();
       else return;
       if (out || (Array.isArray(ch) && ch.includes('route') && left)) return unsub();
       if (!Array.isArray(ch)) return;
-      if (ch.includes('clients') && Array.isArray(st.clients)) { s.raw = st.clients; s.counts = {}; rebuild(); preserveUiState(wrap, paint); drawer?.refreshH(); }
-      else if (ch.includes('viewMode')) { paint(); drawer?.refreshMode(); }
+      if (ch.includes('route') || ch.includes('clientSearch')) {
+        const nextQ = readClientQuery(ctx, st.route?.subRoute);
+        if (nextQ) applySearch?.(nextQ);
+      }
+      if (ch.includes('clients') && Array.isArray(st.clients)) {
+        s.raw = st.clients;
+        s.counts = {};
+        rebuild(true);
+        if (isArmed()) pendingPaint = true;
+        else { pendingPaint = false; preserveUiState(wrap, paint); }
+        drawer?.refreshH();
+      } else if (ch.includes('viewMode')) { pendingPaint = false; paint(); drawer?.refreshMode(); }
     });
   }
   return wrap;

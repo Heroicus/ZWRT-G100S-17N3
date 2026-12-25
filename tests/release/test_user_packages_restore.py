@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Contracts & regression tests for sysupgrade config preservation, tar.sh padding, and uci-defaults sentinels."""
-import gzip
-import io
+# SPDX-License-Identifier: GPL-2.0-only
+"""Contracts & regression tests for Wave 1 sysupgrade (ferro-upgrade), pkg-restore (ferro-pkg-restore), and migration (ferro-migrate)."""
+import json
 import os
 import subprocess
 import sys
@@ -12,176 +12,108 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 BASE = ROOT / "package/base-files/files"
+ZTE_CORE_FILES = ROOT / "package/zte/zte-core/files"
 SYSUPGRADE_PATH = BASE / "sbin/sysupgrade"
 TAR_SH_PATH = BASE / "lib/upgrade/tar.sh"
 KEEP_FERROOS_PATH = ROOT / "target/linux/zte/zx279133/base-files/lib/upgrade/keep.d/ferroos"
-SCRIPT_MEM_SLIM = ROOT / "package/istoreos-files/files/etc/uci-defaults/95-ferro-mem-slim"
-SCRIPT_FERRO_APID = ROOT / "package/zte/zte-core/files/etc/uci-defaults/96-ferro-apid"
-SCRIPT_UPNP_FORCE = ROOT / "package/istoreos-files/files/etc/uci-defaults/41_upnp_force"
-SCRIPT_09_ISTOREOS = ROOT / "package/istoreos-files/files/etc/uci-defaults/09_istoreos"
-SCRIPT_FTTR_BRIDGE = ROOT / "package/zte/zte-fttrd/files/96_zte-fttr-bridge"
-SCRIPT_WAN_PORTS = ROOT / "target/linux/zte/zx279133/base-files/etc/uci-defaults/99-zx279133-wan-ports"
+HOTPLUG_PKG_IFACE = ZTE_CORE_FILES / "etc/hotplug.d/iface/98-ferro-pkg-restore"
+HOTPLUG_PKG_NTP = ZTE_CORE_FILES / "etc/hotplug.d/ntp/98-ferro-pkg-restore"
 
-SYSUPGRADE = SYSUPGRADE_PATH.read_text()
-RESTORE = (BASE / "usr/sbin/restore-user-packages").read_text()
-INIT = (BASE / "etc/init.d/restore-user-packages").read_text()
+SYSUPGRADE = SYSUPGRADE_PATH.read_text(encoding="utf-8")
+RESTORE = (BASE / "usr/sbin/restore-user-packages").read_text(encoding="utf-8")
+INIT = (BASE / "etc/init.d/restore-user-packages").read_text(encoding="utf-8")
 
-UCI_SHIM = r'''#!/bin/sh
-STATE="${UCI_STATE:?}"
-touch "$STATE"
-
-norm_key() {
-    case "$1" in
-        system.@system\[-1\].*) printf 'system.@system[0].%s\n' "${1#system.@system\[-1\].}" ;;
-        system.@system\[-1\]) printf 'system.@system[0]\n' ;;
-        *) printf '%s\n' "$1" ;;
-    esac
-}
-
-run_cmd() {
-    [ "$1" = "-q" ] && shift
-    local cmd="$1"
-    shift || return 0
-    case "$cmd" in
-        get)
-            local k
-            k="$(norm_key "$1")"
-            awk -F= -v k="$k" '$1==k {found=1; val=substr($0, length(k)+2)} END {if (found) {print val; exit 0} exit 1}' "$STATE"
-            ;;
-        set)
-            local k v
-            k="$(norm_key "${1%%=*}")"
-            v="${1#*=}"
-            v="${v#\'}"
-            v="${v%\'}"
-            awk -F= -v k="$k" '$1!=k' "$STATE" > "$STATE.tmp"
-            printf '%s=%s\n' "$k" "$v" >> "$STATE.tmp"
-            mv "$STATE.tmp" "$STATE"
-            ;;
-        delete)
-            local k
-            k="$(norm_key "$1")"
-            awk -F= -v k="$k" '$1!=k && index($1, k ".") != 1' "$STATE" > "$STATE.tmp"
-            mv "$STATE.tmp" "$STATE"
-            ;;
-        add_list)
-            local k v cur
-            k="$(norm_key "${1%%=*}")"
-            v="${1#*=}"
-            v="${v#\'}"
-            v="${v%\'}"
-            cur="$(awk -F= -v k="$k" '$1==k {val=substr($0, length(k)+2)} END {print val}' "$STATE")"
-            awk -F= -v k="$k" '$1!=k' "$STATE" > "$STATE.tmp"
-            if [ -n "$cur" ]; then
-                printf '%s=%s %s\n' "$k" "$cur" "$v" >> "$STATE.tmp"
-            else
-                printf '%s=%s\n' "$k" "$v" >> "$STATE.tmp"
-            fi
-            mv "$STATE.tmp" "$STATE"
-            ;;
-        del_list)
-            local k v cur out="" item
-            k="$(norm_key "${1%%=*}")"
-            v="${1#*=}"
-            v="${v#\'}"
-            v="${v%\'}"
-            cur="$(awk -F= -v k="$k" '$1==k {val=substr($0, length(k)+2)} END {print val}' "$STATE")"
-            for item in $cur; do
-                [ "$item" = "$v" ] || out="${out:+$out }$item"
-            done
-            awk -F= -v k="$k" '$1!=k' "$STATE" > "$STATE.tmp"
-            [ -n "$out" ] && printf '%s=%s\n' "$k" "$out" >> "$STATE.tmp"
-            mv "$STATE.tmp" "$STATE"
-            ;;
-        show)
-            local pkg="$1"
-            awk -F= -v p="$pkg." 'index($1, p) == 1 {
-                k=$1; v=substr($0, length(k)+2);
-                gsub(/ /, "\x27 \x27", v);
-                printf "%s=\x27%s\x27\n", k, v
-            }' "$STATE"
-            ;;
-        commit)
-            return 0
-            ;;
-        batch)
-            while IFS= read -r line; do
-                line="${line#"${line%%[![:space:]]*}"}"
-                [ -z "$line" ] && continue
-                eval "set -- $line"
-                run_cmd "$@"
-            done
-            ;;
-    esac
-}
-
-run_cmd "$@"
-'''
-
-
-def _write_uci(path: Path, data: dict):
-    path.write_text("".join(f"{k}={v}\n" for k, v in data.items()), encoding="utf-8")
-
-
-def _read_uci(path: Path) -> dict:
-    out = {}
-    if path.exists():
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if "=" in line:
-                k, v = line.split("=", 1)
-                out[k] = v
-    return out
-
-
-def _make_init_stub(path: Path, flag: Path, log: Path, name: str):
-    path.write_text(
-        "#!/bin/sh\n"
-        f'FLAG="{flag}"\nLOG="{log}"\nSVC="{name}"\n'
-        'case "$1" in\n'
-        '  enabled) [ -f "$FLAG" ] && exit 0 || exit 1 ;;\n'
-        '  enable) touch "$FLAG"; echo "$SVC:enable" >> "$LOG" ;;\n'
-        '  disable) rm -f "$FLAG"; echo "$SVC:disable" >> "$LOG" ;;\n'
-        '  start|stop|restart|reload) echo "$SVC:$1" >> "$LOG" ;;\n'
-        'esac\nexit 0\n',
-        encoding="utf-8",
-    )
-    path.chmod(0o755)
+sys.path.insert(0, str(ROOT / "tests"))
+from ferro_test_bin import parse_uci_file, run_applet
 
 
 class UserPackageRestoreContract(unittest.TestCase):
-    def test_sysupgrade_always_saves_installed_packages(self):
-        # The package list must be in the config backup even without -k.
-        marker = 'tar_print_member "$INSTALLED_PACKAGES"'
-        self.assertIn(marker, SYSUPGRADE)
-        before = SYSUPGRADE.split(marker, 1)[0]
-        self.assertNotIn('if [ "$SAVE_INSTALLED_PKGS" -eq 1 ]; then', before,
-                         "installed package list must not be gated on -k")
+    def test_sysupgrade_delegates_to_ferro_upgrade_and_preserves_packages(self):
+        subprocess.run(["sh", "-n", str(SYSUPGRADE_PATH)], check=True)
+        # Flash mode passes include_upgrade_bins=1 (`--profile upgrade`), Web backup (-b) passes 0 (`--profile web-config`).
+        self.assertIn('FERRO_UPGRADE=/usr/sbin/ferro-upgrade', SYSUPGRADE)
+        self.assertIn('create_backup_archive "$CONF_TAR" 1', SYSUPGRADE)
+        self.assertIn('create_backup_archive "$CONF_BACKUP" 0', SYSUPGRADE)
+        self.assertIn('"$tool" pack "$@" --output', SYSUPGRADE)
+        self.assertIn('"$tool" list "$@"', SYSUPGRADE)
+        self.assertIn('"$tool" unpack --mode live-restore --target / "$CONF_RESTORE"', SYSUPGRADE)
+        self.assertIn('"$tool" verify --mode upgrade', SYSUPGRADE)
+        # -l must always include /etc/backup/installed_packages.txt
+        self.assertIn('grep -Fxq "$INSTALLED_PACKAGES" "$CONFFILES"', SYSUPGRADE)
+        # Dead shell tar_print_member loop is gone
+        self.assertNotIn('tar_print_member', SYSUPGRADE)
 
-    def test_restore_only_overlay_packages(self):
-        self.assertIn('$2 == "overlay"', RESTORE)
-        self.assertIn("/etc/backup/installed_packages.txt", RESTORE)
-        self.assertIn("/etc/backup/restore-user-packages.done", RESTORE)
-        self.assertIn("apk add", RESTORE)
-        self.assertIn("apk update", RESTORE)
+    def test_sysupgrade_transit_itb_fallback_without_ferro_upgrade(self):
+        # Rescue transit.itb omits zte-core/ferro-upgrade; sysupgrade -f/-T must still work
+        # via BusyBox gunzip -t + tar tzf fallback and reject corrupt archives.
+        self.assertIn('gunzip -t "$CONF_TMP"', SYSUPGRADE)
+        self.assertIn('tar tzf "$CONF_TMP"', SYSUPGRADE)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good_tgz = root / "good.tar.gz"
+            bad_tgz = root / "bad.tar.gz"
+            sample = root / "sample.txt"
+            sample.write_text("ok\n", encoding="utf-8")
+            with tarfile.open(good_tgz, "w:gz") as tf:
+                tf.add(sample, arcname="etc/config/system")
+            bad_tgz.write_bytes(b"\x1f\x8b\x08\x00corrupt-gzip-payload")
 
-    def test_restore_is_executable_and_starts_first_boot_after_upgrade(self):
+            snippet = r'''
+set -eu
+CONF_IMAGE="$1"
+CONF_TAR="$2"
+TEST="$3"
+CONF_TMP="${CONF_TAR}.new.$$"
+cat "$CONF_IMAGE" > "$CONF_TMP"
+if ! gunzip -t "$CONF_TMP" 2>/dev/null || ! tar tzf "$CONF_TMP" >/dev/null 2>&1; then
+    rm -f "$CONF_TMP"
+    exit 1
+fi
+if [ "$TEST" -eq 1 ]; then
+    rm -f "$CONF_TMP"
+else
+    mv -f "$CONF_TMP" "$CONF_TAR"
+fi
+'''
+            staged = root / "sysupgrade.tgz"
+            # -T -f valid archive passes and leaves no staged file
+            res_test = subprocess.run(["sh", "-c", snippet, "_", str(good_tgz), str(staged), "1"],
+                                      capture_output=True)
+            self.assertEqual(res_test.returncode, 0, res_test.stderr.decode(errors="replace"))
+            self.assertFalse(staged.exists())
+            # -f valid archive stages atomically
+            res_stage = subprocess.run(["sh", "-c", snippet, "_", str(good_tgz), str(staged), "0"],
+                                       capture_output=True)
+            self.assertEqual(res_stage.returncode, 0, res_stage.stderr.decode(errors="replace"))
+            self.assertTrue(staged.is_file())
+            # -f corrupt archive fails closed and leaves no temp file
+            staged2 = root / "sysupgrade2.tgz"
+            res_bad = subprocess.run(["sh", "-c", snippet, "_", str(bad_tgz), str(staged2), "0"],
+                                     capture_output=True)
+            self.assertNotEqual(res_bad.returncode, 0)
+            self.assertFalse(staged2.exists())
+            self.assertEqual(list(root.glob("sysupgrade2.tgz.new.*")), [])
+
+    def test_restore_and_hotplug_triggers_delegate_to_ferro_pkg_restore(self):
+        for script in (
+            BASE / "usr/sbin/restore-user-packages",
+            BASE / "etc/init.d/restore-user-packages",
+            HOTPLUG_PKG_IFACE,
+            HOTPLUG_PKG_NTP,
+        ):
+            self.assertTrue(script.is_file(), f"Missing {script}")
+            subprocess.run(["sh", "-n", str(script)], check=True)
         self.assertTrue(os.access(BASE / "usr/sbin/restore-user-packages", os.X_OK))
         self.assertTrue(os.access(BASE / "etc/init.d/restore-user-packages", os.X_OK))
+        self.assertIn("exec /usr/sbin/ferro-pkg-restore run --reason boot", RESTORE)
         self.assertIn("START=99", INIT)
-        self.assertIn("/etc/backup/installed_packages.txt", INIT)
-        self.assertIn("restore-user-packages.done", INIT)
-        self.assertIn("procd_set_param command /usr/sbin/restore-user-packages", INIT)
-
-    def test_failed_restore_does_not_mark_done_and_will_retry(self):
-        # A first-boot failure (WAN not up, repo unreachable) must stay retryable
-        # without causing procd crash-loop respawns on clean exit 0.
-        self.assertIn("will retry, .done not written", RESTORE)
-        self.assertIn("exit 2", RESTORE)
-        self.assertIn('rm -f "$DONE"', RESTORE)
-        self.assertIn("max_attempts=3", RESTORE)
+        self.assertIn("USE_PROCD=1", INIT)
+        self.assertIn("procd_set_param command /usr/sbin/ferro-pkg-restore run --reason boot", INIT)
         self.assertNotIn("procd_set_param respawn", INIT)
-        self.assertIn("user_world_packages.txt", SYSUPGRADE)
-        self.assertIn("restore-user-packages\\.done", SYSUPGRADE)
+        self.assertIn("pkg-restore-state.json", INIT)
+        self.assertIn("/usr/sbin/ferro-pkg-restore run --reason iface", HOTPLUG_PKG_IFACE.read_text(encoding="utf-8"))
+        self.assertIn("/usr/sbin/ferro-pkg-restore run --reason ntp", HOTPLUG_PKG_NTP.read_text(encoding="utf-8"))
+        self.assertIn('"waiting_ntp"', HOTPLUG_PKG_NTP.read_text(encoding="utf-8"))
 
     def test_tar_sh_padding_for_zero_and_512_multiples(self):
         for size, expected_total in ((0, 512), (1, 1024), (511, 1024), (512, 1024), (513, 1536), (1024, 1536)):
@@ -195,63 +127,16 @@ class UserPackageRestoreContract(unittest.TestCase):
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr.decode(errors="replace"))
                 self.assertEqual(len(proc.stdout), expected_total)
-                # Verify valid tar header and zero extra 512B zero blocks
                 info = tarfile.TarInfo.frombuf(proc.stdout[:512], "utf-8", "surrogateescape")
                 self.assertEqual(info.name, "etc/test.txt")
                 self.assertEqual(info.size, size)
                 self.assertEqual(proc.stdout[512:512 + size], payload.encode())
 
-    def test_sysupgrade_conffiles_apk_and_opkg_and_empty_world_guard(self):
-        # 1. Empty user_world_pkgs must not invoke tar_print_member
-        self.assertIn('if [ $ret -eq 0 ] && [ -n "$user_world_pkgs" ]; then', SYSUPGRADE)
-        # 2. build_list_of_backup_overlay_files must extract $1 for both APK and OPKG formats
-        self.assertNotIn("list_conffiles | cut -f2 -d ' '", SYSUPGRADE)
-        self.assertIn("list_conffiles | awk 'NF {print $1}'", SYSUPGRADE)
-        sample = " /etc/config/network deadbeef\n/etc/config/wireless cafebabe\n\n"
-        out = subprocess.check_output(["awk", "NF {print $1}"], input=sample, text=True)
-        self.assertEqual(out.splitlines(), ["/etc/config/network", "/etc/config/wireless"])
-
-    def test_sysupgrade_restore_passes_ignore_zeros_only_on_gnu_tar(self):
-        # Extract the CONF_RESTORE block from real /sbin/sysupgrade and run with GNU & BusyBox stubs
-        block = SYSUPGRADE[SYSUPGRADE.index('if [ -n "$CONF_RESTORE" ]; then'):
-                           SYSUPGRADE.index('type platform_check_image')]
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            archive = root / "backup.tgz"
-            archive.write_bytes(gzip.compress(b"\x00" * 1024))
-            args_log = root / "tar.args"
-
-            # GNU tar stub: must receive --ignore-zeros
-            gnu_tar = root / "tar"
-            gnu_tar.write_text(
-                "#!/bin/sh\n"
-                'if [ "$1" = "--version" ]; then echo "tar (GNU tar) 1.35"; exit 0; fi\n'
-                f'printf "%s\\n" "$*" > "{args_log}"\nexit 0\n'
-            )
-            gnu_tar.chmod(0o755)
-            cmd = (
-                f'PATH="{root}:/usr/bin:/bin"\nVERBOSE=0\nCONF_RESTORE="{archive}"\n'
-                'v() { :; }\n' + block
-            )
-            subprocess.run(["bash", "-c", cmd], check=True)
-            self.assertIn("--ignore-zeros", args_log.read_text())
-
-            # BusyBox tar stub: must NOT receive --ignore-zeros
-            args_log.unlink()
-            gnu_tar.write_text(
-                "#!/bin/sh\n"
-                'if [ "$1" = "--version" ]; then exit 1; fi\n'
-                f'printf "%s\\n" "$*" > "{args_log}"\nexit 0\n'
-            )
-            subprocess.run(["bash", "-c", cmd], check=True)
-            recorded = args_log.read_text()
-            self.assertNotIn("--ignore-zeros", recorded)
-            self.assertIn("-xzf", recorded)
-
     def test_keep_d_ferroos_preserves_required_configs_without_cache_bloat(self):
-        lines = [ln.strip() for ln in KEEP_FERROOS_PATH.read_text().splitlines()
+        lines = [ln.strip() for ln in KEEP_FERROOS_PATH.read_text(encoding="utf-8").splitlines()
                  if ln.strip() and not ln.strip().startswith("#")]
         for required in (
+            "/etc/config/ferroos",
             "/etc/ferro/",
             "/etc/ferro-setup.done",
             "/etc/apk/repositories.d/customfeeds.list",
@@ -299,8 +184,6 @@ class UserPackageRestoreContract(unittest.TestCase):
             "/etc/adguardhome/AdGuardHome.yaml",
         ):
             self.assertIn(required, lines)
-        # Never keep whole proxy data dirs (avoid cache.db / *.mmdb / *.dat bloat),
-        # bare binaries (would blow up Web backup 8 MiB cap), or globs.
         for forbidden in (
             "/etc/mihomo/",
             "/etc/sing-box/",
@@ -313,498 +196,279 @@ class UserPackageRestoreContract(unittest.TestCase):
         for ln in lines:
             self.assertNotIn("*", ln, f"keep.d/ferroos must not use globs (breaks zte-overlay-rescue): {ln}")
 
-    def test_sysupgrade_preserves_bare_binaries_only_in_flash_mode_not_web_backup(self):
-        # Contract: real flash calls create_backup_archive "$CONF_TAR" 1;
-        # Web backup (-b) calls create_backup_archive "$CONF_BACKUP" (default 0).
-        self.assertIn('create_backup_archive "$CONF_TAR" 1', SYSUPGRADE)
-        self.assertIn('create_backup_archive "$CONF_BACKUP"\n', SYSUPGRADE)
-        fn_start = SYSUPGRADE.index("append_upgrade_preserved_binaries()")
-        fn_end = SYSUPGRADE.index("create_backup_archive()")
-        fn_src = SYSUPGRADE[fn_start:fn_end]
-
-        with tempfile.TemporaryDirectory() as tmp:
+    def test_ferro_upgrade_web_backup_vs_flash_profile_excludes_bins_and_geo(self):
+        with tempfile.TemporaryDirectory(prefix="ferro-pack-") as tmp:
             root = Path(tmp)
-            for rel in ("usr/bin", "etc/init.d", "etc/rc.d", "rom/usr/bin", "tmp"):
+            for rel in (
+                "etc/config",
+                "etc/mihomo",
+                "etc/init.d",
+                "etc/rc.d",
+                "etc/backup",
+                "usr/bin",
+                "rom/usr/bin",
+                "lib/upgrade/keep.d",
+                "lib/apk/db",
+                "proc",
+            ):
                 (root / rel).mkdir(parents=True, exist_ok=True)
-            (root / "usr/bin/mihomo").write_bytes(b"\x7fELF" + b"M" * 4096)
+            (root / "proc/meminfo").write_text("MemTotal: 524288 kB\nMemAvailable: 262144 kB\n")
+            (root / "etc/config/network").write_text("config interface 'lan'\n\toption ipaddr '192.168.10.1'\n")
+            (root / "etc/mihomo/config.yaml").write_text("port: 7890\n")
+            (root / "etc/mihomo/Country.mmdb").write_bytes(b"MMDB" * 256)
+            (root / "etc/backup/upgrade-preserved-skipped.txt").write_text("stale receipt\n")
+            (root / "usr/bin/mihomo").write_bytes(b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + b"\xb7\x00" + b"M" * 4096)
+            (root / "usr/bin/mihomo").chmod(0o755)
             (root / "etc/init.d/mihomo").write_text("#!/bin/sh\n")
+            (root / "etc/init.d/mihomo").chmod(0o755)
             os.symlink("../init.d/mihomo", root / "etc/rc.d/S99mihomo")
-            (root / "usr/bin/lucky").write_bytes(b"\x7fELF" + b"L" * 2048)
+            os.symlink("../init.d/mihomo", root / "etc/rc.d/K10mihomo")
+            (root / "usr/bin/lucky").write_bytes(b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + b"\xb7\x00" + b"L" * 2048)
+            (root / "usr/bin/lucky").chmod(0o755)
             (root / "etc/init.d/lucky").write_text("#!/bin/sh\n")
-
-            conffiles = root / "conffiles"
-            conffiles.write_text("/etc/config/network\n")
-            # Redirect root paths to our temp root while keeping df -Pk /tmp functional
-            patched = "logger() { :; }\n" + fn_src
-            for prefix in ("/etc/", "/usr/bin/", "/usr/sbin/", "/rom"):
-                patched = patched.replace(prefix, f"{root}{prefix}")
-            # 1. Normal headroom: mihomo, init.d/mihomo, S99mihomo, lucky, init.d/lucky all appended
-            subprocess.run(
-                ["sh", "-c", f'v() {{ :; }}\n{patched}\nappend_upgrade_preserved_binaries "{conffiles}"'],
-                check=True,
+            (root / "etc/init.d/lucky").chmod(0o755)
+            (root / "lib/upgrade/keep.d/ferroos").write_text("/etc/config/network\n/etc/mihomo/config.yaml\n")
+            (root / "etc/sysupgrade.conf").write_text(
+                "/etc/config/network\n/etc/mihomo/config.yaml\n/etc/mihomo/Country.mmdb\n/usr/bin/mihomo\n"
             )
-            entries = conffiles.read_text().splitlines()
-            self.assertIn(f"{root}/usr/bin/mihomo", entries)
-            self.assertIn(f"{root}/etc/init.d/mihomo", entries)
-            self.assertIn(f"{root}/etc/rc.d/S99mihomo", entries)
-            self.assertIn(f"{root}/usr/bin/lucky", entries)
-            self.assertIn(f"{root}/etc/init.d/lucky", entries)
+            (root / "lib/apk/db/installed").write_text("P:base-files\nV:1.0\n\n")
 
-            # 2. Low /tmp headroom: huge binaries skipped safely while init scripts & configs remain!
-            conffiles.write_text("/etc/config/network\n")
-            low_df = 'df() { printf "Filesystem 1024-blocks Used Available Capacity Mounted\\ntmpfs 10000 9000 1024 90%% /tmp\\n"; }\n'
-            subprocess.run(
-                ["sh", "-c", f'v() {{ :; }}\n{low_df}{patched}\nappend_upgrade_preserved_binaries "{conffiles}"'],
-                check=True,
-            )
-            entries_low = conffiles.read_text().splitlines()
-            self.assertIn("/etc/config/network", entries_low)
-            self.assertIn(f"{root}/etc/init.d/mihomo", entries_low)
-            self.assertNotIn(f"{root}/usr/bin/mihomo", entries_low)
-            self.assertNotIn(f"{root}/usr/bin/lucky", entries_low)
+            web_tgz = root / "web.tgz"
+            run_applet("ferro-upgrade", "pack", "--profile", "web-config", "--sysroot", str(root), "--output", str(web_tgz))
+            with tarfile.open(web_tgz, "r:gz") as tf:
+                web_names = set(tf.getnames())
+            self.assertIn("etc/config/network", web_names)
+            self.assertIn("etc/mihomo/config.yaml", web_names)
+            self.assertIn("etc/backup/ferro-manifest.json", web_names)
+            self.assertIn("etc/backup/installed_packages.txt", web_names)
+            for excluded in ("usr/bin/mihomo", "usr/bin/lucky", "etc/mihomo/Country.mmdb",
+                             "etc/backup/upgrade-preserved-skipped.txt"):
+                self.assertNotIn(excluded, web_names)
 
-    def test_offline_geo_budget_and_skip_receipt_never_enter_config_backup(self):
-        geo = [
-            "etc/mihomo/country.mmdb", "etc/mihomo/Country.mmdb", "etc/mihomo/geoip.metadb",
-            "etc/mihomo/geoip.dat", "etc/mihomo/geosite.dat", "etc/mihomo/ASN.mmdb",
-            "etc/sing-box/geoip.db", "etc/sing-box/geosite.db", "etc/xray/geoip.dat",
-            "etc/xray/geosite.dat",
-        ]
-        report = "etc/backup/upgrade-preserved-skipped.txt"
-        config = "etc/mihomo/config.yaml"
-        binary = "usr/bin/mihomo"
-        lucky = "usr/bin/lucky"
-        with tempfile.TemporaryDirectory() as tmp:
+            upg_tgz = root / "upg.tgz"
+            run_applet("ferro-upgrade", "pack", "--profile", "upgrade", "--sysroot", str(root), "--output", str(upg_tgz))
+            with tarfile.open(upg_tgz, "r:gz") as tf:
+                upg_names = set(tf.getnames())
+            for expected in (
+                "etc/config/network",
+                "etc/mihomo/config.yaml",
+                "usr/bin/mihomo",
+                "usr/bin/lucky",
+                "etc/init.d/mihomo",
+                "etc/rc.d/S99mihomo",
+                "etc/rc.d/K10mihomo",
+                "etc/mihomo/Country.mmdb",
+                "etc/backup/pkg-restore-manifest.json",
+                "etc/backup/ferro-manifest.json",
+            ):
+                self.assertIn(expected, upg_names)
+
+    def test_ferro_pkg_restore_plan_sanitizes_and_detects_manifest(self):
+        with tempfile.TemporaryDirectory(prefix="ferro-pkg-plan-") as tmp:
             root = Path(tmp)
-            for rel in [*geo, config, binary, lucky, report]:
-                (root / rel).parent.mkdir(parents=True, exist_ok=True)
-                (root / rel).write_bytes(b"fixture")
-            src = SYSUPGRADE[SYSUPGRADE.index("append_upgrade_preserved_binaries()"):
-                             SYSUPGRADE.index("create_backup_archive()")]
-            for prefix in ("/etc/", "/usr/", "/rom", "/proc/meminfo"):
-                src = src.replace(prefix, f"{root}{prefix}")
-            self.assertEqual(SYSUPGRADE.count('filter_upgrade_preserved "$CONFFILES"'), 2)
-
-            def collect(flash, free):
-                listing = root / "list"
-                listing.write_text("".join(f"{root}/{rel}\n" for rel in [*geo, config, binary, lucky, report]))
-                cmd = src + """
-df() { echo 'header'; echo "tmpfs 0 0 $FREE"; }
-logger() { echo "$*" >> logs; }
-filter_upgrade_preserved list || exit 1
-if [ "$FLASH" = 1 ]; then append_upgrade_preserved_binaries list || exit 1; fi
-"""
-                run = subprocess.run(["sh", "-c", cmd], cwd=root, capture_output=True, text=True,
-                                     env=dict(os.environ, FREE=str(free), FLASH=str(int(flash))))
-                self.assertEqual(run.returncode, 0, run.stderr)
-                members = [str(Path(line).relative_to(root)) for line in listing.read_text().splitlines()]
-                subprocess.run(["tar", "czf", "backup.tgz", *members], cwd=root, check=True)
-                with tarfile.open(root / "backup.tgz") as tf:
-                    if report in tf.getnames():
-                        self.assertEqual(tf.extractfile(report).read().decode(), run.stderr)
-                    return set(tf.getnames()), run.stderr
-
-            # Even a broad user keep-list cannot leak offline payloads or a stale receipt.
-            self.assertEqual(collect(False, 999999), ({config}, ""))
-            with (root / binary).open("wb") as f:
-                f.truncate(55 * 1024 * 1024)
-            self.assertEqual(collect(True, 40000), ({config, binary, lucky, *geo}, ""))
-            self.assertFalse((root / report).exists())
-            # Individually both files fit, but not together. The second one must be reported.
-            for rel in (binary, lucky):
-                (root / rel).write_bytes(os.urandom(1024 * 1024))
-            with (root / geo[-1]).open("wb") as f:
-                f.truncate(81920 * 1024 + 1)
-            names, stderr = collect(True, 24576 + 1500)
-            self.assertIn(binary, names)
-            self.assertNotIn(lucky, names)
-            self.assertNotIn(geo[-1], names)
-            self.assertIn(report, names)
-            self.assertIn("low /tmp", stderr)
-            self.assertIn("exceeds 81920 KiB", stderr)
-            for line in stderr.splitlines():
-                self.assertIn(line, (root / "logs").read_text())
-            self.assertEqual(collect(False, 999999), ({config}, ""))
-            (root / geo[-1]).unlink()
-            names, stderr = collect(True, 999999)
-            self.assertNotIn(report, names)
-            self.assertEqual(stderr, "")
-            self.assertFalse((root / report).exists())
-
-    def test_restore_user_packages_starts_enabled_services_and_signals_ferro_apid(self):
-        restore_script = BASE / "usr/sbin/restore-user-packages"
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            bin_dir = root / "bin"
-            etc_cfg = root / "etc/config"
-            init_d = root / "etc/init.d"
-            ferro_d = root / "etc/ferro"
-            ts_dir = root / "var/lib/tailscale"
-            flags_d = root / "flags"
-            for d in (bin_dir, etc_cfg, init_d, ferro_d, ts_dir, flags_d):
-                d.mkdir(parents=True, exist_ok=True)
-
-            # Stubs: ip, nslookup, apk, uci, logger
-            (bin_dir / "ip").write_text("#!/bin/sh\necho 'default via 192.168.1.1 dev wan'\n")
-            (bin_dir / "nslookup").write_text("#!/bin/sh\nexit 0\n")
-            (bin_dir / "logger").write_text("#!/bin/sh\nexit 0\n")
-            (bin_dir / "uci").write_text(UCI_SHIM, encoding="utf-8")
-            apk_log = root / "apk.log"
-            apk_db = root / "installed"
-            apk_db.write_text("P:base-files\n")
-            (bin_dir / "apk").write_text(
-                "#!/bin/sh\n"
-                f'echo "$*" >> "{apk_log}"\n'
-                'if [ "$1" = "add" ]; then\n'
-                '  if [ "$2" = "broken-pkg" ]; then exit 1; fi\n'
-                f'  printf "P:%s\\n" "$2" >> "{apk_db}"\n'
-                'fi\nexit 0\n'
+            for rel in ("etc/backup", "lib/apk/db", "etc/ferro"):
+                (root / rel).mkdir(parents=True, exist_ok=True)
+            (root / "lib/apk/db/installed").write_text("P:base-files\nV:1.0\n\n")
+            (root / "etc/backup/user_world_packages.txt").write_text(
+                "# comment\n"
+                "!negated\n"
+                "@tag\n"
+                "--allow-untrusted\n"
+                "../escape\n"
+                "base-files\n"
+                "sing-box\n"
+                "frpc\n"
+                "zerotier\n",
+                encoding="utf-8",
             )
-            for tool in ("ip", "nslookup", "logger", "uci", "apk"):
-                (bin_dir / tool).chmod(0o755)
-
-            state = root / "uci.state"
-            _write_uci(state, {
-                "zerotier.@zerotier[0]": "zerotier",
-                "zerotier.@zerotier[0].enabled": "1",
-                "aria2.@aria2[0]": "aria2",
-                "aria2.@aria2[0].enabled": "0",
-                "ddnsto.@ddnsto[0]": "ddnsto",
-                "ddnsto.@ddnsto[0].enabled": "1",
-                "ddnsto.@ddnsto[0].token": "valid-token",
-            })
-            (etc_cfg / "zerotier").write_text("config zerotier 'sample_config'\n\toption enabled '1'\n")
-            (etc_cfg / "aria2").write_text("config aria2 'main'\n\toption enabled '0'\n")
-            (etc_cfg / "ddnsto").write_text("config ddnsto\n\toption enabled '1'\n\toption token 'valid-token'\n")
-            (ferro_d / "proxy-sing-box.json").write_text('{"enabled":true,"mode":"tproxy"}\n')
-            (ferro_d / "app-frpc.json").write_text('{"enabled":true}\n')
-            (ts_dir / "tailscaled.state").write_text("saved-tailscale-node-key\n")
-
-            init_log = root / "init.log"
-            init_log.write_text("")
-            for svc in ("zerotier", "aria2", "ddnsto", "tailscale", "sing-box", "frpc"):
-                _make_init_stub(init_d / svc, flags_d / svc, init_log, svc)
-
-            world = root / "user_world_packages.txt"
-            world.write_text("sing-box\nfrpc\nzerotier\naria2\nddnsto\ntailscale\n")
-            trigger = root / "run/ferro/reconcile-apps.trigger"
-            done = root / "done"
-            failed = root / "failed"
-            log_file = root / "restore.log"
-
-            env = {
-                "PATH": f"{bin_dir}:/usr/bin:/bin",
-                "UCI_STATE": str(state),
-                "UCI_BIN": str(bin_dir / "uci"),
-                "LIST": str(root / "no-list"),
-                "WORLD_LIST": str(world),
-                "DONE": str(done),
-                "FAILED": str(failed),
-                "LOG": str(log_file),
-                "APK_INSTALLED": str(apk_db),
-                "INIT_D": str(init_d),
-                "ETC_CONFIG": str(etc_cfg),
-                "FERRO_DIR": str(ferro_d),
-                "RECONCILE_TRIGGER": str(trigger),
-                "TAILSCALE_STATE_DIRS": str(ts_dir),
-                "UPDATE_RETRY_SLEEP": "0",
-                "ADD_RETRY_SLEEP": "0",
-                "RETRY_SLEEP": "0",
-            }
-            subprocess.run(["sh", str(restore_script)], env=env, check=True)
-            self.assertTrue(done.exists())
-            self.assertFalse(failed.exists())
-            actions = init_log.read_text().splitlines()
-            # Enabled services started; disabled aria2 stays stopped; ferro-managed sing-box & frpc deferred to trigger!
-            self.assertIn("zerotier:start", actions)
-            self.assertIn("ddnsto:start", actions)
-            self.assertIn("tailscale:start", actions)
-            self.assertNotIn("aria2:start", actions)
-            self.assertNotIn("sing-box:start", actions)
-            self.assertNotIn("frpc:start", actions)
-            self.assertTrue(trigger.exists())
-            self.assertIn("sing-box", trigger.read_text())
-            self.assertIn("frpc", trigger.read_text())
-
-            # Partial failure: succeeded packages still start & trigger ferro-apid, while .done is NOT written!
-            done.unlink()
-            trigger.unlink()
-            init_log.write_text("")
-            apk_db.write_text("P:base-files\n")
-            world.write_text("zerotier\nbroken-pkg\n")
-            proc = subprocess.run(["sh", str(restore_script)], env=env)
-            self.assertEqual(proc.returncode, 2)
-            self.assertFalse(done.exists())
-            self.assertTrue(failed.exists())
-            self.assertIn("broken-pkg", failed.read_text())
-            self.assertIn("zerotier:start", init_log.read_text().splitlines())
-            self.assertTrue(trigger.exists())
+            res = run_applet("ferro-pkg-restore", "plan", "--root", str(root))
+            plan = json.loads(res.stdout)
+            pkgs = plan.get("packages", [])
+            names = [p["name"] if isinstance(p, dict) else p for p in pkgs]
+            for good in ("sing-box", "frpc", "zerotier"):
+                self.assertIn(good, names)
+            for bad in ("--allow-untrusted", "../escape", "!negated", "@tag", "# comment"):
+                self.assertNotIn(bad, names)
 
 
 class UciDefaultsPreservationTests(unittest.TestCase):
-    def _prep_env(self, root: Path, initial_uci: dict):
-        bin_dir = root / "bin"
-        etc_cfg = root / "etc/config"
-        rom_cfg = root / "rom/etc/config"
-        init_d = root / "etc/init.d"
-        flags_d = root / "flags"
-        for d in (bin_dir, etc_cfg, rom_cfg, init_d, flags_d):
-            d.mkdir(parents=True, exist_ok=True)
-        uci_bin = bin_dir / "uci"
-        uci_bin.write_text(UCI_SHIM, encoding="utf-8")
-        uci_bin.chmod(0o755)
-        state = root / "uci.state"
-        _write_uci(state, initial_uci)
-        log = root / "init.log"
-        log.write_text("", encoding="utf-8")
-        return bin_dir, uci_bin, etc_cfg, rom_cfg, init_d, flags_d, state, log
+    """Verify Wave 1 ferro-migrate (S04, S07, S08, S10, S11) preserves all user settings across upgrades."""
 
-    def test_95_ferro_mem_slim_preserves_user_enabled_ttyd_ddnsto_usteer(self):
-        # 1. Fresh install disables default ttyd, unconfigured ddnsto, default usteer
+    def _init_root(self, root: Path, *, schema_version: int = 0):
+        for rel in ("etc/config", "rom/etc/config", "etc/init.d", "etc/rc.d", "etc/sysctl.d", "proc/device-tree", "www/ferro"):
+            (root / rel).mkdir(parents=True, exist_ok=True)
+        (root / "proc/device-tree/compatible").write_bytes(b"zte,g100s-17n3\0zte,zx279133\0")
+        (root / "etc/config/ferroos").write_text(
+            f"config migration 'migration'\n\toption schema_version '{schema_version}'\n\toption last_firmware ''\n",
+            encoding="utf-8",
+        )
+
+    def _enable_svc(self, root: Path, name: str, order: str = "50"):
+        init_script = root / "etc/init.d" / name
+        init_script.write_text(f"#!/bin/sh /etc/rc.common\nSTART={order}\n", encoding="utf-8")
+        init_script.chmod(0o755)
+        rc_link = root / "etc/rc.d" / f"S{order}{name}"
+        if not rc_link.exists():
+            os.symlink(f"../init.d/{name}", rc_link)
+
+    def _is_enabled(self, root: Path, name: str) -> bool:
+        return any((root / "etc/rc.d").glob(f"S[0-9][0-9]{name}"))
+
+    def test_s07_mem_slim_preserves_user_enabled_ttyd_ddnsto_usteer(self):
+        # 1. Fresh install disables uncustomized ttyd, unconfigured ddnsto, stock usteer
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            bin_dir, uci_bin, etc_cfg, rom_cfg, init_d, flags_d, state, log = self._prep_env(root, {
-                "system.@system[0]": "system",
-                "ttyd.@ttyd[0]": "ttyd",
-                "ttyd.@ttyd[0].interface": "@lan",
-                "ttyd.@ttyd[0].command": "/bin/login",
-                "ddnsto.@ddnsto[0]": "ddnsto",
-                "ddnsto.@ddnsto[0].enabled": "0",
-                "usteer.@usteer[0]": "usteer",
-                "usteer.@usteer[0].network": "lan",
-                "zte_roam.global.enabled": "0",
-            })
-            for name in ("ttyd", "ddnsto", "usteer"):
-                (etc_cfg / name).write_text(f"config {name}\n")
-                (rom_cfg / name).write_text(f"config {name}\n")
+            self._init_root(root)
+            (root / "etc/config/system").write_text("config system\n")
+            (root / "etc/config/ttyd").write_text("config ttyd\n\toption interface '@lan'\n\toption command '/bin/login'\n")
+            (root / "etc/config/ddnsto").write_text("config ddnsto\n\toption enabled '0'\n")
+            (root / "etc/config/usteer").write_text("config usteer\n\toption network 'lan'\n")
+            (root / "rom/etc/config/usteer").write_text("config usteer\n\toption network 'lan'\n")
+            (root / "etc/config/zte_roam").write_text("config global 'global'\n\toption enabled '0'\n")
             for svc in ("ttyd", "rpcd", "ddnsto", "usteer"):
-                (flags_d / svc).write_text("1")
-                _make_init_stub(init_d / svc, flags_d / svc, log, svc)
-            env = {
-                "PATH": f"{bin_dir}:/usr/bin:/bin",
-                "UCI_BIN": str(uci_bin),
-                "UCI_STATE": str(state),
-                "SYSCTL_D": str(root / "sysctl.d"),
-                "INIT_D": str(init_d),
-                "ETC_CONFIG": str(etc_cfg),
-                "ROM_ETC_CONFIG": str(rom_cfg),
-                "IPSEC_ENABLED_FLAG": str(root / "no-ipsec"),
-            }
-            subprocess.run(["sh", str(SCRIPT_MEM_SLIM)], env=env, check=True)
-            out = _read_uci(state)
-            self.assertEqual(out["ttyd.@ttyd[0].enable"], "0")
-            self.assertEqual(out["ddnsto.@ddnsto[0].enabled"], "0")
-            self.assertFalse((flags_d / "ddnsto").exists())
-            self.assertFalse((flags_d / "usteer").exists())
-            self.assertEqual(out["system.@system[0].ferro402_mem_slim_migrated"], "1")
-            self.assertEqual(out["system.@system[0].ferro402_plugins_ondemand_migrated"], "1")
+                self._enable_svc(root, svc)
 
-        # 2. Upgrade from 3.x/4.0.x with user-configured ttyd, ddnsto token, and usteer roaming
+            run_applet("ferro-migrate", "run", "--phase", "main", "--root", str(root))
+            self.assertEqual(parse_uci_file(root / "etc/config/ttyd")["@ttyd[0]"]["enable"], "0")
+            self.assertEqual(parse_uci_file(root / "etc/config/ddnsto")["@ddnsto[0]"]["enabled"], "0")
+            self.assertFalse(self._is_enabled(root, "ddnsto"))
+            self.assertFalse(self._is_enabled(root, "usteer"))
+            self.assertEqual(parse_uci_file(root / "etc/config/ferroos")["migration"]["schema_version"], "14")
+
+        # 2. Upgrade with user-enabled ttyd, ddnsto token, and usteer roaming preserves all 3!
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            bin_dir, uci_bin, etc_cfg, rom_cfg, init_d, flags_d, state, log = self._prep_env(root, {
-                "system.@system[0]": "system",
-                "ttyd.@ttyd[0]": "ttyd",
-                "ttyd.@ttyd[0].enable": "1",
-                "ttyd.@ttyd[0].port": "7681",
-                "ddnsto.@ddnsto[0]": "ddnsto",
-                "ddnsto.@ddnsto[0].enabled": "1",
-                "ddnsto.@ddnsto[0].token": "user-secret-token",
-                "usteer.@usteer[0]": "usteer",
-                "zte_roam.global.enabled": "1",
-            })
-            for name in ("ttyd", "ddnsto", "usteer"):
-                (etc_cfg / name).write_text(f"config {name}\n")
-                (rom_cfg / name).write_text(f"config {name}\n")
+            self._init_root(root)
+            (root / "etc/config/system").write_text("config system\n")
+            (root / "etc/config/ttyd").write_text("config ttyd\n\toption enable '1'\n\toption port '7681'\n")
+            (root / "etc/config/ddnsto").write_text("config ddnsto\n\toption enabled '1'\n\toption token 'user-secret-token'\n")
+            (root / "etc/config/usteer").write_text("config usteer\n\toption network 'lan'\n")
+            (root / "rom/etc/config/usteer").write_text("config usteer\n\toption network 'lan'\n")
+            (root / "etc/config/zte_roam").write_text("config global 'global'\n\toption enabled '1'\n")
             for svc in ("ttyd", "rpcd", "ddnsto", "usteer"):
-                (flags_d / svc).write_text("1")
-                _make_init_stub(init_d / svc, flags_d / svc, log, svc)
-            env = {
-                "PATH": f"{bin_dir}:/usr/bin:/bin",
-                "UCI_BIN": str(uci_bin),
-                "UCI_STATE": str(state),
-                "SYSCTL_D": str(root / "sysctl.d"),
-                "INIT_D": str(init_d),
-                "ETC_CONFIG": str(etc_cfg),
-                "ROM_ETC_CONFIG": str(rom_cfg),
-                "IPSEC_ENABLED_FLAG": str(root / "no-ipsec"),
-            }
-            subprocess.run(["sh", str(SCRIPT_MEM_SLIM)], env=env, check=True)
-            out = _read_uci(state)
-            self.assertEqual(out["ttyd.@ttyd[0].enable"], "1")
-            self.assertEqual(out["ddnsto.@ddnsto[0].enabled"], "1")
-            self.assertTrue((flags_d / "ddnsto").exists())
-            self.assertTrue((flags_d / "usteer").exists())
-            actions = log.read_text().splitlines()
-            self.assertNotIn("ttyd:stop", actions)
-            self.assertNotIn("ddnsto:disable", actions)
-            self.assertNotIn("usteer:disable", actions)
+                self._enable_svc(root, svc)
 
-    def test_96_ferro_apid_runs_once_and_preserves_custom_uhttpd_on_upgrade(self):
+            run_applet("ferro-migrate", "run", "--phase", "main", "--root", str(root))
+            self.assertEqual(parse_uci_file(root / "etc/config/ttyd")["@ttyd[0]"]["enable"], "1")
+            self.assertEqual(parse_uci_file(root / "etc/config/ddnsto")["@ddnsto[0]"]["enabled"], "1")
+            self.assertTrue(self._is_enabled(root, "ddnsto"))
+            self.assertTrue(self._is_enabled(root, "usteer"))
+
+    def test_s11_ferro_apid_uhttpd_runs_once_and_preserves_custom_uhttpd_on_upgrade(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            bin_dir, uci_bin, _, _, init_d, flags_d, state, log = self._prep_env(root, {
-                "system.@system[0]": "system",
-                "uhttpd.main": "uhttpd",
-                "uhttpd.main.home": "/www/old",
-                "uhttpd.main.cgi_prefix": "/cgi-bin",
-                "uhttpd.defaults.commonname": "iStoreOS",
-            })
-            www = root / "www"
-            (www / "ferro").mkdir(parents=True)
-            (www / "ferro/index.html").write_text("<html></html>")
-            run_dir = root / "run/ferro"
-            (flags_d / "uhttpd").write_text("1")
-            _make_init_stub(init_d / "uhttpd", flags_d / "uhttpd", log, "uhttpd")
-            env = {
-                "PATH": f"{bin_dir}:/usr/bin:/bin",
-                "UCI_BIN": str(uci_bin),
-                "UCI_STATE": str(state),
-                "INIT_D": str(init_d),
-                "WWW_ROOT": str(www),
-                "RUN_DIR": str(run_dir),
-            }
-            # First boot: applies FerroOS defaults and writes sentinel
-            subprocess.run(["sh", str(SCRIPT_FERRO_APID)], env=env, check=True)
-            out1 = _read_uci(state)
-            self.assertEqual(out1["uhttpd.main.home"], "/www")
-            self.assertEqual(out1["uhttpd.defaults.commonname"], "FerroOS")
-            self.assertIn("/api=unix:/run/ferro/apid.sock", out1["uhttpd.main.proxy_prefix"])
-            self.assertNotIn("uhttpd.main.cgi_prefix", out1)
-            self.assertFalse((flags_d / "uhttpd").exists())
-            self.assertEqual(out1["system.@system[0].ferro_apid_uhttpd_init"], "1")
+            self._init_root(root)
+            (root / "etc/config/system").write_text("config system\n")
+            (root / "etc/config/uhttpd").write_text(
+                "config uhttpd 'main'\n"
+                "\toption home '/www/old'\n"
+                "\toption cgi_prefix '/cgi-bin'\n"
+                "\n"
+                "config cert 'defaults'\n"
+                "\toption commonname 'iStoreOS'\n"
+            )
+            (root / "www/ferro/index.html").write_text("<html></html>")
+            self._enable_svc(root, "uhttpd")
 
-            # Subsequent upgrade: user customized uhttpd & re-enabled it -> sentinel protects all changes
-            out1["uhttpd.main.home"] = "/srv/custom-www"
-            out1["uhttpd.main.cgi_prefix"] = "/custom-cgi"
-            _write_uci(state, out1)
-            (flags_d / "uhttpd").write_text("1")
-            log.write_text("")
-            subprocess.run(["sh", str(SCRIPT_FERRO_APID)], env=env, check=True)
-            out2 = _read_uci(state)
-            self.assertEqual(out2["uhttpd.main.home"], "/srv/custom-www")
-            self.assertEqual(out2["uhttpd.main.cgi_prefix"], "/custom-cgi")
-            self.assertTrue((flags_d / "uhttpd").exists())
-            self.assertEqual(log.read_text(), "")
+            # First boot: applies FerroOS defaults
+            run_applet("ferro-migrate", "run", "--phase", "main", "--root", str(root))
+            uh1 = parse_uci_file(root / "etc/config/uhttpd")
+            self.assertEqual(uh1["main"]["home"], "/www")
+            self.assertEqual(uh1["defaults"]["commonname"], "FerroOS")
+            self.assertIn("/api=unix:/run/ferro/apid.sock", uh1["main"].get("proxy_prefix", []))
+            self.assertNotIn("cgi_prefix", uh1["main"])
+            self.assertFalse(self._is_enabled(root, "uhttpd"))
 
-    def test_41_upnp_force_sentinel_and_upgrade_preservation(self):
+            # Subsequent upgrade: user customized uhttpd & enabled HTTPS redirect -> preserved!
+            (root / "etc/config/uhttpd").write_text(
+                "config uhttpd 'main'\n"
+                "\toption home '/srv/custom-www'\n"
+                "\toption cgi_prefix '/custom-cgi'\n"
+                "\toption redirect_https '1'\n"
+            )
+            self._enable_svc(root, "uhttpd")
+            run_applet("ferro-migrate", "run", "--phase", "main", "--root", str(root))
+            uh2 = parse_uci_file(root / "etc/config/uhttpd")
+            self.assertEqual(uh2["main"]["home"], "/srv/custom-www")
+            self.assertEqual(uh2["main"]["cgi_prefix"], "/custom-cgi")
+            self.assertTrue(self._is_enabled(root, "uhttpd"))
+
+    def test_s07_upnp_force_preserves_user_stun_on_upgrade(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            bin_dir, uci_bin, _, _, _, _, state, _ = self._prep_env(root, {
-                "system.@system[0]": "system",
-                "upnpd.config": "upnpd",
-                "upnpd.config.use_stun": "0",
-                "upnpd.config.stun_host": "stun.miwifi.com",
-            })
-            env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "UCI_BIN": str(uci_bin), "UCI_STATE": str(state)}
-            # Fresh install: applies default and sets sentinel
-            subprocess.run(["sh", str(SCRIPT_UPNP_FORCE)], env=env, check=True)
-            out1 = _read_uci(state)
-            self.assertNotIn("upnpd.config.use_stun", out1)
-            self.assertEqual(out1["upnpd.config.stun_host"], "stun.sipgate.net")
-            self.assertEqual(out1["upnpd.config.force_forwarding"], "1")
-            self.assertEqual(out1["system.@system[0].istoreos_upnp_force_init"], "1")
+            self._init_root(root)
+            (root / "etc/config/system").write_text("config system\n")
+            (root / "etc/config/upnpd").write_text(
+                "config upnpd 'config'\n\toption use_stun '0'\n\toption stun_host 'stun.miwifi.com'\n"
+            )
+            run_applet("ferro-migrate", "run", "--phase", "main", "--root", str(root))
+            u1 = parse_uci_file(root / "etc/config/upnpd")["config"]
+            self.assertNotIn("use_stun", u1)
+            self.assertEqual(u1["stun_host"], "stun.sipgate.net")
+            self.assertEqual(u1["force_forwarding"], "1")
 
             # Subsequent upgrade: preserves user's custom STUN & force_forwarding=0
-            out1["upnpd.config.use_stun"] = "1"
-            out1["upnpd.config.stun_host"] = "stun.example.org"
-            out1["upnpd.config.force_forwarding"] = "0"
-            _write_uci(state, out1)
-            subprocess.run(["sh", str(SCRIPT_UPNP_FORCE)], env=env, check=True)
-            out2 = _read_uci(state)
-            self.assertEqual(out2["upnpd.config.use_stun"], "1")
-            self.assertEqual(out2["upnpd.config.stun_host"], "stun.example.org")
-            self.assertEqual(out2["upnpd.config.force_forwarding"], "0")
+            (root / "etc/config/upnpd").write_text(
+                "config upnpd 'config'\n\toption use_stun '1'\n\toption stun_host 'stun.example.org'\n\toption force_forwarding '0'\n"
+            )
+            run_applet("ferro-migrate", "run", "--phase", "main", "--root", str(root))
+            u2 = parse_uci_file(root / "etc/config/upnpd")["config"]
+            self.assertEqual(u2["use_stun"], "1")
+            self.assertEqual(u2["stun_host"], "stun.example.org")
+            self.assertEqual(u2["force_forwarding"], "0")
 
-    def test_09_istoreos_preserves_argon_and_wwan_on_upgrade(self):
+    def test_s04_preserves_argon_and_wwan_on_upgrade(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            bin_dir, _, etc_cfg, _, etc_init, _, state, _ = self._prep_env(root, {
-                "system.@system[0]": "system",
-                "system.@system[0].istoreos_defaults_init": "1",
-                "argon.@global[0]": "global",
-                "argon.@global[0].mode": "dark",
-                "network.wwan.proto": "none",
-            })
-            (etc_cfg / "fstab").write_text("# mock\n")
-            (etc_cfg / "argon").write_text("config global\n")
-            dt_compat = root / "compat"
-            dt_compat.write_text("zte,g100s-17n3\0")
-            src = SCRIPT_09_ISTOREOS.read_text()
-            src = src.replace("/etc/config/", str(etc_cfg) + "/")
-            src = src.replace("/etc/init.d/", str(etc_init) + "/")
-            src = src.replace("/bin/rescan_nic", str(root / "no-rescan"))
-            script = root / "09_istoreos"
-            script.write_text(src)
-            env = {
-                "PATH": f"{bin_dir}:/usr/bin:/bin",
-                "UCI_STATE": str(state),
-                "ZWRT_DT_COMPAT": str(dt_compat),
-                "ZWRT_BOARD_NAME": str(root / "no-board"),
-                "ZWRT_DT_FW": str(root / "no-fw"),
-            }
-            subprocess.run(["sh", str(script)], env=env, check=True)
-            out = _read_uci(state)
-            self.assertEqual(out["argon.@global[0].mode"], "dark")
-            self.assertEqual(out["network.wwan.proto"], "none")
+            self._init_root(root)
+            (root / "etc/config/system").write_text("config system\n\toption istoreos_defaults_init '1'\n")
+            (root / "etc/config/argon").write_text("config global\n\toption mode 'dark'\n")
+            (root / "etc/config/network").write_text("config interface 'wwan'\n\toption proto 'none'\n")
+            run_applet("ferro-migrate", "run", "--phase", "main", "--root", str(root))
+            self.assertEqual(parse_uci_file(root / "etc/config/argon")["@global[0]"]["mode"], "dark")
+            self.assertEqual(parse_uci_file(root / "etc/config/network")["wwan"]["proto"], "none")
 
-    def test_96_zte_fttr_bridge_and_99_wan_ports_sentinels(self):
+    def test_s08_fttr_bridge_and_s10_wan_ports_preserve_user_overrides(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            bin_dir, uci_bin, etc_cfg, _, init_d, flags_d, state, log = self._prep_env(root, {
-                "system.@system[0]": "system",
-                "network.@device[0]": "device",
-                "network.@device[0].name": "br-lan",
-                "network.@device[0].ports": "eth0",
-            })
-            dt_node = root / "zte,companion-fttr"
-            dt_node.write_text("1")
-            env_fttr = {
-                "PATH": f"{bin_dir}:/usr/bin:/bin",
-                "UCI_BIN": str(uci_bin),
-                "UCI_STATE": str(state),
-                "FTTR_DT_NODE": str(dt_node),
-            }
-            # First run: adds fttr0 and writes sentinel
-            subprocess.run(["sh", str(SCRIPT_FTTR_BRIDGE)], env=env_fttr, check=True)
-            out1 = _read_uci(state)
-            self.assertIn("fttr0", out1["network.@device[0].ports"])
-            self.assertEqual(out1["system.@system[0].zte_fttr_bridge_init"], "1")
+            self._init_root(root)
+            (root / "etc/config/system").write_text("config system\n")
+            (root / "etc/config/network").write_text(
+                "config device\n\toption name 'br-lan'\n\tlist ports 'eth0'\n"
+            )
+            (root / "etc/config/firewall").write_text("config defaults\n")
+            dt_fttr = root / "proc/device-tree/soc/ethernet@19000000/zte,companion-fttr"
+            dt_fttr.parent.mkdir(parents=True, exist_ok=True)
+            dt_fttr.write_text("1")
+            wan_init = root / "etc/init.d/zx279133-wan-ports"
+            wan_init.write_text("#!/bin/sh /etc/rc.common\nSTART=15\n")
+            wan_init.chmod(0o755)
 
-            # Subsequent upgrade after user removes fttr0 from br-lan: stays removed
-            out1["network.@device[0].ports"] = "eth0"
-            _write_uci(state, out1)
-            subprocess.run(["sh", str(SCRIPT_FTTR_BRIDGE)], env=env_fttr, check=True)
-            out2 = _read_uci(state)
-            self.assertNotIn("fttr0", out2["network.@device[0].ports"])
+            # First run: adds fttr0, enables zx279133-wan-ports, sets firewall include
+            run_applet("ferro-migrate", "run", "--phase", "main", "--root", str(root))
+            self.assertIn("fttr0", parse_uci_file(root / "etc/config/network")["@device[0]"]["ports"])
+            self.assertTrue(self._is_enabled(root, "zx279133-wan-ports"))
+            self.assertEqual(
+                parse_uci_file(root / "etc/config/firewall")["zx279133_wan_ports"]["path"],
+                "/usr/share/zx279133/fw4-wan-ports.sh",
+            )
 
-            # 99-zx279133-wan-ports: first run enables service & sets firewall include + sentinel
-            fw_conf = etc_cfg / "firewall"
-            fw_conf.write_text("config defaults\n")
-            _make_init_stub(init_d / "zx279133-wan-ports", flags_d / "wan-ports", log, "wan-ports")
-            env_wan = {
-                "PATH": f"{bin_dir}:/usr/bin:/bin",
-                "UCI_BIN": str(uci_bin),
-                "UCI_STATE": str(state),
-                "INIT_SCRIPT": str(init_d / "zx279133-wan-ports"),
-                "FIREWALL_CONF": str(fw_conf),
-            }
-            subprocess.run(["sh", str(SCRIPT_WAN_PORTS)], env=env_wan, check=True)
-            w1 = _read_uci(state)
-            self.assertTrue((flags_d / "wan-ports").exists())
-            self.assertEqual(w1["firewall.zx279133_wan_ports.path"], "/usr/share/zx279133/fw4-wan-ports.sh")
-            self.assertEqual(w1["system.@system[0].zx279133_wan_ports_init"], "1")
-
-            # Subsequent upgrade after user disables service & customizes path: preserved!
-            (flags_d / "wan-ports").unlink()
-            w1["firewall.zx279133_wan_ports.path"] = "/etc/custom-wan.sh"
-            _write_uci(state, w1)
-            log.write_text("")
-            subprocess.run(["sh", str(SCRIPT_WAN_PORTS)], env=env_wan, check=True)
-            w2 = _read_uci(state)
-            self.assertFalse((flags_d / "wan-ports").exists())
-            self.assertEqual(w2["firewall.zx279133_wan_ports.path"], "/etc/custom-wan.sh")
-            self.assertEqual(log.read_text(), "")
+            # Subsequent upgrade: user removes fttr0, disables wan-ports, customizes firewall path -> preserved!
+            (root / "etc/config/network").write_text(
+                "config device\n\toption name 'br-lan'\n\tlist ports 'eth0'\n"
+            )
+            for link in (root / "etc/rc.d").glob("*zx279133-wan-ports"):
+                link.unlink()
+            (root / "etc/config/firewall").write_text(
+                "config defaults\n\nconfig include 'zx279133_wan_ports'\n\toption path '/etc/custom-wan.sh'\n"
+            )
+            run_applet("ferro-migrate", "run", "--phase", "main", "--root", str(root))
+            self.assertNotIn("fttr0", parse_uci_file(root / "etc/config/network")["@device[0]"]["ports"])
+            self.assertFalse(self._is_enabled(root, "zx279133-wan-ports"))
+            self.assertEqual(
+                parse_uci_file(root / "etc/config/firewall")["zx279133_wan_ports"]["path"],
+                "/etc/custom-wan.sh",
+            )
 
 
 if __name__ == "__main__":

@@ -426,10 +426,10 @@ void zmeshd_roam_notify_sta_left(struct zmeshd_roam_engine *eng,
 		    e->band_seen_ms_on_owner[b] > ref_ms)
 			ref_ms = e->band_seen_ms_on_owner[b];
 	}
-	cur_left = zmesh_mac_is_zero(left_bssid) ||
+	cur_left = !left_bssid || zmesh_mac_is_zero(left_bssid) ||
 		   memcmp(e->bssid, left_bssid, 6U) == 0;
 	for (b = 0U; b < 3U; ++b) {
-		if (zmesh_mac_is_zero(left_bssid) ||
+		if (!left_bssid || zmesh_mac_is_zero(left_bssid) ||
 		    memcmp(e->band_bssid_on_owner[b], left_bssid, 6U) == 0) {
 			memset(e->band_bssid_on_owner[b], 0, 6U);
 			e->band_seen_ms_on_owner[b] = 0ULL;
@@ -441,6 +441,8 @@ void zmeshd_roam_notify_sta_left(struct zmeshd_roam_engine *eng,
 		}
 	}
 	e->is_mlo_active = (active_bands >= 2U);
+	if (active_bands == 0U)
+		e->has_rssi = false;
 
 	if (had_assoc_tracking) {
 		if (e->assoc_bssid_cnt == 0U) {

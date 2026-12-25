@@ -3,10 +3,11 @@
 
 use crate::domain::{
     clamp_supported_pon_mode_from_list, derive_short_equip_id, derive_supported_modes_from_hw,
-    derive_vendor_id, extract_driver_mode_from_status_json, find_mtd_dev_in_proc,
-    inject_capabilities_into_status_json, is_sym10g_calib_chip, normalize_pon_mode_name,
-    normalize_unicast_mac, parse_factory_cache, parse_known_pon_mode, parse_kv_file_first,
-    parse_supported_modes_bytes, pon_mode_to_id, truncate_utf8_bytes, FactoryVars,
+    derive_vendor_id, effective_pon_mac_lower, extract_driver_mode_from_status_json,
+    find_mtd_dev_in_proc, inject_capabilities_into_status_json, is_sym10g_calib_chip,
+    normalize_pon_mode_name, normalize_unicast_mac, parse_factory_cache, parse_known_pon_mode,
+    parse_kv_file_first, parse_supported_modes_bytes, pon_mode_to_id, truncate_utf8_bytes,
+    FactoryVars,
 };
 use crate::sys::{
     MgrLock, SysCtx, CALIB_STATE, FACTORY_CACHE, MOD_AUTOLOAD_FILE, PONDCTL_BIN, POND_INIT,
@@ -419,6 +420,196 @@ pub(crate) fn needs_calibration(state: &str, want_mode: &str, n6: bool) -> bool 
         != Some(want_mode)
 }
 
+fn resolve_target_pon_mode(ctx: &SysCtx, uci: &mut UciStore<'_>) -> Result<&'static str, String> {
+    let raw_mode = uci.get("pon.main.mode").unwrap_or_default();
+    if raw_mode.is_empty() {
+        Ok(clamp_supported_pon_mode(ctx, uci, "xgpon"))
+    } else if is_pon_mode_supported(ctx, uci, &raw_mode) {
+        Ok(normalize_pon_mode_name(&raw_mode))
+    } else if is_n6(ctx) {
+        // A different PON mode would select a different factory LUT.
+        Err(
+            "当前光模块没有该制式的校准数据，请选择 XG-PON、XGS-PON 或对称 10G-EPON。"
+                .to_string(),
+        )
+    } else {
+        let clamped = clamp_supported_pon_mode(ctx, uci, &raw_mode);
+        ctx.logger(
+            Some("daemon.warn"),
+            &format!(
+                "Unsupported PON mode '{raw_mode}' for current optical hardware; clamped pon.main.mode to '{clamped}'"
+            ),
+        );
+        if uci.pkg_file_exists("pon") {
+            if uci.get("pon.main").is_none() {
+                uci.set_section("pon", "main", "pon");
+            }
+            if uci.set_opt("pon", "main", "mode", clamped) {
+                uci.commit("pon");
+            }
+        }
+        Ok(clamped)
+    }
+}
+
+fn target_pon_mac_differs_from_live(
+    ctx: &SysCtx,
+    uci: &UciStore<'_>,
+    live_mac: Option<&str>,
+) -> bool {
+    let Some(live) = live_mac.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let factory_mac = ctx
+        .read_text(FACTORY_CACHE)
+        .map(|s| parse_factory_cache(&s).mac)
+        .filter(|s| !s.is_empty());
+    let uci_mac = uci.get("pon.main.macaddr").filter(|s| !s.is_empty());
+    effective_pon_mac_lower(factory_mac.as_deref(), uci_mac.as_deref())
+        .is_some_and(|want| want != live)
+}
+
+fn run_calibration_if_needed(
+    ctx: &SysCtx,
+    ponctl: &std::path::Path,
+    want_mode: &str,
+    auto_cal: &str,
+) -> Result<(), String> {
+    if auto_cal != "1" {
+        return Ok(());
+    }
+    let cal_bin = ctx.resolve(PON_CALIBRATE_BIN);
+    let n6 = is_n6(ctx);
+    let state = ctx.read_text(CALIB_STATE).unwrap_or_default();
+    if needs_calibration(&state, want_mode, n6) {
+        // A hardware marker only says a LUT was loaded, not which mode it belongs to.
+        let args: &[&str] = if n6 || !state.is_empty() {
+            &["--force"]
+        } else {
+            &[]
+        };
+        let ok = SysCtx::is_executable_path(&cal_bin) && ctx.run_quiet(&cal_bin, args, &[]);
+        if n6 && !ok {
+            let _ = ctx.run_quiet(ponctl, &["stop"], &[]);
+            return Err(format!(
+                "光模块校准失败，请检查 {want_mode} 对应的原厂校准文件和光模块型号"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Outcome of `zte-pon-mgr prepare-start` invoked by `/etc/init.d/zte-pond`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrepareStartOutcome {
+    /// Hardware is calibrated/configured and `pon` netdev is up; start `zte-pond`.
+    Ready,
+    /// No PON hardware or `pon.main.enabled=0`; skip spawning `zte-pond` cleanly.
+    Skip,
+}
+
+/// Unified pre-start lifecycle for `/etc/init.d/zte-pond` (`zte-pon-mgr prepare-start`).
+///
+/// Acquires `MgrLock`, loads `npu-pon`, handles `pon.main.enabled=0`, downs `pon` if
+/// target PON MAC differs (avoiding `-EBUSY`), runs `zte-ponctl apply` -> unified
+/// `needs_calibration(state, want_mode, is_n6)` calibration -> brings `pon` up.
+pub fn cmd_prepare_start(
+    ctx: &SysCtx,
+    uci: &mut UciStore<'_>,
+    quiet: bool,
+) -> Result<PrepareStartOutcome, String> {
+    if std::env::var("ZTE_PON_ALREADY_APPLIED").as_deref() == Ok("1") {
+        return Ok(PrepareStartOutcome::Ready);
+    }
+    if !has_pon_hardware(ctx, uci) {
+        return Ok(PrepareStartOutcome::Skip);
+    }
+
+    let _lock = MgrLock::acquire(ctx)?;
+    ctx.sync_fs();
+
+    let ponctl = ctx.ponctl_path();
+    if !ctx.is_nonempty_file(FACTORY_CACHE) && SysCtx::is_executable_path(&ponctl) {
+        let _ = ctx.run_quiet(&ponctl, &["factory"], &[]);
+    }
+
+    let enabled = uci
+        .get("pon.main.enabled")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "1".to_string());
+    let auto_cal = uci
+        .get("pon.main.auto_calibrate")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "1".to_string());
+
+    migrate_legacy_pon_mac(uci);
+
+    if enabled == "0" {
+        if let Some(dev) = find_pon_netdev(ctx, uci) {
+            let _ = ctx.run_ip_quiet(&["link", "set", "dev", &dev, "down"]);
+        }
+        if ctx.has_pon_char_dev() && SysCtx::is_executable_path(&ponctl) {
+            let _ = ctx.run_quiet(&ponctl, &["stop"], &[]);
+        }
+        return Ok(PrepareStartOutcome::Skip);
+    }
+
+    let explicit_sn = uci.get("pon.main.serial_number").unwrap_or_default();
+    if !explicit_sn.is_empty() && !zte_sys::pon::valid_sn(&explicit_sn) {
+        return Err(zte_sys::pon::SN_DIAGNOSTIC.to_string());
+    }
+
+    if !wait_for_driver(ctx) {
+        return Err("/dev/zte-pon is not available".to_string());
+    }
+
+    let pon_dev = find_pon_netdev(ctx, uci);
+    let old_mac = pon_dev
+        .as_deref()
+        .and_then(|d| ctx.read_trimmed(&format!("/sys/class/net/{d}/address")));
+
+    let want_mode = resolve_target_pon_mode(ctx, uci)?;
+    sync_npu_pon_initial_mode(ctx, want_mode);
+
+    let mut downed_for_mac = false;
+    if target_pon_mac_differs_from_live(ctx, uci, old_mac.as_deref()) {
+        if let Some(ref dev) = pon_dev {
+            let _ = ctx.run_ip_quiet(&["link", "set", "dev", dev, "down"]);
+            downed_for_mac = true;
+        }
+    }
+
+    if SysCtx::is_executable_path(&ponctl) {
+        let apply_ok = if quiet {
+            ctx.run_quiet(&ponctl, &["apply"], &[])
+        } else {
+            ctx.run_passthrough(&ponctl, &["apply"]) == 0
+        };
+        if !apply_ok {
+            if downed_for_mac {
+                if let Some(ref dev) = pon_dev {
+                    let _ = ctx.run_ip_quiet(&["link", "set", "dev", dev, "up"]);
+                }
+            }
+            return Err("zte-ponctl apply failed".to_string());
+        }
+    }
+
+    run_calibration_if_needed(ctx, &ponctl, want_mode, &auto_cal)?;
+
+    if let Some(ref dev) = pon_dev {
+        if !ctx.run_ip_quiet(&["link", "set", "dev", dev, "up"]) {
+            ctx.logger(
+                Some("daemon.warn"),
+                &format!("ip link set dev {dev} up failed"),
+            );
+        }
+    }
+
+    Ok(PrepareStartOutcome::Ready)
+}
+
 pub fn apply_pon(
     ctx: &SysCtx,
     uci: &mut UciStore<'_>,
@@ -478,36 +669,12 @@ pub fn apply_pon(
         .as_deref()
         .and_then(|d| ctx.read_trimmed(&format!("/sys/class/net/{d}/address")));
 
-    let raw_mode = uci.get("pon.main.mode").unwrap_or_default();
-    let want_mode: &'static str = if raw_mode.is_empty() {
-        clamp_supported_pon_mode(ctx, uci, "xgpon")
-    } else if is_pon_mode_supported(ctx, uci, &raw_mode) {
-        normalize_pon_mode_name(&raw_mode)
-    } else if is_n6(ctx) {
-        // A different PON mode would select a different factory LUT.
-        return Err("当前光模块没有该制式的校准数据，请选择 XG-PON、XGS-PON 或对称 10G-EPON。".to_string());
-    } else {
-        let clamped = clamp_supported_pon_mode(ctx, uci, &raw_mode);
-        ctx.logger(
-            Some("daemon.warn"),
-            &format!(
-                "Unsupported PON mode '{raw_mode}' for current optical hardware; clamped pon.main.mode to '{clamped}'"
-            ),
-        );
-        if uci.pkg_file_exists("pon") {
-            if uci.get("pon.main").is_none() {
-                uci.set_section("pon", "main", "pon");
-            }
-            if uci.set_opt("pon", "main", "mode", clamped) {
-                uci.commit("pon");
-            }
-        }
-        clamped
-    };
+    let want_mode = resolve_target_pon_mode(ctx, uci)?;
 
     sync_npu_pon_initial_mode(ctx, want_mode);
     let drv_mode = driver_current_pon_mode(ctx);
     let mut mode_switch = false;
+    let mut downed_for_mac = false;
     if force_reinit || drv_mode.is_some_and(|dm| dm != want_mode) {
         mode_switch = true;
         if !stop_pon_instance(ctx) {
@@ -517,6 +684,14 @@ pub fn apply_pon(
             if !ctx.run_ip_quiet(&["link", "set", "dev", dev, "down"]) {
                 return Err("切换制式时未能停用光口接口".to_string());
             }
+        }
+    } else if target_pon_mac_differs_from_live(ctx, uci, old_mac.as_deref()) {
+        // Kernel `zx279133_pon_set_mac_address()` calls `eth_mac_addr()`, which returns
+        // `-EBUSY` when `pon` is IFF_UP. Temporarily bring `pon` down before `zte-ponctl apply`
+        // so runtime PON MAC edits apply immediately without silent `-EBUSY` drops.
+        if let Some(ref dev) = pon_dev {
+            let _ = ctx.run_ip_quiet(&["link", "set", "dev", dev, "down"]);
+            downed_for_mac = true;
         }
     }
 
@@ -531,23 +706,15 @@ pub fn apply_pon(
         ctx.run_passthrough(&ponctl, apply_args) == 0
     };
     if !apply_ok {
+        if downed_for_mac {
+            if let Some(ref dev) = pon_dev {
+                let _ = ctx.run_ip_quiet(&["link", "set", "dev", dev, "up"]);
+            }
+        }
         return Err("zte-ponctl apply failed".to_string());
     }
 
-    let cal_bin = ctx.resolve(PON_CALIBRATE_BIN);
-    if auto_cal == "1" {
-        let n6 = is_n6(ctx);
-        let state = ctx.read_text(CALIB_STATE).unwrap_or_default();
-        if needs_calibration(&state, want_mode, n6) {
-            // A hardware marker only says a LUT was loaded, not which mode it belongs to.
-            let args: &[&str] = if n6 || !state.is_empty() { &["--force"] } else { &[] };
-            let ok = SysCtx::is_executable_path(&cal_bin) && ctx.run_quiet(&cal_bin, args, &[]);
-            if n6 && !ok {
-                let _ = ctx.run_quiet(&ponctl, &["stop"], &[]);
-                return Err(format!("光模块校准失败，请检查 {want_mode} 对应的原厂校准文件和光模块型号"));
-            }
-        }
-    }
+    run_calibration_if_needed(ctx, &ponctl, want_mode, &auto_cal)?;
 
     if let Some(ref dev) = pon_dev {
         let _ = ctx.run_ip_quiet(&["link", "set", "dev", dev, "up"]);

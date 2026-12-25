@@ -1582,3 +1582,194 @@ fn test_fttr_event_state_file_sanitize_and_hotplug_isolation() {
     }
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn apply_mac_sync_board_updates_board_json_and_uci_under_net_tx_lock() {
+    use crate::ponctl::sync_board_and_br_lan_uci;
+    use ferro_common::{json::JsonValue, locks};
+
+    let base = std::env::temp_dir().join(format!(
+        "zte-pon-sync-board-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(base.join("etc/config")).unwrap();
+
+    // 1. Seed /etc/board.json and /etc/config/network with legacy br-lan MAC + duplicate slave MACs.
+    fs::write(
+        base.join("etc/board.json"),
+        "{\n  \"model\": {\"id\": \"zte,g100s-17n3\"},\n  \"network_device\": {\"br-lan\": {\"macaddr\": \"02:11:22:33:44:08\"}}\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        base.join("etc/config/network"),
+        "config device\n\toption name 'br-lan'\n\toption type 'bridge'\n\toption macaddr '02:11:22:33:44:08'\n\n\
+         config device\n\toption name 'lan1'\n\toption macaddr '00:11:22:33:44:01'\n\n\
+         config device\n\toption name 'lan2'\n\toption macaddr '00:11:22:33:44:01'\n\n\
+         config device\n\toption name 'lan3'\n\toption macaddr '00:11:22:33:44:03'\n",
+    )
+    .unwrap();
+
+    let port_macs = vec![
+        "00:11:22:33:44:08".to_string(),
+        "00:11:22:33:44:01".to_string(),
+    ];
+    sync_board_and_br_lan_uci(
+        &base,
+        "00:11:22:33:44:00",
+        Some("02:11:22:33:44:08"),
+        &port_macs,
+    )
+    .unwrap();
+
+    // board.json updated atomically with label br-lan MAC
+    let board_raw = fs::read_to_string(base.join("etc/board.json")).unwrap();
+    let board_doc = JsonValue::parse(&board_raw).unwrap();
+    assert_eq!(
+        board_doc
+            .get("network_device")
+            .and_then(|v| v.get("br-lan"))
+            .and_then(|v| v.get_str("macaddr")),
+        Some("00:11:22:33:44:00")
+    );
+    // network UCI migrated legacy br-lan MAC & dropped duplicate lan1/lan2 MAC, keeping unique lan3 MAC!
+    let net_pkg = ferro_common::uci::UciPackage::load(&base, "network").unwrap();
+    let devs = net_pkg.sections_of_type("device");
+    assert_eq!(devs[0].get("macaddr"), None, "legacy br-lan MAC must be cleared");
+    assert_eq!(devs[1].get("macaddr"), None, "duplicate lan1 MAC must be cleared");
+    assert_eq!(devs[2].get("macaddr"), None, "duplicate lan2 MAC must be cleared");
+    assert_eq!(
+        devs[3].get("macaddr"),
+        Some("00:11:22:33:44:03"),
+        "unique lan3 MAC must be preserved"
+    );
+
+    // 2. Explicit custom non-colliding br-lan MAC MUST be preserved!
+    fs::write(
+        base.join("etc/config/network"),
+        "config device\n\toption name 'br-lan'\n\toption type 'bridge'\n\toption macaddr '02:de:ad:be:ef:01'\n",
+    )
+    .unwrap();
+    sync_board_and_br_lan_uci(
+        &base,
+        "00:11:22:33:44:00",
+        Some("02:11:22:33:44:08"),
+        &port_macs,
+    )
+    .unwrap();
+    let net_pkg2 = ferro_common::uci::UciPackage::load(&base, "network").unwrap();
+    assert_eq!(
+        net_pkg2.sections_of_type("device")[0].get("macaddr"),
+        Some("02:de:ad:be:ef:01"),
+        "custom non-colliding br-lan MAC must be preserved"
+    );
+
+    // 3. Colliding br-lan MAC equal to PON/LAN port MAC MUST be cleared!
+    fs::write(
+        base.join("etc/config/network"),
+        "config device\n\toption name 'br-lan'\n\toption type 'bridge'\n\toption macaddr '00:11:22:33:44:08'\n",
+    )
+    .unwrap();
+    sync_board_and_br_lan_uci(
+        &base,
+        "00:11:22:33:44:00",
+        Some("02:11:22:33:44:08"),
+        &port_macs,
+    )
+    .unwrap();
+    let net_pkg3 = ferro_common::uci::UciPackage::load(&base, "network").unwrap();
+    assert_eq!(net_pkg3.sections_of_type("device")[0].get("macaddr"), None);
+
+    // 4. FERRO_NET_TX_LOCK serializes sync_board_and_br_lan_uci against concurrent writers.
+    let guard = locks::acquire_under(&base, locks::FERRO_NET_TX_LOCK).unwrap();
+    let base_t = base.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let h = std::thread::spawn(move || {
+        let r = sync_board_and_br_lan_uci(&base_t, "00:11:22:33:44:00", None, &[]);
+        tx.send(r).unwrap();
+    });
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_millis(80)).is_err(),
+        "sync_board_and_br_lan_uci must wait on FERRO_NET_TX_LOCK"
+    );
+    drop(guard);
+    assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap().is_ok());
+    h.join().unwrap();
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn set_iface_mac_recovers_ebusy_with_down_set_up_and_restores_up_on_error() {
+    use crate::os_ffi::{EBUSY, EIO, IFF_UP};
+    use crate::ponctl::io::{set_iface_mac_with, NetdevMacOps};
+
+    struct MockMacOps {
+        cur_mac: [u8; 6],
+        flags: i16,
+        fail_when_down: bool,
+        trace: Vec<String>,
+    }
+
+    impl NetdevMacOps for MockMacOps {
+        fn get_hwaddr(&mut self, _ifname: &str) -> Result<[u8; 6], i32> {
+            self.trace.push("get_hwaddr".to_string());
+            Ok(self.cur_mac)
+        }
+        fn set_hwaddr(&mut self, _ifname: &str, mac: &[u8; 6]) -> Result<(), i32> {
+            self.trace.push(format!("set_hwaddr(up={})", (self.flags & IFF_UP) != 0));
+            if (self.flags & IFF_UP) != 0 {
+                return Err(-EBUSY);
+            }
+            if self.fail_when_down {
+                return Err(-EIO);
+            }
+            self.cur_mac = *mac;
+            Ok(())
+        }
+        fn get_flags(&mut self, _ifname: &str) -> Result<i16, i32> {
+            self.trace.push("get_flags".to_string());
+            Ok(self.flags)
+        }
+        fn set_flags(&mut self, _ifname: &str, flags: i16) -> Result<(), i32> {
+            self.flags = flags;
+            self.trace.push(format!("set_flags(up={})", (flags & IFF_UP) != 0));
+            Ok(())
+        }
+    }
+
+    // 1. Live pon UP -> -EBUSY -> down -> SIOCSIFHWADDR succeeds -> restored UP!
+    let target = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+    let mut ops = MockMacOps {
+        cur_mac: [0x02, 0x01, 0x02, 0x03, 0x04, 0x08],
+        flags: IFF_UP | 0x40,
+        fail_when_down: false,
+        trace: Vec::new(),
+    };
+    assert_eq!(set_iface_mac_with(&mut ops, "pon", &target), Ok(true));
+    assert_eq!(ops.cur_mac, target);
+    assert_eq!(ops.flags, IFF_UP | 0x40);
+    assert_eq!(
+        ops.trace,
+        vec![
+            "get_hwaddr",
+            "set_hwaddr(up=true)",
+            "get_flags",
+            "set_flags(up=false)",
+            "set_hwaddr(up=false)",
+            "set_flags(up=true)",
+        ]
+    );
+
+    // 2. Identical MAC -> fast no-op without touching flags!
+    ops.trace.clear();
+    assert_eq!(set_iface_mac_with(&mut ops, "pon", &target), Ok(false));
+    assert_eq!(ops.trace, vec!["get_hwaddr"]);
+
+    // 3. Even if set_hwaddr fails after downing, IFF_UP is STILL restored!
+    let target2 = [0x02, 0x99, 0x88, 0x77, 0x66, 0x55];
+    ops.fail_when_down = true;
+    ops.trace.clear();
+    assert_eq!(set_iface_mac_with(&mut ops, "pon", &target2), Err(-EIO));
+    assert_eq!(ops.flags, IFF_UP | 0x40, "IFF_UP must be restored even on error");
+}

@@ -40,6 +40,7 @@ fttr_log_err(const char *fmt, ...)
 #define FTTR_ONU_RANGING_SEC	10LL	/* G.984.3 TO1: ONU falls back to O3 after 10 s in O4 */
 #define FTTR_OMCI_RETRY_SEC	6LL	/* doubled after every attempt */
 #define FTTR_OMCI_MAX_TRIES	5U
+#define FTTR_REREG_TIMEOUTS	2U
 #define FTTR_OMCI_MAX_UNIS	8U
 #define FTTR_MAX_ALARMS		32U
 #define FTTR_MIB_MAX_ENTRIES	4096U
@@ -361,6 +362,8 @@ struct fttr_onu {
 	uint8_t prov_resends;
 	bool prov_failed;	/* a request the service depends on was rejected */
 	bool mib_counts;	/* the ONU maintains its MIB data sync counter */
+	bool mib_check;		/* asked for its data GEM port, because the counter is 0 */
+	bool mib_zero_logged;	/* the answer to that is in the log */
 	uint8_t telemetry_turn;
 	bool omci_has_veip;
 	bool omci_tcont_seen;
@@ -374,6 +377,8 @@ struct fttr_onu {
 	uint16_t omci_usq_tcont;	/* the T-CONT that queue feeds */
 	uint16_t omci_ds_queue;
 	uint8_t prov_tries;	/* attempts since the ONU entered O5 */
+	uint8_t omci_timeouts;	/* OMCI runs in a row that ended in a timeout, this O5 */
+	uint8_t omci_relocks;	/* solo-OMCI laser relocks since it was provisioned */
 	/* Captured MIB upload snapshot (heap-allocated, freed via omci_olt_free_onu) */
 	struct fttr_mib_entry *mib_entries;
 	uint32_t mib_count;
@@ -521,6 +526,7 @@ int zx201_olt_set_laser(struct fttr_ctx *ctx, bool on);
 void zx201_laser_lease_feed(struct fttr_ctx *ctx);
 void zx201_olt_laser_lease_lost(struct fttr_ctx *ctx);
 void zx201_olt_relight_complete(struct fttr_ctx *ctx);
+void zx201_olt_relock_reset(struct fttr_ctx *ctx);
 const char *zx201_laser_lease_name(const struct fttr_ctx *ctx);
 bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx);
 int zx201_olt_onu_stats(struct fttr_ctx *ctx, unsigned int id,

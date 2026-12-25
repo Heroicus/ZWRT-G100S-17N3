@@ -7,7 +7,7 @@ use super::reconcile::{
 };
 use crate::domain::{add_unique, is_valid_vid, uci_is_enabled, word_in_list};
 use crate::hardware::get_pon_dev;
-use crate::sys::{BindReqCleanup, MgrLock, SysCtx, IPTV_CTL_BIN};
+use crate::sys::{acquire_net_tx_lock, BindReqCleanup, MgrLock, SysCtx, IPTV_CTL_BIN};
 use crate::topology::{
     collect_iptv_active_pon_devs, detect_iptv_installed, find_l3_iface_using_dev,
     find_unmanaged_bridge_using_dev, get_bridge_effective_ports, get_section_ports,
@@ -18,6 +18,7 @@ use zte_sys::json::JsonWriter;
 
 pub fn cmd_bind_wan(ctx: &SysCtx, uci: &mut UciStore<'_>, args: &[String]) -> Result<String, String> {
     let _lock = MgrLock::acquire(ctx)?;
+    let net_tx_lock = acquire_net_tx_lock(ctx)?;
     let mut cleanup = BindReqCleanup::new(ctx, args.is_empty());
     let req = load_bind_req(ctx, args, &mut cleanup)?;
 
@@ -311,6 +312,7 @@ pub fn cmd_bind_wan(ctx: &SysCtx, uci: &mut UciStore<'_>, args: &[String]) -> Re
         return Err("提交 network UCI 配置失败".to_string());
     }
     uci.end_tx();
+    drop(net_tx_lock);
 
     ensure_firewall_wan_zone(ctx, uci, "wan");
     if wan6_bound {

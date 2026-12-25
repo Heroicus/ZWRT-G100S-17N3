@@ -215,7 +215,7 @@ pub fn compile_ruleset_with_contract(
     //    NEVER touches `ct mark` (exclusively owned by Patch 317 SQM).
     emit_mangle_prerouting(&mut out, cfg, contract, multiwan_rules, vpn_rules)?;
 
-    // 5. `mangle_forward`: MSS Clamping + Intent-to-HQoS NPU 8-Queue Tagging (`ct mark` 0x5351xxxx ONLY)
+    // 5. `mangle_forward`: MSS Clamping + Intent-to-HQoS NPU 8-Queue Tagging (`ct mark` 0x5300xxxx ONLY)
     emit_mangle_forward(&mut out, cfg, contract)?;
 
     // 6. `input` + per-zone input chains (strict isolation for guest/iot/wan)
@@ -625,8 +625,8 @@ fn emit_mangle_forward(
     let has_gaming_v6 = cfg.gaming_clients.iter().any(|g| g.ipv6.is_some());
 
     // Emit specific per-client overrides when a client specifies a custom queue/DSCP,
-    // plus fast set-based rules for default game queue (Q1 = 0x535128d1).
-    let default_game_mark = hqos_target_ctmark("game").unwrap_or(0x5351_28d1);
+    // plus fast set-based rules for default game queue (Q1 = 0x530028d1).
+    let default_game_mark = hqos_target_ctmark("game").unwrap_or(0x5300_28d1);
     let default_game_stmt = contract
         .nft_set_ct_mark_expr(&MetadataOwner::SqmClassifier, default_game_mark)
         .map_err(|e| vec![e.to_string()])?;
@@ -940,7 +940,7 @@ fn emit_forward_chains(
     .unwrap();
 
     // 1 & 2. Frozen P0-06 Unified Flowtable Admission Policy:
-    //   Stage 1: L7 App Drop (0x5351fffe) + Quarantine drops strictly BEFORE flow add @ft
+    //   Stage 1: L7 App Drop (0x5300fffe) + Quarantine drops strictly BEFORE flow add @ft
     //   Stage 2-5: Flowtable admission guarded against IPsec xfrm*, WireGuard wg*,
     //              VPN exemption marks, FlowtableGate deny marks, TUN-XDP proxy marks, and multicast
     for rule in ordered_forward {

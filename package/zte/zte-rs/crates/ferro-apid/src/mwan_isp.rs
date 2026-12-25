@@ -6,7 +6,7 @@
 //! - Zero external crates (pure `std` + `zte_sys`, `zwrt_fw` + internal helpers).
 //! - Deterministic WAN mark (`0x11..=0x18`, masked within `META_MASK_MULTIWAN = 0x0000_00ff`)
 //!   and routing table (`201..=208`) allocation strictly disjoint from:
-//!   - Patch 317 SQM exclusive 32-bit `ct mark` (`0x5351_xxxx` — NEVER touched by Multi-WAN!),
+//!   - Patch 317 SQM exclusive 32-bit `ct mark` (`0x5300_xxxx` — NEVER touched by Multi-WAN!),
 //!   - `zwrt-fw` `ProxyBypass` `[15:8]`, `VpnExemption` `[19:16]`, `FlowtableGate` `[23:20]`,
 //!     and `PolicyGeneration` `[31:24]` (all preserved via masked RMW),
 //!   - `ferro-ipsec-gw` (`0x42/0xff`, table `42`), `ferro_tproxy` (`0x01`/`0xff`, table `100`),
@@ -32,14 +32,27 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use zte_sys::json::JsonWriter;
+#[cfg(any(target_os = "linux", test))]
+use zte_sys::libc_ffi::AF_INET;
 use zte_sys::libc_ffi::{kill, monotonic_ms, SIGHUP};
 use zwrt_fw::META_MASK_MULTIWAN;
+#[cfg(any(target_os = "linux", test))]
+use zwrt_netd::netlink::{NlAttrIter, NlMsgBuilder, NLA_F_NESTED, NLM_F_DUMP, NLM_F_REQUEST};
 
 use crate::crypto::random_hex_token;
-use crate::domains_net::{find_json_array_body, parse_uci_file, split_json_array_objects};
-use crate::http::{extract_json_bool, extract_json_string, HttpRequest, HttpResponse};
+use crate::domains_net::{
+    find_json_array_body, parse_firewall_zone_map, parse_uci_file, split_json_array_objects,
+};
+use crate::http::{
+    extract_json_bool, extract_json_string, extract_json_u64, HttpRequest, HttpResponse,
+};
 use crate::infra::json::find_json_object_raw;
 use crate::infra::sys::write_file_atomic;
+use crate::infra::tx::{
+    apply_sync_bundle, commit_timed_tx, ReloadHook, TxBundle, TxCommitResult, TxError,
+    TxFileChange, DEFAULT_MIN_CONFIRM_MS,
+};
+use crate::infra::tx_schema::{validate_mwan_bundle, validate_network_uci};
 use crate::live_hw::run_cmd_capture_timeout;
 use crate::snapshot::{resolve_in_sysroot, BoardCapabilities};
 
@@ -53,11 +66,39 @@ pub const MWAN_MARK_BASE: u32 = 0x11;
 pub const MWAN_TABLE_BASE: u32 = 201;
 pub const MWAN_RULE_PRIO_BASE: u32 = 10_101;
 pub const MWAN_MAX_WANS: usize = 8;
+pub const MWAN_PROBE_INTERVAL_MIN_MS: u64 = 1_000;
+pub const MWAN_PROBE_INTERVAL_DEFAULT_MS: u64 = 2_000;
+pub const MWAN_PROBE_INTERVAL_MAX_MS: u64 = 3_000;
+#[cfg(any(target_os = "linux", test))]
+const MWAN_PROBE_FAIL_THRESHOLD: u8 = 2;
+#[cfg(any(target_os = "linux", test))]
+const MWAN_PROBE_RECOVER_THRESHOLD: u8 = 2;
 const WAN_SYNC_INTERVAL_MS: u64 = 30_000;
+
+// Netfilter ctnetlink UAPI constants (linux/netfilter/nfnetlink*.h)
+pub const NETLINK_NETFILTER: i32 = 12;
+pub const NFNL_SUBSYS_CTNETLINK: u16 = 1;
+pub const IPCTNL_MSG_CT_NEW: u16 = 0;
+pub const IPCTNL_MSG_CT_GET: u16 = 1;
+pub const IPCTNL_MSG_CT_DELETE: u16 = 2;
+#[cfg(any(target_os = "linux", test))]
+const CTA_TUPLE_ORIG: u16 = 1;
+#[cfg(any(target_os = "linux", test))]
+const CTA_TUPLE_REPLY: u16 = 2;
+#[cfg(any(target_os = "linux", test))]
+const CTA_TUPLE_IP: u16 = 1;
+#[cfg(any(target_os = "linux", test))]
+const CTA_IP_V4_SRC: u16 = 1;
+#[cfg(any(target_os = "linux", test))]
+const CTA_IP_V4_DST: u16 = 2;
 
 static MWAN_LOCK: Mutex<()> = Mutex::new(());
 static LAST_WAN_SYNC_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_WAN_STATE_FP: AtomicU64 = AtomicU64::new(u64::MAX);
+#[cfg(target_os = "linux")]
+static MWAN_WAKE_TX_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+static WAN_PROBE_TRACKER: Mutex<Option<WanProbeTracker>> = Mutex::new(None);
+static LAST_WAN_SNAPSHOT: Mutex<Option<BTreeMap<String, (bool, String)>>> = Mutex::new(None);
 
 /// China Telecom (中国电信 AS4134/AS4809) canonical non-overlapping IPv4 supernets.
 pub const ISP_CT_CIDRS: &[&str] = &[
@@ -277,12 +318,21 @@ pub struct WanSlot {
     pub device: String,
     pub proto: String,
     pub up: bool,
+    pub reachable: bool,
     pub ip: String,
     pub gateway: String,
     pub mark: u32,
     pub table: u32,
     pub metric: u32,
     pub uci_weight: Option<u32>,
+}
+
+impl WanSlot {
+    /// True iff both L2/L3 interface state (`up`) and active L3 reachability probe (`reachable`) are healthy.
+    #[inline]
+    pub fn effective_up(&self) -> bool {
+        self.up && self.reachable
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -301,6 +351,8 @@ pub struct MwanPolicyConfig {
     pub enabled: bool,
     pub mode: String, // "failover" | "weighted_balance" | "isp_routing"
     pub sticky_hash: bool,
+    pub probe_interval_ms: u64,
+    pub slot_map: BTreeMap<String, u8>,
     pub weights: BTreeMap<String, u32>,
     pub isp_routes: BTreeMap<String, String>, // keys: ct, cu, cm, cernet
     pub custom_routes: Vec<CustomMwanRoute>,
@@ -317,9 +369,816 @@ impl Default for MwanPolicyConfig {
             enabled: false,
             mode: "isp_routing".to_string(),
             sticky_hash: true,
+            probe_interval_ms: MWAN_PROBE_INTERVAL_DEFAULT_MS,
+            slot_map: BTreeMap::new(),
             weights: BTreeMap::new(),
             isp_routes,
             custom_routes: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WanProbeEntry {
+    pub reachable: bool,
+    pub consecutive_fails: u8,
+    pub consecutive_oks: u8,
+}
+
+/// Hysteresis tracker for active L3 WAN health probing.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WanProbeTracker {
+    entries: BTreeMap<String, WanProbeEntry>,
+}
+
+impl WanProbeTracker {
+    #[cfg(test)]
+    pub(crate) fn is_reachable(&self, iface: &str) -> bool {
+        self.entries.get(iface).map(|e| e.reachable).unwrap_or(true)
+    }
+
+    pub(crate) fn snapshot_reachability(&self) -> BTreeMap<String, bool> {
+        self.entries
+            .iter()
+            .map(|(k, v)| (k.clone(), v.reachable))
+            .collect()
+    }
+
+    /// Record one L3 probe sample for `iface`. Returns `true` iff `reachable` transitioned.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn record_sample(&mut self, iface: &str, link_up: bool, probe_ok: bool) -> bool {
+        let entry = self
+            .entries
+            .entry(iface.to_string())
+            .or_insert_with(|| WanProbeEntry {
+                reachable: link_up,
+                consecutive_fails: 0,
+                consecutive_oks: 0,
+            });
+        let prev = entry.reachable;
+        if !link_up {
+            entry.reachable = false;
+            entry.consecutive_fails = 0;
+            entry.consecutive_oks = 0;
+        } else if probe_ok {
+            entry.consecutive_fails = 0;
+            entry.consecutive_oks = entry.consecutive_oks.saturating_add(1);
+            if !entry.reachable && entry.consecutive_oks >= MWAN_PROBE_RECOVER_THRESHOLD {
+                entry.reachable = true;
+            }
+        } else {
+            entry.consecutive_oks = 0;
+            entry.consecutive_fails = entry.consecutive_fails.saturating_add(1);
+            if entry.reachable && entry.consecutive_fails >= MWAN_PROBE_FAIL_THRESHOLD {
+                entry.reachable = false;
+            }
+        }
+        entry.reachable != prev
+    }
+
+    pub(crate) fn mark_link_down(&mut self, iface: &str) {
+        if let Some(e) = self.entries.get_mut(iface) {
+            e.reachable = false;
+            e.consecutive_fails = 0;
+            e.consecutive_oks = 0;
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// Strictly bound L3 target prober: NEVER falls back to an unbound socket if `SO_BINDTODEVICE` fails!
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn probe_target_with_binder<B, C>(
+    bind_dev: &str,
+    target_ip: Ipv4Addr,
+    target_port: u16,
+    bind_fn: B,
+    connect_fn: C,
+) -> bool
+where
+    B: FnOnce(&str) -> Result<(), i32>,
+    C: FnOnce(Ipv4Addr, u16) -> bool,
+{
+    let dev = bind_dev.trim();
+    if dev.is_empty() || dev.len() > 15 || dev.bytes().any(|b| b == 0) {
+        return false;
+    }
+    if bind_fn(dev).is_err() {
+        return false;
+    }
+    connect_fn(target_ip, target_port)
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+struct NfGenMsg {
+    nfgen_family: u8,
+    version: u8,
+    res_id: u16,
+}
+
+/// Build an `AF_NETLINK` `NFNL_SUBSYS_CTNETLINK` `IPCTNL_MSG_CT_GET` IPv4 dump request.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn build_ctnetlink_dump_v4(seq: u32) -> Vec<u8> {
+    let msg_type = (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_GET;
+    let mut b = NlMsgBuilder::new(msg_type, NLM_F_REQUEST | NLM_F_DUMP, seq);
+    b.push_struct(&NfGenMsg {
+        nfgen_family: AF_INET as u8,
+        version: 0,
+        res_id: 0,
+    });
+    b.finish()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn find_ipv4_in_tuple(tuple_bytes: &[u8], addr_attr: u16) -> Option<Ipv4Addr> {
+    for (ty, val) in NlAttrIter::new(tuple_bytes) {
+        if ty == CTA_TUPLE_IP {
+            for (ip_ty, ip_val) in NlAttrIter::new(val) {
+                if ip_ty == addr_attr && ip_val.len() == 4 {
+                    return Some(Ipv4Addr::new(ip_val[0], ip_val[1], ip_val[2], ip_val[3]));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Inspect a `ctnetlink` `IPCTNL_MSG_CT_NEW` payload (after the 16-byte `NlMsgHdr`):
+/// if the flow's reply-dst (SNAT WAN IP) or orig-src matches `target_ip`, return the raw
+/// `CTA_TUPLE_ORIG` attribute payload so we can issue an exact `IPCTNL_MSG_CT_DELETE`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn extract_matching_orig_tuple_v4(
+    payload: &[u8],
+    target_ip: Ipv4Addr,
+) -> Option<Vec<u8>> {
+    if payload.len() < 4 || payload[0] != AF_INET as u8 {
+        return None;
+    }
+    let mut orig_tuple: Option<&[u8]> = None;
+    let mut matched = false;
+    for (ty, val) in NlAttrIter::new(&payload[4..]) {
+        if ty == CTA_TUPLE_ORIG {
+            orig_tuple = Some(val);
+            if find_ipv4_in_tuple(val, CTA_IP_V4_SRC) == Some(target_ip) {
+                matched = true;
+            }
+        } else if ty == CTA_TUPLE_REPLY {
+            if find_ipv4_in_tuple(val, CTA_IP_V4_DST) == Some(target_ip) {
+                matched = true;
+            }
+        }
+    }
+    if matched {
+        orig_tuple.map(|t| t.to_vec())
+    } else {
+        None
+    }
+}
+
+/// Build an `AF_NETLINK` `NFNL_SUBSYS_CTNETLINK` `IPCTNL_MSG_CT_DELETE` message for a specific
+/// IPv4 `CTA_TUPLE_ORIG` payload extracted from a conntrack dump.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn build_ctnetlink_delete_v4(seq: u32, orig_tuple_payload: &[u8]) -> Vec<u8> {
+    let msg_type = (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_DELETE;
+    let mut b = NlMsgBuilder::new(msg_type, NLM_F_REQUEST, seq);
+    b.push_struct(&NfGenMsg {
+        nfgen_family: AF_INET as u8,
+        version: 0,
+        res_id: 0,
+    });
+    b.put_attr(CTA_TUPLE_ORIG | NLA_F_NESTED, orig_tuple_payload);
+    b.finish()
+}
+
+/// Detect which WAN interfaces require stale-flow drain (Patch 749 NPU flush + ctnetlink delete):
+/// - Any WAN transitioning `effective_up: true -> false` (link down or active L3 failover)
+/// - Any online WAN whose IPv4 address changed (PPPoE / DHCP redial)
+pub(crate) fn detect_stale_flow_drains(
+    prev: &BTreeMap<String, (bool, String)>,
+    curr: &[WanSlot],
+) -> Vec<(String, String)> {
+    let mut drains = Vec::new();
+    let curr_map: BTreeMap<&str, &WanSlot> = curr.iter().map(|s| (s.iface.as_str(), s)).collect();
+    for (iface, (was_up, old_ip)) in prev {
+        match curr_map.get(iface.as_str()) {
+            Some(slot) => {
+                let now_up = slot.effective_up();
+                if *was_up && !now_up {
+                    drains.push((iface.clone(), old_ip.clone()));
+                } else if *was_up && now_up && !old_ip.is_empty() && old_ip != &slot.ip {
+                    drains.push((iface.clone(), old_ip.clone()));
+                }
+            }
+            None if *was_up => {
+                drains.push((iface.clone(), old_ip.clone()));
+            }
+            None => {}
+        }
+    }
+    drains
+}
+
+/// Snapshot current `(iface -> (effective_up, ip))` state for transition detection.
+fn snapshot_wan_state(slots: &[WanSlot]) -> BTreeMap<String, (bool, String)> {
+    slots
+        .iter()
+        .map(|s| (s.iface.clone(), (s.effective_up(), s.ip.clone())))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+mod live_net {
+    use super::*;
+    use std::io;
+    use std::os::raw::{c_int, c_void};
+    use zte_sys::libc_ffi::{
+        bind, close, connect, fcntl, getsockopt, poll, pollfd, recvfrom, sendto, setsockopt,
+        socket, socklen_t, sockaddr_in, timeval, AF_NETLINK, EINPROGRESS, EINTR, F_GETFL, F_SETFL,
+        O_NONBLOCK, OwnedFd, POLLIN, POLLOUT, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_RAW, SOCK_STREAM,
+        SOL_SOCKET, SO_BINDTODEVICE, SO_RCVTIMEO,
+    };
+    use zwrt_netd::netlink::{
+        NlMsgIter, SockAddrNl, NETLINK_ROUTE, NLMSG_DONE, NLMSG_ERROR, RTM_DELADDR, RTM_DELLINK,
+        RTM_DELROUTE, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE,
+    };
+
+    const SO_ERROR_LINUX: c_int = 4;
+    const SO_MARK_LINUX: c_int = 36;
+    const F_GETFD: c_int = 1;
+    const F_SETFD: c_int = 2;
+    const FD_CLOEXEC: c_int = 1;
+    const RTMGRP_LINK: u32 = 0x01;
+    const RTMGRP_IPV4_IFADDR: u32 = 0x10;
+    const RTMGRP_IPV4_ROUTE: u32 = 0x40;
+    const MWAN_PROBE_TIMEOUT_MS: c_int = 800;
+    const DEFAULT_PROBE_TARGETS: &[([u8; 4], u16)] = &[([223, 5, 5, 5], 53), ([119, 29, 29, 29], 53)];
+    const MAX_CT_DELETE_PER_FAILOVER: usize = 4096;
+
+    extern "C" {
+        fn pipe(fds: *mut c_int) -> c_int;
+    }
+
+    pub(super) fn probe_tcp_bound(
+        bind_dev: &str,
+        mark: u32,
+        target_ip: Ipv4Addr,
+        target_port: u16,
+    ) -> bool {
+        let fd = unsafe { socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) };
+        if fd < 0 {
+            return false;
+        }
+        let owned = OwnedFd(fd);
+
+        probe_target_with_binder(
+            bind_dev,
+            target_ip,
+            target_port,
+            |dev| {
+                let mut ifbuf = [0u8; 16];
+                let bytes = dev.as_bytes();
+                ifbuf[..bytes.len()].copy_from_slice(bytes);
+                let rc = unsafe {
+                    setsockopt(
+                        owned.raw(),
+                        SOL_SOCKET,
+                        SO_BINDTODEVICE,
+                        ifbuf.as_ptr() as *const c_void,
+                        (bytes.len() + 1) as socklen_t,
+                    )
+                };
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error().raw_os_error().unwrap_or(-1))
+                }
+            },
+            |ip, port| {
+                // Best-effort SO_MARK so lookup also hits per-WAN table 201..208 if needed.
+                let m: u32 = mark & MWAN_MARK_MASK;
+                unsafe {
+                    let _ = setsockopt(
+                        owned.raw(),
+                        SOL_SOCKET,
+                        SO_MARK_LINUX,
+                        &m as *const u32 as *const c_void,
+                        std::mem::size_of::<u32>() as socklen_t,
+                    );
+                }
+
+                let mut sa = sockaddr_in::default();
+                sa.sin_family = AF_INET as u16;
+                sa.sin_port = port.to_be();
+                sa.sin_addr.s_addr = u32::from_ne_bytes(ip.octets());
+
+                let rc = unsafe {
+                    connect(
+                        owned.raw(),
+                        &sa as *const sockaddr_in as *const c_void,
+                        std::mem::size_of::<sockaddr_in>() as socklen_t,
+                    )
+                };
+                if rc == 0 {
+                    return true;
+                }
+                let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if errno != EINPROGRESS {
+                    return false;
+                }
+                let mut pfd = pollfd {
+                    fd: owned.raw(),
+                    events: POLLOUT,
+                    revents: 0,
+                };
+                let prc = unsafe { poll(&mut pfd as *mut pollfd, 1, MWAN_PROBE_TIMEOUT_MS) };
+                if prc <= 0 {
+                    return false;
+                }
+                let mut so_err: c_int = -1;
+                let mut len = std::mem::size_of::<c_int>() as socklen_t;
+                let g = unsafe {
+                    getsockopt(
+                        owned.raw(),
+                        SOL_SOCKET,
+                        SO_ERROR_LINUX,
+                        &mut so_err as *mut c_int as *mut c_void,
+                        &mut len,
+                    )
+                };
+                g == 0 && so_err == 0
+            },
+        )
+    }
+
+    pub(super) fn probe_wan_l3_live(slot: &WanSlot) -> bool {
+        if !slot.up || slot.device.is_empty() {
+            return false;
+        }
+        for &(octets, port) in DEFAULT_PROBE_TARGETS {
+            if probe_tcp_bound(&slot.device, slot.mark, Ipv4Addr::from(octets), port) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Best-effort raw AF_NETLINK `NFNL_SUBSYS_CTNETLINK` `IPCTNL_MSG_CT_DELETE` for all
+    /// IPv4 conntrack entries using `old_ip` (returns Ok(0) gracefully if `nf_conntrack_netlink`
+    /// is not loaded; zero `conntrack` CLI spawn!).
+    pub(super) fn flush_conntrack_for_ipv4_netlink(old_ip: Ipv4Addr) -> io::Result<usize> {
+        let fd = unsafe { socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_NETFILTER) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let owned = OwnedFd(fd);
+
+        let tv = timeval {
+            tv_sec: 0,
+            tv_usec: 300_000,
+        };
+        unsafe {
+            let _ = setsockopt(
+                owned.raw(),
+                SOL_SOCKET,
+                SO_RCVTIMEO,
+                &tv as *const timeval as *const c_void,
+                std::mem::size_of::<timeval>() as socklen_t,
+            );
+        }
+
+        let local = SockAddrNl {
+            nl_family: AF_NETLINK as u16,
+            nl_pad: 0,
+            nl_pid: 0,
+            nl_groups: 0,
+        };
+        if unsafe {
+            bind(
+                owned.raw(),
+                &local as *const SockAddrNl as *const c_void,
+                std::mem::size_of::<SockAddrNl>() as socklen_t,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+
+        let kernel = SockAddrNl {
+            nl_family: AF_NETLINK as u16,
+            nl_pad: 0,
+            nl_pid: 0,
+            nl_groups: 0,
+        };
+        let dump_req = build_ctnetlink_dump_v4(1);
+        let sent = unsafe {
+            sendto(
+                owned.raw(),
+                dump_req.as_ptr() as *const c_void,
+                dump_req.len(),
+                0,
+                &kernel as *const SockAddrNl as *const c_void,
+                std::mem::size_of::<SockAddrNl>() as socklen_t,
+            )
+        };
+        if sent < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let mut matching_tuples: Vec<Vec<u8>> = Vec::new();
+        let mut buf = vec![0u8; 32 * 1024];
+        let ct_new_type = (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_NEW;
+        'dump: loop {
+            let n = unsafe {
+                recvfrom(
+                    owned.raw(),
+                    buf.as_mut_ptr() as *mut c_void,
+                    buf.len(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            for (hdr, payload) in NlMsgIter::new(&buf[..n as usize]) {
+                if hdr.nlmsg_type == NLMSG_DONE || hdr.nlmsg_type == NLMSG_ERROR {
+                    break 'dump;
+                }
+                if hdr.nlmsg_type == ct_new_type {
+                    if let Some(orig) = extract_matching_orig_tuple_v4(payload, old_ip) {
+                        matching_tuples.push(orig);
+                        if matching_tuples.len() >= MAX_CT_DELETE_PER_FAILOVER {
+                            break 'dump;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut deleted = 0usize;
+        for (idx, orig) in matching_tuples.iter().enumerate() {
+            let del_req = build_ctnetlink_delete_v4(2 + idx as u32, orig);
+            let rc = unsafe {
+                sendto(
+                    owned.raw(),
+                    del_req.as_ptr() as *const c_void,
+                    del_req.len(),
+                    0,
+                    &kernel as *const SockAddrNl as *const c_void,
+                    std::mem::size_of::<SockAddrNl>() as socklen_t,
+                )
+            };
+            if rc > 0 {
+                deleted += 1;
+            }
+        }
+        Ok(deleted)
+    }
+
+    fn set_nonblock_cloexec(fd: c_int) {
+        unsafe {
+            let fl = fcntl(fd, F_GETFL);
+            if fl >= 0 {
+                let _ = fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+            }
+            let fdfl = fcntl(fd, F_GETFD);
+            if fdfl >= 0 {
+                let _ = fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
+            }
+        }
+    }
+
+    fn drain_pipe(fd: c_int) {
+        let mut tmp = [0u8; 64];
+        loop {
+            let n = unsafe { zte_sys::libc_ffi::read(fd, tmp.as_mut_ptr() as *mut c_void, tmp.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+
+    fn drain_rtnetlink_relevant(nl_fd: c_int) -> bool {
+        let mut buf = [0u8; 16 * 1024];
+        let mut relevant = false;
+        loop {
+            let n = unsafe {
+                recvfrom(
+                    nl_fd,
+                    buf.as_mut_ptr() as *mut c_void,
+                    buf.len(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            for (hdr, _payload) in NlMsgIter::new(&buf[..n as usize]) {
+                if matches!(
+                    hdr.nlmsg_type,
+                    RTM_NEWLINK
+                        | RTM_DELLINK
+                        | RTM_NEWADDR
+                        | RTM_DELADDR
+                        | RTM_NEWROUTE
+                        | RTM_DELROUTE
+                ) {
+                    relevant = true;
+                }
+            }
+        }
+        relevant
+    }
+
+    pub(super) fn run_watcher_loop(is_stopped: impl Fn() -> bool) {
+        let mut fds = [-1 as c_int; 2];
+        if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+            return;
+        }
+        let wake_rx = OwnedFd(fds[0]);
+        let wake_tx = OwnedFd(fds[1]);
+        set_nonblock_cloexec(wake_rx.raw());
+        set_nonblock_cloexec(wake_tx.raw());
+        MWAN_WAKE_TX_FD.store(wake_tx.raw(), Ordering::Release);
+
+        let nl_fd = unsafe {
+            socket(
+                AF_NETLINK,
+                SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                NETLINK_ROUTE,
+            )
+        };
+        let nl_owned = if nl_fd >= 0 {
+            let addr = SockAddrNl {
+                nl_family: AF_NETLINK as u16,
+                nl_pad: 0,
+                nl_pid: 0,
+                nl_groups: RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV4_ROUTE,
+            };
+            if unsafe {
+                bind(
+                    nl_fd,
+                    &addr as *const SockAddrNl as *const c_void,
+                    std::mem::size_of::<SockAddrNl>() as socklen_t,
+                )
+            } == 0
+            {
+                Some(OwnedFd(nl_fd))
+            } else {
+                unsafe { close(nl_fd) };
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut last_probe_ms = 0u64;
+        while !is_stopped() {
+            let (probe_active, interval_ms) = {
+                let cfg = load_config(None);
+                let interval = cfg
+                    .probe_interval_ms
+                    .clamp(MWAN_PROBE_INTERVAL_MIN_MS, MWAN_PROBE_INTERVAL_MAX_MS);
+                let active = cfg.enabled && count_configured_wans(None) >= 2;
+                (active, interval)
+            };
+
+            let timeout_ms: c_int = if probe_active {
+                let now = monotonic_ms();
+                let elapsed = now.saturating_sub(last_probe_ms);
+                if last_probe_ms == 0 || elapsed >= interval_ms {
+                    0
+                } else {
+                    (interval_ms - elapsed).min(MWAN_PROBE_INTERVAL_MAX_MS) as c_int
+                }
+            } else {
+                // Zero busy-polling when disabled or single-WAN: block until RTNETLINK event,
+                // config change, or daemon shutdown!
+                -1
+            };
+
+            let mut pfds = [
+                pollfd {
+                    fd: wake_rx.raw(),
+                    events: POLLIN,
+                    revents: 0,
+                },
+                pollfd {
+                    fd: nl_owned.as_ref().map(|f| f.raw()).unwrap_or(-1),
+                    events: POLLIN,
+                    revents: 0,
+                },
+            ];
+            let nfds: u64 = if nl_owned.is_some() { 2 } else { 1 };
+            let rc = unsafe { poll(pfds.as_mut_ptr(), nfds as _, timeout_ms) };
+            if rc < 0 {
+                if io::Error::last_os_error().raw_os_error() == Some(EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if is_stopped() {
+                break;
+            }
+
+            if (pfds[0].revents & POLLIN) != 0 {
+                drain_pipe(wake_rx.raw());
+            }
+
+            let mut nl_triggered = false;
+            if let Some(ref nl) = nl_owned {
+                if (pfds[1].revents & POLLIN) != 0 {
+                    if drain_rtnetlink_relevant(nl.raw()) {
+                        // Brief 150ms coalesce window for bursts of LINK+ADDR+ROUTE notifications
+                        let mut burst = pollfd {
+                            fd: nl.raw(),
+                            events: POLLIN,
+                            revents: 0,
+                        };
+                        if unsafe { poll(&mut burst as *mut pollfd, 1, 150) } > 0
+                            && (burst.revents & POLLIN) != 0
+                        {
+                            let _ = drain_rtnetlink_relevant(nl.raw());
+                        }
+                        nl_triggered = true;
+                    }
+                }
+            }
+
+            if is_stopped() {
+                break;
+            }
+
+            if nl_triggered {
+                reconcile_wan_state_now(None);
+            }
+
+            if probe_active {
+                let now = monotonic_ms();
+                if last_probe_ms == 0 || now.saturating_sub(last_probe_ms) >= interval_ms {
+                    last_probe_ms = now.max(1);
+                    run_active_l3_probe_cycle();
+                }
+            }
+        }
+
+        MWAN_WAKE_TX_FD.store(-1, Ordering::Release);
+    }
+
+    pub(super) fn wake() {
+        let fd = MWAN_WAKE_TX_FD.load(Ordering::Acquire);
+        if fd >= 0 {
+            let b: u8 = 1;
+            let _ = unsafe { zte_sys::libc_ffi::write(fd, &b as *const u8 as *const c_void, 1) };
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod live_net {
+    use super::*;
+    use std::io;
+
+    pub(super) fn flush_conntrack_for_ipv4_netlink(_old_ip: Ipv4Addr) -> io::Result<usize> {
+        Ok(0)
+    }
+
+    pub(super) fn run_watcher_loop(_is_stopped: impl Fn() -> bool) {}
+
+    pub(super) fn wake() {}
+}
+
+/// Wake the live Multi-WAN RTNETLINK/prober thread immediately (e.g., on config change or shutdown).
+pub(crate) fn wake_mwan_watcher() {
+    live_net::wake();
+}
+
+/// Entrypoint for the dedicated `ferro-mwan-mon` thread started by `server.rs` on live routers.
+pub(crate) fn run_mwan_watcher_loop(is_stopped: impl Fn() -> bool) {
+    live_net::run_watcher_loop(is_stopped);
+}
+
+fn drain_stale_flows_live(drains: &[(String, String)]) {
+    for (iface, old_ip) in drains {
+        // 1. Patch 749 NPU hardware flow flush for this WAN interface
+        let _ = zte_npu_ctl::flush_wan_binding_for_iface(iface);
+        // 2. Best-effort raw AF_NETLINK CTNETLINK delete for the failed WAN's old IPv4
+        if let Ok(ip) = old_ip.trim().parse::<Ipv4Addr>() {
+            if !ip.is_unspecified() {
+                let _ = live_net::flush_conntrack_for_ipv4_netlink(ip);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_active_l3_probe_cycle() {
+    // Discover current WANs WITHOUT holding MWAN_LOCK across socket probes.
+    let cfg = load_config(None);
+    if !cfg.enabled {
+        return;
+    }
+    let slots = discover_wan_slots_with_health(None, &cfg.slot_map, &BTreeMap::new());
+    if slots.len() < 2 {
+        return;
+    }
+    let mut results = Vec::with_capacity(slots.len());
+    for s in &slots {
+        let ok = if s.up {
+            live_net::probe_wan_l3_live(s)
+        } else {
+            false
+        };
+        results.push((s.iface.clone(), s.up, ok));
+    }
+
+    let mut transitioned = false;
+    {
+        let mut guard = WAN_PROBE_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+        let tracker = guard.get_or_insert_with(WanProbeTracker::default);
+        for (iface, up, ok) in results {
+            if tracker.record_sample(&iface, up, ok) {
+                transitioned = true;
+            }
+        }
+    }
+    if transitioned {
+        reconcile_wan_state_now(None);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn count_configured_wans(sysroot: Option<&Path>) -> usize {
+    collect_configured_wan_entries(sysroot).len()
+}
+
+fn current_probe_health() -> BTreeMap<String, bool> {
+    let guard = WAN_PROBE_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_ref()
+        .map(WanProbeTracker::snapshot_reachability)
+        .unwrap_or_default()
+}
+
+/// Immediately reconcile Multi-WAN rules, policy tables, and stale flows on live hardware
+/// (called by RTNETLINK event watcher, active L3 probe transition, or fallback periodic tick).
+pub(crate) fn reconcile_wan_state_now(sysroot: Option<&Path>) {
+    if sysroot.is_some() {
+        return;
+    }
+    let _g = MWAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cfg = load_config(None);
+    let need_ikuai_tables = !cfg.enabled && crate::ikuai_ctrl::has_active_route_wan(None);
+    if !cfg.enabled && !need_ikuai_tables {
+        return;
+    }
+
+    // Clear probe reachability for any WAN whose ubus/L3 link dropped so recovery starts clean.
+    let probe_health = current_probe_health();
+    let slots = discover_wan_slots_with_health(None, &cfg.slot_map, &probe_health);
+    {
+        let mut tguard = WAN_PROBE_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tracker) = tguard.as_mut() {
+            for s in &slots {
+                if !s.up {
+                    tracker.mark_link_down(&s.iface);
+                }
+            }
+        }
+    }
+
+    let fp = compute_wan_slots_fingerprint(&slots);
+    if fp == LAST_WAN_STATE_FP.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let drains = {
+        let mut sguard = LAST_WAN_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = sguard.get_or_insert_with(BTreeMap::new);
+        let d = detect_stale_flow_drains(prev, &slots);
+        *prev = snapshot_wan_state(&slots);
+        d
+    };
+
+    let ok = if cfg.enabled {
+        apply_mwan(None, &cfg, &slots).is_ok()
+    } else if need_ikuai_tables {
+        install_wan_tables_live(&slots).is_ok()
+    } else {
+        false
+    };
+    if ok {
+        LAST_WAN_STATE_FP.store(fp, Ordering::Relaxed);
+        if !drains.is_empty() {
+            drain_stale_flows_live(&drains);
         }
     }
 }
@@ -403,9 +1262,8 @@ pub fn ensure_wan_tables(sysroot: Option<&Path>) -> Result<(), String> {
     Ok(())
 }
 
-/// Periodic hotplug/link-state sync (rate-limited to every 30s on live hardware).
-/// Automatically refreshes `table 201..=208` routes and `inet ferro_mwan` active weights/failover
-/// after PPPoE redials, WAN link drops/recoveries, or UCI weight edits.
+/// Periodic fallback sync (rate-limited to every 30s on live hardware; primary failover is
+/// driven immediately by the RTNETLINK event watcher + active L3 prober thread).
 pub fn sync_if_wan_changed(sysroot: Option<&Path>) {
     if sysroot.is_some() {
         return;
@@ -421,41 +1279,52 @@ pub fn sync_if_wan_changed(sysroot: Option<&Path>) {
     {
         return;
     }
-
-    let _g = MWAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let cfg = load_config(None);
-    let need_ikuai_tables = !cfg.enabled && crate::ikuai_ctrl::has_active_route_wan(None);
-    if !cfg.enabled && !need_ikuai_tables {
-        return;
-    }
-    let slots = discover_wan_slots(None);
-    let fp = compute_wan_slots_fingerprint(&slots);
-    if fp == LAST_WAN_STATE_FP.load(Ordering::Relaxed) {
-        return;
-    }
-    if cfg.enabled {
-        if apply_mwan(None, &cfg, &slots).is_ok() {
-            LAST_WAN_STATE_FP.store(fp, Ordering::Relaxed);
-        }
-    } else if need_ikuai_tables && install_wan_tables_live(&slots).is_ok() {
-        LAST_WAN_STATE_FP.store(fp, Ordering::Relaxed);
-    }
+    reconcile_wan_state_now(None);
 }
 
 /// One-shot boot restore: re-apply persisted Multi-WAN ISP/weighted policy when enabled.
+/// Always resets `LAST_WAN_STATE_FP` to `0` so policy-only rollbacks (same physical WAN
+/// slots, changed `/etc/ferro/mwan-isp.json`) unconditionally rebuild `table inet ferro_mwan`.
 pub fn restore_on_boot(sysroot: Option<&Path>) {
+    let prev_fp = LAST_WAN_STATE_FP.swap(0, Ordering::AcqRel);
     if sysroot.is_some() {
         return;
     }
     let _g = MWAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    LAST_WAN_STATE_FP.store(0, Ordering::Release);
     let cfg = load_config(None);
     if !cfg.enabled {
+        if prev_fp != 0 {
+            let _ =
+                run_cmd_capture_timeout("nft", &["delete", "table", "inet", "ferro_mwan"], 4000);
+            if !crate::ikuai_ctrl::has_active_route_wan(None) {
+                for idx in 0..MWAN_MAX_WANS {
+                    let prio = (MWAN_RULE_PRIO_BASE + idx as u32).to_string();
+                    let tbl = (MWAN_TABLE_BASE + idx as u32).to_string();
+                    let _ =
+                        run_cmd_capture_timeout("ip", &["-4", "rule", "del", "prio", &prio], 2000);
+                    let _ = run_cmd_capture_timeout(
+                        "ip",
+                        &["-4", "route", "flush", "table", &tbl],
+                        2000,
+                    );
+                }
+            }
+            let mut tguard = WAN_PROBE_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(tracker) = tguard.as_mut() {
+                tracker.clear();
+            }
+            wake_mwan_watcher();
+        }
         return;
     }
     let slots = discover_wan_slots(None);
     if apply_mwan(None, &cfg, &slots).is_ok() {
         LAST_WAN_STATE_FP.store(compute_wan_slots_fingerprint(&slots), Ordering::Relaxed);
+        let mut sguard = LAST_WAN_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+        *sguard = Some(snapshot_wan_state(&slots));
     }
+    wake_mwan_watcher();
 }
 
 /// `GET /api/wan/mwan-policy`
@@ -484,9 +1353,14 @@ pub fn handle_mwan_policy_post(
         .trim()
         .to_ascii_lowercase();
 
-    let _g = MWAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let g = MWAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut cfg = load_config(sysroot);
-    let slots = discover_wan_slots(sysroot);
+    let probe_health = if sysroot.is_none() {
+        current_probe_health()
+    } else {
+        BTreeMap::new()
+    };
+    let slots = discover_wan_slots_with_health(sysroot, &cfg.slot_map, &probe_health);
 
     let mut weights_updated = false;
     let msg = match action.as_str() {
@@ -508,6 +1382,10 @@ pub fn handle_mwan_policy_post(
             }
             if let Some(sh) = extract_json_bool(&body, "sticky_hash") {
                 cfg.sticky_hash = sh;
+            }
+            if let Some(ms) = extract_json_u64(&body, "probe_interval_ms") {
+                cfg.probe_interval_ms =
+                    ms.clamp(MWAN_PROBE_INTERVAL_MIN_MS, MWAN_PROBE_INTERVAL_MAX_MS);
             }
             if let Some(w_obj) = find_json_object_raw(&body, "weights") {
                 let mut next_w = BTreeMap::new();
@@ -606,34 +1484,196 @@ pub fn handle_mwan_policy_post(
         }
     };
 
-    // Apply to kernel/nftables FIRST so a broken ruleset NEVER gets persisted as active config.
-    let applied = match apply_mwan(sysroot, &cfg, &slots) {
-        Ok(live) => {
-            if live {
-                LAST_WAN_STATE_FP.store(compute_wan_slots_fingerprint(&slots), Ordering::Relaxed);
+    // Persist stable slot mapping for all discovered WANs so marks/tables never drift on metric edits.
+    for slot in &slots {
+        let idx = slot.table.saturating_sub(MWAN_TABLE_BASE) as u8;
+        if (idx as usize) < MWAN_MAX_WANS {
+            cfg.slot_map.insert(slot.iface.clone(), idx);
+        }
+    }
+
+    let (nft_script, dnsmasq_conf) = build_mwan_artifacts(&cfg, &slots);
+    let dns_path = resolve_in_sysroot(sysroot, MWAN_DNSMASQ_REL_PATH);
+    let prev_dns_existed = dns_path.exists();
+    let prev_dns = fs::read_to_string(&dns_path).unwrap_or_default();
+    let dns_changed = prev_dns != dnsmasq_conf;
+
+    // Atomically bundle `/etc/ferro/mwan-isp.json` + `/etc/config/network` (when weights updated)
+    // + `/etc/dnsmasq.d/91-ferro-mwan.conf` so JSON, UCI weights, and dnsmasq nftset never split-brain.
+    let mut bundle = TxBundle::new("multiwan_routing")
+        .with_file(TxFileChange::file(
+            MWAN_ISP_REL_PATH,
+            serialize_config_json(&cfg).into_bytes(),
+            0o644,
+        ))
+        .with_hook(ReloadHook::Mwan)
+        .with_min_confirm_ms(if sysroot.is_none() {
+            DEFAULT_MIN_CONFIRM_MS
+        } else {
+            0
+        });
+
+    let mut network_bundled = false;
+    if weights_updated && resolve_in_sysroot(sysroot, "/etc/config/network").exists() {
+        let root = sysroot.unwrap_or_else(|| Path::new("/"));
+        let mut pkg = match ferro_common::uci::UciPackage::load(root, "network") {
+            Ok(p) => p,
+            Err(e) => {
+                return HttpResponse::error_json(
+                    500,
+                    "UCI_READ_ERROR",
+                    &format!("load network UCI: {e}"),
+                    req_id,
+                );
             }
-            live
+        };
+        for slot in &slots {
+            if let Some(&w) = cfg.weights.get(&slot.iface) {
+                if is_valid_iface_name(&slot.iface) {
+                    pkg.set(&slot.iface, "weight", &w.clamp(1, 100).to_string());
+                }
+            }
         }
-        Err(e) => {
-            return HttpResponse::error_json(500, "APPLY_ERROR", &e, req_id);
+        bundle = bundle
+            .with_file(TxFileChange::uci(
+                "network",
+                "/etc/config/network",
+                pkg.render(),
+                0,
+            ))
+            .with_hook(ReloadHook::Network);
+        network_bundled = true;
+    }
+
+    if dns_changed {
+        if dnsmasq_conf.is_empty() {
+            if prev_dns_existed {
+                bundle = bundle.with_file(TxFileChange::delete(MWAN_DNSMASQ_REL_PATH, None));
+            }
+        } else {
+            bundle = bundle.with_file(TxFileChange::file(
+                MWAN_DNSMASQ_REL_PATH,
+                dnsmasq_conf.clone().into_bytes(),
+                0o644,
+            ));
         }
+    }
+
+    let validator = |files: &[TxFileChange]| -> Result<(), TxError> {
+        validate_mwan_bundle(files)?;
+        if files
+            .iter()
+            .any(|f| f.path.to_string_lossy().ends_with("/etc/config/network"))
+        {
+            validate_network_uci(files, sysroot)?;
+        }
+        Ok(())
     };
 
-    if let Err(e) = save_config(sysroot, &cfg) {
-        return HttpResponse::error_json(500, "PERSIST_ERROR", &e, req_id);
-    }
+    // Lock order: `MWAN_LOCK -> TX_MUTEX -> FERRO_NET_TX_LOCK`; `infra::tx` drops `FERRO_NET_TX_LOCK`
+    // BEFORE invoking `reload_fn`.
+    let mut applied = false;
+    let reload_fn = || -> Result<(), String> {
+        if sysroot.is_none() {
+            apply_mwan_runtime_live(
+                &cfg,
+                &slots,
+                &nft_script,
+                dns_changed,
+                !dnsmasq_conf.is_empty(),
+                network_bundled,
+            )?;
+            applied = true;
+        }
+        Ok(())
+    };
 
-    if weights_updated && sysroot.is_none() {
-        sync_weights_to_uci_live(&cfg.weights, &slots);
-    }
+    let tx_commit: Option<TxCommitResult> = if cfg.enabled {
+        // Class A: enabling or mutating while active (`enabled == true`) uses 90s auto-rollback tx.
+        match commit_timed_tx(sysroot, &bundle, validator, reload_fn) {
+            Ok(res) => Some(res),
+            Err(err) => return err.to_http_response(req_id),
+        }
+    } else {
+        // Class B: disabling (`true -> false`) or editing while disabled commits synchronously (zero 90s banner).
+        if let Err(err) = apply_sync_bundle(sysroot, &bundle, validator, reload_fn) {
+            return err.to_http_response(req_id);
+        }
+        None
+    };
 
     let (nft_active, isp_hits) = if sysroot.is_none() {
         probe_live_nft_status(sysroot)
     } else {
         (cfg.enabled, BTreeMap::new())
     };
-    let json = render_response_json(&cfg, &slots, nft_active, &isp_hits, Some(applied), Some(msg));
+    let json = render_response_json_with_tx(
+        &cfg,
+        &slots,
+        nft_active,
+        &isp_hits,
+        Some(applied),
+        Some(msg),
+        tx_commit.as_ref(),
+    );
+    drop(g);
+
+    if sysroot.is_none() {
+        wake_mwan_watcher();
+    }
+
     HttpResponse::json(200, json)
+}
+
+fn apply_mwan_runtime_live(
+    cfg: &MwanPolicyConfig,
+    slots: &[WanSlot],
+    nft_script: &str,
+    dns_changed: bool,
+    has_dns_conf: bool,
+    network_bundled: bool,
+) -> Result<(), String> {
+    let legacy_dns_path = resolve_in_sysroot(None, LEGACY_MWAN_DNSMASQ_REL_PATH);
+    let legacy_removed = legacy_dns_path.exists() && fs::remove_file(&legacy_dns_path).is_ok();
+    let confdir_added = if has_dns_conf {
+        ensure_dnsmasq_conf_dir(None)?
+    } else {
+        false
+    };
+
+    // 1. Apply or remove nftables table `inet ferro_mwan`.
+    run_nft_stdin(nft_script)?;
+
+    // 2. Refresh policy routing rules (prio 10101..10108) and tables (201..=208).
+    if cfg.enabled {
+        install_wan_tables_live(slots)?;
+    } else if !crate::ikuai_ctrl::has_active_route_wan(None) {
+        for idx in 0..MWAN_MAX_WANS {
+            let prio = (MWAN_RULE_PRIO_BASE + idx as u32).to_string();
+            let tbl = (MWAN_TABLE_BASE + idx as u32).to_string();
+            let _ = run_cmd_capture_timeout("ip", &["-4", "rule", "del", "prio", &prio], 2000);
+            let _ = run_cmd_capture_timeout("ip", &["-4", "route", "flush", "table", &tbl], 2000);
+        }
+    }
+
+    // 3. Restart dnsmasq ONLY when domain list or conf-dir actually changed.
+    if dns_changed || confdir_added || legacy_removed {
+        restart_dnsmasq_live();
+    }
+    if network_bundled {
+        crate::live_hw::invalidate_live_caches_for_pkg("network");
+    }
+
+    LAST_WAN_STATE_FP.store(compute_wan_slots_fingerprint(slots), Ordering::Relaxed);
+    let mut sguard = LAST_WAN_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+    *sguard = Some(snapshot_wan_state(slots));
+    if !cfg.enabled {
+        let mut tguard = WAN_PROBE_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tracker) = tguard.as_mut() {
+            tracker.clear();
+        }
+    }
+    Ok(())
 }
 
 fn effective_slot_weight(cfg: &MwanPolicyConfig, slot: &WanSlot) -> u32 {
@@ -645,21 +1685,33 @@ fn effective_slot_weight(cfg: &MwanPolicyConfig, slot: &WanSlot) -> u32 {
         .clamp(1, 100)
 }
 
-fn sync_weights_to_uci_live(weights: &BTreeMap<String, u32>, slots: &[WanSlot]) {
-    let mut changed = false;
+/// Persist Multi-WAN weights into `/etc/config/network` atomically using `ferro_common::uci::UciPackage`
+/// while holding `FERRO_NET_TX_LOCK` (via `wan_mode::lock_network_write`) so weight edits NEVER race
+/// `wan_mode`, `interfaces_set`, or `zte-pon-mgr`.
+#[allow(dead_code)]
+pub(crate) fn sync_weights_to_uci(
+    sysroot: Option<&Path>,
+    weights: &BTreeMap<String, u32>,
+    slots: &[WanSlot],
+) -> Result<bool, String> {
+    let _net_guard = crate::wan_mode::lock_network_write(sysroot)?;
+    let root = sysroot.unwrap_or_else(|| Path::new("/"));
+    let mut pkg = ferro_common::uci::UciPackage::load(root, "network")
+        .map_err(|e| format!("load network UCI: {e}"))?;
     for slot in slots {
         if let Some(&w) = weights.get(&slot.iface) {
             if is_valid_iface_name(&slot.iface) {
-                let kv = format!("network.{}.weight={}", slot.iface, w.clamp(1, 100));
-                if matches!(run_cmd_capture_timeout("uci", &["set", &kv], 2000), Ok((0, _, _))) {
-                    changed = true;
-                }
+                pkg.set(&slot.iface, "weight", &w.clamp(1, 100).to_string());
             }
         }
     }
-    if changed {
-        let _ = run_cmd_capture_timeout("uci", &["commit", "network"], 2000);
+    let saved = pkg
+        .save_if_dirty()
+        .map_err(|e| format!("save network UCI: {e}"))?;
+    if saved && sysroot.is_none() {
+        crate::live_hw::invalidate_live_caches_for_pkg("network");
     }
+    Ok(saved)
 }
 
 fn compute_wan_slots_fingerprint(slots: &[WanSlot]) -> u64 {
@@ -675,28 +1727,120 @@ fn compute_wan_slots_fingerprint(slots: &[WanSlot]) -> u64 {
     for s in slots {
         mix(&mut h, s.iface.as_bytes());
         mix(&mut h, s.device.as_bytes());
-        mix(&mut h, &[if s.up { 1 } else { 0 }]);
+        mix(&mut h, &[if s.up { 1 } else { 0 }, if s.reachable { 1 } else { 0 }]);
         mix(&mut h, s.ip.as_bytes());
         mix(&mut h, s.gateway.as_bytes());
+        mix(&mut h, &s.mark.to_le_bytes());
+        mix(&mut h, &s.table.to_le_bytes());
         mix(&mut h, &s.metric.to_le_bytes());
         mix(&mut h, &s.uci_weight.unwrap_or(0).to_le_bytes());
     }
     h
 }
 
+fn canonical_wan_slot_idx(iface: &str) -> Option<u8> {
+    if iface == "wan" {
+        return Some(0);
+    }
+    if let Some(rest) = iface.strip_prefix("wan") {
+        if let Ok(n) = rest.parse::<u8>() {
+            if (2..=(MWAN_MAX_WANS as u8)).contains(&n) {
+                return Some(n - 1);
+            }
+        }
+    }
+    None
+}
+
+/// Assign deterministic, persistent slot indices (`0..MWAN_MAX_WANS`) strictly independent of
+/// UCI `metric` sorting so `ikuai_ctrl` `route_wan` marks (`0x11..0x18`) & tables (`201..208`)
+/// NEVER drift when WAN metrics are edited.
+fn assign_stable_slot_indices(
+    iface_names: &[String],
+    persisted: &BTreeMap<String, u8>,
+) -> BTreeMap<String, u8> {
+    let mut sorted_names: Vec<String> = iface_names.to_vec();
+    sorted_names.sort();
+    sorted_names.dedup();
+
+    let mut used = [false; MWAN_MAX_WANS];
+    let mut assigned = BTreeMap::new();
+
+    // Pass 1: honor persisted slot assignments from `mwan-isp.json`
+    for name in &sorted_names {
+        if let Some(&idx) = persisted.get(name) {
+            if (idx as usize) < MWAN_MAX_WANS && !used[idx as usize] {
+                used[idx as usize] = true;
+                assigned.insert(name.clone(), idx);
+            }
+        }
+    }
+    // Pass 2: assign canonical slots for `wan` -> 0, `wan2` -> 1, ..., `wan8` -> 7
+    for name in &sorted_names {
+        if assigned.contains_key(name) {
+            continue;
+        }
+        if let Some(c) = canonical_wan_slot_idx(name) {
+            if !used[c as usize] {
+                used[c as usize] = true;
+                assigned.insert(name.clone(), c);
+            }
+        }
+    }
+    // Pass 3: deterministically assign lowest free slot in alphabetical order for non-`wanN` WANs
+    for name in &sorted_names {
+        if assigned.contains_key(name) {
+            continue;
+        }
+        if let Some(free_idx) = used.iter().position(|&u| !u) {
+            used[free_idx] = true;
+            assigned.insert(name.clone(), free_idx as u8);
+        }
+    }
+    assigned
+}
+
 fn discover_wan_slots(sysroot: Option<&Path>) -> Vec<WanSlot> {
+    let cfg = load_config(sysroot);
+    let health = if sysroot.is_none() {
+        current_probe_health()
+    } else {
+        BTreeMap::new()
+    };
+    discover_wan_slots_with_health(sysroot, &cfg.slot_map, &health)
+}
+
+type RawWanEntry = (String, String, String, String, String, u32, Option<u32>);
+
+/// Parse configured IPv4 WAN entries from `/etc/config/network` + firewall zone `wan`
+/// with ZERO subprocess / `ubus` forks.
+fn collect_configured_wan_entries(sysroot: Option<&Path>) -> Vec<RawWanEntry> {
     let net_path = resolve_in_sysroot(sysroot, "/etc/config/network");
     let sections = parse_uci_file(&net_path);
-    let ubus_map = crate::domains_net::fetch_live_ubus_interfaces(sysroot);
-    let route_gws = read_default_routes_by_dev(sysroot);
+    let (fw_zone_map, _) = parse_firewall_zone_map(sysroot);
+    let wan_zone_ifaces: BTreeSet<&str> = fw_zone_map
+        .iter()
+        .filter_map(|(iface, zone)| (zone == "wan").then_some(iface.as_str()))
+        .collect();
 
-    let mut raw_wans: Vec<(String, String, String, String, String, u32, Option<u32>)> = Vec::new();
+    let mut raw_wans: Vec<RawWanEntry> = Vec::new();
     for sec in &sections {
         if sec.stype != "interface" {
             continue;
         }
         let name = sec.name.as_str();
-        if !name.starts_with("wan") {
+        // Discover ALL IPv4 interfaces in firewall zone `wan` (including `wwan*`, `usb*`, `modem*`),
+        // plus standard `wan*` interfaces when firewall config is absent.
+        if !name.starts_with("wan") && !wan_zone_ifaces.contains(name) {
+            continue;
+        }
+        if name == "lan"
+            || name == "loopback"
+            || name.starts_with("zte_iptv")
+            || name.starts_with("iptv")
+            || name.starts_with("wg")
+            || name.starts_with("xfrm")
+        {
             continue;
         }
         // Strictly exclude IPv6 companion interfaces (`wan6`, `*_6`, `*_v6`, `dhcpv6`)
@@ -710,7 +1854,7 @@ fn discover_wan_slots(sysroot: Option<&Path>) -> Vec<WanSlot> {
             || name.contains("bridge")
             || matches!(
                 proto,
-                "dhcpv6" | "none" | "6in4" | "6to4" | "6rd" | "dslite" | "map" | "wireguard"
+                "dhcpv6" | "none" | "6in4" | "6to4" | "6rd" | "dslite" | "map" | "wireguard" | "xfrm"
             )
         {
             continue;
@@ -750,13 +1894,30 @@ fn discover_wan_slots(sysroot: Option<&Path>) -> Vec<WanSlot> {
             uci_weight,
         ));
     }
+    raw_wans
+}
 
-    // Deterministic order: user UCI `metric` ascending, then interface name.
+fn discover_wan_slots_with_health(
+    sysroot: Option<&Path>,
+    persisted_slots: &BTreeMap<String, u8>,
+    probe_health: &BTreeMap<String, bool>,
+) -> Vec<WanSlot> {
+    let mut raw_wans = collect_configured_wan_entries(sysroot);
+    let ubus_map = crate::domains_net::fetch_live_ubus_interfaces(sysroot);
+    let route_gws = read_default_routes_by_dev(sysroot);
+
+    let names: Vec<String> = raw_wans.iter().map(|w| w.0.clone()).collect();
+    let slot_indices = assign_stable_slot_indices(&names, persisted_slots);
+
+    // Order returned slots by UCI `metric` ascending then interface name for failover priority,
+    // while keeping each WAN's mark/table pinned strictly to its stable slot index!
     raw_wans.sort_by(|a, b| a.5.cmp(&b.5).then_with(|| a.0.cmp(&b.0)));
-    raw_wans.truncate(MWAN_MAX_WANS);
 
-    let mut slots = Vec::with_capacity(raw_wans.len());
-    for (idx, (iface, cfg_dev, proto, cfg_ip, cfg_gw, metric, uci_weight)) in raw_wans.into_iter().enumerate() {
+    let mut slots = Vec::with_capacity(raw_wans.len().min(MWAN_MAX_WANS));
+    for (iface, cfg_dev, proto, cfg_ip, cfg_gw, metric, uci_weight) in raw_wans {
+        let Some(&slot_idx) = slot_indices.get(&iface) else {
+            continue;
+        };
         let ubus_st = ubus_map.get(&iface);
         let l3_dev = if let Some(u) = ubus_st.filter(|u| !u.l3_device.is_empty()) {
             u.l3_device.clone()
@@ -766,13 +1927,17 @@ fn discover_wan_slots(sysroot: Option<&Path>) -> Vec<WanSlot> {
             cfg_dev.clone()
         };
 
-        let sys_carrier: Option<bool> = fs::read_to_string(resolve_in_sysroot(
+        let l3_carrier: Option<bool> = fs::read_to_string(resolve_in_sysroot(
             sysroot,
             &format!("/sys/class/net/{l3_dev}/carrier"),
         ))
         .ok()
-        .map(|s| s.trim() == "1")
-        .or_else(|| {
+        .map(|s| s.trim() == "1");
+
+        // NEVER fall back to physical `pon`/base carrier when `ubus` times out on PPPoE!
+        let base_carrier: Option<bool> = if proto == "pppoe" {
+            None
+        } else {
             let base = cfg_dev.split('.').next().unwrap_or(&cfg_dev);
             fs::read_to_string(resolve_in_sysroot(
                 sysroot,
@@ -780,13 +1945,20 @@ fn discover_wan_slots(sysroot: Option<&Path>) -> Vec<WanSlot> {
             ))
             .ok()
             .map(|s| s.trim() == "1")
-        });
+        };
 
-        let dev_exists = resolve_in_sysroot(sysroot, &format!("/sys/class/net/{l3_dev}")).exists();
-        let up = ubus_st
-            .map(|u| u.up)
-            .or(sys_carrier)
-            .unwrap_or(proto == "pppoe" && dev_exists);
+        let up = if let Some(u) = ubus_st {
+            u.up
+        } else if proto == "pppoe" {
+            l3_carrier.unwrap_or(false)
+        } else {
+            l3_carrier.or(base_carrier).unwrap_or(false)
+        };
+        let reachable = if !up {
+            false
+        } else {
+            probe_health.get(&iface).copied().unwrap_or(true)
+        };
 
         let ip = ubus_st
             .and_then(|u| u.ipv4_addresses.first())
@@ -812,10 +1984,11 @@ fn discover_wan_slots(sysroot: Option<&Path>) -> Vec<WanSlot> {
             device: l3_dev,
             proto,
             up,
+            reachable,
             ip,
             gateway,
-            mark: MWAN_MARK_BASE + idx as u32,
-            table: MWAN_TABLE_BASE + idx as u32,
+            mark: MWAN_MARK_BASE + slot_idx as u32,
+            table: MWAN_TABLE_BASE + slot_idx as u32,
             metric,
             uci_weight,
         });
@@ -870,67 +2043,115 @@ fn read_default_routes_by_dev(sysroot: Option<&Path>) -> BTreeMap<String, String
     map
 }
 
-fn install_wan_tables_live(slots: &[WanSlot]) -> Result<(), String> {
+/// Pure deterministic command planner for per-WAN policy routing rules (`prio 10101..10108`)
+/// and tables (`201..=208`):
+/// - Deletes all stale `prio 10101..10108` rules first
+/// - Flushes every inactive/down table `201..=208` (`ip -4 route flush table <T>`) and omits its `ip rule`
+/// - Installs `ip rule` + `ip route replace default` strictly for `slot.effective_up()` WANs
+pub(crate) fn plan_wan_table_ops(slots: &[WanSlot]) -> Vec<(bool, Vec<String>)> {
+    let mut ops: Vec<(bool, Vec<String>)> = Vec::new();
     for idx in 0..MWAN_MAX_WANS {
         let prio = (MWAN_RULE_PRIO_BASE + idx as u32).to_string();
-        let _ = run_cmd_capture_timeout("ip", &["-4", "rule", "del", "prio", &prio], 2000);
+        ops.push((
+            false,
+            vec!["-4".into(), "rule".into(), "del".into(), "prio".into(), prio],
+        ));
     }
+
+    let active_tables: BTreeSet<u32> = slots
+        .iter()
+        .filter(|s| s.effective_up())
+        .map(|s| s.table)
+        .collect();
+    for offset in 0..MWAN_MAX_WANS as u32 {
+        let tbl = MWAN_TABLE_BASE + offset;
+        if !active_tables.contains(&tbl) {
+            ops.push((
+                false,
+                vec![
+                    "-4".into(),
+                    "route".into(),
+                    "flush".into(),
+                    "table".into(),
+                    tbl.to_string(),
+                ],
+            ));
+        }
+    }
+
     for slot in slots {
+        if !slot.effective_up() {
+            continue;
+        }
         let idx = slot.table.saturating_sub(MWAN_TABLE_BASE);
         let prio = (MWAN_RULE_PRIO_BASE + idx).to_string();
         let fwmark = format!("0x{:x}/0x{:x}", slot.mark & MWAN_MARK_MASK, MWAN_MARK_MASK);
         let tbl = slot.table.to_string();
-        match run_cmd_capture_timeout(
-            "ip",
-            &[
-                "-4", "rule", "add", "prio", &prio, "fwmark", &fwmark, "lookup", &tbl,
+        ops.push((
+            true,
+            vec![
+                "-4".into(),
+                "rule".into(),
+                "add".into(),
+                "prio".into(),
+                prio,
+                "fwmark".into(),
+                fwmark,
+                "lookup".into(),
+                tbl.clone(),
             ],
-            2000,
-        ) {
+        ));
+        if !slot.gateway.is_empty() && slot.gateway.parse::<Ipv4Addr>().is_ok() {
+            ops.push((
+                false,
+                vec![
+                    "-4".into(),
+                    "route".into(),
+                    "replace".into(),
+                    "default".into(),
+                    "via".into(),
+                    slot.gateway.clone(),
+                    "dev".into(),
+                    slot.device.clone(),
+                    "table".into(),
+                    tbl,
+                ],
+            ));
+        } else if !slot.device.is_empty() && is_valid_iface_name(&slot.device) {
+            ops.push((
+                false,
+                vec![
+                    "-4".into(),
+                    "route".into(),
+                    "replace".into(),
+                    "default".into(),
+                    "dev".into(),
+                    slot.device.clone(),
+                    "table".into(),
+                    tbl,
+                ],
+            ));
+        }
+    }
+    ops
+}
+
+fn install_wan_tables_live(slots: &[WanSlot]) -> Result<(), String> {
+    for (strict, argv) in plan_wan_table_ops(slots) {
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        match run_cmd_capture_timeout("ip", &refs, 2000) {
             Ok((0, _, _)) => {}
-            Ok((code, _, err)) => {
+            Ok((code, _, err)) if strict => {
                 return Err(format!(
-                    "ip rule add for {} (mark {fwmark} table {tbl}) failed (exit {code}): {}",
-                    slot.iface,
+                    "ip {} failed (exit {code}): {}",
+                    refs.join(" "),
                     err.trim()
                 ));
             }
-            Err(e) => {
-                return Err(format!("ip rule add for {} failed: {e}", slot.iface));
+            Err(e) if strict => {
+                return Err(format!("ip {} failed: {e}", refs.join(" ")));
             }
-        }
-        if !slot.gateway.is_empty() && slot.gateway.parse::<Ipv4Addr>().is_ok() {
-            let _ = run_cmd_capture_timeout(
-                "ip",
-                &[
-                    "-4",
-                    "route",
-                    "replace",
-                    "default",
-                    "via",
-                    &slot.gateway,
-                    "dev",
-                    &slot.device,
-                    "table",
-                    &tbl,
-                ],
-                2000,
-            );
-        } else if !slot.device.is_empty() && is_valid_iface_name(&slot.device) {
-            let _ = run_cmd_capture_timeout(
-                "ip",
-                &[
-                    "-4",
-                    "route",
-                    "replace",
-                    "default",
-                    "dev",
-                    &slot.device,
-                    "table",
-                    &tbl,
-                ],
-                2000,
-            );
+            _ => {}
         }
     }
     Ok(())
@@ -990,7 +2211,9 @@ fn apply_mwan(
     } else if !crate::ikuai_ctrl::has_active_route_wan(None) {
         for idx in 0..MWAN_MAX_WANS {
             let prio = (MWAN_RULE_PRIO_BASE + idx as u32).to_string();
+            let tbl = (MWAN_TABLE_BASE + idx as u32).to_string();
             let _ = run_cmd_capture_timeout("ip", &["-4", "rule", "del", "prio", &prio], 2000);
+            let _ = run_cmd_capture_timeout("ip", &["-4", "route", "flush", "table", &tbl], 2000);
         }
     }
 
@@ -1004,7 +2227,7 @@ fn apply_mwan(
 /// Pure deterministic builder for `inet ferro_mwan` nftables ruleset and dnsmasq nftset config.
 /// Strictly obeys FerroOS P0-04 PolicyMetadataContract:
 /// - Writes ONLY masked `meta mark` bits `[7:0]` (`0x11..=0x18`, preserving `[31:8]`).
-/// - NEVER writes or reads `ct mark` (100% exclusive to Patch 317 SQM `0x5351_xxxx`).
+/// - NEVER writes or reads `ct mark` (100% exclusive to Patch 317 SQM `0x5300_xxxx`).
 /// - Places `comment "mwan:..."` strictly AFTER `accept`.
 pub fn build_mwan_artifacts(cfg: &MwanPolicyConfig, slots: &[WanSlot]) -> (String, String) {
     if !cfg.enabled {
@@ -1014,8 +2237,12 @@ pub fn build_mwan_artifacts(cfg: &MwanPolicyConfig, slots: &[WanSlot]) -> (Strin
         );
     }
 
-    let mark_by_iface: BTreeMap<&str, u32> = slots
+    // All configured WANs (keeps custom domain sets/dnsmasq config stable across brief flaps)
+    let known_ifaces: BTreeSet<&str> = slots.iter().map(|s| s.iface.as_str()).collect();
+    // Strictly ONLINE & L3-REACHABLE WANs for active prerouting mark rules (zero blackhole on down WAN!)
+    let active_mark_by_iface: BTreeMap<&str, u32> = slots
         .iter()
+        .filter(|s| s.effective_up())
         .map(|s| (s.iface.as_str(), s.mark))
         .collect();
 
@@ -1045,7 +2272,7 @@ pub fn build_mwan_artifacts(cfg: &MwanPolicyConfig, slots: &[WanSlot]) -> (Strin
         if !route.enabled || route.match_type != "domain" {
             continue;
         }
-        if !mark_by_iface.contains_key(route.wan_iface.as_str()) {
+        if !known_ifaces.contains(route.wan_iface.as_str()) {
             continue;
         }
         let set_name = format!("custom_dom_{}", sanitize_nft_ident(&route.id));
@@ -1068,15 +2295,10 @@ pub fn build_mwan_artifacts(cfg: &MwanPolicyConfig, slots: &[WanSlot]) -> (Strin
     let mut wb_active: Vec<(u32, u32)> = Vec::new();
     if use_weighted_fallback {
         for s in slots {
-            if !s.up {
+            if !s.effective_up() {
                 continue;
             }
             wb_active.push((s.mark, effective_slot_weight(cfg, s)));
-        }
-        if wb_active.is_empty() {
-            for s in slots {
-                wb_active.push((s.mark, effective_slot_weight(cfg, s)));
-            }
         }
         if wb_active.len() >= 2 {
             for (slot_idx, &(mark, _)) in wb_active.iter().enumerate() {
@@ -1089,7 +2311,8 @@ pub fn build_mwan_artifacts(cfg: &MwanPolicyConfig, slots: &[WanSlot]) -> (Strin
     }
 
     nft.push_str("    chain prerouting {\n");
-    nft.push_str("        type filter hook prerouting priority mangle; policy accept;\n");
+    // Deterministic priority: ferro_ikuai (mangle - 5) < ferro_tproxy / ipsec_gw (mangle) < ferro_mwan (mangle + 5)
+    nft.push_str("        type filter hook prerouting priority mangle + 5; policy accept;\n");
     // Limit to outbound/originating IPv4 packets from LAN (never re-mark WAN ingress/reply traffic)
     nft.push_str("        meta nfproto != ipv4 return\n");
     nft.push_str("        ct direction reply return\n");
@@ -1115,12 +2338,12 @@ pub fn build_mwan_artifacts(cfg: &MwanPolicyConfig, slots: &[WanSlot]) -> (Strin
     // Preserve Multi-WAN marks already assigned by `ferro_ikuai` (`0x11..=0x18`, nibble 0x10)
     nft.push_str("        meta mark & 0x000000f0 == 0x00000010 accept\n");
 
-    // 1. Custom Source-CIDR / Destination-CIDR / Domain pinning routes (highest priority)
+    // 1. Custom Source-CIDR / Destination-CIDR / Domain pinning routes (skip DOWN WANs so traffic falls back cleanly!)
     for route in &cfg.custom_routes {
         if !route.enabled {
             continue;
         }
-        let Some(&mark) = mark_by_iface.get(route.wan_iface.as_str()) else {
+        let Some(&mark) = active_mark_by_iface.get(route.wan_iface.as_str()) else {
             continue;
         };
         let safe_id = sanitize_nft_ident(&route.id);
@@ -1194,7 +2417,7 @@ pub fn build_mwan_artifacts(cfg: &MwanPolicyConfig, slots: &[WanSlot]) -> (Strin
         }
     }
 
-    // 2. ISP routing rules (active only when `cfg.mode == "isp_routing"`).
+    // 2. ISP routing rules (active only when `cfg.mode == "isp_routing"`; skip DOWN WANs so traffic falls back cleanly!).
     if cfg.mode == "isp_routing" {
         for (isp_key, set_name) in [
             ("ct", "isp_ct"),
@@ -1204,7 +2427,7 @@ pub fn build_mwan_artifacts(cfg: &MwanPolicyConfig, slots: &[WanSlot]) -> (Strin
         ] {
             if let Some(wan_iface) = cfg.isp_routes.get(isp_key) {
                 if !wan_iface.is_empty() {
-                    if let Some(&mark) = mark_by_iface.get(wan_iface.as_str()) {
+                    if let Some(&mark) = active_mark_by_iface.get(wan_iface.as_str()) {
                         let mark_expr = format_mwan_mark_set_expr(mark);
                         nft.push_str(&format!(
                             "        ip daddr @{set_name} {mark_expr} counter accept comment \"mwan:isp:{isp_key}\"\n"
@@ -1251,9 +2474,8 @@ pub fn build_mwan_artifacts(cfg: &MwanPolicyConfig, slots: &[WanSlot]) -> (Strin
             ));
         }
     } else if cfg.mode == "failover" {
-        // Primary/backup failover: steer unmatched traffic to highest-priority online WAN.
-        let primary = slots.iter().find(|s| s.up).or_else(|| slots.first());
-        if let Some(slot) = primary {
+        // Primary/backup failover: steer unmatched traffic to highest-priority online & L3-reachable WAN.
+        if let Some(slot) = slots.iter().find(|s| s.effective_up()) {
             let mark_expr = format_mwan_mark_set_expr(slot.mark);
             nft.push_str(&format!(
                 "        {mark_expr} counter accept comment \"mwan:failover\"\n"
@@ -1377,18 +2599,22 @@ fn load_config(sysroot: Option<&Path>) -> MwanPolicyConfig {
     parse_config_json(&raw)
 }
 
-fn save_config(sysroot: Option<&Path>, cfg: &MwanPolicyConfig) -> Result<(), String> {
-    let path = resolve_in_sysroot(sysroot, MWAN_ISP_REL_PATH);
-    let json = serialize_config_json(cfg);
-    write_file_atomic(&path, &json)
-}
-
 fn serialize_config_json(cfg: &MwanPolicyConfig) -> String {
     let mut w = JsonWriter::with_capacity(2048);
     w.begin_obj();
     w.kv_bool("enabled", cfg.enabled);
     w.kv_str("mode", &cfg.mode);
     w.kv_bool("sticky_hash", cfg.sticky_hash);
+    w.kv_u64(
+        "probe_interval_ms",
+        cfg.probe_interval_ms
+            .clamp(MWAN_PROBE_INTERVAL_MIN_MS, MWAN_PROBE_INTERVAL_MAX_MS),
+    );
+    w.key_obj("slot_map");
+    for (k, v) in &cfg.slot_map {
+        w.kv_u64(k, *v as u64);
+    }
+    w.end_obj();
     w.key_obj("weights");
     for (k, v) in &cfg.weights {
         w.kv_u64(k, *v as u64);
@@ -1429,6 +2655,16 @@ fn parse_config_json(raw: &str) -> MwanPolicyConfig {
     if let Some(sh) = extract_json_bool(raw, "sticky_hash") {
         cfg.sticky_hash = sh;
     }
+    if let Some(ms) = extract_json_u64(raw, "probe_interval_ms") {
+        cfg.probe_interval_ms = ms.clamp(MWAN_PROBE_INTERVAL_MIN_MS, MWAN_PROBE_INTERVAL_MAX_MS);
+    }
+    if let Some(sm_obj) = find_json_object_raw(raw, "slot_map") {
+        for (k, v) in parse_flat_u32_map(sm_obj) {
+            if is_valid_iface_name(&k) && (v as usize) < MWAN_MAX_WANS {
+                cfg.slot_map.insert(k, v as u8);
+            }
+        }
+    }
     if let Some(w_obj) = find_json_object_raw(raw, "weights") {
         for (k, v) in parse_flat_u32_map(w_obj) {
             if is_valid_iface_name(&k) {
@@ -1463,18 +2699,34 @@ fn render_response_json(
     applied: Option<bool>,
     message: Option<&str>,
 ) -> String {
+    render_response_json_with_tx(cfg, slots, nft_active, isp_hits, applied, message, None)
+}
+
+fn render_response_json_with_tx(
+    cfg: &MwanPolicyConfig,
+    slots: &[WanSlot],
+    nft_active: bool,
+    isp_hits: &BTreeMap<String, (u64, u64)>,
+    applied: Option<bool>,
+    message: Option<&str>,
+    tx_commit: Option<&TxCommitResult>,
+) -> String {
     let mut w = JsonWriter::with_capacity(2048);
     w.begin_obj();
     w.kv_bool("ok", true);
     w.kv_bool("enabled", cfg.enabled);
     w.kv_str("mode", &cfg.mode);
     w.kv_bool("sticky_hash", cfg.sticky_hash);
+    w.kv_u64("probe_interval_ms", cfg.probe_interval_ms);
     w.kv_bool("nft_active", nft_active);
     if let Some(a) = applied {
         w.kv_bool("applied", a);
     }
     if let Some(m) = message {
         w.kv_str("message", m);
+    }
+    if let Some(tx) = tx_commit {
+        tx.to_json_fields(&mut w);
     }
 
     w.key_arr("available_wans");
@@ -1485,6 +2737,8 @@ fn render_response_json(
         w.kv_str("device", &s.device);
         w.kv_str("proto", &s.proto);
         w.kv_bool("up", s.up);
+        w.kv_bool("reachable", s.reachable);
+        w.kv_bool("effective_up", s.effective_up());
         w.kv_str("ip", &s.ip);
         w.kv_str("gateway", &s.gateway);
         w.kv_str("mark", &format!("0x{:x}", s.mark));
@@ -1850,6 +3104,7 @@ mod tests {
         fs::create_dir_all(p.join("etc/config")).unwrap();
         fs::create_dir_all(p.join("etc/ferro")).unwrap();
         fs::create_dir_all(p.join("etc/dnsmasq.d")).unwrap();
+        fs::create_dir_all(p.join("sys/class/net/lan1")).unwrap();
         fs::create_dir_all(p.join("sys/class/net/pppoe-wan")).unwrap();
         fs::create_dir_all(p.join("sys/class/net/pppoe-wan2")).unwrap();
         fs::create_dir_all(p.join("proc/net")).unwrap();
@@ -1857,7 +3112,8 @@ mod tests {
         fs::write(p.join("sys/class/net/pppoe-wan2/carrier"), "1\n").unwrap();
         fs::write(
             p.join("etc/config/network"),
-            "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\n\
+            "config device\n\toption name 'br-lan'\n\toption type 'bridge'\n\tlist ports 'lan1'\n\n\
+             config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '192.168.10.1'\n\toption netmask '255.255.255.0'\n\n\
              config interface 'wan'\n\toption device 'pon'\n\toption proto 'pppoe'\n\toption weight '3'\n\n\
              config interface 'wan6'\n\toption device 'pon'\n\toption proto 'dhcpv6'\n\n\
              config interface 'wan_bridge'\n\toption device 'br-wan-bridge'\n\toption proto 'none'\n\n\
@@ -2072,7 +3328,7 @@ mod tests {
         );
         assert_eq!(bad_src.status, 400);
 
-        // Valid full save
+        // Valid full save (enabled=true -> Class A commit_timed_tx bundling mwan-isp.json + network weights)
         let ok = handle_mwan_policy_post(
             &mk_req(
                 r#"{"action":"save","enabled":true,"mode":"isp_routing","sticky_hash":true,"weights":{"wan":3,"wan2":2},"isp_routes":{"ct":"wan","cu":"wan2","cm":"","cernet":""}}"#,
@@ -2086,6 +3342,10 @@ mod tests {
         assert!(body.contains("\"enabled\":true"));
         assert!(body.contains("\"mode\":\"isp_routing\""));
         assert!(body.contains("\"ct\":\"wan\""));
+        assert!(body.contains("\"tx_id\":\"tx-"), "enabled save must return Class A tx_id: {body}");
+        assert!(body.contains("\"tx\":{\"id\":\"tx-"), "enabled save must include nested tx: {body}");
+        let tx2 = extract_json_string(&body, "tx_id").unwrap();
+        crate::infra::tx::confirm_tx(Some(&dir), Some(&tx2), None).unwrap();
 
         // Add custom route with src_cidr + domain -> verify /etc/dnsmasq.d/91-ferro-mwan.conf without mutating /etc/dnsmasq.conf
         let add = handle_mwan_policy_post(
@@ -2097,6 +3357,9 @@ mod tests {
             "req-3",
         );
         assert_eq!(add.status, 200);
+        let add_body = String::from_utf8(add.body).unwrap();
+        let tx3 = extract_json_string(&add_body, "tx_id").unwrap();
+        crate::infra::tx::confirm_tx(Some(&dir), Some(&tx3), None).unwrap();
         let dns_file = fs::read_to_string(dir.join("etc/dnsmasq.d/91-ferro-mwan.conf"))
             .expect("91-ferro-mwan.conf created in /etc/dnsmasq.d");
         assert!(dns_file.contains("nftset=/office.example.com/4#inet#ferro_mwan#custom_dom_r_office"));
@@ -2115,7 +3378,7 @@ mod tests {
         assert!(got_s.contains("\"src_cidr\":\"192.168.10.0/24\""));
         assert!(got_s.contains("\"office.example.com\""));
 
-        // Delete custom route
+        // Delete custom route (still enabled -> Class A tx)
         let del = handle_mwan_policy_post(
             &mk_req(r#"{"action":"delete_custom_route","id":"r_office"}"#),
             Some(&dir),
@@ -2123,13 +3386,17 @@ mod tests {
             "req-4",
         );
         assert_eq!(del.status, 200);
-        assert!(!String::from_utf8(del.body).unwrap().contains("r_office"));
+        let del_body = String::from_utf8(del.body).unwrap();
+        assert!(!del_body.contains("r_office"));
+        assert!(del_body.contains("\"tx_id\":\"tx-"));
+        let tx4 = extract_json_string(&del_body, "tx_id").unwrap();
+        crate::infra::tx::confirm_tx(Some(&dir), Some(&tx4), None).unwrap();
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn wan_metric_orders_slots_and_failover_target() {
+    fn wan_metric_orders_slots_and_preserves_stable_marks_for_failover() {
         let dir = mk_sysroot("metric");
         fs::write(
             dir.join("etc/config/network"),
@@ -2140,19 +3407,313 @@ mod tests {
         .unwrap();
         let slots = discover_wan_slots(Some(&dir));
         assert_eq!(slots.len(), 2);
+        // Priority order follows metric ascending (`wan2` metric 5 before `wan` metric 20)
         assert_eq!(slots[0].iface, "wan2");
         assert_eq!(slots[0].metric, 5);
+        // Stable slot marks & tables NEVER shift on metric edit (`wan2` stays 0x12/202, `wan` stays 0x11/201)!
+        assert_eq!(slots[0].mark, 0x12);
+        assert_eq!(slots[0].table, 202);
         assert_eq!(slots[1].iface, "wan");
         assert_eq!(slots[1].metric, 20);
+        assert_eq!(slots[1].mark, 0x11);
+        assert_eq!(slots[1].table, 201);
 
         let mut cfg = MwanPolicyConfig::default();
         cfg.enabled = true;
         cfg.mode = "failover".to_string();
         let (nft, _) = build_mwan_artifacts(&cfg, &slots);
-        assert!(nft.contains("0x00000011 counter accept comment \"mwan:failover\""), "{nft}");
+        assert!(nft.contains("priority mangle + 5;"), "{nft}");
+        assert!(
+            nft.contains("0x00000012 counter accept comment \"mwan:failover\""),
+            "{nft}"
+        );
         let body = render_response_json(&cfg, &slots, false, &BTreeMap::new(), None, None);
         assert!(body.contains(r#""metric":5"#), "{body}");
         assert!(body.contains(r#""metric":20"#), "{body}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave2_mwan_so_bindtodevice_fail_down_wan_exclusion_zone_discovery_ctnetlink_and_uci_lock() {
+        // 1. SO_BINDTODEVICE failure MUST return reachable=false and NEVER call connect()!
+        let mut connect_called = false;
+        let ok = probe_target_with_binder(
+            "pppoe-wan",
+            Ipv4Addr::new(223, 5, 5, 5),
+            53,
+            |_dev| Err(19), // ENODEV
+            |_, _| {
+                connect_called = true;
+                true
+            },
+        );
+        assert!(!ok, "SO_BINDTODEVICE failure must yield reachable=false");
+        assert!(!connect_called, "must NEVER fall back to unbound default route!");
+
+        // Hysteresis tracker: 2 fails -> unreachable, 2 oks -> recovered, link down -> immediate false
+        let mut tracker = WanProbeTracker::default();
+        assert!(!tracker.record_sample("wan", true, false)); // 1st fail
+        assert!(tracker.is_reachable("wan"));
+        assert!(tracker.record_sample("wan", true, false)); // 2nd fail -> transition
+        assert!(!tracker.is_reachable("wan"));
+        assert!(!tracker.record_sample("wan", true, true)); // 1st ok
+        assert!(tracker.record_sample("wan", true, true)); // 2nd ok -> recovered
+        assert!(tracker.is_reachable("wan"));
+        assert!(tracker.record_sample("wan", false, true)); // link down -> immediate drop
+        assert!(!tracker.is_reachable("wan"));
+
+        // 2. Firewall zone `wan` discovers non-`wan*` WANs (`wwan0`, `usb_wan`), and PPPoE NEVER
+        //    falls back to physical `pon/carrier == 1` when `pppoe-wan` is absent!
+        let dir = mk_sysroot("w2_zone");
+        let _ = fs::remove_dir_all(dir.join("sys/class/net/pppoe-wan"));
+        fs::create_dir_all(dir.join("sys/class/net/pon")).unwrap();
+        fs::write(dir.join("sys/class/net/pon/carrier"), "1\n").unwrap();
+        fs::create_dir_all(dir.join("sys/class/net/wwan0")).unwrap();
+        fs::write(dir.join("sys/class/net/wwan0/carrier"), "1\n").unwrap();
+        fs::create_dir_all(dir.join("sys/class/net/usb0")).unwrap();
+        fs::write(dir.join("sys/class/net/usb0/carrier"), "1\n").unwrap();
+        fs::write(
+            dir.join("etc/config/firewall"),
+            "config zone\n\toption name 'wan'\n\tlist network 'wan'\n\tlist network 'wan2'\n\tlist network 'wwan0'\n\tlist network 'usb_wan'\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("etc/config/network"),
+            "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\n\
+             config interface 'wan'\n\toption device 'pon.41'\n\toption proto 'pppoe'\n\toption metric '10'\n\n\
+             config interface 'wan2'\n\toption device 'lan5'\n\toption proto 'pppoe'\n\toption metric '20'\n\n\
+             config interface 'wwan0'\n\toption device 'wwan0'\n\toption proto 'dhcp'\n\toption metric '30'\n\n\
+             config interface 'usb_wan'\n\toption device 'usb0'\n\toption proto 'dhcp'\n\toption metric '15'\n",
+        )
+        .unwrap();
+
+        let slots = discover_wan_slots(Some(&dir));
+        assert_eq!(slots.len(), 4);
+        let wan_slot = slots.iter().find(|s| s.iface == "wan").unwrap();
+        assert!(!wan_slot.up, "dead PPPoE must NEVER fall back to pon/carrier == 1");
+        assert!(!wan_slot.effective_up());
+        assert_eq!(wan_slot.mark, 0x11);
+        assert_eq!(wan_slot.table, 201);
+
+        let usb_slot = slots.iter().find(|s| s.iface == "usb_wan").unwrap();
+        let wwan_slot = slots.iter().find(|s| s.iface == "wwan0").unwrap();
+        assert!(usb_slot.effective_up());
+        assert!(wwan_slot.effective_up());
+        let usb_mark_before = usb_slot.mark;
+        let wwan_mark_before = wwan_slot.mark;
+
+        // Flip metrics: stable marks & tables MUST NOT drift!
+        fs::write(
+            dir.join("etc/config/network"),
+            "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\n\
+             config interface 'wan'\n\toption device 'pon.41'\n\toption proto 'pppoe'\n\toption metric '99'\n\n\
+             config interface 'wan2'\n\toption device 'lan5'\n\toption proto 'pppoe'\n\toption metric '1'\n\n\
+             config interface 'wwan0'\n\toption device 'wwan0'\n\toption proto 'dhcp'\n\toption metric '2'\n\n\
+             config interface 'usb_wan'\n\toption device 'usb0'\n\toption proto 'dhcp'\n\toption metric '50'\n",
+        )
+        .unwrap();
+        let slots2 = discover_wan_slots(Some(&dir));
+        assert_eq!(slots2.iter().find(|s| s.iface == "wan").unwrap().mark, 0x11);
+        assert_eq!(slots2.iter().find(|s| s.iface == "wan2").unwrap().mark, 0x12);
+        assert_eq!(slots2.iter().find(|s| s.iface == "usb_wan").unwrap().mark, usb_mark_before);
+        assert_eq!(slots2.iter().find(|s| s.iface == "wwan0").unwrap().mark, wwan_mark_before);
+
+        // 3. Down-WAN exclusion from isp_routes & custom_routes + mangle + 5 priority + table flush plan
+        let mut cfg = MwanPolicyConfig::default();
+        cfg.enabled = true;
+        cfg.mode = "isp_routing".to_string();
+        cfg.isp_routes.insert("ct".to_string(), "wan".to_string()); // DOWN!
+        cfg.isp_routes.insert("cu".to_string(), "wan2".to_string()); // UP!
+        cfg.custom_routes.push(CustomMwanRoute {
+            id: "down_pin".to_string(),
+            name: "Down Pin".to_string(),
+            match_type: "cidr".to_string(),
+            src_cidr: String::new(),
+            value: "1.1.1.1/32".to_string(),
+            wan_iface: "wan".to_string(), // DOWN!
+            enabled: true,
+        });
+        cfg.custom_routes.push(CustomMwanRoute {
+            id: "up_pin".to_string(),
+            name: "Up Pin".to_string(),
+            match_type: "cidr".to_string(),
+            src_cidr: String::new(),
+            value: "8.8.8.8/32".to_string(),
+            wan_iface: "wan2".to_string(), // UP!
+            enabled: true,
+        });
+        let (nft, _) = build_mwan_artifacts(&cfg, &slots);
+        assert!(nft.contains("priority mangle + 5;"), "{nft}");
+        assert!(!nft.contains("mwan:isp:ct"), "down WAN must be excluded from isp_routes:\n{nft}");
+        assert!(nft.contains("mwan:isp:cu"), "healthy WAN must remain in isp_routes:\n{nft}");
+        assert!(!nft.contains("mwan:custom:down_pin"), "down WAN must be excluded from custom_routes:\n{nft}");
+        assert!(nft.contains("mwan:custom:up_pin"), "healthy WAN must remain in custom_routes:\n{nft}");
+
+        // Routing table plan flushes table 201 (down `wan`) and omits its `ip rule`, while adding table 202 (`wan2`)
+        let ops = plan_wan_table_ops(&slots);
+        let cmd_strs: Vec<String> = ops.iter().map(|(_, a)| a.join(" ")).collect();
+        assert!(cmd_strs.iter().any(|c| c == "-4 route flush table 201"), "{cmd_strs:?}");
+        assert!(!cmd_strs.iter().any(|c| c.contains("rule add") && c.contains("lookup 201")), "{cmd_strs:?}");
+        assert!(cmd_strs.iter().any(|c| c == "-4 rule add prio 10102 fwmark 0x12/0xff lookup 202"), "{cmd_strs:?}");
+
+        // 4. Stale-flow drain transition detection + ctnetlink dump/extract/delete packet encoding
+        let prev = BTreeMap::from([
+            ("wan".to_string(), (true, "198.51.100.10".to_string())),
+            ("wan2".to_string(), (true, "203.0.113.20".to_string())),
+        ]);
+        let mut curr = slots.clone();
+        if let Some(w2) = curr.iter_mut().find(|s| s.iface == "wan2") {
+            w2.ip = "203.0.113.99".to_string(); // redial new IP!
+        }
+        let drains = detect_stale_flow_drains(&prev, &curr);
+        assert!(drains.contains(&("wan".to_string(), "198.51.100.10".to_string())));
+        assert!(drains.contains(&("wan2".to_string(), "203.0.113.20".to_string())));
+
+        let dump = build_ctnetlink_dump_v4(1);
+        assert_eq!(dump.len(), 20);
+        // Synthetic IPCTNL_MSG_CT_NEW payload matching reply-dst 198.51.100.10
+        let mut ct_msg = NlMsgBuilder::new((NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_NEW, 0, 1);
+        ct_msg.push_struct(&NfGenMsg {
+            nfgen_family: AF_INET as u8,
+            version: 0,
+            res_id: 0,
+        });
+        let orig = ct_msg.begin_nested(CTA_TUPLE_ORIG);
+        let orig_ip = ct_msg.begin_nested(CTA_TUPLE_IP);
+        ct_msg.put_attr(CTA_IP_V4_SRC, &[192, 168, 10, 50]);
+        ct_msg.put_attr(CTA_IP_V4_DST, &[8, 8, 8, 8]);
+        ct_msg.end_nested(orig_ip);
+        ct_msg.end_nested(orig);
+        let repl = ct_msg.begin_nested(CTA_TUPLE_REPLY);
+        let repl_ip = ct_msg.begin_nested(CTA_TUPLE_IP);
+        ct_msg.put_attr(CTA_IP_V4_SRC, &[8, 8, 8, 8]);
+        ct_msg.put_attr(CTA_IP_V4_DST, &[198, 51, 100, 10]);
+        ct_msg.end_nested(repl_ip);
+        ct_msg.end_nested(repl);
+        let raw_ct = ct_msg.finish();
+        let extracted = extract_matching_orig_tuple_v4(&raw_ct[16..], Ipv4Addr::new(198, 51, 100, 10))
+            .expect("should match SNAT reply dst");
+        assert!(extract_matching_orig_tuple_v4(&raw_ct[16..], Ipv4Addr::new(203, 0, 113, 1)).is_none());
+        let del = build_ctnetlink_delete_v4(2, &extracted);
+        let (del_hdr, del_payload) = zwrt_netd::netlink::NlMsgIter::new(&del).next().unwrap();
+        assert_eq!(del_hdr.nlmsg_type, (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_DELETE);
+        assert_eq!(del_payload[0], AF_INET as u8);
+
+        // 5. sync_weights_to_uci acquires FERRO_NET_TX_LOCK and updates `/etc/config/network` atomically
+        let mut wmap = BTreeMap::new();
+        wmap.insert("wan".to_string(), 7);
+        wmap.insert("wan2".to_string(), 3);
+        let saved = sync_weights_to_uci(Some(&dir), &wmap, &slots2).unwrap();
+        assert!(saved);
+        assert!(dir.join("tmp/ferro-net-tx.lock").exists());
+        let net_after = fs::read_to_string(dir.join("etc/config/network")).unwrap();
+        assert!(net_after.contains("option weight '7'"), "{net_after}");
+        assert!(net_after.contains("option weight '3'"), "{net_after}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave3_mwan_class_a_atomic_json_network_bundle_rollback_class_b_disable_and_schema_reject() {
+        let dir = mk_sysroot("w3_mwan");
+        let board = BoardCapabilities::g100s_17n3();
+
+        let orig_network = fs::read_to_string(dir.join("etc/config/network")).unwrap();
+
+        // 1. Editing while disabled -> Class B (zero 90s tx manifest!)
+        let dis_save = handle_mwan_policy_post(
+            &mk_req(r#"{"action":"save","enabled":false,"mode":"weighted_balance","weights":{"wan":4,"wan2":2}}"#),
+            Some(&dir),
+            &board,
+            "w3-dis",
+        );
+        assert_eq!(dis_save.status, 200, "{}", String::from_utf8_lossy(&dis_save.body));
+        let dis_body = String::from_utf8(dis_save.body).unwrap();
+        assert!(!dis_body.contains("\"tx_id\""), "disabled edit must be Class B: {dis_body}");
+        assert!(!dir.join("tmp/ferro-net-tx/manifest.json").exists());
+        assert!(fs::read_to_string(dir.join("etc/config/network")).unwrap().contains("option weight '4'"));
+        assert!(fs::read_to_string(dir.join("etc/config/network")).unwrap().contains("option weight '2'"));
+        let before_json = fs::read_to_string(dir.join("etc/ferro/mwan-isp.json")).unwrap();
+        let before_net = fs::read_to_string(dir.join("etc/config/network")).unwrap();
+
+        // 2. Enabling with new weights -> Class A commit_timed_tx atomically bundling JSON + /etc/config/network!
+        let en_save = handle_mwan_policy_post(
+            &mk_req(r#"{"action":"save","enabled":true,"mode":"weighted_balance","weights":{"wan":9,"wan2":1}}"#),
+            Some(&dir),
+            &board,
+            "w3-en",
+        );
+        assert_eq!(en_save.status, 200, "{}", String::from_utf8_lossy(&en_save.body));
+        let en_body = String::from_utf8(en_save.body).unwrap();
+        assert!(en_body.contains("\"tx_id\":\"tx-"), "enabled save must be Class A: {en_body}");
+        assert!(en_body.contains("\"tx\":{\"id\":\"tx-"), "nested tx required: {en_body}");
+        assert!(en_body.contains("\"domain\":\"multiwan_routing\""), "{en_body}");
+        assert!(fs::read_to_string(dir.join("etc/ferro/mwan-isp.json")).unwrap().contains("\"enabled\":true"));
+        assert!(fs::read_to_string(dir.join("etc/config/network")).unwrap().contains("option weight '9'"));
+
+        // Rollback atomically restores BOTH mwan-isp.json AND /etc/config/network byte-for-byte!
+        let tx_id = extract_json_string(&en_body, "tx_id").unwrap();
+        crate::infra::tx::rollback_tx(Some(&dir), Some(&tx_id), None).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("etc/ferro/mwan-isp.json")).unwrap(), before_json);
+        assert_eq!(fs::read_to_string(dir.join("etc/config/network")).unwrap(), before_net);
+
+        // 3. Re-enable & confirm, then disable (enabled: true -> false) -> Class B (zero 90s tx)!
+        let re_en = handle_mwan_policy_post(
+            &mk_req(r#"{"action":"save","enabled":true,"mode":"failover"}"#),
+            Some(&dir),
+            &board,
+            "w3-reen",
+        );
+        assert_eq!(re_en.status, 200);
+        let re_tx = extract_json_string(&String::from_utf8(re_en.body).unwrap(), "tx_id").unwrap();
+        crate::infra::tx::confirm_tx(Some(&dir), Some(&re_tx), None).unwrap();
+
+        let turn_off = handle_mwan_policy_post(
+            &mk_req(r#"{"action":"save","enabled":false}"#),
+            Some(&dir),
+            &board,
+            "w3-off",
+        );
+        assert_eq!(turn_off.status, 200);
+        let off_body = String::from_utf8(turn_off.body).unwrap();
+        assert!(!off_body.contains("\"tx_id\""), "disabling must be Class B: {off_body}");
+        assert!(!dir.join("tmp/ferro-net-tx/manifest.json").exists());
+
+        // 4. Pre-commit schema rejection on invalid /etc/config/network (missing lan ipaddr) -> 0 disk writes!
+        fs::write(
+            dir.join("etc/config/network"),
+            "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\n\
+             config interface 'wan'\n\toption device 'pon'\n\toption proto 'pppoe'\n",
+        )
+        .unwrap();
+        let bad_net_before = fs::read_to_string(dir.join("etc/config/network")).unwrap();
+        let json_before_reject = fs::read_to_string(dir.join("etc/ferro/mwan-isp.json")).unwrap();
+        let rej = handle_mwan_policy_post(
+            &mk_req(r#"{"action":"save","enabled":true,"weights":{"wan":5}}"#),
+            Some(&dir),
+            &board,
+            "w3-rej",
+        );
+        assert_eq!(rej.status, 400, "invalid network UCI must reject pre-commit: {}", String::from_utf8_lossy(&rej.body));
+        assert_eq!(fs::read_to_string(dir.join("etc/config/network")).unwrap(), bad_net_before);
+        assert_eq!(fs::read_to_string(dir.join("etc/ferro/mwan-isp.json")).unwrap(), json_before_reject);
+        assert!(!dir.join("tmp/ferro-net-tx/manifest.json").exists());
+
+        let _ = orig_network;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p0_2_restore_on_boot_resets_last_wan_state_fingerprint() {
+        let dir = mk_sysroot("p0_2_fp_reset");
+        LAST_WAN_STATE_FP.store(0x1234_5678_9abc_def0, Ordering::Release);
+        assert_ne!(LAST_WAN_STATE_FP.load(Ordering::Acquire), 0);
+        restore_on_boot(Some(&dir));
+        assert_eq!(
+            LAST_WAN_STATE_FP.load(Ordering::Acquire),
+            0,
+            "restore_on_boot must reset LAST_WAN_STATE_FP so ferro_mwan rebuilds unconditionally"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

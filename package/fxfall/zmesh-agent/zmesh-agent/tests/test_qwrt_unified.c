@@ -459,7 +459,17 @@ static void test_t4_mtk_dbdc_probe_and_stainfo(void)
 	assert(scnt == 2U);
 	assert(strcmp(stas[0].ifname, "ra0") == 0);
 	assert(stas[0].rssi_dbm == -58 && stas[0].rcpi == 104U);
-	assert(stas[0].tx_mbps == 287U && stas[0].rx_mbps == 287U);
+	assert(stas[0].tx_mbps == 287U);
+	/* What the driver does not list is not made up */
+	assert(stas[0].rx_mbps == 0U && stas[0].online_sec == 0U);
+	assert(radios[0].txpower_dbm == 0);
+	{
+		const char *none = "aa:bb:cc:79:16:03 AP 0 0 1 0 0/0/0/0 HE 40M 9 0 0 1\n";
+		struct zmesh_sta_metric_ir one;
+
+		assert(zmesh_qwrt_parse_mtk_stainfo(none, "ra0", radios[0].bssid, 0U, &one, 1U) == 1U);
+		assert(one.rssi_dbm == 0 && one.rcpi == 255U && one.tx_mbps == 0U);
+	}
 
 	assert(strcmp(stas[1].ifname, "rax0") == 0);
 	assert(stas[1].rssi_dbm == -47 && stas[1].rcpi == 126U);

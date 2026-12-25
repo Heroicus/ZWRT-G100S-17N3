@@ -888,6 +888,184 @@ pub(super) struct FttrOnuInfo {
     pub(super) unis: Vec<FttrUniPort>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct NodeRadioOverride {
+    pub(super) channel: Option<String>,
+    pub(super) htmode: Option<String>,
+    pub(super) txpower: Option<i64>,
+    pub(super) power_level: Option<String>,
+    pub(super) disabled: Option<bool>,
+}
+
+impl NodeRadioOverride {
+    pub(super) fn is_empty(&self) -> bool {
+        self.channel.is_none()
+            && self.htmode.is_none()
+            && self.txpower.is_none()
+            && self.power_level.is_none()
+            && self.disabled.is_none()
+    }
+
+    pub(super) fn write_json_obj(&self, w: &mut JsonWriter) {
+        w.begin_obj();
+        match self.channel.as_deref() {
+            Some(ch) => w.kv_str("channel", ch),
+            None => w.kv_null("channel"),
+        }
+        match self.htmode.as_deref() {
+            Some(ht) => w.kv_str("htmode", ht),
+            None => w.kv_null("htmode"),
+        }
+        match self.txpower {
+            Some(txp) => w.kv_i64("txpower", txp),
+            None => w.kv_null("txpower"),
+        }
+        match self.power_level.as_deref() {
+            Some(pl) => w.kv_str("power_level", pl),
+            None => w.kv_null("power_level"),
+        }
+        match self.disabled {
+            Some(dis) => w.kv_bool("disabled", dis),
+            None => w.kv_null("disabled"),
+        }
+        w.end_obj();
+    }
+}
+
+pub(super) fn load_node_radio_overrides(
+    zmesh_uci: &[UciSection],
+) -> BTreeMap<String, BTreeMap<String, NodeRadioOverride>> {
+    let mut out: BTreeMap<String, BTreeMap<String, NodeRadioOverride>> = BTreeMap::new();
+    for sec in zmesh_uci {
+        if sec.stype != "node" {
+            continue;
+        }
+        let mac_raw = sec
+            .opt("al_mac")
+            .or_else(|| sec.opt("node_id"))
+            .unwrap_or("");
+        let mac = normalize_mesh_mac(mac_raw);
+        if mac.is_empty() {
+            continue;
+        }
+        let mut bands: BTreeMap<String, NodeRadioOverride> = BTreeMap::new();
+        for b in ["2g", "5g", "5gh", "6g"] {
+            let mut ov = NodeRadioOverride::default();
+            if let Some(ch) = sec.opt(&format!("band_{b}_channel")).map(str::trim) {
+                if !ch.is_empty() {
+                    ov.channel = Some(if ch == "0" || ch.eq_ignore_ascii_case("auto") {
+                        "auto".to_string()
+                    } else {
+                        ch.to_string()
+                    });
+                }
+            }
+            if let Some(ht) = sec.opt(&format!("band_{b}_htmode")).map(str::trim) {
+                if !ht.is_empty() {
+                    ov.htmode = Some(ht.to_string());
+                }
+            }
+            if let Some(txp_raw) = sec.opt(&format!("band_{b}_txpower")).map(str::trim) {
+                if let Ok(txp) = txp_raw.parse::<i64>() {
+                    if (0..=30).contains(&txp) {
+                        ov.txpower = Some(txp);
+                    }
+                }
+            }
+            if let Some(pl) = sec.opt(&format!("band_{b}_power_level")).map(str::trim) {
+                let lo = pl.to_ascii_lowercase();
+                if matches!(lo.as_str(), "high" | "middle" | "low") {
+                    ov.power_level = Some(lo);
+                }
+            }
+            if let Some(dis_raw) = sec.opt(&format!("band_{b}_disabled")).map(str::trim) {
+                if matches!(dis_raw, "1" | "true" | "yes" | "on") {
+                    ov.disabled = Some(true);
+                } else if matches!(dis_raw, "0" | "false" | "no" | "off") {
+                    ov.disabled = Some(false);
+                }
+            }
+            if !ov.is_empty() {
+                bands.insert(b.to_string(), ov);
+            }
+        }
+        if !bands.is_empty() {
+            out.insert(mac, bands);
+        }
+    }
+    out
+}
+
+fn radio_subband_key(robj: &str) -> String {
+    if let Some(sub) = extract_top_json_string(robj, "subband") {
+        let lo = sub.trim().to_ascii_lowercase();
+        if matches!(lo.as_str(), "2g" | "5g" | "5gh" | "6g") {
+            return lo;
+        }
+    }
+    match normalize_mesh_band(&extract_top_json_string(robj, "band").unwrap_or_default()) {
+        "2.4G" => "2g".to_string(),
+        "6G" => "6g".to_string(),
+        _ => "5g".to_string(),
+    }
+}
+
+fn enrich_radio_json_obj(robj: &str, al_mac_key: &str, ctx: &NodeEnrichCtx) -> String {
+    let Some(close_pos) = robj.rfind('}') else {
+        return robj.to_string();
+    };
+    let subband = radio_subband_key(robj);
+    let mesh_off = (subband == "2g" && ctx.band_2g_disabled)
+        || ((subband == "5g" || subband == "5gh") && ctx.band_5g_disabled);
+    let ov = ctx
+        .node_radio_overrides
+        .get(al_mac_key)
+        .and_then(|m| m.get(&subband));
+
+    let mut extra = String::with_capacity(160);
+    let need_comma = !robj[..close_pos].trim_end().ends_with('{');
+    let push_comma = |s: &mut String, first: &mut bool| {
+        if !*first || need_comma {
+            s.push(',');
+        }
+        *first = false;
+    };
+    let mut first = true;
+
+    if extract_json_value_raw(robj, "subband").is_none() {
+        push_comma(&mut extra, &mut first);
+        let mut jw = JsonWriter::with_capacity(24);
+        jw.val_str(&subband);
+        extra.push_str("\"subband\":");
+        extra.push_str(&jw.into_string());
+    }
+    if extract_json_value_raw(robj, "mesh_off").is_none() {
+        push_comma(&mut extra, &mut first);
+        extra.push_str("\"mesh_off\":");
+        extra.push_str(if mesh_off { "true" } else { "false" });
+    }
+    if extract_json_value_raw(robj, "requested").is_none() {
+        push_comma(&mut extra, &mut first);
+        extra.push_str("\"requested\":");
+        let mut rw = JsonWriter::with_capacity(128);
+        if let Some(req_ov) = ov {
+            req_ov.write_json_obj(&mut rw);
+        } else {
+            NodeRadioOverride::default().write_json_obj(&mut rw);
+        }
+        extra.push_str(&rw.into_string());
+    }
+
+    if extra.is_empty() {
+        return robj.to_string();
+    }
+    let mut out = String::with_capacity(robj.len() + extra.len());
+    out.push_str(&robj[..close_pos]);
+    out.push_str(&extra);
+    out.push_str(&robj[close_pos..]);
+    out
+}
+
 #[derive(Default)]
 struct NodeEnrichCtx {
     mac_ip_map: BTreeMap<String, String>,
@@ -897,6 +1075,9 @@ struct NodeEnrichCtx {
     fttr_onus: Vec<FttrOnuInfo>,
     local_lan_ip: Option<String>,
     local_ports: Vec<LocalEthPort>,
+    band_2g_disabled: bool,
+    band_5g_disabled: bool,
+    node_radio_overrides: BTreeMap<String, BTreeMap<String, NodeRadioOverride>>,
 }
 
 pub(super) fn is_fttr_node(
@@ -1628,8 +1809,11 @@ fn normalize_and_partition_nodes_with_ctx(
             raw_ports = Some(json);
         }
         let (radio_count, raw_radios) = if let Some(rb) = find_json_array_body(obj, "radios") {
-            let items = split_json_array_objects(rb);
-            (items.len() as u64, Some(format!("[{rb}]")))
+            let enriched: Vec<String> = split_json_array_objects(rb)
+                .into_iter()
+                .map(|robj| enrich_radio_json_obj(robj, &al_mac_key, ctx))
+                .collect();
+            (enriched.len() as u64, Some(format!("[{}]", enriched.join(","))))
         } else {
             (0, None)
         };
@@ -1990,6 +2174,17 @@ pub fn handle_wireless_mesh_get(sysroot: Option<&Path>, board: &BoardCapabilitie
         .and_then(|s| s.opt("backhaul_mode").or_else(|| s.opt("backhaul")))
         .or_else(|| lsec.and_then(|s| s.opt("backhaul_mode").or_else(|| s.opt("backhaul"))))
         .unwrap_or("auto");
+    let backhaul_policy = zsec
+        .and_then(|s| s.opt("backhaul_policy"))
+        .filter(|v| matches!(*v, "wired" | "auto" | "wireless"))
+        .unwrap_or("wired");
+    let band_2g_disabled = zsec
+        .map(|s| s.opt_bool("band_2g_disabled", false))
+        .unwrap_or(false);
+    let band_5g_disabled = zsec
+        .map(|s| s.opt_bool("band_5g_disabled", false))
+        .unwrap_or(false);
+    let node_radio_overrides = load_node_radio_overrides(&zmesh_uci);
 
     let blind_plug_wan = zsec.map(|s| s.opt_bool("blind_plug_wan", true)).unwrap_or(true);
     let oem_direct_pair = zsec
@@ -2158,6 +2353,9 @@ pub fn handle_wireless_mesh_get(sysroot: Option<&Path>, board: &BoardCapabilitie
             fttr_onus,
             local_lan_ip: local_lan_ip.clone(),
             local_ports: local_ports.clone(),
+            band_2g_disabled,
+            band_5g_disabled,
+            node_radio_overrides: node_radio_overrides.clone(),
         }
     } else {
         NodeEnrichCtx::default()
@@ -2241,6 +2439,9 @@ pub fn handle_wireless_mesh_get(sysroot: Option<&Path>, board: &BoardCapabilitie
     w.kv_str("role", &role);
     w.kv_str("backhaul", backhaul_mode);
     w.kv_str("backhaul_mode", backhaul_mode);
+    w.kv_str("backhaul_policy", backhaul_policy);
+    w.kv_bool("band_2g_disabled", band_2g_disabled);
+    w.kv_bool("band_5g_disabled", band_5g_disabled);
     w.kv_bool("blind_plug_wan", blind_plug_wan);
     w.kv_bool("oem_direct_pair", oem_direct_pair);
     w.kv_bool("wps_gate_1905", wps_gate_1905);
@@ -2367,6 +2568,17 @@ pub fn handle_wireless_mesh_get(sysroot: Option<&Path>, board: &BoardCapabilitie
         w.key_arr("discovered");
         w.end_arr();
     }
+
+    w.key_obj("node_radio_overrides");
+    for (mac, bands) in &node_radio_overrides {
+        w.key_obj(mac);
+        for (subband, ov) in bands {
+            w.key(subband);
+            ov.write_json_obj(&mut w);
+        }
+        w.end_obj();
+    }
+    w.end_obj();
 
     let node_rooms = load_mesh_rooms(sysroot);
     w.key_obj("node_rooms");

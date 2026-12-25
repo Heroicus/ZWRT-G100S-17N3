@@ -16,13 +16,14 @@ recover_pending_net_adopt() {
 	[ -f "$PENDING_SENTINEL" ] || return 0
 	logger -t zmesh-agent -p daemon.warn "Found interrupted FTTR net adoption sentinel at boot; rolling back"
 	if [ -d "$BACKUP_DIR" ]; then
-		for f in network dhcp firewall wireless zmesh zte_mesh; do
+		for f in network dhcp firewall wireless zmesh zte_mesh pon; do
 			[ -f "$BACKUP_DIR/$f" ] && cp -f "$BACKUP_DIR/$f" "/etc/config/$f"
 		done
 	fi
 	rm -f "$PENDING_SENTINEL"
 	/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
 	/etc/init.d/network reload >/dev/null 2>&1 || true
+	[ -x /usr/bin/zte-pondctl ] && /usr/bin/zte-pondctl reload >/dev/null 2>&1 || true
 }
 
 start_service() {
@@ -37,32 +38,43 @@ start_service() {
 	# - allow unadopted role=agent (onboard_state != 'adopted', user_disabled != '1')
 	#   to keep waiting for its controller when enabled='0', as well as adopted
 	#   FTTR slaves (fttr_slave='1'), agent_enabled='1', or enabled='1'+role='agent'.
-	local enabled role fttr_slave agent_enabled agent_disabled user_disabled onboard_state bridge backend fttr_opt udp_port
-	[ "$(uci -q get prplmesh.config.enabled 2>/dev/null || echo 0)" = "1" ] && return 0
-	agent_disabled=$(uci -q get zmesh.global.agent_disabled 2>/dev/null)
-	[ -n "$agent_disabled" ] || agent_disabled=$(uci -q get zte_mesh.global.agent_disabled 2>/dev/null)
+	local enabled role fttr_slave agent_enabled agent_disabled user_disabled onboard_state bridge backend fttr_opt udp_port auto_adopt
+	local prpl_en="0" zte_agent_dis="" zte_user_dis="" zte_auto_adopt=""
+	if [ -f /etc/config/prplmesh ]; then
+		config_load prplmesh
+		config_get prpl_en config enabled 0
+		[ "$prpl_en" = "1" ] && return 0
+	fi
+	config_load zmesh
+	config_get agent_disabled global agent_disabled ""
+	config_get user_disabled global user_disabled ""
+	config_get enabled global enabled 0
+	config_get role global role controller
+	config_get fttr_slave global fttr_slave 0
+	config_get agent_enabled global agent_enabled 0
+	config_get onboard_state global onboard_state ""
+	config_get bridge global bridge br-lan
+	config_get backend global backend zwrt
+	config_get udp_port global agent_udp_port 0
+	config_get auto_adopt global auto_adopt_fttr ""
+
+	if [ -f /etc/config/zte_mesh ]; then
+		config_load zte_mesh
+		[ -n "$agent_disabled" ] || config_get agent_disabled global agent_disabled ""
+		[ -n "$user_disabled" ] || config_get user_disabled global user_disabled ""
+		config_get zte_auto_adopt global auto_adopt_fttr ""
+	fi
 	[ "$agent_disabled" = "1" ] && return 0
-	user_disabled=$(uci -q get zmesh.global.user_disabled 2>/dev/null)
-	[ -n "$user_disabled" ] || user_disabled=$(uci -q get zte_mesh.global.user_disabled 2>/dev/null)
 	[ "$user_disabled" = "1" ] && return 0
-	enabled=$(uci -q get zmesh.global.enabled 2>/dev/null || echo 0)
-	role=$(uci -q get zmesh.global.role 2>/dev/null || echo controller)
-	fttr_slave=$(uci -q get zmesh.global.fttr_slave 2>/dev/null || echo 0)
-	agent_enabled=$(uci -q get zmesh.global.agent_enabled 2>/dev/null || echo 0)
-	onboard_state=$(uci -q get zmesh.global.onboard_state 2>/dev/null)
 	[ "$fttr_slave" = "1" ] || [ "$agent_enabled" = "1" ] || \
 		{ [ "$enabled" = "1" ] && [ "$role" = "agent" ]; } || \
 		{ [ "$role" = "agent" ] && [ "$onboard_state" != "adopted" ]; } || return 0
 
-	bridge=$(uci -q get zmesh.global.bridge 2>/dev/null)
 	[ -n "$bridge" ] || bridge="br-lan"
-	backend=$(uci -q get zmesh.global.backend 2>/dev/null)
 	[ -n "$backend" ] || backend="zwrt"
-	udp_port=$(uci -q get zmesh.global.agent_udp_port 2>/dev/null)
 	[ -n "$udp_port" ] || udp_port="0"
 	fttr_opt="--fttr-adopt"
-	if [ "$(uci -q get zmesh.global.auto_adopt_fttr 2>/dev/null)" = "0" ] || \
-	   [ "$(uci -q get zte_mesh.global.auto_adopt_fttr 2>/dev/null)" = "0" ]; then
+	if [ "$auto_adopt" = "0" ] || [ "$zte_auto_adopt" = "0" ]; then
 		fttr_opt=""
 	fi
 

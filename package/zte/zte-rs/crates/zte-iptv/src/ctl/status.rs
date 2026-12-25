@@ -9,8 +9,8 @@ use zte_sys::json::JsonWriter;
 use zte_sys::sysfs::{read_text, read_trimmed, resolve_path, sysroot};
 
 use crate::ctl::domain::{
-    add_unique_word, is_valid_json_object, parse_kv_value, parse_msd_port, parse_table_id,
-    parse_ubus_wan_status,
+    add_unique_word, ipcalc_v4, is_valid_json_object, parse_kv_value, parse_msd_port,
+    parse_table_id, parse_ubus_wan_status,
 };
 use crate::ctl::sys_ops::{
     build_current_opt60_hex, detect_dsa_reserved_vids, discover_wan_candidates,
@@ -216,17 +216,25 @@ pub fn build_status_json() -> String {
             }
         }
 
-        if auth_type == "static_unauth" && mode != "ipoe_bridge" {
+        if auth_type == "static_unauth" && (mode != "ipoe_bridge" || bridge_ipoe) {
             if ipoe_ip.is_empty() {
                 ipoe_ip = uci_get_or("zte_iptv.main.static_ipaddr", "10.254.253.2");
             }
             if ipoe_mask.is_empty() {
-                ipoe_mask = "30".to_string();
+                let st_mask = uci_get_or("zte_iptv.main.static_netmask", "255.255.255.252");
+                ipoe_mask = ipcalc_v4(&ipoe_ip, &st_mask)
+                    .map(|(_, pfx)| pfx.to_string())
+                    .unwrap_or_else(|| "30".to_string());
             }
             if ipoe_gw.is_empty() {
                 ipoe_gw = uci_get("zte_iptv.main.static_gateway").unwrap_or_default();
             }
-            if resolve_path(&format!("/sys/class/net/{wan_dev}.{vlan_id}")).is_dir() {
+            let check_dev = if mode == "ipoe_bridge" && bridge_ipoe {
+                "br-iptv".to_string()
+            } else {
+                format!("{wan_dev}.{vlan_id}")
+            };
+            if resolve_path(&format!("/sys/class/net/{check_dev}")).is_dir() {
                 ipoe_up = true;
             }
         } else if let Some(lease_txt) = read_text(&format!("{STATE_DIR}/lease.env")) {

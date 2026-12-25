@@ -22,9 +22,9 @@ LIMIT = 15 * 1024 * 1024
 KEY = "etc/apk/keys/public-key.pem"
 OTA_KEY = "usr/share/zte-ota/keys/release-current.pub"
 SOURCE_KEY = Path(__file__).resolve().parents[2] / "package/zte/zte-core/files" / OTA_KEY
-VERSION = "5.0.10"
-WIRE_VERSION = "5.0.10"
-SEQUENCE = 510
+VERSION = "6.0.0"
+WIRE_VERSION = "6.0.0"
+SEQUENCE = 600
 FEED_COMPAT_PACKAGES = frozenset({
     "libxtables12", "libip4tc2", "libip6tc2",
     "libiptext0", "libiptext6-0", "libiptext-nft0",
@@ -50,11 +50,16 @@ BOOT = "etc/modules-boot.d/29-zte-zx279201"
 HELPERS = ("usr/libexec/zwrt-ttyd-reload",
            "etc/init.d/ttyd", "etc/init.d/ferro-apid",
            "etc/init.d/zte-ota-confirm", "etc/init.d/zte-pond", "etc/init.d/cpufreq",
-           "etc/init.d/g100s-lowlat", "sbin/cpuinfo", "sbin/mount.ntfs")
+           "etc/init.d/g100s-lowlat", "etc/init.d/restore-user-packages",
+           "usr/sbin/restore-user-packages",
+           "etc/uci-defaults/13-ferro-migrate-early", "etc/uci-defaults/95-ferro-migrate",
+           "sbin/cpuinfo", "sbin/mount.ntfs")
 TTYD_BIN = "usr/bin/ttyd"
 CORE = "usr/sbin/zte-core"
 CORE_LINKS = (
     "usr/sbin/ferro-apid",
+    "usr/sbin/ferro-upgrade", "usr/sbin/ferro-migrate", "usr/sbin/ferro-pkg-restore",
+    "usr/sbin/ferro-ipsec", "usr/sbin/ferro-ops",
     "usr/sbin/sqm-npu-ctl", "usr/sbin/sqm-npu-autorate", "usr/sbin/npu-qos",
     "usr/sbin/cpupin", "usr/sbin/client-limits",
     "usr/sbin/zte-pond", "usr/sbin/zte-ponctl", "usr/sbin/zte-pon-calibrate",
@@ -499,7 +504,7 @@ def manifest(path):
     require("kmod-tun" not in packages, "kmod-tun conflicts with kmod-npu-tun")
     for pkg_name in packages:
         require(not pkg_name.startswith(("luci", "istoreos-", "liblua", "liblucihttp")),
-                f"Forbidden legacy LuCI/iStoreOS/Lua package in pure FerroOS 5.0.10 manifest: {pkg_name}")
+                f"Forbidden legacy LuCI/iStoreOS/Lua package in pure FerroOS 6.0.0 manifest: {pkg_name}")
     for forbidden in ("quickstart", "taskd", "lua", "libuci-lua", "luabitop", "libubus-lua",
                       "cgi-io", "uhttpd-mod-ubus", "rpcd-mod-luci", "rpcd-mod-rrdns",
                       "rpcd-mod-file", "rpcd-mod-iwinfo", "rpcd-mod-ucode",
@@ -516,9 +521,9 @@ def manifest(path):
                           ("kmod-fs-ksmbd", 31),
                           ("kmod-fs-cifs", 31), ("kmod-fs-netfs", 31),
                           ("kmod-fs-ntfs3", 31),
-                          ("kmod-mt7996e", 28), ("kmod-cfg80211", 14), ("kmod-mac80211", 14),
-                          ("wpad-openssl", 16),
-                          ("hostapd-common", 16), ("wifi-scripts", 8),
+                          ("kmod-mt7996e", 29), ("kmod-cfg80211", 14), ("kmod-mac80211", 14),
+                          ("wpad-openssl", 17),
+                          ("hostapd-common", 17), ("wifi-scripts", 8),
                           ("usteer", 5), ("zte-core", 1), ("ferro-web", 1), ("zte-miniolt", 6),
                           ("netifd", 3), ("firewall4", 6), ("zte-pon-core", 19), ("zte-pon-tools", 19),
                           ("zte-pon-runtime", 16), ("zte-sqm-runtime", 22),
@@ -533,7 +538,7 @@ def manifest(path):
         require(suffix and int(suffix[1]) >= minimum, f"Stale package {name}: {packages[name]}")
     require(packages["zte-core"].startswith(VERSION + "-r") and
             packages["ferro-web"].startswith(VERSION + "-r"),
-            "zte-core and ferro-web are not from the FerroOS 5.0.10 release")
+            "zte-core and ferro-web are not from the FerroOS 6.0.0 release")
     return packages
 
 
@@ -562,8 +567,11 @@ def check_ui_helpers(listing, read):
     require(b"migrate-lowlat.undo" in core_bin, "Missing transactional migrate-lowlat in zte-core")
     for marker in (b"ZTE_RS_ENGINE", b"alarm_loss", b"--if-active",
                    b"/var/run/sqm-npu-time-synced", b"oam_churning_cnt", b"cpupin",
-                   b"zte-wifi7-v2", b"original_aps_ready", b"offload_summary", b"zcam_used", b"zte-home-stats.json"):
-        require(marker in core_bin, f"Missing Rust/v1.4.4 feature in zte-core: {marker!r}")
+                   b"zte-wifi7-v2", b"original_aps_ready", b"offload_summary", b"zcam_used", b"zte-home-stats.json",
+                   b"ferro-upgrade", b"ferro-migrate", b"ferro-pkg-restore",
+                   b"ferro-ipsec", b"ferro-ops",
+                   b"ferro-manifest.json", b"pkg-restore-state.json"):
+        require(marker in core_bin, f"Missing Rust/Wave 1 feature in zte-core: {marker!r}")
     # Rust packs non-NUL-terminated string literals back-to-back in .rodata, so
     # adjacent "mesh-" + "MLO" literals can appear as b"mesh-MLO" without any
     # legacy "-MLO" SSID suffix in source.
@@ -589,15 +597,31 @@ def check_ui_helpers(listing, read):
                 b"zte_mld5_all=1", b"zte_mld5_mlo=1", b"zte_mld2=1", b"zte_mru=1"]
     require(read("etc/modules.d/mt7996e").split() == expected,
             "Missing WOE module parameter or unexpected options")
-    mesh = read("etc/uci-defaults/96-g100s-wifi-mesh")
-    require(b"factory_eht160" in mesh,
-            "Missing initial 5 GHz channel width guard")
-    require(b"ssid=ZWRT" in mesh and b"encryption=none" in mesh and b"disabled=0" in mesh,
-            "Missing fresh-flash default open ZWRT AP bootstrap")
-    require(b"zte-wifi7 migrate-lowlat" in mesh and b"json_get_type kind ok" in mesh,
-            "Missing managed MLO migration result check")
-    require(b"network.zx201_conduit" in read("etc/uci-defaults/97-g100-zx201-conduit"),
-            "Missing LAN1 transport migration")
+    ferroos_cfg = read("etc/config/ferroos")
+    require(b"config migration 'migration'" in ferroos_cfg and b"option schema_version '0'" in ferroos_cfg,
+            "Missing FerroOS 6.0 schema_version baseline in etc/config/ferroos")
+    mig_early = read("etc/uci-defaults/13-ferro-migrate-early")
+    require(b"/usr/sbin/ferro-migrate run --phase early" in mig_early,
+            "Missing ferro-migrate early hook in etc/uci-defaults/13-ferro-migrate-early")
+    mig_main = read("etc/uci-defaults/95-ferro-migrate")
+    require(b"/usr/sbin/ferro-migrate run --phase main" in mig_main,
+            "Missing ferro-migrate main hook in etc/uci-defaults/95-ferro-migrate")
+    pkg_iface = read("etc/hotplug.d/iface/98-ferro-pkg-restore")
+    require(b"/usr/sbin/ferro-pkg-restore run --reason iface" in pkg_iface,
+            "Missing ferro-pkg-restore iface hotplug trigger")
+    pkg_ntp = read("etc/hotplug.d/ntp/98-ferro-pkg-restore")
+    require(b"/usr/sbin/ferro-pkg-restore run --reason ntp" in pkg_ntp,
+            "Missing ferro-pkg-restore ntp hotplug trigger")
+    restore_bin = read("usr/sbin/restore-user-packages")
+    require(b"/usr/sbin/ferro-pkg-restore run --reason boot" in restore_bin,
+            "Missing ferro-pkg-restore delegation in usr/sbin/restore-user-packages")
+    restore_init = read("etc/init.d/restore-user-packages")
+    require(b"START=99" in restore_init and b"/usr/sbin/ferro-pkg-restore run --reason boot" in restore_init,
+            "Missing ferro-pkg-restore procd boot service in etc/init.d/restore-user-packages")
+    require(b"/usr/sbin/ferro-upgrade unpack --mode preinit" in read("lib/preinit/80_mount_root"),
+            "Missing ferro-upgrade preinit unpack delegation in lib/preinit/80_mount_root")
+    require(b"/usr/sbin/ferro-migrate preinit-mru" in read("lib/preinit/91_zte_mru"),
+            "Missing ferro-migrate preinit-mru delegation in lib/preinit/91_zte_mru")
     for path, markers in (("usr/sbin/wpad", (b"mld_link_id", b"mld_sta", b"dtim_period",
                                             b"uapsd_advertisement_enabled", b"mlo_5g_steered",
                                             b"mlo_prefer_5ghz")),
@@ -606,9 +630,27 @@ def check_ui_helpers(listing, read):
         content = read(path)
         require(all(s in content for s in markers), f"Missing per-link support in {path}")
     cpufreq_init = read("etc/init.d/cpufreq")
-    require(b"scaling_max_freq" in cpufreq_init and b"scaling_min_freq" in cpufreq_init and
-            b"1200000" in cpufreq_init and b"1400000" not in cpufreq_init,
-            "CPU 688..1200 MHz policy missing or unsafe cap in cpufreq init")
+    require(b"/usr/sbin/ferro-ops cpufreq-apply" in cpufreq_init and b"1400000" not in cpufreq_init,
+            "Missing ferro-ops cpufreq-apply delegation or unsafe cap in etc/init.d/cpufreq")
+    boot_confirm = read("etc/init.d/g100s-boot-confirm")
+    require(b"/usr/sbin/zte-ota boot-watchdog" in boot_confirm,
+            "Missing unified zte-ota boot-watchdog delegation in etc/init.d/g100s-boot-confirm")
+    ota_confirm = read("etc/init.d/zte-ota-confirm")
+    require(b"/usr/sbin/zte-ota boot-watchdog" in ota_confirm and b"--ota-only" not in ota_confirm,
+            "etc/init.d/zte-ota-confirm must invoke full zte-ota boot-watchdog (without --ota-only)")
+    pon_mac_init = read("etc/init.d/zte-pon-mac")
+    require(b"/usr/sbin/zte-ponctl apply-mac --sync-board" in pon_mac_init,
+            "Missing zte-ponctl apply-mac --sync-board delegation in etc/init.d/zte-pon-mac")
+    pond_init = read("etc/init.d/zte-pond")
+    require(b"/usr/sbin/zte-pon-mgr prepare-start" in pond_init and
+            b"/usr/sbin/zte-pon-mgr apply" in pond_init,
+            "Missing zte-pon-mgr prepare-start/apply delegation in etc/init.d/zte-pond")
+    require(b"exec /usr/sbin/ferro-ipsec" in read("usr/sbin/ipsec-gw-ctl"),
+            "Missing ferro-ipsec delegation in usr/sbin/ipsec-gw-ctl")
+    require(b"exec /usr/sbin/ferro-ipsec update" in read("usr/sbin/ipsec-gw-update"),
+            "Missing ferro-ipsec update delegation in usr/sbin/ipsec-gw-update")
+    require(b"/usr/sbin/ferro-ipsec watch" in read("etc/init.d/ferro-ipsec"),
+            "Missing ferro-ipsec watch procd command in etc/init.d/ferro-ipsec")
     require(b"sqm-npu-time-synced" in read("etc/hotplug.d/ntp/30-sqm-npu-time-synced"),
             "Missing RTC-less NTP history hotplug script")
     sqm_cfg = read("etc/config/sqm-npu")
@@ -623,27 +665,31 @@ def check_ui_helpers(listing, read):
             "firewall4 fw4.uc must not exclude zte-mld* Wi-Fi 7 interfaces as zt* TUN devices")
     require(b"Automatically including" not in read("usr/share/ucode/fw4.uc"),
             "firewall4 fw4.uc must silence informational auto-include stderr notice")
-    require(b"firewall.docker_nat" in read("etc/uci-defaults/97-ferro-fw4-clean"),
-            "Missing 97-ferro-fw4-clean DockerNAT cleanup migration")
     fttrd_init = read("etc/init.d/zte-fttrd")
     require(b'[ "$pid" = "$$" ] && return 1' in fttrd_init and b"/proc/$pid/exe" in fttrd_init,
             "zte-fttrd init script must exclude self PID and verify /proc/$pid/exe in fttr_pid_is_zte_fttrd")
+    require(b"owner-lock check --stack zte-fttrd" in fttrd_init and
+            b"owner-lock release --stack zte-fttrd" in fttrd_init,
+            "zte-fttrd init script must delegate OLT owner mutex to zwrt-olt owner-lock")
     require(b"zte-mld[0-9]*" in fw4_hotplug and b"zx279133-pon" in fw4_hotplug and
             b"g100s-lowlat" in fw4_hotplug,
             "Missing zte-mld MLO, PON IRQ, or lowlat reload hook in 99-zte-wifi-fw4")
-    defaults_95 = read("etc/uci-defaults/95-g100s-17n3-defaults")
-    require(b"kmods/v5.0.10/packages.adb" in defaults_95 and b"g100s-lowlat" in defaults_95,
-            "Missing v5.0.10 kmod feed URL or g100s-lowlat enable in 95-g100s-17n3-defaults")
-    require(b"/etc/init.d/ttyd disable" not in defaults_95,
-            "95-g100s-17n3-defaults must not disable /etc/init.d/ttyd")
-    require(b"zwrt-ttyd-reload" in defaults_95 and b"ucitrack" in defaults_95 and
-            b"ksmbd" in defaults_95 and b"smartd" in defaults_95 and
-            b"g100s_dns_init" in defaults_95,
-            "Missing TTYD, ksmbd, smartd, or DNS upgrade guard in 95-g100s-17n3-defaults")
-    defaults_09 = read("etc/uci-defaults/09_istoreos")
-    require(b"is_zte_g100_router" in defaults_09 and b"g100s-17n3" in defaults_09 and
-            b"g100p-17n3-256m" in defaults_09 and b"g100p-17n6" in defaults_09,
-            "09_istoreos must exempt G100S/G100P from destructive TTYD interface deletion")
+    for obsolete_defaults in (
+        "etc/uci-defaults/09_istoreos",
+        "etc/uci-defaults/41_upnp_force",
+        "etc/uci-defaults/94-ferro-cpufreq-defaults",
+        "etc/uci-defaults/95-ferro-mem-slim",
+        "etc/uci-defaults/95-g100s-17n3-defaults",
+        "etc/uci-defaults/96-ferro-apid",
+        "etc/uci-defaults/96-g100s-wifi-mesh",
+        "etc/uci-defaults/97-ferro-fw4-clean",
+        "etc/uci-defaults/97-g100-zx201-conduit",
+        "etc/uci-defaults/98-zte-ota-mirror-migrate",
+        "etc/uci-defaults/99-zte-ota-cron",
+        "etc/uci-defaults/99-zte-onu-network",
+    ):
+        require("squashfs-root/" + obsolete_defaults not in listing,
+                f"Obsolete Wave 1 absorbed uci-defaults script still in ROM: {obsolete_defaults}")
     ttyd_bin = read(TTYD_BIN)
     require(len(ttyd_bin) >= 64 and ttyd_bin[:6] == b"\x7fELF\x02\x01" and
             struct.unpack_from("<H", ttyd_bin, 18)[0] == 183,
@@ -671,23 +717,28 @@ def check_ui_helpers(listing, read):
     require(b"/base/packages.adb" in distfeeds and b"/targets/zte/zx279133/" not in distfeeds,
             "ROM distfeeds.list contains 404 targets/zte/zx279133 entry or lacks base feed")
     require(read("etc/zwrt_version").strip() == VERSION.encode(),
-            "Missing or unexpected etc/zwrt_version (expected 5.0.10)")
+            "Missing or unexpected etc/zwrt_version (expected 6.0.0)")
+    version_code = f"FerroOS-{VERSION}"
+    openwrt_rel = read("etc/openwrt_release").decode("utf-8", errors="replace")
+    require(re.search(rf"^DISTRIB_DESCRIPTION=.*{re.escape(version_code)}'?\s*$", openwrt_rel, re.M),
+            f"Stale DISTRIB_DESCRIPTION in etc/openwrt_release (expected {version_code})")
+    require(read("etc/openwrt_version").strip() == version_code.encode(),
+            f"Stale etc/openwrt_version (expected {version_code})")
+    os_release = read("usr/lib/os-release").decode("utf-8", errors="replace")
+    require(re.search(rf'^OPENWRT_RELEASE="[^"]*{re.escape(version_code)}"\s*$', os_release, re.M),
+            f"Stale OPENWRT_RELEASE in usr/lib/os-release (expected {version_code})")
     series = ".".join(VERSION.split(".")[:2])
     require(f"FerroOS {series} · 铁核 · ZFP V4.0".encode() in read("etc/banner"),
             "Stale FerroOS banner in base-files")
     dhcp_fp = read("etc/hotplug.d/dhcp/25-ferro-dhcp-fp")
-    require(b"ferro-dhcp-fp.tsv" in dhcp_fp and b"DNSMASQ_VENDOR_CLASS" in dhcp_fp,
+    require(b"/usr/sbin/ferro-ops dhcp-fp" in dhcp_fp,
             "Missing or invalid etc/hotplug.d/dhcp/25-ferro-dhcp-fp")
-    defaults_96 = read("etc/uci-defaults/96-ferro-apid")
-    require((b"/api=unix:/run/ferro/apid.sock" in defaults_96 or b"/api/v2=unix:/run/ferro/apid.sock" in defaults_96) and
-            b"uhttpd.main.home='/www'" in defaults_96,
-            "Missing FerroOS 5.0.10 uhttpd UDS proxy or Scheme A root config in 96-ferro-apid")
     root_idx = read("www/index.html")
     require(b"/ferro/" in root_idx and b"location.replace" in root_idx,
             "Missing / -> /ferro/ instant redirect in www/index.html")
     ferro_idx = read("www/ferro/index.html")
-    require(b"FerroOS 5.0.10" in ferro_idx and b"./main.js" in ferro_idx,
-            "Missing FerroOS 5.0.10 cockpit www/ferro/index.html")
+    require(b"FerroOS 6.0.0" in ferro_idx and b"./main.js" in ferro_idx,
+            "Missing FerroOS 6.0.0 cockpit www/ferro/index.html")
     require(any(row.endswith(" squashfs-root/usr/lib/rpcd/zte-pon.so") for row in listing.splitlines()),
             "Missing usr/lib/rpcd/zte-pon.so required by ferro-apid ubus zte.pon home")
     require(not any(x in listing for x in (
@@ -695,7 +746,7 @@ def check_ui_helpers(listing, read):
                     "squashfs-root/usr/lib/lua/", "squashfs-root/usr/share/ucode/luci/",
                     "squashfs-root/usr/share/luci/", "squashfs-root/usr/share/quickstart/",
                     "squashfs-root/etc/init.d/quickstart", "squashfs-root/usr/libexec/rpcd/luci.")),
-            "Forbidden legacy LuCI/iStoreOS runtime artifact present in pure FerroOS 5.0.10 ROM")
+            "Forbidden legacy LuCI/iStoreOS runtime artifact present in pure FerroOS 6.0.0 ROM")
     for mod in sorted(FORBIDDEN_AUTOLOAD_MODULES):
         pattern = mod.replace("_", "[-_]")
         require(not re.search(rf"squashfs-root/etc/modules(?:-boot)?\.d/\S*{pattern}\b", listing),

@@ -4,8 +4,9 @@
 import {
   h, copyText, clearEl, renderButton as mkBtn, renderModalActions as mkFoot,
   renderPasswordToggle, fmtTimestamp as fmtTs, fmtBytes, fmtDuration,
-  renderBadge, renderCard, renderDataTable, renderTabs,
+  renderAlert, renderBadge, renderCard, renderDataTable, renderTabs,
 } from '../../lib/ui-kit.js';
+import { normalizeTxPayload, isTxPending } from '../../lib/api.js';
 import {
   SOFT_BOX, LONG_OPTS, SEC_API, isReplay, errMsg, muted, fmtRemain, statusDot,
   stk, fgrid, rowBox, spread, warn, intRange, sBtn, subBtn, extA, headB, detailsBox,
@@ -682,8 +683,10 @@ async function renderAccountTab(ctx, reload, track = passTrack, setDraftCheck = 
   return stk(pwCard, sessCard);
 }
 
-async function renderSshTab(ctx, reload, track = passTrack) {
+async function renderSshTab(ctx, reload, track = passTrack, setDraftCheck = null) {
   const rp = isReplay(ctx);
+  let dirty = false;
+  setDraftCheck?.(() => dirty);
   let acc;
   try { acc = await ctx.api.get(`${SEC_API}access`); } catch (e) { return renderLoadError('SSH 策略加载失败', e, reload); }
   const db = { port: String(acc.dropbear?.port || '22'), iface: acc.dropbear?.interface != null ? String(acc.dropbear.interface) : 'lan', pw: acc.dropbear?.password_auth !== undefined ? Boolean(acc.dropbear.password_auth) : true, rootPw: acc.dropbear?.root_password_auth !== undefined ? Boolean(acc.dropbear.root_password_auth) : true };
@@ -694,13 +697,15 @@ async function renderSshTab(ctx, reload, track = passTrack) {
   const ifSel = mkSelect([{ value: 'lan', label: 'LAN（局域网，推荐）' }, { value: 'wan', label: 'WAN（外网）' }, { value: '', label: '全部接口（不限定）' }], db.iface, { disabled: rp });
   const pwSw = mkSwitch('允许 SSH 密码认证', '关闭前须至少有一把公钥', db.pw, null, rp);
   const rootSw = mkSwitch('允许 root 密码登录', '控制 root 密码登录', db.rootPw, null, rp);
-  const httpsSw = mkSwitch('强制 HTTPS (uHTTPd)', '自动跳转 HTTPS 并短暂重载 Web', uhHttps, null, rp);
+  const httpsSw = mkSwitch('强制 HTTPS (uHTTPd)', '切换后触发 90 秒自动回滚保护，若新协议不可达将自动恢复', uhHttps, null, rp);
   const saveB = subBtn('保存访问策略', rp);
 
   const cfgCard = renderCard(
     mkHead(headB('SSH 与 HTTPS 策略', uhHttps ? 'ok' : 'muted', uhHttps ? '强制 HTTPS' : '允许 HTTP')),
     h('form', {
       class: 'stack',
+      onInput: () => { dirty = true; },
+      onChange: () => { dirty = true; },
       onSubmit: async (ev) => {
         ev.preventDefault();
         if (!intRange(portIn.value, 1, 65535)) return warn(ctx, 'SSH 端口须 1–65535', portIn);
@@ -708,16 +713,49 @@ async function renderSshTab(ctx, reload, track = passTrack) {
         await track(async () => {
           const r = await postAct(ctx, `${SEC_API}access`, { action: 'save_settings', port: String(+portIn.value), ssh_port: String(+portIn.value), interface: ifSel.value, password_auth: pwSw.chk.checked, root_password_auth: rootSw.chk.checked, redirect_https: httpsSw.chk.checked }, '访问策略已保存', null, saveB);
           if (!r) return;
-          if (r.reloading_http_plane) {
-            const targetProto = httpsSw.chk.checked ? P_HTTPS : P_HTTP;
-            const loc = globalThis.location;
-            ctx.store.toast(`Web 管理协议正在切换至 ${httpsSw.chk.checked ? 'HTTPS' : 'HTTP'}，约 2 秒后自动跳转…`, 'info');
-            if (loc && targetProto !== `${loc.protocol}//`) {
-              const targetUrl = `${targetProto}${loc.hostname}${loc.pathname || '/'}${loc.search || ''}${loc.hash || ''}`;
-              setTimeout(() => { loc.replace(targetUrl); }, 2500);
+          dirty = false;
+          const tx = normalizeTxPayload(r);
+          const pending = isTxPending(tx);
+          const rem = pending ? (tx.deadline_remaining_s || 90) : 90;
+          const protoName = httpsSw.chk.checked ? 'HTTPS' : 'HTTP';
+          const targetProto = httpsSw.chk.checked ? P_HTTPS : P_HTTP;
+          const loc = globalThis.location;
+          const computedUrl = loc && targetProto !== `${loc.protocol}//`
+            ? `${targetProto}${loc.hostname}${loc.pathname || '/'}${loc.search || ''}${loc.hash || ''}`
+            : '';
+          const targetUrl = tx?.redirect_url || computedUrl;
+          if (r.reloading_http_plane || (pending && targetUrl)) {
+            if (targetUrl) {
+              ctx.store.toast(`Web 管理协议已切换至 ${protoName}，请前往新地址并在 ${rem} 秒内确认保留；若不可达将自动回滚`, 'warn', 8000);
+              ctx.store.openModal(
+                `管理协议已切换至 ${protoName}`,
+                stk(
+                  renderAlert(
+                    'warn',
+                    `${rem} 秒自动回滚保护已启动`,
+                    `请点击下方按钮前往新地址，并在顶部横幅确认保留。若 ${protoName} 无法访问或证书异常，请勿断电，系统将在 ${rem} 秒倒计时结束后自动回滚至原协议。`
+                  ),
+                  h('div', { class: 'mono', style: { fontWeight: 600, wordBreak: 'break-all' } }, targetUrl)
+                ),
+                rowBox(
+                  8,
+                  mkBtn('关闭', '', () => ctx.store.closeModal()),
+                  h('a', { class: 'btn btn-primary', href: targetUrl }, '前往新管理地址 ↗')
+                )
+              );
+              saveB.disabled = rp;
               return;
             }
+            ctx.store.toast(
+              pending
+                ? `Web 管理服务正在重载，请在 ${rem} 秒内点击顶部横幅确认保留；若失联将自动回滚`
+                : `Web 管理协议正在切换至 ${protoName}，约 2 秒后自动刷新…`,
+              pending ? 'warn' : 'info',
+              6000
+            );
             await sleep(2000);
+          } else if (pending) {
+            ctx.store.toast(`管理访问策略已应用，请在 ${rem} 秒内点击顶部横幅确认保留，超时将自动回滚`, 'warn', 8000);
           }
           await reload();
         });
@@ -737,8 +775,10 @@ async function renderSshTab(ctx, reload, track = passTrack) {
   return stk(cfgCard, keysCard);
 }
 
-async function renderDdnstoTab(ctx, reload, track = passTrack) {
+async function renderDdnstoTab(ctx, reload, track = passTrack, setDraftCheck = null) {
   const rp = isReplay(ctx);
+  let dirty = false;
+  setDraftCheck?.(() => dirty);
   let d;
   try { d = await ctx.api.get(`${SEC_API}ddnsto`); } catch (e) { return renderLoadError('DDNSTO 加载失败', e, reload); }
   if (!d.installed) {
@@ -793,6 +833,8 @@ async function renderDdnstoTab(ctx, reload, track = passTrack) {
 
   return stk(stCard, renderCard('连接与共享配置', h('form', {
     class: 'stack',
+    onInput: () => { dirty = true; },
+    onChange: () => { dirty = true; },
     onSubmit: async (ev) => {
       ev.preventDefault();
       if (rp) return;
@@ -807,6 +849,7 @@ async function renderDdnstoTab(ctx, reload, track = passTrack) {
       await track(async () => {
         try {
           const r = await ctx.api.post(`${SEC_API}ddnsto`, p, LONG_OPTS);
+          dirty = false;
           ctx.store.toast(r?.message || 'DDNSTO 已保存', enSw.chk.checked && r?.running === false ? 'warn' : 'ok');
           await reload();
         } catch (e) { ctx.store.toast(`保存失败：${errMsg(e)}`, 'danger'); saveB.disabled = rp; }
@@ -824,13 +867,14 @@ async function renderAccessView(ctx, init = 'account') {
   vs.accTab = tab;
   const { busy, track } = mkBusy();
   let accDraft = () => false;
+  const setDraft = (fn) => { accDraft = typeof fn === 'function' ? fn : () => false; };
   const { host, refresh } = createRevMount(async (reload) => {
     ctx.sse?.setTopics?.(tab === 'account' ? ['access'] : []);
-    if (tab !== 'account') accDraft = () => false;
+    accDraft = () => false;
     const tabs = renderTabs([{ id: 'account', label: '密码与会话' }, { id: 'ssh', label: 'SSH 与 HTTPS' }, { id: 'ddnsto', label: 'DDNSTO 远程' }], tab, (id) => { if (id !== tab) { tab = vs.accTab = id; reload(); } });
-    return stk(tabs, tab === 'ssh' ? await renderSshTab(ctx, reload, track) : tab === 'ddnsto' ? await renderDdnstoTab(ctx, reload, track) : await renderAccountTab(ctx, reload, track, (fn) => { accDraft = fn; }));
+    return stk(tabs, tab === 'ssh' ? await renderSshTab(ctx, reload, track, setDraft) : tab === 'ddnsto' ? await renderDdnstoTab(ctx, reload, track, setDraft) : await renderAccountTab(ctx, reload, track, setDraft));
   });
-  host._sseBusy = () => tab !== 'account' || accDraft() || busy();
+  host._sseBusy = () => accDraft() || busy();
   await refresh();
   return host;
 }

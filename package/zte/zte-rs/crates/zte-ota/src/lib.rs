@@ -10,6 +10,7 @@ pub mod sha256;
 pub mod state;
 pub mod transaction;
 mod transport;
+pub mod watchdog;
 
 pub use board::{
     validate_compat_invariant, CompatInvariant, FlashTopology, FIT_HARD_LIMIT_BYTES,
@@ -43,7 +44,8 @@ fn print_usage() {
         b"zte-ota (ZWRT 2.0 Anti-Brick OTA Upgrade Engine)\n\
 Usage:\n\
   zte-ota status\n\
-  zte-ota check [--force] [--background] [--channel <stable|beta>]\n\
+  zte-ota check [--force] [--background] [--hotplug] [--channel <stable|beta>]\n\
+  zte-ota boot-watchdog [--ota-only] [--root <dir>]\n\
   zte-ota download [--background] [--source <auto|direct|proxy|custom>] [--keep-config|--no-keep-config]\n\
   zte-ota verify [--keep-config|--no-keep-config]\n\
   zte-ota apply [--keep-config|--no-keep-config]\n\
@@ -106,6 +108,7 @@ pub fn run_rpc_dispatch(
                         force,
                         background,
                         channel,
+                        ..CheckRequest::default()
                     },
                 )
             }
@@ -172,6 +175,7 @@ fn parse_check_args(args: &[String], force_sync: bool) -> Result<CheckRequest, S
                     req.background = true;
                 }
             }
+            "--hotplug" => req.hotplug = true,
             "--channel" | "-c" => {
                 i += 1;
                 let val = args
@@ -185,6 +189,7 @@ fn parse_check_args(args: &[String], force_sync: bool) -> Result<CheckRequest, S
     }
     if force_sync {
         req.background = false;
+        req.is_worker = true;
     }
     Ok(req)
 }
@@ -271,6 +276,7 @@ pub fn run_cli(args: &[String]) -> i32 {
 
     let result: Result<String, (i32, String)> = match subcmd {
         "_apply-worker" if rest.len() == 1 => transaction::launch_flash(&rest[0], &ops).map_err(|e| (1, e)),
+        "boot-watchdog" => watchdog::run_cli_boot_watchdog(rest, &ops),
         "_boot-probe" => match rest {
             [] => transaction::confirm_attempt(None, &ops, false).map_err(|e| (1, e)),
             [flag] if flag == "--ferro-only" => transaction::confirm_attempt_with_probe(

@@ -11,8 +11,8 @@ use zte_sqm_ctl::parse::{format_mac_str, parse_mac_str};
 use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::{cstr_from_buf, monotonic_ms, monotonic_ns};
 use zte_sys::uapi_shm::{
-    ZTE_PON_SHM_MAX_PORTS, ZTE_ZX201_LAN1_INDEX, ZTE_ZX201_PHY_VALID, ZTE_ZX201_READY_VALID,
-    ZTE_ZX201_SPI_LINKS,
+    zte_pon_shm, ZTE_PON_SHM_MAX_PORTS, ZTE_ZX201_LAN1_INDEX, ZTE_ZX201_PHY_VALID,
+    ZTE_ZX201_READY_VALID, ZTE_ZX201_SPI_LINKS,
 };
 
 use crate::snapshot::resolve_in_sysroot;
@@ -369,14 +369,7 @@ fn build_pon_home_json_in_process() -> Option<String> {
         w.end_obj();
     }
 
-    // 7. NPU
-    w.key_obj("npu");
-    w.kv_bool("offload_enabled", snap.is_some_and(|s| s.npu_flow_offload != 0));
-    w.kv_bool(
-        "hw_offload_enabled",
-        snap.is_some_and(|s| s.npu_flow_offload_hw != 0),
-    );
-    w.kv_u64("fullcone", snap.map_or(0, |s| s.npu_fullcone as u64));
+    // 7. NPU + Flowtable Offload Summary
     let ct_parsed = stats_json
         .as_deref()
         .and_then(|s| extract_json_value_raw(s, "conntrack"))
@@ -390,6 +383,38 @@ fn build_pon_home_json_in_process() -> Option<String> {
             let normal = extract_json_value_raw(ct, "normal")?.parse::<u64>().ok()?;
             (hw + sw + normal == total).then_some((total, hw, sw, normal))
         });
+    let ct_total_fallback = if ct_parsed.is_none() {
+        read_conntrack_total(None, None)
+    } else {
+        None
+    };
+    let ft_summary = read_flowtable_summary_with_fallback(
+        None,
+        ct_parsed.map(|(_, hw, sw, _)| (hw, sw)),
+    );
+    let offload_info = read_offload_summary_info(None);
+    let npu_hw_flows = if ft_summary.present || ft_summary.flowtable_hw > 0 {
+        ft_summary.flowtable_hw
+    } else {
+        ct_parsed.map_or(0, |(_, hw, _, _)| hw)
+    };
+    let npu_zcam_used_opt = snap
+        .as_ref()
+        .filter(|s| s.npu_zcam_used != u32::MAX)
+        .map(|s| s.npu_zcam_used as u64)
+        .or(offload_info.zcam_used);
+    let npu_fullcone = snap
+        .as_ref()
+        .map(|s| s.npu_fullcone)
+        .unwrap_or_else(|| read_uci_fullcone(None));
+
+    w.key_obj("npu");
+    w.kv_bool("offload_enabled", snap.is_some_and(|s| s.npu_flow_offload != 0));
+    w.kv_bool(
+        "hw_offload_enabled",
+        snap.is_some_and(|s| s.npu_flow_offload_hw != 0),
+    );
+    w.kv_u64("fullcone", npu_fullcone as u64);
     if let Some((total, hw, sw, normal)) = ct_parsed {
         w.kv_u64("conntrack_total", total);
         w.kv_u64("conntrack_hw", hw);
@@ -401,24 +426,26 @@ fn build_pon_home_json_in_process() -> Option<String> {
             w.kv_null("hw_flow_pct");
         }
     } else {
-        w.kv_null("conntrack_total");
+        match ct_total_fallback {
+            Some(total) => w.kv_u64("conntrack_total", total),
+            None => w.kv_null("conntrack_total"),
+        }
         w.kv_null("conntrack_hw");
         w.kv_null("conntrack_sw");
         w.kv_null("conntrack_normal");
         w.kv_null("hw_flow_pct");
     }
-    if let Some(s) = snap.as_ref().filter(|s| s.npu_zcam_used != u32::MAX) {
-        w.kv_u64("zcam_used", s.npu_zcam_used as u64);
-    } else {
-        w.kv_null("zcam_used");
+    w.kv_u64("flowtable_total", ft_summary.flowtable_total);
+    w.kv_u64("flowtable_hw", ft_summary.flowtable_hw);
+    w.kv_u64("flowtable_sw", ft_summary.flowtable_sw);
+    w.kv_u64("flowtable_hw_pct", ft_summary.flowtable_hw_pct as u64);
+    w.kv_u64("hw_flows", npu_hw_flows);
+    match npu_zcam_used_opt {
+        Some(used) => w.kv_u64("zcam_used", used),
+        None => w.kv_null("zcam_used"),
     }
-    if let Some(line) =
-        read_line_trimmed("/sys/devices/platform/soc/19000000.ethernet/offload_summary")
-            .or_else(|| read_line_trimmed("/sys/devices/platform/19000000.ethernet/offload_summary"))
-    {
-        if let Some(cap) = parse_after_token_u64(&line, "zcam_capacity=").filter(|&v| v > 0) {
-            w.kv_u64("zcam_capacity", cap);
-        }
+    if let Some(cap) = offload_info.zcam_capacity {
+        w.kv_u64("zcam_capacity", cap);
     }
     {
         let mut mc_en: Option<bool> = None;
@@ -488,11 +515,9 @@ fn build_pon_home_json_in_process() -> Option<String> {
     }
     w.end_obj();
 
-    // 8. Wi-Fi
+    // 8. Wi-Fi + Triple Hardware Engines (NPU / WOE / BTTL SEC) & FerroOS 6.0 Guard
     {
-        let (woe_en, mode, stas) = read_line_trimmed("/sys/kernel/debug/zx279133_wifi")
-            .map(|line| parse_wifi_debug_line(&line))
-            .unwrap_or((false, String::new(), 0));
+        let wifi_woe = read_wifi_woe_info(None);
         let mut bands = 0u8;
         let mut unknown_band_up = false;
         if let Ok(rd) = fs::read_dir("/sys/class/net") {
@@ -512,12 +537,26 @@ fn build_pon_home_json_in_process() -> Option<String> {
             bands = 0x03;
         }
         w.key_obj("wifi");
-        w.kv_bool("woe_enabled", woe_en);
-        w.kv_str("mode", &mode);
-        w.kv_u64("stas", stas);
+        w.kv_bool("woe_enabled", wifi_woe.woe_enabled);
+        w.kv_str("mode", &wifi_woe.mode);
+        w.kv_u64("stas", wifi_woe.stas);
         w.kv_bool("ap5_up", (bands & 0x02) != 0);
         w.kv_bool("ap24_up", (bands & 0x01) != 0);
         w.end_obj();
+
+        let engines = build_hardware_engines_telemetry(
+            None,
+            snap.as_ref(),
+            ft_summary,
+            offload_info,
+            npu_hw_flows,
+            npu_zcam_used_opt,
+            npu_fullcone,
+            &wifi_woe,
+        );
+        let ferro6 = collect_ferro6_guard(None);
+        write_engines_json(&mut w, &engines);
+        write_ferro6_json(&mut w, &ferro6);
     }
 
     // 9. WAN & internet verdict
@@ -1149,6 +1188,500 @@ fn collect_home_clients_live() -> HomeClientsSnapshot {
     collect_home_clients_with_inputs(None, wifi_map, mesh_clients, neighbors)
 }
 
+const FERRO6_TX_DOMAINS: u32 = 8;
+const DEFAULT_ZCAM_MAX: u64 = 5120;
+
+/// O(1) netfilter flowtable offload summary parsed from `/proc/net/nf_flowtable_summary`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlowtableSummary {
+    pub present: bool,
+    pub warming: bool,
+    pub flowtable_total: u64,
+    pub flowtable_hw: u64,
+    pub flowtable_sw: u64,
+    pub flowtable_hw_pct: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct OffloadSummaryInfo {
+    present: bool,
+    ready: Option<bool>,
+    zcam_used: Option<u64>,
+    zcam_capacity: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct WifiWoeInfo {
+    woe_enabled: bool,
+    mode: String,
+    stas: u64,
+    errors: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NpuEngineInfo {
+    active: bool,
+    hw_flows: u64,
+    flowtable_hw: u64,
+    flowtable_total: u64,
+    flowtable_hw_pct: u8,
+    zcam_used: u64,
+    zcam_max: u64,
+    fullcone: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WoeEngineInfo {
+    active: bool,
+    stas: u32,
+    errors: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SecEngineInfo {
+    present: bool,
+    active: bool,
+    hw_packets: u64,
+    hw_errors: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HardwareEnginesInfo {
+    npu: NpuEngineInfo,
+    woe: WoeEngineInfo,
+    sec: SecEngineInfo,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Ferro6GuardInfo {
+    version: String,
+    schema_version: u32,
+    tx_domains: u32,
+    pure_rust_tx: bool,
+}
+
+fn read_line_trimmed_in(sysroot: Option<&Path>, rel: &str) -> Option<String> {
+    let path = resolve_in_sysroot(sysroot, rel);
+    let raw = fs::read_to_string(path).ok()?;
+    let line = raw.lines().find(|l| !l.trim().is_empty())?.trim();
+    Some(line.to_string())
+}
+
+/// Exact integer-rounded flowtable hardware offload percentage (`0..=100`).
+pub fn compute_flowtable_hw_pct(hw: u64, total: u64) -> u8 {
+    if total == 0 {
+        return 0;
+    }
+    let clamped = hw.min(total) as u128;
+    let den = total as u128;
+    let pct = (clamped.saturating_mul(100).saturating_add(den / 2)) / den;
+    pct.min(100) as u8
+}
+
+/// Parse `/proc/net/nf_flowtable_summary` (e.g. `version=1 ... status=ok connections=24 hw=24 sw=0`).
+pub fn parse_nf_flowtable_summary(text: &str) -> Option<FlowtableSummary> {
+    let mut connections: Option<u64> = None;
+    let mut hw: Option<u64> = None;
+    let mut sw: Option<u64> = None;
+    let mut warming = false;
+
+    for tok in text.split_ascii_whitespace() {
+        if let Some((k, v)) = tok.split_once('=') {
+            match k {
+                "connections" => connections = v.parse::<u64>().ok(),
+                "hw" => hw = v.parse::<u64>().ok(),
+                "sw" => sw = v.parse::<u64>().ok(),
+                "status" => warming = v == "warming",
+                _ => {}
+            }
+        }
+    }
+
+    if hw.is_none() && sw.is_none() && connections.is_none() {
+        return None;
+    }
+
+    let flowtable_hw = hw.unwrap_or(0);
+    let flowtable_sw = match sw {
+        Some(v) => v,
+        None => connections.unwrap_or(0).saturating_sub(flowtable_hw),
+    };
+    let flowtable_total = flowtable_hw.saturating_add(flowtable_sw);
+    let flowtable_hw_pct = compute_flowtable_hw_pct(flowtable_hw, flowtable_total);
+
+    Some(FlowtableSummary {
+        present: true,
+        warming,
+        flowtable_total,
+        flowtable_hw,
+        flowtable_sw,
+        flowtable_hw_pct,
+    })
+}
+
+/// Read O(1) `/proc/net/nf_flowtable_summary`, falling back to `(ct_hw, ct_sw)` when absent or warming at 0.
+pub fn read_flowtable_summary_with_fallback(
+    sysroot: Option<&Path>,
+    ct_fallback: Option<(u64, u64)>,
+) -> FlowtableSummary {
+    let summary_path = resolve_in_sysroot(sysroot, "/proc/net/nf_flowtable_summary");
+    if let Ok(raw) = fs::read_to_string(&summary_path) {
+        if let Some(ft) = parse_nf_flowtable_summary(&raw) {
+            if !(ft.warming && ft.flowtable_total == 0) {
+                return ft;
+            }
+            if let Some((hw, sw)) = ct_fallback {
+                let total = hw.saturating_add(sw);
+                if total > 0 {
+                    return FlowtableSummary {
+                        present: true,
+                        warming: false,
+                        flowtable_total: total,
+                        flowtable_hw: hw,
+                        flowtable_sw: sw,
+                        flowtable_hw_pct: compute_flowtable_hw_pct(hw, total),
+                    };
+                }
+            }
+            return ft;
+        }
+    }
+
+    if let Some((hw, sw)) = ct_fallback {
+        let total = hw.saturating_add(sw);
+        return FlowtableSummary {
+            present: false,
+            warming: false,
+            flowtable_total: total,
+            flowtable_hw: hw,
+            flowtable_sw: sw,
+            flowtable_hw_pct: compute_flowtable_hw_pct(hw, total),
+        };
+    }
+
+    FlowtableSummary::default()
+}
+
+/// Read O(1) `/proc/sys/net/netfilter/nf_conntrack_count`, falling back to `fallback` if unavailable.
+pub fn read_conntrack_total(sysroot: Option<&Path>, fallback: Option<u64>) -> Option<u64> {
+    read_line_trimmed_in(sysroot, "/proc/sys/net/netfilter/nf_conntrack_count")
+        .and_then(|s| s.parse::<u64>().ok())
+        .or(fallback)
+}
+
+fn read_offload_summary_info(sysroot: Option<&Path>) -> OffloadSummaryInfo {
+    let line = read_line_trimmed_in(
+        sysroot,
+        "/sys/devices/platform/soc/19000000.ethernet/offload_summary",
+    )
+    .or_else(|| {
+        read_line_trimmed_in(
+            sysroot,
+            "/sys/devices/platform/19000000.ethernet/offload_summary",
+        )
+    });
+    let Some(line) = line else {
+        return OffloadSummaryInfo::default();
+    };
+    let ready = parse_after_token_u64(&line, "ready=").map(|v| v != 0);
+    let zcam_used = parse_after_token_u64(&line, "zcam_used=");
+    let zcam_capacity = parse_after_token_u64(&line, "zcam_capacity=").filter(|&v| v > 0);
+    OffloadSummaryInfo {
+        present: true,
+        ready,
+        zcam_used,
+        zcam_capacity,
+    }
+}
+
+fn read_uci_fullcone(sysroot: Option<&Path>) -> u8 {
+    let secs = crate::infra::uci::parse_uci_file(&resolve_in_sysroot(
+        sysroot,
+        "/etc/config/firewall",
+    ));
+    secs.iter()
+        .find(|s| s.stype == "defaults")
+        .and_then(|s| s.opt("fullcone"))
+        .and_then(|v| v.parse::<u8>().ok())
+        .filter(|&v| v <= 2)
+        .unwrap_or(0)
+}
+
+fn parse_wifi_debug_errors(text: &str) -> u64 {
+    let mut errors = 0u64;
+    for line in text.lines() {
+        for tok in line.split_ascii_whitespace() {
+            if let Some(v) = tok.strip_prefix("ps_errors=") {
+                let digits = v.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
+                if let Ok(n) = digits.parse::<u64>() {
+                    errors = errors.saturating_add(n);
+                }
+            }
+        }
+    }
+    errors
+}
+
+fn parse_woe_ps_errors(text: &str) -> u64 {
+    let Some(first) = text.lines().next() else {
+        return 0;
+    };
+    let mut errors = 0u64;
+    for tok in first.split_ascii_whitespace() {
+        if let Some((k, v)) = tok.split_once('=') {
+            if matches!(k, "bad" | "rx_short" | "linear_err" | "fw_bad") {
+                errors = errors.saturating_add(v.parse::<u64>().unwrap_or(0));
+            }
+        }
+    }
+    errors
+}
+
+fn read_woe_ps_text(sysroot: Option<&Path>) -> Option<String> {
+    let direct = resolve_in_sysroot(sysroot, "/sys/kernel/debug/ieee80211/phy0/mt76/woe_ps");
+    if let Ok(text) = fs::read_to_string(&direct) {
+        return Some(text);
+    }
+    let ieee_dir = resolve_in_sysroot(sysroot, "/sys/kernel/debug/ieee80211");
+    let rd = fs::read_dir(&ieee_dir).ok()?;
+    for ent in rd.flatten().take(4) {
+        let name = ent.file_name();
+        if !name.to_string_lossy().starts_with("phy") {
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(ent.path().join("mt76/woe_ps")) {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn read_wifi_woe_info(sysroot: Option<&Path>) -> WifiWoeInfo {
+    let wifi_path = resolve_in_sysroot(sysroot, "/sys/kernel/debug/zx279133_wifi");
+    let (woe_enabled, mode, stas, wifi_ps_errors) = match fs::read_to_string(&wifi_path) {
+        Ok(text) => {
+            let (en, mode, stas) = text
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .map(|l| parse_wifi_debug_line(l.trim()))
+                .unwrap_or((false, String::new(), 0));
+            let errs = parse_wifi_debug_errors(&text);
+            (en, mode, stas, errs)
+        }
+        Err(_) => (false, String::new(), 0, 0),
+    };
+    let woe_ps_errors = read_woe_ps_text(sysroot)
+        .as_deref()
+        .map(parse_woe_ps_errors)
+        .unwrap_or(0);
+    WifiWoeInfo {
+        woe_enabled,
+        mode,
+        stas,
+        errors: wifi_ps_errors.saturating_add(woe_ps_errors),
+    }
+}
+
+fn parse_sec_stats_text(text: &str) -> (bool, u64, u64) {
+    let ipsec = ferro_ipsec::status::parse_zx279133_ipsec_stats(text);
+    let mut hw_packets = ipsec.hw_packets;
+    let mut hw_errors = ipsec.hw_errors;
+    let mut in_alg_table = false;
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            in_alg_table = false;
+            continue;
+        }
+        if line.starts_with("Algorithm") && line.contains("Completed") {
+            in_alg_table = true;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("cdev_crypto") {
+            in_alg_table = false;
+            if let Some((_, val)) = rest.split_once(':') {
+                hw_packets =
+                    hw_packets.saturating_add(parse_after_token_u64(val, "ops=").unwrap_or(0));
+                hw_errors =
+                    hw_errors.saturating_add(parse_after_token_u64(val, "err=").unwrap_or(0));
+            }
+            continue;
+        }
+        if in_alg_table {
+            if line.contains(':') {
+                in_alg_table = false;
+                continue;
+            }
+            let parts: Vec<&str> = line.split_ascii_whitespace().collect();
+            if parts.len() >= 6 && parts[0] != "rfc4106(gcm(aes))" {
+                if let (Ok(_enq), Ok(cmp), Ok(_bytes), Ok(err), Ok(_fbk)) = (
+                    parts[1].parse::<u64>(),
+                    parts[2].parse::<u64>(),
+                    parts[3].parse::<u64>(),
+                    parts[4].parse::<u64>(),
+                    parts[5].parse::<u64>(),
+                ) {
+                    hw_packets = hw_packets.saturating_add(cmp);
+                    hw_errors = hw_errors.saturating_add(err);
+                }
+            }
+        }
+    }
+
+    (ipsec.hw_enabled, hw_packets, hw_errors)
+}
+
+fn xfrm_tunnel_is_up(sysroot: Option<&Path>) -> bool {
+    let xfrm_dir = resolve_in_sysroot(sysroot, "/sys/class/net/xfrm0");
+    if !xfrm_dir.exists() {
+        return false;
+    }
+    if let Some(op) = read_line_trimmed_in(sysroot, "/sys/class/net/xfrm0/operstate") {
+        let lo = op.to_ascii_lowercase();
+        if matches!(lo.as_str(), "up" | "unknown") {
+            return true;
+        }
+        if matches!(lo.as_str(), "down" | "lowerlayerdown" | "notpresent") {
+            return false;
+        }
+    }
+    if let Some(fl_s) = read_line_trimmed_in(sysroot, "/sys/class/net/xfrm0/flags") {
+        let fl = u64::from_str_radix(fl_s.trim_start_matches("0x"), 16).unwrap_or(0);
+        return (fl & 0x1) != 0;
+    }
+    resolve_in_sysroot(sysroot, "/etc/ipsec-gw/enabled").exists()
+}
+
+fn read_sec_engine_info(sysroot: Option<&Path>) -> SecEngineInfo {
+    let dev_present = resolve_in_sysroot(sysroot, "/dev/zx279133-sec").exists();
+    let stats_text = fs::read_to_string(resolve_in_sysroot(
+        sysroot,
+        "/sys/kernel/debug/zx279133-ipsec/stats",
+    ))
+    .ok();
+    let present = dev_present || stats_text.is_some();
+    if !present {
+        return SecEngineInfo::default();
+    }
+    let (hw_enabled, hw_packets, hw_errors) = stats_text
+        .as_deref()
+        .map(parse_sec_stats_text)
+        .unwrap_or((false, 0, 0));
+    let active = hw_packets > 0 || (hw_enabled && xfrm_tunnel_is_up(sysroot));
+    SecEngineInfo {
+        present,
+        active,
+        hw_packets,
+        hw_errors,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_hardware_engines_telemetry(
+    sysroot: Option<&Path>,
+    snap: Option<&zte_pon_shm>,
+    ft_summary: FlowtableSummary,
+    offload_info: OffloadSummaryInfo,
+    hw_flows: u64,
+    zcam_used_opt: Option<u64>,
+    fullcone: u8,
+    wifi_woe: &WifiWoeInfo,
+) -> HardwareEnginesInfo {
+    let npu_active = ft_summary.flowtable_hw > 0
+        || match snap {
+            Some(s) => s.npu_flow_offload_hw != 0 && offload_info.ready != Some(false),
+            None => offload_info.ready == Some(true),
+        };
+    let zcam_used = zcam_used_opt.unwrap_or(0);
+    let zcam_max = offload_info.zcam_capacity.unwrap_or_else(|| {
+        if offload_info.present || zcam_used_opt.is_some() {
+            DEFAULT_ZCAM_MAX
+        } else {
+            0
+        }
+    });
+    HardwareEnginesInfo {
+        npu: NpuEngineInfo {
+            active: npu_active,
+            hw_flows,
+            flowtable_hw: ft_summary.flowtable_hw,
+            flowtable_total: ft_summary.flowtable_total,
+            flowtable_hw_pct: ft_summary.flowtable_hw_pct,
+            zcam_used,
+            zcam_max,
+            fullcone,
+        },
+        woe: WoeEngineInfo {
+            active: wifi_woe.woe_enabled,
+            stas: wifi_woe.stas.min(u32::MAX as u64) as u32,
+            errors: wifi_woe.errors,
+        },
+        sec: read_sec_engine_info(sysroot),
+    }
+}
+
+fn collect_ferro6_guard(sysroot: Option<&Path>) -> Ferro6GuardInfo {
+    let version = read_line_trimmed_in(sysroot, "/etc/zwrt_version")
+        .or_else(|| read_line_trimmed_in(sysroot, "/rom/etc/zwrt_version"))
+        .unwrap_or_default();
+    let secs = crate::infra::uci::parse_uci_file(&resolve_in_sysroot(
+        sysroot,
+        "/etc/config/ferroos",
+    ));
+    let schema_version = secs
+        .iter()
+        .find(|s| s.name == "migration" || s.stype == "migration")
+        .and_then(|s| s.opt("schema_version"))
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0);
+    Ferro6GuardInfo {
+        version,
+        schema_version,
+        tx_domains: FERRO6_TX_DOMAINS,
+        pure_rust_tx: true,
+    }
+}
+
+fn write_engines_json(w: &mut JsonWriter, engines: &HardwareEnginesInfo) {
+    w.key_obj("engines");
+
+    w.key_obj("npu");
+    w.kv_bool("active", engines.npu.active);
+    w.kv_u64("hw_flows", engines.npu.hw_flows);
+    w.kv_u64("flowtable_hw", engines.npu.flowtable_hw);
+    w.kv_u64("flowtable_total", engines.npu.flowtable_total);
+    w.kv_u64("flowtable_hw_pct", engines.npu.flowtable_hw_pct as u64);
+    w.kv_u64("zcam_used", engines.npu.zcam_used);
+    w.kv_u64("zcam_max", engines.npu.zcam_max);
+    w.kv_u64("fullcone", engines.npu.fullcone as u64);
+    w.end_obj();
+
+    w.key_obj("woe");
+    w.kv_bool("active", engines.woe.active);
+    w.kv_u64("stas", engines.woe.stas as u64);
+    w.kv_u64("errors", engines.woe.errors);
+    w.end_obj();
+
+    w.key_obj("sec");
+    w.kv_bool("present", engines.sec.present);
+    w.kv_bool("active", engines.sec.active);
+    w.kv_u64("hw_packets", engines.sec.hw_packets);
+    w.kv_u64("hw_errors", engines.sec.hw_errors);
+    w.end_obj();
+
+    w.end_obj();
+}
+
+fn write_ferro6_json(w: &mut JsonWriter, ferro6: &Ferro6GuardInfo) {
+    w.key_obj("ferro6");
+    w.kv_str("version", &ferro6.version);
+    w.kv_u64("schema_version", ferro6.schema_version as u64);
+    w.kv_u64("tx_domains", ferro6.tx_domains as u64);
+    w.kv_bool("pure_rust_tx", ferro6.pure_rust_tx);
+    w.end_obj();
+}
+
 fn parse_wifi_debug_line(line: &str) -> (bool, String, u64) {
     let mut woe_en = false;
     let mut mode = String::new();
@@ -1528,6 +2061,176 @@ mod tests {
         assert_eq!(nas.interface, "lan2");
         assert_eq!(nas.access.port_label, "LAN2");
         assert_eq!(nas.access.kind, AccessKind::Wired);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flowtable_summary_computes_accurate_hw_pct_independently_of_conntrack_total() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferro_home_flowtable_pct_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("proc/net")).unwrap();
+        fs::create_dir_all(dir.join("proc/sys/net/netfilter")).unwrap();
+
+        // Real G100S-17N3 scenario: 24/24 forwarded flows hardware-offloaded (100%),
+        // while total conntrack has 104 entries (including router-local DNS/WebUI/SSH/IKE).
+        fs::write(
+            dir.join("proc/net/nf_flowtable_summary"),
+            "version=1 source=flowtable sample=88 interval_ms=3000 status=ok connections=24 hw=24 sw=0\n",
+        )
+        .unwrap();
+        fs::write(dir.join("proc/sys/net/netfilter/nf_conntrack_count"), "104\n").unwrap();
+
+        let ft = read_flowtable_summary_with_fallback(Some(&dir), Some((24, 0)));
+        assert!(ft.present);
+        assert_eq!(ft.flowtable_total, 24);
+        assert_eq!(ft.flowtable_hw, 24);
+        assert_eq!(ft.flowtable_sw, 0);
+        assert_eq!(ft.flowtable_hw_pct, 100);
+        assert_eq!(read_conntrack_total(Some(&dir), None), Some(104));
+
+        // Rounding and empty edge cases
+        assert_eq!(compute_flowtable_hw_pct(0, 0), 0);
+        assert_eq!(compute_flowtable_hw_pct(0, 10), 0);
+        assert_eq!(compute_flowtable_hw_pct(1, 3), 33);
+        assert_eq!(compute_flowtable_hw_pct(2, 3), 67);
+        assert_eq!(compute_flowtable_hw_pct(24, 24), 100);
+
+        // Warming flowtable with 0 entries falls back cleanly to conntrack offload counts
+        fs::write(
+            dir.join("proc/net/nf_flowtable_summary"),
+            "version=1 source=flowtable sample=0 interval_ms=3000 status=warming connections=0 hw=0 sw=0\n",
+        )
+        .unwrap();
+        let ft_warm = read_flowtable_summary_with_fallback(Some(&dir), Some((18, 2)));
+        assert_eq!(ft_warm.flowtable_total, 20);
+        assert_eq!(ft_warm.flowtable_hw, 18);
+        assert_eq!(ft_warm.flowtable_sw, 2);
+        assert_eq!(ft_warm.flowtable_hw_pct, 90);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn triple_hardware_engines_and_ferro6_serialize_live_sysroot_telemetry() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferro_home_engines_v6_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("proc/net")).unwrap();
+        fs::create_dir_all(dir.join("proc/sys/net/netfilter")).unwrap();
+        fs::create_dir_all(dir.join("sys/devices/platform/soc/19000000.ethernet")).unwrap();
+        fs::create_dir_all(dir.join("sys/kernel/debug/ieee80211/phy0/mt76")).unwrap();
+        fs::create_dir_all(dir.join("sys/kernel/debug/zx279133-ipsec")).unwrap();
+        fs::create_dir_all(dir.join("dev")).unwrap();
+        fs::create_dir_all(dir.join("etc/config")).unwrap();
+
+        fs::write(
+            dir.join("proc/net/nf_flowtable_summary"),
+            "version=1 source=flowtable sample=42 interval_ms=3000 status=ok connections=24 hw=24 sw=0\n",
+        )
+        .unwrap();
+        fs::write(dir.join("proc/sys/net/netfilter/nf_conntrack_count"), "104\n").unwrap();
+        fs::write(
+            dir.join("sys/devices/platform/soc/19000000.ethernet/offload_summary"),
+            "version=1 ready=1 generation=9 zcam_used=42 zcam_capacity=5120\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("sys/kernel/debug/zx279133_wifi"),
+            "soc=zx279133 mode=woe-hw-d16 woe_enabled=1 stas=7(zcam=7,mul=5)\n\
+             mld_output=0 punt_tx=12 dropped=0 ps_errors=1\n",
+        )
+        .unwrap();
+        // bad_hdr=2 is a sub-breakdown of bad=2 and must NOT be double-counted.
+        fs::write(
+            dir.join("sys/kernel/debug/ieee80211/phy0/mt76/woe_ps"),
+            "uni0=12 uni1=3 uni2=0 legacy5=0 bad=2 frames=15 rx_short=1 linear_err=0 fw_exact=12 fw_bad=0 bad_hdr=2\n",
+        )
+        .unwrap();
+        fs::write(dir.join("dev/zx279133-sec"), "").unwrap();
+        fs::write(
+            dir.join("sys/kernel/debug/zx279133-ipsec/stats"),
+            "ZTE ZX279133/ZX279132 BTTL SEC Adaptive Multi-Queue + TRNG Accelerator\n\
+               aes_gcm_hw     : ENABLED (128/192/256-bit + rfc4106 + kTLS SG ZC)\n\
+             Algorithm                            Enqueued  Completed          Bytes   Errors Fallbacks\n\
+             gcm(aes)                                1000       1000        1024000        0         0\n\
+             rfc4106(gcm(aes))                       5000       5000        4096000        2         0\n\
+             cdev_crypto    : ops=250 bytes=65536 err=1\n",
+        )
+        .unwrap();
+        fs::write(dir.join("etc/zwrt_version"), "6.0.0\n").unwrap();
+        fs::write(
+            dir.join("etc/config/ferroos"),
+            "config migration 'migration'\n\toption schema_version '14'\n\toption last_firmware '6.0.0'\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("etc/config/firewall"),
+            "config defaults\n\toption fullcone '2'\n",
+        )
+        .unwrap();
+
+        let ft = read_flowtable_summary_with_fallback(Some(&dir), None);
+        let offload = read_offload_summary_info(Some(&dir));
+        let wifi_woe = read_wifi_woe_info(Some(&dir));
+        let fullcone = read_uci_fullcone(Some(&dir));
+        let engines = build_hardware_engines_telemetry(
+            Some(&dir),
+            None,
+            ft,
+            offload,
+            ft.flowtable_hw,
+            offload.zcam_used,
+            fullcone,
+            &wifi_woe,
+        );
+        let ferro6 = collect_ferro6_guard(Some(&dir));
+
+        let mut w = JsonWriter::with_capacity(1024);
+        w.begin_obj();
+        write_engines_json(&mut w, &engines);
+        write_ferro6_json(&mut w, &ferro6);
+        w.end_obj();
+        let json = w.into_string();
+
+        assert!(
+            json.contains(r#""engines":{"npu":{"active":true,"hw_flows":24,"flowtable_hw":24,"flowtable_total":24,"flowtable_hw_pct":100,"zcam_used":42,"zcam_max":5120,"fullcone":2}"#),
+            "unexpected npu json: {json}"
+        );
+        assert!(
+            json.contains(r#""woe":{"active":true,"stas":7,"errors":4}"#),
+            "unexpected woe json: {json}"
+        );
+        assert!(
+            json.contains(r#""sec":{"present":true,"active":true,"hw_packets":6250,"hw_errors":3}"#),
+            "unexpected sec json: {json}"
+        );
+        assert!(
+            json.contains(r#""ferro6":{"version":"6.0.0","schema_version":14,"tx_domains":8,"pure_rust_tx":true}"#),
+            "unexpected ferro6 json: {json}"
+        );
+
+        // Idle SEC (0 packets, no xfrm0) stays present=true, active=false; active xfrm0 flips active=true.
+        fs::write(
+            dir.join("sys/kernel/debug/zx279133-ipsec/stats"),
+            "  aes_gcm_hw     : ENABLED\nAlgorithm Enqueued Completed Bytes Errors Fallbacks\n",
+        )
+        .unwrap();
+        let sec_idle = read_sec_engine_info(Some(&dir));
+        assert!(sec_idle.present);
+        assert!(!sec_idle.active);
+        assert_eq!(sec_idle.hw_packets, 0);
+
+        fs::create_dir_all(dir.join("sys/class/net/xfrm0")).unwrap();
+        fs::write(dir.join("sys/class/net/xfrm0/operstate"), "unknown\n").unwrap();
+        let sec_tunnel = read_sec_engine_info(Some(&dir));
+        assert!(sec_tunnel.present);
+        assert!(sec_tunnel.active);
 
         let _ = fs::remove_dir_all(&dir);
     }
