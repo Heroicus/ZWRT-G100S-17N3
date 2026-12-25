@@ -6,6 +6,7 @@ import {
   renderDataTable, renderField, renderModalActions, renderSelect, renderSwitchRow,
 } from '../../lib/ui-kit.js';
 import { renderAppIconSvg } from '../../lib/icons.js';
+import { createAppMultiPicker } from '../../lib/app-picker.js';
 
 const ACTS = [['limit', '限速'], ['block', '阻断'], ['route_wan', '指定 WAN 出口']];
 const UNITS = [['mbps', 'Mbps'], ['kbps', 'Kbps']];
@@ -48,8 +49,8 @@ async function fetchCtx(ctx) {
   const wanErr = mw.status === 'rejected' ? String(mw.reason?.message || mw.reason) : '';
   const clients = cl.status === 'fulfilled' && Array.isArray(cl.value?.clients) ? cl.value.clients : [];
   const allApps = [
-    ...builtin.map((a) => ({ id: String(a.id), name: String(a.name || a.id), enabled: true, label: `[内置] ${a.name || a.id}${a.category ? ` · ${a.category}` : ''}` })),
-    ...custom.map((a) => ({ id: String(a.id), name: String(a.name || a.id), enabled: a.enabled !== false, label: `[自定义] ${a.name || a.id}${a.enabled === false ? '（停用）' : ''}` })),
+    ...builtin.map((a) => ({ id: String(a.id), name: String(a.name || a.id), category: String(a.category || '内置应用'), enabled: true, label: `[内置] ${a.name || a.id}${a.category ? ` · ${a.category}` : ''}` })),
+    ...custom.map((a) => ({ id: String(a.id), name: String(a.name || a.id), category: String(a.category || '自定义'), isCustom: true, enabled: a.enabled !== false, label: `[自定义] ${a.name || a.id}${a.enabled === false ? '（停用）' : ''}` })),
   ];
   return {
     data, builtin, custom, policies, wanLines, wanErr, clients, allApps,
@@ -93,9 +94,32 @@ function openPolicyDrawer(ctx, st, { ex = null, prefillApp = null, readOnly, onD
       renderModalActions(ctx, onGoCustom ? renderButton('前往自定义协议库', 'btn-primary', () => { ctx.store.closeModal(); onGoCustom(); }) : null));
     return;
   }
-  const appOpts = apps.map((a) => [a.id, a.label]);
-  const appSel = renderSelect(appOpts, ex ? String(ex.app_id || '') : (matchPrefill(prefillApp, apps) || appOpts[0][0]), { disabled: readOnly }, (v) => `${ex?.app_name || v} (${v})`);
   const curMac = ex?.target_mac ? (ex.target_mac === 'all' ? 'all' : normMac(ex.target_mac)) : 'all';
+  const appOpts = apps.map((a) => [a.id, a.label]);
+  const appSel = ex
+    ? renderSelect(appOpts, String(ex.app_id || ''), { disabled: readOnly }, (v) => `${ex?.app_name || v} (${v})`)
+    : null;
+  const preId = !ex ? matchPrefill(prefillApp, apps) : '';
+  const buildExistingMap = (target) => {
+    const key = !target || target === 'all' ? 'all' : normMac(target);
+    return new Map(st.policies.filter((p) => (p.target_mac ? normMac(p.target_mac) : 'all') === key).map((p) => [String(p.app_id), p]));
+  };
+  const existingMap = !ex ? buildExistingMap(curMac) : null;
+  let btn = null;
+  const syncBtnLabel = (ids) => {
+    if (!btn || ex) return;
+    const n = Array.isArray(ids) ? ids.length : 0;
+    btn.textContent = n > 1 ? `批量创建 (${n} 条策略)` : '创建策略';
+  };
+  const picker = !ex
+    ? createAppMultiPicker({
+      apps,
+      initialSelected: preId ? [preId] : [],
+      existingMap,
+      disabled: readOnly,
+      onChange: syncBtnLabel,
+    })
+    : null;
   const cliOpts = [
     ['all', '所有设备 (全网)'],
     ...st.clients.filter((c) => c.mac).map((c) => { const m = normMac(c.mac); return [m, `${c.hostname || '未命名'} (${c.ip || '--'}) · ${m.toUpperCase()}`]; }),
@@ -105,10 +129,10 @@ function openPolicyDrawer(ctx, st, { ex = null, prefillApp = null, readOnly, onD
   const macIn = mkIn({ class: 'input mono', placeholder: 'AA:BB:CC:DD:EE:FF', disabled: readOnly }, curMac !== 'all' ? curMac : '');
   const macFld = renderField('终端 MAC', macIn);
   const actSel = renderSelect(ACTS, ex?.action || 'limit', { disabled: readOnly });
-  const unitSel = renderSelect(UNITS, 'mbps', { style: { width: '96px' }, disabled: readOnly });
+  const unitSel = renderSelect(UNITS, 'mbps', { class: 'select rate-unit-sel', disabled: readOnly });
   const rateIn = mkIn({ class: 'input mono', type: 'number', min: 1, max: 10000, step: 1, disabled: readOnly }, ex?.rate_mbps || 10);
   const rateHint = h('small', { class: 'hint' }, '范围 1 ~ 10000 Mbps');
-  const rateFld = h('div', { class: 'field' }, h('label', null, '限速上限'), h('div', { class: 'row', style: { gap: '8px', flexWrap: 'nowrap' } }, rateIn, unitSel), rateHint);
+  const rateFld = h('div', { class: 'field' }, h('label', null, '限速上限'), h('div', { class: 'input-action-row' }, rateIn, unitSel), rateHint);
 
   const wanOpts = st.wanLines.map((w) => [w.id, w.label]);
   const wanSel = renderSelect(wanOpts.length ? wanOpts : [['', '暂无可用 WAN 出口']], ex?.wan_iface || (st.wanLines[0]?.id || ''), { disabled: readOnly || !wanOpts.length }, (v) => v.toUpperCase());
@@ -134,14 +158,17 @@ function openPolicyDrawer(ctx, st, { ex = null, prefillApp = null, readOnly, onD
     rateFld.style.display = actSel.value === 'limit' ? 'flex' : 'none';
     wanFld.style.display = actSel.value === 'route_wan' ? 'flex' : 'none';
     warnAll.style.display = (actSel.value === 'block' && targetSel.value === 'all') ? 'block' : 'none';
+    if (picker) {
+      const tgt = targetSel.value === '__manual__' ? normMac(macIn.value) : targetSel.value;
+      picker.setExistingMap(tgt ? buildExistingMap(tgt) : null);
+    }
   };
   targetSel.addEventListener('change', sync);
+  macIn.addEventListener('input', sync);
   actSel.addEventListener('change', sync);
   sync();
 
-  const btn = renderButton(ex ? '保存策略' : '创建策略', 'btn-primary', async () => {
-    const appId = String(appSel.value || '').trim();
-    if (!appId) return ctx.store.toast('请选择目标应用', 'warn');
+  btn = renderButton(ex ? '保存策略' : '创建策略', 'btn-primary', async () => {
     let mac = targetSel.value;
     if (mac === '__manual__') { mac = normMac(macIn.value); if (!MAC_RE.test(mac)) return ctx.store.toast('请输入合法 MAC 地址', 'warn'); }
     const pa = actSel.value;
@@ -152,18 +179,41 @@ function openPolicyDrawer(ctx, st, { ex = null, prefillApp = null, readOnly, onD
       if (!Number.isFinite(raw) || rate < 1 || rate > 10000) return ctx.store.toast('限速需在 1 ~ 10000 Mbps（1000 Kbps 起）', 'warn');
     }
     if (pa === 'route_wan' && !wanSel.value) return ctx.store.toast('请选择有效 WAN 出口', 'warn');
+
+    if (ex) {
+      const appId = String(appSel.value || '').trim();
+      if (!appId) return ctx.store.toast('请选择目标应用', 'warn');
+      if (await sendIkuai(ctx, {
+        action: 'save_app_policy', id: ex.id,
+        app_id: appId, app_name: st.appName.get(appId) || ex?.app_name || appId,
+        target_mac: mac || 'all', policy_action: pa, rate_mbps: rate,
+        wan_iface: pa === 'route_wan' ? wanSel.value : '', enabled: enChk.checked,
+      }, 'L7 策略已更新', btn)) { ctx.store.closeDrawer(); await onDone(); }
+      return;
+    }
+
+    const appIds = picker.getSelected();
+    if (!appIds.length) return ctx.store.toast('请至少选择一个目标应用', 'warn');
     if (await sendIkuai(ctx, {
-      action: 'save_app_policy', ...(ex?.id ? { id: ex.id } : {}),
-      app_id: appId, app_name: st.appName.get(appId) || ex?.app_name || appId,
-      target_mac: mac || 'all', policy_action: pa, rate_mbps: rate,
-      wan_iface: pa === 'route_wan' ? wanSel.value : '', enabled: enChk.checked,
-    }, ex ? 'L7 策略已更新' : 'L7 策略已创建', btn)) { ctx.store.closeDrawer(); await onDone(); }
+      action: 'save_app_policies',
+      app_ids: appIds,
+      target_mac: mac || 'all',
+      policy_action: pa,
+      rate_mbps: rate,
+      wan_iface: pa === 'route_wan' ? wanSel.value : '',
+      enabled: enChk.checked,
+    }, appIds.length > 1 ? `已批量创建 ${appIds.length} 条 L7 策略` : 'L7 策略已创建', btn)) {
+      ctx.store.closeDrawer();
+      await onDone();
+    }
   }, { disabled: readOnly });
+  if (picker) syncBtnLabel(picker.getSelected());
 
   ctx.store.openDrawer(ex ? '编辑 L7 管控策略' : '新建 L7 管控策略', h('div', { class: 'stack', style: { gap: '12px' } },
-    renderField('目标应用', appSel), renderField('作用终端', targetSel), macFld,
+    ex ? renderField('目标应用', appSel) : renderField('目标应用（支持多选批量下发）', picker.el),
+    renderField('作用终端', targetSel), macFld,
     renderField('管控动作', actSel), rateFld, wanFld, warnAll,
-    renderSwitchRow('启用该策略', '保存后自动同步 nftables 与 dnsmasq nftset', enChk),
+    renderSwitchRow('启用该策略', '保存后自动同步内核 DPI 识别引擎与 nftables / dnsmasq nftset', enChk),
     drawerFoot(ctx, btn)
   ), { subtitle: '阻断、限速或指定多线 WAN 出口', wide: true });
 }
@@ -239,8 +289,8 @@ export async function renderIkuaiPoliciesTab(ctx, readOnly = false, opts = {}) {
           key: 'app_id', label: '目标应用',
           render: (r) => {
             const title = r.app_name || appName.get(String(r.app_id)) || r.app_id;
-            return h('div', { class: 'row', style: { gap: '8px', flexWrap: 'nowrap' } },
-              h('div', { style: { transform: 'scale(0.72)', transformOrigin: 'left center', width: '28px', height: '28px', display: 'flex', alignItems: 'center' } }, renderAppIconSvg(title, 0)),
+            return h('div', { class: 'row app-tbl-cell' },
+              renderAppIconSvg(title, 0, 24),
               h('div', null, h('strong', null, title), h('div', { class: 'mono hint' }, String(r.app_id || ''))));
           },
         },
@@ -275,7 +325,7 @@ export async function renderIkuaiPoliciesTab(ctx, readOnly = false, opts = {}) {
           ),
         },
       ], policies, '暂无 L7 应用管控策略，点击右上角「+ 新建策略」配置'),
-      h('span', null, '域名与端口特征由 nftables 与 dnsmasq nftset 独立联动下发。')
+      h('span', null, '应用特征由内核 DPI 引擎与 nftables / dnsmasq nftset 双引擎联动下发。')
     ));
 
     if (prefill && !readOnly) {
@@ -327,8 +377,8 @@ export async function renderIkuaiCustomTab(ctx, readOnly = false, opts = {}) {
         renderButton('+ 新建协议', 'btn-sm btn-primary', () => openCustomDrawer(ctx, { readOnly, onDone: load }), { disabled: readOnly })),
       renderDataTable([
         { key: 'name', label: '协议名称', render: (r) => h('div', { class: 'row', style: { gap: '8px' } }, h('strong', null, r.name || r.id), renderBadge('muted', r.category || '自定义协议')) },
-        { key: 'ports', label: '端口', mono: true, render: (r) => r.ports || '--' },
-        { key: 'domains', label: '域名 / 网段', mono: true, render: (r) => [r.domains, r.cidrs].filter(Boolean).join(' | ') || '--' },
+        { key: 'ports', label: '端口', mono: true, render: (r) => h('span', { class: 'mono-clamp', title: r.ports || '' }, r.ports || '--') },
+        { key: 'domains', label: '域名 / 网段', mono: true, render: (r) => { const s = [r.domains, r.cidrs].filter(Boolean).join(' | '); return h('span', { class: 'mono-clamp', title: s }, s || '--'); } },
         {
           key: 'enabled', label: '启用',
           render: (r) => mkToggle(r.enabled !== false, readOnly, async (en) => {

@@ -1,21 +1,36 @@
-Subject: [PATCH] wifi: mt7996: disable broken MT7990 eMLSR, pin unicast mgmt MLO link, sum link stats
+Subject: [PATCH] wifi: mt7996: fix MT7990 eMLSR, MLD mgmt awake-link TX, MAT, disassoc ALTX and link stats
 
-MT7996 advertises IEEE80211_EML_CAP_EMLSR_SUPP (with zero transition
-timeout) for AP MLD, while mt7996_mcu_sta_eht_mld_tlv() never populated
-eht_mld->eml_cap (leaving 0 us padding/transition delay and str_cap=0x7)
-and mt7996 lacks MT7990's eMLSR management-frame handling. Single-radio
-eMLSR clients (such as Wi-Fi 7 iPhones) enter eMLSR on 2.4G+5G MLD and
-suffer severe tx_failed, ping loss, and inactive-link TX stalls.
+1. Disable broken MT7990/MT7993 AP MLD eMLSR advertisement (and reject
+   eMLSR mode updates on MT7990) while keeping 2-link STR MLO and peer
+   Neg-TTLM intact. Populate eht_mld->eml_cap on non-MT7990 chips.
+2. Backport openwrt/mt76 46b67e5b7c and harden MLD mgmt TX:
+   - In mt7996_tx(), resolve link-agnostic unicast MLD management frames
+     (IEEE80211_LINK_UNSPECIFIED, e.g. Protected EHT TTLM Action) to an
+     awake or TTLM-mapped link BEFORE rewriting hdr->addr1..3 and picking
+     wcid, stamping IEEE80211_TX_CTRL_MLO_LINK so mt7996_tx_prepare_skb()
+     stays aligned.
+   - In mt7996_mac_write_txwi_80211(), set MT_TXD5_FL (keeping IEEE
+     802.11be §12.5.2.3.3 A1..A3/AAD alignment) and MT_TXD6_DIS_MAT for
+     SW-translated MLD management frames without forcing MT_LMAC_ALTX0
+     on associated peers (preserving normal PS buffering / PKB #90).
+3. Backport openwrt/mt76 0898393ee0a0: clear MT_WCID_TX_INFO_SET on
+   disassoc and route non-data frames for !MT_WCID_TX_INFO_SET WCIDs to
+   MT_TXQ_PSD (ALTX0) so teardown/unassociated frames never wedge in PS.
+4. Backport openwrt/mt76 5d85015105 TX error aggregation: sum tx_failed
+   and tx_retries across all MLD links in mt7996_sta_statistics().
 
-1. Do not advertise eMLSR on MT7990/MT7993 AP MLD (and reject eMLSR mode
-   updates on MT7990 as defense-in-depth), while keeping 2-link STR MLO
-   and peer Neg-TTLM intact. Populate eht_mld->eml_cap on non-MT7990 chips.
-2. Backport upstream openwrt/mt76 46b67e5b7c: set MT_TXD5_FL on unicast
-   management frames to an MLD station so they stay on the link whose
-   addresses mt7996_tx() wrote (without changing WMM queue selection).
-3. Backport upstream openwrt/mt76 5d85015105 TX error aggregation: sum
-   tx_failed and tx_retries across all MLD links in mt7996_sta_statistics().
-
+--- a/tx.c
++++ b/tx.c
+@@ -936,7 +936,8 @@
+ 		if ((dev->drv->drv_flags & MT_DRV_HW_MGMT_TXQ) &&
+ 		    !(info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) &&
+ 		    !ieee80211_is_data_present(hdr->frame_control) &&
+-		    (!ieee80211_is_bufferable_mmpdu(skb) ||
++		    (!(wcid->tx_info & MT_WCID_TX_INFO_SET) ||
++		     !ieee80211_is_bufferable_mmpdu(skb) ||
+ 		     ieee80211_is_deauth(hdr->frame_control) ||
+ 		     ieee80211_is_disassoc(hdr->frame_control) ||
+ 		     head == &wcid->tx_offchannel))
 --- a/mt7996/init.c
 +++ b/mt7996/init.c
 @@ -517,6 +517,11 @@
@@ -32,17 +47,17 @@ suffer severe tx_failed, ping loss, and inactive-link TX stalls.
  				   IEEE80211_MLD_CAP_OP_TID_TO_LINK_MAP_NEG_SUPP_SAME);
 --- a/mt7996/mcu.c
 +++ b/mt7996/mcu.c
-@@ -1737,6 +1737,9 @@
+@@ -1735,6 +1735,9 @@
+ 	struct mt7996_vif_link *link;
  	struct sk_buff *skb;
  	struct tlv *tlv;
- 
++
 +	if (is_mt7990(&dev->mt76))
 +		return -EOPNOTSUPP;
-+
+ 
  	msta_link = mt76_dereference(msta->link[eml_params->link_id],
  				     &dev->mt76);
- 	if (!msta_link)
-@@ -3078,6 +3081,9 @@
+@@ -3079,6 +3082,9 @@
  
  	for (i = 0; i < ARRAY_SIZE(eht_mld->str_cap); i++)
  		eht_mld->str_cap[i] = 0x7;
@@ -54,7 +69,7 @@ suffer severe tx_failed, ping loss, and inactive-link TX stalls.
  /* The generic parser also returns success for non-result replies.
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -1171,7 +1171,8 @@
+@@ -1170,7 +1170,8 @@
  	}
  
  	if (vif && ieee80211_vif_is_mld(vif) &&
@@ -64,9 +79,75 @@ suffer severe tx_failed, ping loss, and inactive-link TX stalls.
  		txwi[5] |= cpu_to_le32(MT_TXD5_FL);
  
  	if (ieee80211_is_nullfunc(fc) && ieee80211_has_a4(fc) &&
+@@ -1179,7 +1180,8 @@
+ 		txwi[6] |= cpu_to_le32(MT_TXD6_DIS_MAT);
+ 	}
+ 
+-	if (!wcid->sta && ieee80211_is_mgmt(fc))
++	if (ieee80211_is_mgmt(fc) &&
++	    (!wcid->sta || (vif && ieee80211_vif_is_mld(vif))))
+ 		txwi[6] |= cpu_to_le32(MT_TXD6_DIS_MAT);
+ }
+ 
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
-@@ -2253,6 +2253,8 @@
+@@ -1652,6 +1652,7 @@
+ 			else if (sta->mlo && links == BIT(link_id)) /* last link */
+ 				mt7996_mcu_teardown_mld_sta(dev, link,
+ 							    msta_link);
++			msta_link->wcid.tx_info &= ~MT_WCID_TX_INFO_SET;
+ 			msta_link->wcid.sta_disabled = 1;
+ 			msta_link->wcid.sta = 0;
+ 			spin_lock_bh(&msta_link->woe_ps_lock);
+@@ -1874,10 +1875,46 @@
+ 
+ 	/* Queue implicit data on the TXQ owner. Keep the Ethernet or MLD
+ 	 * addresses for MAT: tx_prepare_skb may select a different link.
++	 * For link-agnostic unicast MLD management frames (e.g. TTLM),
++	 * select an awake or TTLM-mapped link before rewriting A1..A3.
+ 	 */
+-	if (mlo_8023 || link_id == IEEE80211_LINK_UNSPECIFIED)
++	if (mlo_8023) {
++		link_id = deflink_id;
++	} else if (link_id == IEEE80211_LINK_UNSPECIFIED) {
+ 		link_id = deflink_id;
++		if (!mlo_qos && sta && sta->mlo && vif &&
++		    ieee80211_vif_is_mld(vif) &&
++		    ieee80211_is_mgmt(hdr->frame_control) &&
++		    !is_multicast_ether_addr(hdr->addr1)) {
++			u8 sec_id = READ_ONCE(msta->seclink_id);
++			u16 live = READ_ONCE(vif->active_links) & READ_ONCE(sta->valid_links);
++			struct mt7996_sta_link *def = mt7996_sta_link(msta, deflink_id);
++			struct mt7996_sta_link *sec =
++				sec_id < IEEE80211_MLD_MAX_NUM_LINKS && sec_id != deflink_id ?
++				mt7996_sta_link(msta, sec_id) : NULL;
+ 
++			if (sec && (live & BIT(sec_id)) && sec->wcid.sta &&
++			    sec->wcid.link_valid && !sec->wcid.sta_disabled &&
++			    !sec->wcid.offchannel &&
++			    mt76_wcid_ptr(dev, sec->wcid.idx) == &sec->wcid) {
++				u16 mask = READ_ONCE(msta->ttlm_mask);
++				bool def_ok = def && (live & BIT(deflink_id)) &&
++					      def->wcid.sta && def->wcid.link_valid &&
++					      !def->wcid.sta_disabled && !def->wcid.offchannel &&
++					      mt76_wcid_ptr(dev, def->wcid.idx) == &def->wcid;
++				bool def_ps = !def_ok || test_bit(MT_WCID_FLAG_PS, &def->wcid.flags);
++				bool sec_ps = test_bit(MT_WCID_FLAG_PS, &sec->wcid.flags);
++
++				if (!def_ok || (mask ? !!(mask & BIT(sec_id)) :
++						def_ps != sec_ps ? def_ps :
++						!def_ps && sec->wcid.phy_idx > def->wcid.phy_idx))
++					link_id = sec_id;
++			}
++			info->control.flags &= ~IEEE80211_TX_CTRL_MLO_LINK;
++			info->control.flags |= FIELD_PREP(IEEE80211_TX_CTRL_MLO_LINK, link_id);
++		}
++	}
++
+ 	if (!mlo_8023 && !mlo_qos && vif && ieee80211_vif_is_mld(vif)) {
+ 		struct ieee80211_bss_conf *link_conf;
+ 
+@@ -2258,6 +2295,8 @@
  	struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
  	struct mt7996_sta_link *msta_link = &msta->deflink;
  	struct rate_info *txrate = &msta_link->wcid.rate;
@@ -75,7 +156,7 @@ suffer severe tx_failed, ping loss, and inactive-link TX stalls.
  
  	if (txrate->legacy || txrate->flags) {
  		if (txrate->legacy) {
-@@ -2272,10 +2274,22 @@
+@@ -2275,10 +2314,22 @@
  		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
  	}
  

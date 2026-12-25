@@ -48,15 +48,15 @@ export const mkChoice = (sel, dis, onClick, title, desc, rightBadge, left = null
   'button',
   { type: 'button', disabled: dis, onClick, class: `forge-opt iface-choice${sel ? ' is-on' : ''}`, 'aria-pressed': String(sel) },
   left,
-  h('div', { style: { flex: '1', minWidth: '0', textAlign: 'left' } },
-    h('div', { style: { fontSize: '13.5px', fontWeight: '620' } }, title),
-    desc ? h('div', { class: 'hint', style: { marginTop: '2px' } }, desc) : null),
+  h('div', { class: 'wan-choice-body' },
+    h('div', { class: 't-sub' }, title),
+    desc ? h('div', { class: 'hint wan-choice-desc' }, desc) : null),
   sel && rightBadge ? renderBadge('info', rightBadge) : null
 );
 
 export function mkSecret(has, ph, dis) {
   const input = h('input', {
-    class: 'input mono', type: 'password', style: { flex: '1', minWidth: '0' },
+    class: 'input mono', type: 'password',
     placeholder: has ? '已设置（留空保持不变）' : ph, disabled: dis,
   });
   const clearChk = h('input', { type: 'checkbox', disabled: dis });
@@ -66,11 +66,11 @@ export function mkSecret(has, ph, dis) {
   });
   return {
     input, clearChk,
-    node: h('div', { class: 'stack', style: { gap: '6px' } },
-      h('div', { class: 'row', style: { flexWrap: 'nowrap', gap: '6px' } }, input, renderPasswordToggle(input, 'btn btn-sm')),
-      h('div', { class: 'spread', style: { gap: '8px' } },
+    node: h('div', { class: 'stack wan-tight-stack' },
+      h('div', { class: 'input-action-row' }, input, renderPasswordToggle(input, 'btn btn-sm')),
+      h('div', { class: 'spread' },
         renderBadge(has ? 'ok' : 'muted', has ? '已设置' : '未设置'),
-        has ? h('label', { class: 'hint', style: { display: 'inline-flex', alignItems: 'center', gap: '5px' } }, clearChk, '清空已保存值') : null)),
+        has ? h('label', { class: 'hint wan-inline-chk' }, clearChk, '清空已保存值') : null)),
   };
 }
 
@@ -213,7 +213,7 @@ export function openDialLogModal(ctx, ifaceName = '') {
 
   const badge = renderBadge('muted', '读取中…');
   const host = h('div', null);
-  const search = mkIn('', '筛选（pppd / AUTH / PADT / IP）', false, { style: { height: '34px' }, onInput: draw });
+  const search = mkIn('', '筛选（pppd / AUTH / PADT / IP）', false, { onInput: draw });
   const allB = h('button', { type: 'button', class: 'subtab active' }, '全部');
   const errB = h('button', { type: 'button', class: 'subtab' }, '仅异常');
   const refB = renderButton('刷新', 'btn-sm', () => load());
@@ -244,8 +244,8 @@ export function openDialLogModal(ctx, ifaceName = '') {
       host.appendChild(renderAlert('info', all.length ? '无匹配行' : '暂无拨号记录', all.length ? '请清空筛选关键词。' : '近期尚无 pppd / netifd 事件。'));
       return;
     }
-    host.appendChild(h('pre', { class: 'code-block', style: { maxHeight: 'calc(100vh - 240px)', fontSize: '12px', lineHeight: '1.6' } },
-      ...items.map((l) => h('div', { style: { color: isErr(l) ? 'var(--red)' : isOk(l) ? 'var(--green)' : 'var(--ink)', wordBreak: 'break-word' } }, l))));
+    host.appendChild(h('pre', { class: 'code-block dial-log-pre' },
+      ...items.map((l) => h('div', { class: isErr(l) ? 't-danger' : isOk(l) ? 't-ok' : '' }, l))));
   }
 
   async function load() {

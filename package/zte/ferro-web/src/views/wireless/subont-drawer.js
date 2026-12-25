@@ -1062,7 +1062,7 @@ export function openSubOntConsole(ctx, opts = {}) {
 
     const assetCard = h('div', { class: 'rf-band-col' },
       h('div', { class: 'rf-band-head' },
-        h('strong', { style: { fontSize: '13.5px' } }, '设备资产与固件信息'),
+        h('strong', { class: 'sub-head' }, '设备资产与固件信息'),
         o?.sn || o?.['序列号'] ? bdg('muted', `SN ${o.sn || o['序列号']}`) : null
       ),
       kvList([
@@ -1108,7 +1108,7 @@ export function openSubOntConsole(ctx, opts = {}) {
         return b;
       });
       rightCol.appendChild(h('div', { class: 'rf-band-col' },
-        spr(8, h('strong', { style: { fontSize: '13.5px' } }, '房间分组标签'), h('span', { class: 'hint' }, '拓扑图与终端归属展示')),
+        spr(8, h('strong', { class: 'sub-head' }, '房间分组标签'), h('span', { class: 'hint' }, '拓扑图与终端归属展示')),
         row(6, ...chips),
         row(8, roomIn, saveRmB)
       ));
@@ -1149,7 +1149,7 @@ export function openSubOntConsole(ctx, opts = {}) {
 
       rightCol.appendChild(h('div', { class: 'rf-band-col' },
         h('div', { class: 'rf-band-head' },
-          h('strong', { style: { fontSize: '13.5px' } }, '单从猫上下行速率限制'),
+          h('strong', { class: 'sub-head' }, '单从猫上下行速率限制'),
           bdg(curUsMbps > 0 || curDsMbps > 0 ? 'info' : 'muted', curUsMbps > 0 || curDsMbps > 0 ? `↑${curUsMbps || '∞'}M / ↓${curDsMbps || '∞'}M` : '不限速')
         ),
         row(6, ...presetBtns),
@@ -1199,7 +1199,7 @@ export function openSubOntConsole(ctx, opts = {}) {
 
     out.appendChild(h('div', { class: 'rf-band-col' },
       h('div', { class: 'rf-band-head' },
-        row(8, h('strong', { style: { fontSize: '13.5px' } }, '硬件与光路告警'), bdg(alarms.length ? 'danger' : 'ok', alarms.length ? `${alarms.length} 条活跃` : '无告警')),
+        row(8, h('strong', { class: 'sub-head' }, '硬件与光路告警'), bdg(alarms.length ? 'danger' : 'ok', alarms.length ? `${alarms.length} 条活跃` : '无告警')),
         refreshAlarmB
       ),
       alarmBody
@@ -1319,12 +1319,12 @@ export function openSubOntConsole(ctx, opts = {}) {
       const paintPref = () => {
         clearEl(prefBox);
         if (r.chan_pref_summary) {
-          prefBox.appendChild(h('div', { class: 'hint mono', style: { fontSize: '12px' } }, `信道偏好上报 (0x8005)：${r.chan_pref_summary}`));
+          prefBox.appendChild(h('div', { class: 'hint mono t-caption' }, `信道偏好上报 (0x8005)：${r.chan_pref_summary}`));
         }
         const res = state.chanPrefResults[rKey];
         if (!res) return;
         const txt = typeof res === 'string' ? res : JSON.stringify(res, null, 2);
-        prefBox.appendChild(h('div', { class: 'code-block', style: { maxHeight: '140px', fontSize: '11.5px', padding: '10px 12px' } }, txt));
+        prefBox.appendChild(h('div', { class: 'code-block subont-pref-code' }, txt));
       };
       paintPref();
 
@@ -1409,11 +1409,11 @@ export function openSubOntConsole(ctx, opts = {}) {
         h('div', { class: 'subont-radio-head' },
           row(8,
             bdg(bKey === '2g' ? 'ok' : 'info', bLbl),
-            h('strong', { style: { fontSize: '13.5px' } }, r.ssid || `${bLbl} 射频`),
+            h('strong', { class: 'sub-head' }, r.ssid || `${bLbl} 射频`),
             statusBdg,
             cfgBdg
           ),
-          h('span', { class: 'hint mono', style: { fontSize: '11.5px' } }, r.bssid || r.ruid || '')
+          h('span', { class: 't-micro mono t-muted' }, r.bssid || r.ruid || '')
         ),
         isMeshOff ? alrt('info', '受全网频段开关控制', `当前全网 ${bKey === '2g' ? '2.4G' : '5G'} 已被关闭，如需恢复请在 Mesh 拓扑页开启全网频段开关。`) : null,
         cfgState === 'rejected' && cfgErr ? alrt('danger', `射频配置被拒绝 (${cfgErr})`, `节点返回错误原因：${cfgErrTxt}，请调整参数后重新下发。`) : null,
@@ -1424,13 +1424,13 @@ export function openSubOntConsole(ctx, opts = {}) {
           metricTile('关联终端', staDisp, '', '')
         ),
         h('div', { class: 'subont-util-wrap' },
-          spr(8, h('span', { class: 'hint' }, '信道利用率'), h('span', { class: 'mono', style: { fontSize: '12px', fontWeight: 600 } }, utilPct != null ? `${utilPct}%` : '--')),
+          spr(8, h('span', { class: 'hint' }, '信道利用率'), h('span', { class: 'mono t-caption subont-util-val' }, utilPct != null ? `${utilPct}%` : '--')),
           h('div', { class: 'subont-util-bar' }, h('i', { class: `subont-util-fill${utilCls ? ` ${utilCls}` : ''}`, style: { width: `${utilPct ?? 0}%` } }))
         ),
         spr(8,
           h('label', { class: 'row', style: { gap: '8px', cursor: ro || isMeshOff ? 'not-allowed' : 'pointer' } },
             enChk,
-            h('strong', { style: { fontSize: '13px' } }, '启用射频')
+            h('strong', { class: 't-body' }, '启用射频')
           ),
           h('span', { class: 'hint' }, isMeshOff ? '全网已关' : isWirelessBh ? '无线回程保护：禁止关闭射频' : isDisabled ? '当前已关闭' : '射频开启')
         ),
@@ -1476,7 +1476,7 @@ export function openSubOntConsole(ctx, opts = {}) {
 
     out.appendChild(h('div', { class: 'subont-radio-card' },
       h('div', { class: 'subont-radio-head' },
-        h('strong', { style: { fontSize: '13.5px' } }, 'EasyMesh 漫游与上报策略 (0x8003)'),
+        h('strong', { class: 'sub-head' }, 'EasyMesh 漫游与上报策略 (0x8003)'),
         bdg('info', 'Multi-AP Policy')
       ),
       h('div', { class: 'subont-policy-grid' },
@@ -1598,7 +1598,7 @@ export function openSubOntConsole(ctx, opts = {}) {
             u.vlan_id > 0 ? bdg('info', `VLAN ${u.vlan_id}`) : null
           ),
           h('label', { class: 'row', style: { gap: '6px', cursor: ro || !hasOmciUnis ? 'not-allowed' : 'pointer' } },
-            h('span', { class: 'hint', style: { fontSize: '12px' } }, locked ? '已锁定' : '启用'),
+            h('span', { class: 't-caption t-muted' }, locked ? '已锁定' : '启用'),
             adminChk
           )
         ),
@@ -1676,7 +1676,7 @@ export function openSubOntConsole(ctx, opts = {}) {
           ['__custom__', '手动输入目标 BSSID…'],
         ];
         const tgtSel = sel(tgtOpts, tgtOpts[0]?.[0] || '__custom__', ro || !alMac);
-        tgtSel.style.flex = '1 1 200px';
+        tgtSel.className = 'select subont-tgt-sel';
         const customBssidIn = inp({ class: 'input mono', placeholder: '目标 BSSID (xx:xx:xx:xx:xx:xx)', disabled: ro || !alMac });
         customBssidIn.style.display = tgtSel.value === '__custom__' ? '' : 'none';
         tgtSel.addEventListener('change', () => {
@@ -1710,8 +1710,7 @@ export function openSubOntConsole(ctx, opts = {}) {
         });
 
         const durSel = sel(ASSOC_DUR_OPTS, '180', ro || !alMac);
-        durSel.style.width = '126px';
-        durSel.style.flex = 'none';
+        durSel.className = 'select subont-dur-sel';
 
         const blockB = btn('临时拒连 (0x8016)', 'btn-sm btn-danger', ro || !alMac || !MAC_RE.test(staMac), async () => {
           const sec = Number(durSel.value || 180);
@@ -1770,14 +1769,14 @@ export function openSubOntConsole(ctx, opts = {}) {
         listHost.appendChild(h('div', { class: 'subont-radio-card', style: { gap: '8px' } },
           spr(8,
             row(8,
-              h('strong', { style: { fontSize: '13.5px' } }, name),
+              h('strong', { class: 'sub-head' }, name),
               bdg(isWired ? 'ok' : 'info', bText),
               idBadgeText ? bdg('muted', idBadgeText) : null,
               c.blocked ? bdg('danger', '已禁网') : null
             ),
             okRssi ? renderSignalBars(Math.round(Number(rssi))) : bdg('muted', isWired ? '有线接入' : '信号未知')
           ),
-          h('div', { class: 'hint mono', style: { fontSize: '12px' } },
+          h('div', { class: 't-caption mono t-muted' },
             [c.ip || '--', staMac || '--', rateTxt, durTxt ? `在线 ${durTxt}` : ''].filter(Boolean).join(' · ')
           ),
           ctrlPanel
@@ -1895,7 +1894,7 @@ export function openSubOntConsole(ctx, opts = {}) {
       const limit = state.mibShowAll ? matched.length : 120;
       const visible = matched.slice(0, limit);
       const table = h('div', { class: 'subont-mib-table' },
-        h('table', null,
+        h('table', { class: 'is-scroll-table' },
           h('thead', null, h('tr', null,
             h('th', null, 'ME Class'),
             h('th', null, '名称'),
@@ -1914,12 +1913,12 @@ export function openSubOntConsole(ctx, opts = {}) {
                 }, hexShort)
               : '--';
             return h('tr', null,
-              h('td', { style: { whiteSpace: 'nowrap' } },
+              h('td', { class: 'subont-me-cell' },
                 it.vendor || it.me_class >= 65280
                   ? bdg('info', `${it.me_class}`)
                   : `${it.me_class}`
               ),
-              h('td', { style: { fontFamily: 'var(--font)' } }, it.name),
+              h('td', { class: 'subont-me-name' }, it.name),
               h('td', null, fmtHexId(it.instance)),
               h('td', null, it.attr_mask != null ? fmtHexId(it.attr_mask) : '--'),
               h('td', null, hexEl)
@@ -1939,7 +1938,7 @@ export function openSubOntConsole(ctx, opts = {}) {
 
     out.appendChild(h('div', { class: 'subont-radio-card' },
       h('div', { class: 'subont-radio-head' },
-        row(8, h('strong', { style: { fontSize: '13.5px' } }, 'OMCI MIB 浏览器'), mibCountBdg),
+        row(8, h('strong', { class: 'sub-head' }, 'OMCI MIB 浏览器'), mibCountBdg),
         row(6, loadMibB, reuploadB, copyMibB)
       ),
       spr(8, h('div', { class: 'scenario-inline' }, fAllB, fZteB), mibSearchIn),
@@ -2031,12 +2030,12 @@ export function openSubOntConsole(ctx, opts = {}) {
           : '';
         framesHost.appendChild(
           h('details', { class: 'details-card' },
-            h('summary', { style: { padding: '9px 12px', fontSize: '12.5px' } },
+            h('summary', { class: 'subont-frame-sum' },
               row(6,
                 bdg(f.dir === 'TX' ? 'info' : 'ok', f.dir),
                 bdg(f.typeHex === '0x0B' ? 'warn' : 'muted', f.typeHex),
-                h('span', { style: { fontWeight: 600 } }, f.summary || f.typeHex),
-                meta ? h('span', { class: 'hint mono', style: { fontSize: '11.5px' } }, meta) : null
+                h('span', { class: 'subont-frame-title' }, f.summary || f.typeHex),
+                meta ? h('span', { class: 't-micro mono t-muted' }, meta) : null
               )
             ),
             h('div', { class: 'details-body', style: { padding: '10px 12px', gap: '8px' } },
@@ -2053,7 +2052,7 @@ export function openSubOntConsole(ctx, opts = {}) {
 
     out.appendChild(h('div', { class: 'subont-radio-card' },
       h('div', { class: 'subont-radio-head' },
-        row(8, h('strong', { style: { fontSize: '13.5px' } }, '1905.1 / ZTE 0x0B 实时报文诊断'), frameCntBdg),
+        row(8, h('strong', { class: 'sub-head' }, '1905.1 / ZTE 0x0B 实时报文诊断'), frameCntBdg),
         row(6, dumpB, copyFramesB)
       ),
       h('div', { class: 'scenario-inline' }, ...frameFilterBtns),

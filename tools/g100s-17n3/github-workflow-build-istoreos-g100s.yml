@@ -71,6 +71,8 @@ jobs:
             package/istoreos-files/files/usr/libexec/blockmount.sh \
             package/base-files/files/lib/preinit/80_mount_root \
             package/base-files/files/sbin/sysupgrade \
+            package/zte/ddns-scripts-alidns/files/usr/lib/ddns/update_alidns_com.sh \
+            tools/g100s-17n3/prepare-ddns.sh \
             target/linux/zte/zx279133/base-files/etc/init.d/g100s-boot-confirm \
             target/linux/zte/zx279133/base-files/etc/hotplug.d/iface/15-zx279133-wan-ports \
             target/linux/zte/zx279133/base-files/etc/ppp/ip-up.d/15-zx279133-sid \
@@ -129,6 +131,7 @@ jobs:
           tools/g100s-17n3/prepare-luci-wireless.sh
           tools/g100s-17n3/prepare-luci-theme.sh
           tools/g100s-17n3/prepare-ttyd.sh
+          tools/g100s-17n3/prepare-ddns.sh
           go_root=$(go env GOROOT)
           test -x "$go_root/bin/go"
           printf 'CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT="%s"\n' "$go_root" > "$RUNNER_TEMP/go.config"

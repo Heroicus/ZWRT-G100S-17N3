@@ -9,15 +9,15 @@ import {
 import { renderAppIconSvg } from '../../lib/icons.js';
 
 const QUEUE_META = [
-  ['Q0', '控制与语音', 'DNS / VoIP / 控制信令', 0, 'var(--blue)'],
-  ['Q1', '实时对战与游戏', '竞技对战 / 实时交互', 64, 'var(--blue)'],
-  ['Q2', '社交与交互', '即时通讯 / 网页交互', 48, 'var(--chart-down)'],
-  ['Q3', '视频会议与直播', '实时音视频 / 互动直播', 32, 'var(--chart-down)'],
-  ['Q4', '默认均衡流量', '综合网页与常规业务', 24, 'var(--chart-down)'],
-  ['Q5', '影音流媒体', '在线视频 / 短视频', 16, 'var(--chart-up)'],
-  ['Q6', '高速下载', '网盘同步 / 大文件下载', 8, 'var(--muted)'],
-  ['Q7', '后台与 P2P', 'BT 下载 / 后台传输', 4, 'var(--muted)'],
-].map(([code, label, desc, defaultWeight, bar], id) => ({ id, code, label, desc, defaultWeight, bar }));
+  ['Q0', '控制与语音', '控制/语音', 'DNS / VoIP / 控制信令', 0, 'var(--accent)'],
+  ['Q1', '实时对战与游戏', '竞技游戏', '竞技对战 / 实时交互', 64, 'var(--accent-hi)'],
+  ['Q2', '社交与交互', '社交交互', '即时通讯 / 网页交互', 48, 'var(--cyan)'],
+  ['Q3', '视频会议与直播', '视频会议', '实时音视频 / 互动直播', 32, 'var(--chart-down)'],
+  ['Q4', '默认均衡流量', '默认均衡', '综合网页与常规业务', 24, 'var(--chart-down)'],
+  ['Q5', '影音流媒体', '影音流媒', '在线视频 / 短视频', 16, 'var(--chart-up)'],
+  ['Q6', '高速下载', '高速下载', '网盘同步 / 大文件下载', 8, 'var(--warn)'],
+  ['Q7', '后台与 P2P', '后台 P2P', 'BT 下载 / 后台传输', 4, 'var(--muted)'],
+].map(([code, label, shortLabel, desc, defaultWeight, bar], id) => ({ id, code, label, shortLabel, desc, defaultWeight, bar }));
 
 const CAT_NAMES = [
   '其他流量', '游戏对战', '实时通话', '直播互动', '影音流媒', '社交通讯',
@@ -34,7 +34,7 @@ const QOS_SCENARIOS = [
   id, label, desc, enabled: Boolean(en), autorate: Boolean(ar), tcp_cc, aql_mode, strict_q0: Boolean(sq0), ecn,
 }));
 
-const AQL_OPTS = [['auto', '智能自适应 (Auto)'], ['gaming', '极速低延迟 (Gaming)'], ['throughput', '吞吐优先 (Throughput)']];
+const AQL_OPTS = [['gaming', 'Gaming 极速'], ['auto', 'Auto 自适应'], ['throughput', 'Throughput 吞吐']];
 const ECN_OPTS = [['auto', '自动 (Auto)'], ['on', '开启 (On)'], ['off', '关闭 (Off)']];
 const LIMIT_PRESETS = [0, 10, 50, 100, 200];
 const SEG_COLORS = ['var(--blue)', 'var(--chart-up)', '#6366f1', '#f59e0b', '#64748b'];
@@ -222,33 +222,53 @@ function buildQueues(data) {
   };
 }
 
-function renderQueueList(queues, totalFlows, totalBytes) {
-  return queues.map((q) => {
-    const pct = totalBytes > 0 ? (q.bytes / totalBytes) * 100 : (totalFlows > 0 ? (q.flows / totalFlows) * 100 : 0);
-    const w = pct > 0 ? Math.max(1.5, Math.min(100, pct)) : 0;
-    return h('div', { class: 'soft-panel', style: { padding: '11px 14px', display: 'flex', flexDirection: 'column', gap: '7px' } },
-      h('div', { class: 'spread', style: { gap: '8px' } },
-        h('div', { class: 'row', style: { gap: '8px' } },
-          h('span', { class: 'mono', style: { padding: '2px 7px', borderRadius: '6px', background: 'var(--paper-elev)', border: '1px solid var(--border-strong)', fontWeight: 660, fontSize: '12px' } }, q.code),
-          h('strong', { style: { fontSize: '13.5px' } }, q.label),
-          h('span', { class: 'hint' }, q.desc)
-        ),
-        h('div', { class: 'row', style: { gap: '8px' } },
-          renderBadge(q.isSp ? 'info' : 'muted', q.isSp ? 'SP 优先' : `权重 ${q.weight}`),
-          h('span', { class: 'mono', style: { fontSize: '12.5px', fontWeight: 620, minWidth: '46px', textAlign: 'right' } }, `${pct.toFixed(1)}%`)
-        )
-      ),
-      h('div', { class: 'pbar' }, h('i', { style: { width: `${w.toFixed(1)}%`, background: q.bar } })),
-      h('div', { class: 'spread hint', style: { fontSize: '12px' } },
-        h('div', { class: 'row', style: { gap: '14px' } },
-          h('span', null, '活跃流 ', h('b', { class: 'mono', style: { color: 'var(--ink)' } }, fmtCount(q.flows))),
-          h('span', null, '流量 ', h('b', { class: 'mono', style: { color: 'var(--ink)' } }, fmtBytes(q.bytes))),
-          h('span', null, '数据包 ', h('b', { class: 'mono', style: { color: 'var(--ink)' } }, fmtCount(q.pkts)))
-        ),
-        h('span', { class: 'mono' }, q.isSp ? '优先级：最高' : `配置权重：${q.cfgWeight}`)
-      )
-    );
-  });
+function renderQueueSpectrum(queues, totalFlows, totalBytes) {
+  const detail = h('div', { class: 'npu-spec-detail spread t-caption t-muted' });
+  let activeIdx = queues.findIndex((q) => q.bytes > 0 || q.flows > 0);
+  if (activeIdx < 0) activeIdx = 0;
+  const cols = [];
+
+  const paintDetail = (idx) => {
+    const q = queues[idx] || queues[0];
+    if (!q) return;
+    cols.forEach((c, i) => { c.className = i === idx ? 'npu-ch is-active' : 'npu-ch'; });
+    clearEl(detail);
+    detail.appendChild(h('div', { class: 'row' },
+      renderBadge(q.isSp ? 'info' : 'muted', `${q.code} · ${q.label}`),
+      h('span', { class: 'hint' }, q.desc)));
+    detail.appendChild(h('div', { class: 'row mono t-micro' },
+      h('span', null, `流 ${fmtCount(q.flows)}`),
+      h('span', null, `流量 ${fmtBytes(q.bytes)}`),
+      h('span', null, `包 ${fmtCount(q.pkts)}`),
+      h('span', null, q.isSp ? '优先级：最高' : `权重：${q.cfgWeight}`)));
+  };
+
+  const pcts = queues.map((q) => (totalBytes > 0 ? (q.bytes / totalBytes) * 100 : (totalFlows > 0 ? (q.flows / totalFlows) * 100 : 0)));
+  const maxPct = Math.max(25, ...pcts);
+  const grid = h('div', { class: 'npu-spec-grid' }, ...queues.map((q, idx) => {
+    const pct = pcts[idx];
+    const fill = pct > 0 ? Math.max(8, Math.min(100, Math.round((pct / maxPct) * 100))) : 0;
+    const col = h('button', {
+      type: 'button',
+      class: 'npu-ch',
+      title: `${q.code} ${q.label} · ${q.desc}`,
+      onClick: () => paintDetail(idx),
+    },
+    h('div', { class: 'npu-ch-top' },
+      h('span', { class: 'npu-ch-code mono t-micro' }, q.code),
+      renderBadge(q.isSp ? 'info' : 'muted', q.isSp ? 'SP 优先' : `W${q.weight}`)),
+    h('div', { class: 'npu-ch-meter', style: { '--fill': `${fill.toFixed(1)}%`, '--bar': q.bar } },
+      h('i', { class: 'npu-ch-fill' })),
+    h('div', { class: 'npu-ch-meta' },
+      h('span', { class: 'mono t-caption npu-ch-pct' }, `${pct.toFixed(1)}%`),
+      h('span', { class: 't-micro t-muted npu-ch-lbl' }, q.shortLabel),
+      h('span', { class: 'mono t-micro t-muted npu-ch-stat' }, q.bytes > 0 ? fmtBytes(q.bytes) : `${fmtCount(q.flows)}流`)));
+    cols.push(col);
+    return col;
+  }));
+
+  paintDetail(activeIdx);
+  return h('div', { class: 'npu-spec stack' }, grid, detail);
 }
 
 // ── View 1: 智能流控与低延迟 (traffic/qos + traffic/lowlat) ───────────────
@@ -284,7 +304,16 @@ async function renderQosView(ctx, reload, readOnly = false) {
   const upIn = h('input', { class: 'input mono', type: 'number', min: 0, max: 10000, step: 'any', placeholder: '0 不限速', value: String(init.upMbps), disabled: readOnly });
   const dnIn = h('input', { class: 'input mono', type: 'number', min: 0, max: 10000, step: 'any', placeholder: '0 不限速', value: String(init.downMbps), disabled: readOnly });
   const ccSel = renderSelect(availCc.map((c) => [c, c.toUpperCase()]), init.tcp_cc, { disabled: readOnly });
-  const aqlSel = renderSelect(AQL_OPTS, init.aql_mode, { disabled: readOnly });
+  let curAql = init.aql_mode;
+  const aqlBtns = new Map();
+  const aqlSeg = h('div', { class: 'subtabs aql-seg', role: 'group', 'aria-label': '无线 AQL 队列模式' }, ...AQL_OPTS.map(([k, lbl]) => {
+    const b = h('button', {
+      type: 'button', class: `subtab${k === curAql ? ' active' : ''}`, disabled: readOnly,
+      onClick: () => { curAql = k; sync(); },
+    }, lbl);
+    aqlBtns.set(k, b);
+    return b;
+  }));
   const ecnSel = renderSelect(ECN_OPTS, init.ecn, { disabled: readOnly });
 
   const dirtyBadge = renderBadge('info', '有未保存的更改');
@@ -297,7 +326,7 @@ async function renderQosView(ctx, reload, readOnly = false) {
   const isDirty = () => (
     scId !== init.scenario || enChk.checked !== init.enabled || arChk.checked !== init.autorate
     || Number(upIn.value || 0) !== init.upMbps || Number(dnIn.value || 0) !== init.downMbps
-    || ccSel.value !== init.tcp_cc || aqlSel.value !== init.aql_mode
+    || ccSel.value !== init.tcp_cc || curAql !== init.aql_mode
     || sq0Chk.checked !== init.strict_q0 || ecnSel.value !== init.ecn
   );
 
@@ -308,7 +337,11 @@ async function renderQosView(ctx, reload, readOnly = false) {
       b.className = `scenario-pill ${id === scId ? 'active' : ''}`.trim();
       b.setAttribute('aria-pressed', id === scId ? 'true' : 'false');
     }
-    advMeta.textContent = `${ccSel.value.toUpperCase()} · AQL ${aqlText(aqlSel.value)} · ${sq0Chk.checked ? 'Q0 优先' : 'Q0 均衡'}`;
+    for (const [k, b] of aqlBtns) {
+      b.className = `subtab${k === curAql ? ' active' : ''}`;
+      b.setAttribute('aria-pressed', k === curAql ? 'true' : 'false');
+    }
+    advMeta.textContent = `${ccSel.value.toUpperCase()} · AQL ${aqlText(curAql)} · ${sq0Chk.checked ? 'Q0 优先' : 'Q0 均衡'}`;
     const d = isDirty();
     dirtyBadge.style.display = d ? 'inline-flex' : 'none';
     resetBtn.style.display = d && !readOnly ? 'inline-flex' : 'none';
@@ -317,7 +350,7 @@ async function renderQosView(ctx, reload, readOnly = false) {
   function reset() {
     scId = init.scenario; enChk.checked = init.enabled; arChk.checked = init.autorate;
     upIn.value = String(init.upMbps); dnIn.value = String(init.downMbps);
-    ccSel.value = init.tcp_cc; aqlSel.value = init.aql_mode; sq0Chk.checked = init.strict_q0; ecnSel.value = init.ecn;
+    ccSel.value = init.tcp_cc; curAql = init.aql_mode; sq0Chk.checked = init.strict_q0; ecnSel.value = init.ecn;
     sync();
   }
 
@@ -332,12 +365,13 @@ async function renderQosView(ctx, reload, readOnly = false) {
     busy = true;
     saveBtn.disabled = true;
     for (const b of scBtns.values()) b.disabled = true;
+    for (const b of aqlBtns.values()) b.disabled = true;
     try {
       const res = await ctx.api.post('/api/traffic/qos', {
         enabled: enChk.checked, profile,
         upload_bit_s: Math.round(up * 1e6), download_bit_s: Math.round(dn * 1e6),
         autorate: enChk.checked ? arChk.checked : false,
-        tcp_cc: ccSel.value, aql_mode: normAql(aqlSel.value),
+        tcp_cc: ccSel.value, aql_mode: normAql(curAql),
         strict_q0: sq0Chk.checked, ecn: ecnSel.value,
       }, { timeoutMs: 25000 });
       const ok = res?.applied_live !== false && res?.receipt?.top_status !== 'Degraded';
@@ -348,10 +382,11 @@ async function renderQosView(ctx, reload, readOnly = false) {
       busy = false;
       saveBtn.disabled = readOnly;
       for (const b of scBtns.values()) b.disabled = readOnly;
+      for (const b of aqlBtns.values()) b.disabled = readOnly;
     }
   }
 
-  for (const el of [enChk, arChk, sq0Chk, upIn, dnIn, ccSel, aqlSel, ecnSel]) {
+  for (const el of [enChk, arChk, sq0Chk, upIn, dnIn, ccSel, ecnSel]) {
     el.addEventListener('change', () => {
       if (el === enChk) scId = enChk.checked ? (scId === 'off' ? 'smart' : scId) : 'off';
       sync();
@@ -364,7 +399,7 @@ async function renderQosView(ctx, reload, readOnly = false) {
       onClick: () => {
         scId = sc.id; enChk.checked = sc.enabled; arChk.checked = sc.autorate;
         if (availCc.includes(sc.tcp_cc)) ccSel.value = sc.tcp_cc;
-        aqlSel.value = sc.aql_mode; sq0Chk.checked = sc.strict_q0; ecnSel.value = sc.ecn;
+        curAql = sc.aql_mode; sq0Chk.checked = sc.strict_q0; ecnSel.value = sc.ecn;
         sync();
       },
     }, sc.label));
@@ -391,23 +426,42 @@ async function renderQosView(ctx, reload, readOnly = false) {
     : (init.autorate ? `待机：${standby}` : '监测 RTT 变化，拥塞时动态调速');
 
   let qSeq = 0;
-  const qBody = h('div', { class: 'stack', style: { gap: '8px' } }, ...renderQueueList(qStats.queues, qStats.totalFlows, qStats.totalBytes));
-  const qBadge = renderBadge(qStats.qosAvail ? 'ok' : 'muted', qStats.qosAvail ? '实时硬件计数' : '暂无采样');
+  const qBody = h('div', { class: 'stack' }, renderQueueSpectrum(qStats.queues, qStats.totalFlows, qStats.totalBytes));
+  const qBadge = renderBadge(qStats.qosAvail ? 'ok' : 'muted', qStats.qosAvail ? '实时硬件计数' : '暂无采样', qStats.qosAvail);
   const qFoot = h('div', null);
+  const rttMeterHost = h('div', null);
+  const paintRttMeter = (curAr) => {
+    clearEl(rttMeterHost);
+    const liveRtt = curAr?.rtt_ms != null && Number(curAr.rtt_ms) > 0 ? Number(curAr.rtt_ms) : null;
+    const baseMs = Number(curAr?.base_ms || 0);
+    const deltaMs = Number(curAr?.delta_ms || 0);
+    const jitterPct = liveRtt != null ? Math.min(100, Math.max(4, (deltaMs / 40) * 100)) : 0;
+    const jTone = liveRtt == null ? 'muted' : deltaMs > 25 ? 'danger' : deltaMs > 10 ? 'warn' : 'ok';
+    rttMeterHost.appendChild(h('div', { class: 'metric-cell rtt-meter-strip' },
+      h('div', { class: 'spread' },
+        h('div', { class: 'row' },
+          h('span', { class: 't-caption t-muted' }, 'Autorate RTT 抖动监测'),
+          renderBadge(jTone, liveRtt != null ? `${liveRtt.toFixed(1)} ms · 抖动 +${deltaMs.toFixed(1)} ms` : (curAr?.running ? '探测中' : init.autorate ? '待机' : '未开启'), Boolean(curAr?.running || liveRtt != null))),
+        h('span', { class: 'mono t-micro t-muted' }, liveRtt != null
+          ? `基准 ${baseMs.toFixed(1)} ms · 负载 ↑${curAr.ul_load_pct ?? 0}% / ↓${curAr.dl_load_pct ?? 0}% · 队列 ↑${curAr.ul_qlen ?? 0}/↓${curAr.dl_qlen ?? 0}`
+          : standby)),
+      h('div', { class: 'meter-track' }, h('i', { class: `is-${jTone}`, style: { width: `${jitterPct.toFixed(1)}%` } }))));
+  };
   const paintQFoot = (curAr) => {
     clearEl(qFoot);
+    paintRttMeter(curAr);
     qFoot.appendChild(curAr?.running
-      ? h('div', { class: 'spread', style: { fontSize: '12.5px' } },
+      ? h('div', { class: 'spread t-caption' },
         h('span', null, `动态调速：${curAr.state || '运行中'} · ↑${Math.round(Number(curAr.ul_kbps || 0) / 1000)}M / ↓${Math.round(Number(curAr.dl_kbps || 0) / 1000)}M`),
         h('span', { class: 'mono' }, `队列深度 ↑${curAr.ul_qlen ?? 0} / ↓${curAr.dl_qlen ?? 0}`))
-      : h('span', null, '数据采自 ZX279133 硬件调度队列；局部刷新不影响上方未保存输入。'));
+      : h('span', null, '数据采自 ZX279133 硬件调度队列；点击任一队列柱查看详细包/流计数。'));
   };
   paintQFoot(ar);
 
   function applyQueues(fresh) {
     const st = buildQueues(fresh);
     clearEl(qBody);
-    for (const row of renderQueueList(st.queues, st.totalFlows, st.totalBytes)) qBody.appendChild(row);
+    qBody.appendChild(renderQueueSpectrum(st.queues, st.totalFlows, st.totalBytes));
     qBadge.className = `badge badge-${st.qosAvail ? 'ok' : 'muted'}`;
     qBadge.textContent = st.qosAvail ? '实时硬件计数' : '暂无采样';
     paintQFoot(fresh?.sqm_live?.autorate || {});
@@ -439,7 +493,7 @@ async function renderQosView(ctx, reload, readOnly = false) {
   });
   for (const child of [
     h('div', { class: 'scenario-bar' },
-      h('div', null, h('div', { class: 'row', style: { gap: '8px' } }, h('strong', { style: { fontSize: '14px' } }, '流控运行场景'), dirtyBadge), scDesc),
+      h('div', null, h('div', { class: 'row' }, h('strong', { class: 't-sub' }, '流控运行场景'), dirtyBadge), scDesc),
       h('div', { class: 'scenario-pills' }, ...scBtns.values())
     ),
     h('div', { class: 'stat-grid' },
@@ -451,12 +505,14 @@ async function renderQosView(ctx, reload, readOnly = false) {
     ),
     renderCard(
       cardHead('带宽与 SQM 引擎', statusPill, saveBtn),
-      h('form', { class: 'stack', style: { gap: '14px' }, onSubmit: (e) => { e.preventDefault(); submit(); } },
+      h('form', { class: 'stack', onSubmit: (e) => { e.preventDefault(); submit(); } },
         legacyBalanced ? renderAlert('warn', '检测到旧版 balanced 配置', '旧版均衡会关闭智能分类；点击「保存并应用」将升级为智能均衡 (smart)。') : null,
-        h('div', { class: 'grid-2', style: { gap: '12px' } },
+        h('div', { class: 'grid-2' },
           renderSwitchRow('启用 NPU 智能流控 (SQM)', '自动应用识别与 8 队列调度，降低排队抖动', enChk),
           renderSwitchRow('动态延迟调速 (Autorate)', arHint, arChk)
         ),
+        rttMeterHost,
+        h('div', { class: 'field' }, h('label', null, '自适应无线队列模式 (Adaptive AQL)'), aqlSeg),
         h('div', { class: 'form-grid' },
           renderField('宽带上行带宽 (Mbps)', upIn, '0 表示不限速；建议设为实测带宽的 90%~95%'),
           renderField('宽带下行带宽 (Mbps)', dnIn, '0 表示不限速（仅启用队列分级）')
@@ -464,12 +520,12 @@ async function renderQosView(ctx, reload, readOnly = false) {
         h('div', { class: 'spread' }, h('span', { class: 'hint' }, '场景预设仅填充草稿，不会覆盖您的宽带带宽。'), resetBtn)
       )
     ),
+    renderCard(cardHead('NPU 8 队列实时频谱', qBadge, qRefreshBtn), qBody, qFoot),
     h('details', { class: 'details-card' },
-      h('summary', null, h('span', null, '高级调优与低延迟参数 (TCP / AQL / ECN / 队列权重)'), advMeta),
+      h('summary', null, h('span', null, '高级调优与低延迟参数 (TCP / ECN / 队列权重)'), advMeta),
       h('div', { class: 'details-body' },
         h('div', { class: 'form-grid' },
           renderField('TCP 拥塞控制', ccSel),
-          renderField('无线 AQL 队列模式', aqlSel),
           renderField('ECN 显式拥塞通知', ecnSel)
         ),
         renderSwitchRow('Q0 严格优先调度 (Strict Priority)', '始终优先转发 DNS / VoIP / 控制信令', sq0Chk),
@@ -477,8 +533,7 @@ async function renderQosView(ctx, reload, readOnly = false) {
           h('div', null, h('span', null, `${q.code} ${q.label}`), h('b', { class: 'mono' }, q.isSp ? 'SP 优先' : `权重 ${q.cfgWeight}`))
         ))
       )
-    ),
-    renderCard(cardHead('NPU 8 队列实时流量', qBadge, qRefreshBtn), qBody, qFoot)
+    )
   ]) qosWrap.appendChild(child);
   return qosWrap;
 }
@@ -557,8 +612,8 @@ function openOverrideModal(ctx, { app, existing, apps, onDone, readOnly }) {
     h('div', { class: 'stack', style: { gap: '12px' } },
       app
         ? h('div', { class: 'switch-row' },
-          h('div', { class: 'row', style: { gap: '10px' } }, renderAppIconSvg(app.shortName, app.catId),
-            h('div', null, h('strong', null, app.shortName), h('div', { class: 'hint' }, `${app.category}${app.appId > 0 ? ` · ID #${app.appId}` : ''}`))),
+          h('div', { class: 'row' }, renderAppIconSvg(app.shortName, app.catId, 32),
+            h('div', null, h('strong', { class: 't-sub' }, app.shortName), h('div', { class: 'hint' }, `${app.category}${app.appId > 0 ? ` · ID #${app.appId}` : ''}`))),
           renderBadge('info', `Q${app.queue}`))
         : h('div', { class: 'stack', style: { gap: '10px' } }, pickSel ? renderField('已识别应用', pickSel) : null, renderField('应用标识 (优先数字 ID)', nameIn)),
       renderField('管控动作', actSel),
@@ -591,22 +646,22 @@ function openAppDrawer(ctx, { app, existing, apps, onDone, onJumpL7, readOnly })
     ))
     : h('div', { class: 'empty-box' }, '当前仅统计聚合命中，暂无分设备明细');
 
-  ctx.store.openDrawer(app.shortName, h('div', { class: 'stack', style: { gap: '14px' } },
+  ctx.store.openDrawer(app.shortName, h('div', { class: 'stack' },
     h('div', { class: 'switch-row' },
-      h('div', { class: 'row', style: { gap: '10px' } }, renderAppIconSvg(app.shortName, app.catId),
-        h('div', null, h('strong', null, app.shortName), h('div', { class: 'hint' }, `${app.category}${app.appId > 0 ? ` · ID #${app.appId}` : ''}`))),
+      h('div', { class: 'row' }, renderAppIconSvg(app.shortName, app.catId, 32),
+        h('div', null, h('strong', { class: 't-sub' }, app.shortName), h('div', { class: 'hint' }, `${app.category}${app.appId > 0 ? ` · ID #${app.appId}` : ''}`))),
       renderBadge('info', effQ)
     ),
-    h('div', { class: 'grid-2', style: { gap: '10px' } },
+    h('div', { class: 'grid-2' },
       renderStatTile('识别流量', app.bytes > 0 ? fmtBytes(app.bytes) : `${fmtCount(app.hits)} 次`, app.liveBps > 0 ? `实时 ${fmtBitRate(app.liveBps)}` : `队列 ${effQ}`, 'info'),
       renderStatTile('活跃设备', String(app.deviceCount || app.devices.length), app.primaryDevice || '网关聚合', 'neutral')
     ),
-    h('div', { class: 'stack', style: { gap: '8px' } },
-      h('div', { class: 'spread' }, h('strong', { style: { fontSize: '13.5px' } }, `关联终端 (${app.devices.length})`),
+    h('div', { class: 'stack wan-tight-stack' },
+      h('div', { class: 'spread' }, h('strong', { class: 'sub-head' }, `关联终端 (${app.devices.length})`),
         renderButton('终端管理 →', 'btn-sm btn-ghost', () => { ctx.store.closeDrawer(); ctx.store.navigate('clients/list'); })),
       devs
     ),
-    h('div', { class: 'row', style: { justifyContent: 'flex-end', gap: '8px', paddingTop: '10px', borderTop: '1px solid var(--line)' } },
+    h('div', { class: 'row wan-drawer-foot' },
       renderButton('创建 L7 阻断 / 分流', 'btn-sm', () => { ctx.store.closeDrawer(); onJumpL7(app); }, { disabled: readOnly }),
       renderButton(existing ? '编辑队列 / 限速' : '设置队列 / 限速', 'btn-sm btn-primary', () => {
         ctx.store.closeDrawer();
@@ -660,17 +715,31 @@ async function renderLiveAppsPane(ctx, readOnly, onJumpL7) {
       const q = kw.trim().toLowerCase();
       const list = apps.filter((a) => (selCat === '全部' || a.category === selCat) && (!q || `${a.shortName} ${a.category} q${a.queue} ${a.appId || ''} ${a.primaryDevice}`.toLowerCase().includes(q)));
       if (!list.length) { wall.appendChild(h('div', { class: 'empty-box' }, apps.length ? '没有符合筛选条件的识别应用' : '暂无活跃应用记录')); return; }
-      wall.appendChild(h('div', { class: 'apps-wall' }, ...list.map((a) => {
+      const peakVal = Math.max(1, ...list.map((x) => (totBytes > 0 ? x.bytes : x.liveBps || x.hits || 0)));
+      wall.appendChild(h('div', { class: 'app-rank-grid' }, ...list.map((a) => {
         const ov = findOv(a), effQ = (ov && resolveOvQueue(ov)) || `Q${a.queue}`;
-        const sub = a.primaryDevice ? (a.deviceCount > 1 ? `${a.primaryDevice} 等${a.deviceCount}台` : a.primaryDevice) : (a.bytes > 0 ? fmtBytes(a.bytes) : `${fmtCount(a.hits)} 次`);
+        const devLabel = a.primaryDevice ? (a.deviceCount > 1 ? `${a.primaryDevice} 等${a.deviceCount}台` : a.primaryDevice) : a.category;
+        const rateTxt = a.liveBps > 0 ? fmtBitRate(a.liveBps) : (a.bytes > 0 ? fmtBytes(a.bytes) : `${fmtCount(a.hits)} 次`);
+        const curMetric = totBytes > 0 ? a.bytes : (a.liveBps || a.hits || 0);
+        const pct = Math.max(4, Math.min(100, (curMetric / peakVal) * 100));
         return h('button', {
-          type: 'button', class: 'app-tile', style: { width: '100%', borderColor: ov ? 'var(--hl-border)' : 'transparent' },
+          type: 'button', class: `app-row app-rank-btn${ov ? ' is-overridden' : ''}`,
           onClick: () => openAppDrawer(ctx, { app: a, existing: ov, apps, onDone: load, onJumpL7, readOnly }),
-        }, renderAppIconSvg(a.shortName, a.catId), h('b', null, a.shortName), h('span', { class: 'app-dev' }, sub),
-        h('div', { class: 'row', style: { gap: '4px', justifyContent: 'center' } }, renderBadge(ov ? 'info' : 'muted', effQ), ov ? h('span', { class: `status-dot ${ov.action === 'block' ? 'is-danger' : 'is-info'}` }) : null));
+        },
+        renderAppIconSvg(a.shortName, a.catId, 32),
+        h('div', { class: 'app-rank-main' },
+          h('div', { class: 'app-rank-head' },
+            h('strong', { class: 't-body app-rank-name' }, a.shortName),
+            h('span', { class: 't-micro t-muted app-rank-dev' }, devLabel)),
+          h('div', { class: 'meter-track' }, h('i', { class: ov ? 'is-info' : '', style: { width: `${pct.toFixed(1)}%` } }))),
+        h('div', { class: 'app-rank-right' },
+          h('span', { class: 'mono t-caption app-rank-rate' }, rateTxt),
+          h('div', { class: 'row app-rank-badges' },
+            renderBadge(ov ? 'info' : 'muted', effQ),
+            ov ? h('span', { class: `status-dot ${ov.action === 'block' ? 'is-danger' : 'is-info'}` }) : null)));
       })));
     };
-    const catSel = renderSelect(catOpts, selCat, { style: { width: 'auto', minWidth: '140px', height: '34px' }, onChange: () => { selCat = catSel.value; paintWall(); } });
+    const catSel = renderSelect(catOpts, selCat, { class: 'select filter-cat-select', onChange: () => { selCat = catSel.value; paintWall(); } });
     const searchIn = h('input', { class: 'input filter-input', placeholder: '搜索应用、设备、队列或 ID…', value: kw, onInput: (e) => { kw = e.target.value; paintWall(); } });
     paintWall();
 
@@ -694,7 +763,7 @@ async function renderLiveAppsPane(ctx, readOnly, onJumpL7) {
     ));
     pane.appendChild(renderCard(
       cardHead('实时应用分布', renderBadge('muted', `${apps.length} 项`), renderButton('刷新', 'btn-sm', load)),
-      h('div', { class: 'stack', style: { gap: '12px' } }, shareBar, h('div', { class: 'spread', style: { gap: '10px' } }, catSel, searchIn), wall)
+      h('div', { class: 'stack' }, shareBar, h('div', { class: 'spread filter-toolbar' }, catSel, searchIn), wall)
     ));
     pane.appendChild(renderCard(
       cardHead('队列优先级与限速覆盖', renderBadge('muted', `${overrides.length} 条`),
@@ -704,8 +773,8 @@ async function renderLiveAppsPane(ctx, readOnly, onJumpL7) {
           key: 'app_id', label: '应用',
           render: (r) => {
             const id = clean(r.app_id), disp = clean(r.app_name) || nameById.get(id) || nameById.get(id.toLowerCase()) || id;
-            return h('div', { class: 'row', style: { gap: '8px', flexWrap: 'nowrap' } },
-              h('div', { style: { transform: 'scale(0.72)', transformOrigin: 'left center', width: '28px', height: '28px', display: 'flex', alignItems: 'center' } }, renderAppIconSvg(disp, 0)),
+            return h('div', { class: 'row app-tbl-cell' },
+              renderAppIconSvg(disp, 0, 24),
               h('div', null, h('strong', null, disp), /^\d+$/.test(id) ? h('div', { class: 'mono hint' }, `ID #${id}`) : null));
           },
         },

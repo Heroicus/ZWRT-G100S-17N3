@@ -2724,6 +2724,45 @@ pub fn handle_services_netports(sysroot: Option<&Path>, board: &BoardCapabilitie
     HttpResponse::json(200, w.into_string())
 }
 
+fn redact_ddns_update_url(raw: &str) -> String {
+    let t = raw.trim();
+    let Some(scheme_end) = t.find("://") else {
+        return t.to_string();
+    };
+    let rest = &t[scheme_end + 3..];
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some(at_pos) = authority.rfind('@') else {
+        return t.to_string();
+    };
+    let userinfo = &authority[..at_pos];
+    if let Some((user, pass)) = userinfo.split_once(':') {
+        if !pass.is_empty() && pass != "[PASSWORD]" {
+            let mut out = String::with_capacity(t.len());
+            out.push_str(&t[..scheme_end + 3]);
+            out.push_str(user);
+            out.push_str(":***REDACTED***");
+            out.push_str(&rest[at_pos..]);
+            return out;
+        }
+    }
+    t.to_string()
+}
+
+fn is_valid_ddns_update_script(s: &str) -> bool {
+    !s.is_empty()
+        && s.starts_with('/')
+        && !s.contains("..")
+        && !crate::infra::sys::has_control_chars(s)
+        && !s.chars().any(char::is_whitespace)
+}
+
+fn is_valid_ddns_update_url(s: &str) -> bool {
+    (s.starts_with("http://") || s.starts_with("https://"))
+        && !crate::infra::sys::has_control_chars(s)
+        && !s.chars().any(char::is_whitespace)
+}
+
 pub fn handle_services_ddns_get(
     sysroot: Option<&Path>,
     board: &BoardCapabilities,
@@ -2743,11 +2782,18 @@ pub fn handle_services_ddns_get(
             let domain = s.opt("domain").unwrap_or("");
             let lookup_host = s.opt("lookup_host").unwrap_or(domain);
             let last_log = read_ddns_last_log(sysroot, &s.name);
+            let update_url = redact_ddns_update_url(s.opt("update_url").unwrap_or(""));
             w.begin_obj();
             w.kv_str("name", &s.name);
             w.kv_str("service_name", s.opt("service_name").unwrap_or(""));
+            w.kv_str("update_url", &update_url);
+            w.kv_str("update_script", s.opt("update_script").unwrap_or(""));
             w.kv_str("domain", if domain.is_empty() { lookup_host } else { domain });
             w.kv_str("lookup_host", lookup_host);
+            w.kv_str("zone", s.opt("zone").unwrap_or(""));
+            w.kv_str("line", s.opt("line").unwrap_or(""));
+            w.kv_str("ttl", s.opt("ttl").unwrap_or(""));
+            w.kv_str("param_opt", s.opt("param_opt").unwrap_or(""));
             w.kv_str("username", s.opt("username").unwrap_or(""));
             w.kv_str("interface", s.opt("interface").unwrap_or(""));
             w.kv_str("ip_source", s.opt("ip_source").unwrap_or("network"));
@@ -2860,9 +2906,19 @@ fn handle_services_ddns_post_with_cfg(
         .map(str::trim)
         .unwrap_or("")
         .to_string();
-    let service_name_in = extract_json_string(body, "service_name")
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
+    let service_name_raw_opt = extract_json_string(body, "service_name");
+    let service_name_in = service_name_raw_opt
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let update_url_raw_opt = extract_json_string(body, "update_url");
+    let update_script_raw_opt = extract_json_string(body, "update_script");
+    let zone_raw_opt = extract_json_string(body, "zone");
+    let line_raw_opt = extract_json_string(body, "line");
+    let ttl_raw_opt = extract_json_string(body, "ttl")
+        .or_else(|| extract_json_u64(body, "ttl").map(|v| v.to_string()));
+    let param_opt_raw_opt = extract_json_string(body, "param_opt");
 
     let mut effective_enabled_for_save = true;
     if matches!(action.as_str(), "add" | "edit" | "save" | "toggle") {
@@ -2876,6 +2932,90 @@ fn handle_services_ddns_post_with_cfg(
                         400,
                         "VALIDATION_ERROR",
                         "域名 (domain) 不能包含空白或控制字符",
+                        request_id,
+                    );
+                }
+            }
+            if let Some(ref raw_svc) = service_name_raw_opt {
+                let t = raw_svc.trim();
+                if !t.is_empty()
+                    && (crate::infra::sys::has_control_chars(raw_svc)
+                        || t.chars().any(char::is_whitespace))
+                {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "服务商 (service_name) 不能包含空白或控制字符",
+                        request_id,
+                    );
+                }
+            }
+            if let Some(ref raw_url) = update_url_raw_opt {
+                let t = raw_url.trim();
+                if !t.is_empty()
+                    && !t.contains("***REDACTED***")
+                    && !is_valid_ddns_update_url(t)
+                {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "自定义 update_url 须为有效的 http:// 或 https:// 地址",
+                        request_id,
+                    );
+                }
+            }
+            if let Some(ref raw_script) = update_script_raw_opt {
+                let t = raw_script.trim();
+                if !t.is_empty() && !is_valid_ddns_update_script(t) {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "自定义 update_script 须为绝对路径且不含空白或 ..",
+                        request_id,
+                    );
+                }
+            }
+            if let Some(ref raw_zone) = zone_raw_opt {
+                let t = raw_zone.trim();
+                if !t.is_empty()
+                    && (crate::infra::sys::has_control_chars(raw_zone)
+                        || t.chars().any(char::is_whitespace))
+                {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "区域 (zone) 不能包含空白或控制字符",
+                        request_id,
+                    );
+                }
+            }
+            if let Some(ref raw_line) = line_raw_opt {
+                if crate::infra::sys::has_control_chars(raw_line) {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "解析线路 (line) 不能包含控制字符",
+                        request_id,
+                    );
+                }
+            }
+            if let Some(ref raw_ttl) = ttl_raw_opt {
+                let t = raw_ttl.trim();
+                if !t.is_empty() && !t.parse::<u64>().ok().is_some_and(|v| v > 0) {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "TTL 须为正整数秒数",
+                        request_id,
+                    );
+                }
+            }
+            if let Some(ref raw_opt) = param_opt_raw_opt {
+                if crate::infra::sys::has_control_chars(raw_opt) {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "附加参数 (param_opt) 不能包含控制字符",
                         request_id,
                     );
                 }
@@ -2898,48 +3038,74 @@ fn handle_services_ddns_post_with_cfg(
             .and_then(|s| s.opt("service_name"))
             .map(str::trim)
             .unwrap_or("");
+        let existing_update_url = existing_sec
+            .and_then(|s| s.opt("update_url"))
+            .map(str::trim)
+            .unwrap_or("");
+        let existing_update_script = existing_sec
+            .and_then(|s| s.opt("update_script"))
+            .map(str::trim)
+            .unwrap_or("");
         let existing_domain = existing_sec
             .and_then(|s| s.opt("domain"))
             .map(str::trim)
             .unwrap_or("");
 
-        let (eff_enabled, eff_service_name, eff_domain): (bool, &str, &str) =
-            if action == "toggle" {
-                (
-                    extract_json_bool_flex(body, "enabled").unwrap_or(false),
-                    existing_service_name,
-                    existing_domain,
-                )
+        let (eff_enabled, eff_service_name, eff_update_url, eff_update_script, eff_domain): (
+            bool,
+            &str,
+            &str,
+            &str,
+            &str,
+        ) = if action == "toggle" {
+            (
+                extract_json_bool_flex(body, "enabled").unwrap_or(false),
+                existing_service_name,
+                existing_update_url,
+                existing_update_script,
+                existing_domain,
+            )
+        } else {
+            let eff_en = extract_json_bool_flex(body, "enabled").unwrap_or_else(|| {
+                if action == "add" {
+                    true
+                } else {
+                    existing_enabled
+                }
+            });
+            effective_enabled_for_save = eff_en;
+            let eff_svc = if service_name_raw_opt.is_some() {
+                service_name_in.as_str()
             } else {
-                let eff_en = extract_json_bool_flex(body, "enabled").unwrap_or_else(|| {
-                    if action == "add" {
-                        true
-                    } else {
-                        existing_enabled
-                    }
-                });
-                effective_enabled_for_save = eff_en;
-                let eff_svc = if !service_name_in.is_empty() {
-                    service_name_in.as_str()
-                } else {
-                    existing_service_name
-                };
-                let eff_dom = if !domain_in.is_empty() {
-                    domain_in.as_str()
-                } else {
-                    existing_domain
-                };
-                (eff_en, eff_svc, eff_dom)
+                existing_service_name
             };
+            let eff_url = match update_url_raw_opt.as_deref() {
+                Some(u) => u.trim(),
+                None => existing_update_url,
+            };
+            let eff_script = match update_script_raw_opt.as_deref() {
+                Some(s) => s.trim(),
+                None => existing_update_script,
+            };
+            let eff_dom = if !domain_in.is_empty() {
+                domain_in.as_str()
+            } else {
+                existing_domain
+            };
+            (eff_en, eff_svc, eff_url, eff_script, eff_dom)
+        };
 
         let should_validate_enabled = eff_enabled
             && (matches!(action.as_str(), "add" | "edit" | "save") || ddns_cfg_exists || live);
         if should_validate_enabled {
-            if eff_service_name.is_empty() {
+            if eff_service_name.is_empty()
+                && eff_update_url.is_empty()
+                && eff_update_script.is_empty()
+            {
                 return HttpResponse::error_json(
                     400,
                     "VALIDATION_ERROR",
-                    "启用 DDNS 前必须填写服务商 (service_name)",
+                    "启用 DDNS 前必须填写服务商 (service_name) 或自定义 update_url / update_script",
                     request_id,
                 );
             }
@@ -2984,7 +3150,6 @@ fn handle_services_ddns_post_with_cfg(
                 } else {
                     domain.to_string()
                 };
-                let service_name = service_name_in.as_str();
                 let username_opt = extract_json_string(body, "username");
                 let password = extract_json_string(body, "password").unwrap_or_default();
                 let clear_password =
@@ -3007,8 +3172,61 @@ fn handle_services_ddns_post_with_cfg(
                         doc.sections.last_mut().unwrap()
                     }
                 };
-                if !service_name.is_empty() {
-                    sec.set_option("service_name", service_name);
+                if let Some(ref raw_svc) = service_name_raw_opt {
+                    let s = raw_svc.trim();
+                    if s.is_empty() {
+                        sec.delete_option("service_name");
+                    } else {
+                        sec.set_option("service_name", s);
+                    }
+                }
+                if let Some(ref raw_url) = update_url_raw_opt {
+                    let u = raw_url.trim();
+                    if u.is_empty() {
+                        sec.delete_option("update_url");
+                    } else if !u.contains("***REDACTED***") {
+                        sec.set_option("update_url", u);
+                    }
+                }
+                if let Some(ref raw_script) = update_script_raw_opt {
+                    let sc = raw_script.trim();
+                    if sc.is_empty() {
+                        sec.delete_option("update_script");
+                    } else {
+                        sec.set_option("update_script", sc);
+                    }
+                }
+                if let Some(ref raw_zone) = zone_raw_opt {
+                    let z = raw_zone.trim();
+                    if z.is_empty() {
+                        sec.delete_option("zone");
+                    } else {
+                        sec.set_option("zone", z);
+                    }
+                }
+                if let Some(ref raw_line) = line_raw_opt {
+                    let l = raw_line.trim();
+                    if l.is_empty() {
+                        sec.delete_option("line");
+                    } else {
+                        sec.set_option("line", l);
+                    }
+                }
+                if let Some(ref raw_ttl) = ttl_raw_opt {
+                    let t = raw_ttl.trim();
+                    if t.is_empty() {
+                        sec.delete_option("ttl");
+                    } else {
+                        sec.set_option("ttl", t);
+                    }
+                }
+                if let Some(ref raw_opt) = param_opt_raw_opt {
+                    let p = raw_opt.trim();
+                    if p.is_empty() {
+                        sec.delete_option("param_opt");
+                    } else {
+                        sec.set_option("param_opt", p);
+                    }
                 }
                 if !domain.is_empty() {
                     sec.set_option("domain", domain);
@@ -4463,6 +4681,145 @@ config service 'complete_on'
             "ddns-16",
         );
         assert_eq!(r_toggle_on.status, 200);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ddns_custom_script_url_allows_empty_service_name_and_preserves_zone_line_ttl() {
+        let dir = tmp_dir("ddns_custom_and_extra");
+        let sysroot = dir.join("sysroot");
+        let state = sysroot.join("run/zwrt/tx");
+        fs::create_dir_all(sysroot.join("etc/config")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let ddns_cfg = sysroot.join("etc/config/ddns");
+        fs::write(
+            &ddns_cfg,
+            "\
+config service 'alidns_v4'
+\toption enabled '1'
+\toption service_name 'alidns.com'
+\toption domain 'home.example.com'
+\toption lookup_host 'home.example.com'
+\toption zone 'example.com'
+\toption line 'telecom'
+\toption ttl '600'
+\toption username 'ak_test'
+\toption password 'sk_test'
+\toption interface 'wan'
+\toption ip_source 'network'
+\toption ip_network 'wan'
+",
+        )
+        .unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+
+        // 1. GET exposes zone/line/ttl/update_url/update_script/param_opt
+        let get_resp = handle_services_ddns_get(Some(&sysroot), &board);
+        assert_eq!(get_resp.status, 200);
+        let get_body = resp_body(&get_resp);
+        assert!(get_body.contains(r#""zone":"example.com""#), "{get_body}");
+        assert!(get_body.contains(r#""line":"telecom""#), "{get_body}");
+        assert!(get_body.contains(r#""ttl":"600""#), "{get_body}");
+
+        // 2. Partial edit without zone/line/ttl preserves existing zone/line/ttl in UCI
+        let edit_resp = handle_services_ddns_post_with_cfg(
+            &make_post(
+                "/api/services/ddns",
+                r#"{"action":"edit","name":"alidns_v4","service_name":"alidns.com","domain":"home.example.com","username":"ak_new","enabled":true}"#,
+            ),
+            &state,
+            &ddns_cfg,
+            &board,
+            "ddns-c1",
+        );
+        assert_eq!(edit_resp.status, 200, "{}", resp_body(&edit_resp));
+        let uci_after_edit = fs::read_to_string(&ddns_cfg).unwrap();
+        assert!(uci_after_edit.contains("option zone 'example.com'"), "{uci_after_edit}");
+        assert!(uci_after_edit.contains("option line 'telecom'"), "{uci_after_edit}");
+        assert!(uci_after_edit.contains("option ttl '600'"), "{uci_after_edit}");
+        assert!(uci_after_edit.contains("option username 'ak_new'"), "{uci_after_edit}");
+
+        // 3. Adding custom update_script with empty service_name succeeds & clears service_name
+        let custom_script_resp = handle_services_ddns_post_with_cfg(
+            &make_post(
+                "/api/services/ddns",
+                r#"{"action":"add","name":"custom_sh","service_name":"","update_script":"/usr/lib/ddns/my_custom.sh","domain":"box.example.org","zone":"example.org","line":"default","ttl":"300","enabled":true}"#,
+            ),
+            &state,
+            &ddns_cfg,
+            &board,
+            "ddns-c2",
+        );
+        assert_eq!(custom_script_resp.status, 200, "{}", resp_body(&custom_script_resp));
+        let uci_after_custom = fs::read_to_string(&ddns_cfg).unwrap();
+        assert!(uci_after_custom.contains("config service 'custom_sh'"), "{uci_after_custom}");
+        assert!(
+            uci_after_custom.contains("option update_script '/usr/lib/ddns/my_custom.sh'"),
+            "{uci_after_custom}"
+        );
+        assert!(uci_after_custom.contains("option zone 'example.org'"), "{uci_after_custom}");
+        assert!(uci_after_custom.contains("option line 'default'"), "{uci_after_custom}");
+        assert!(uci_after_custom.contains("option ttl '300'"), "{uci_after_custom}");
+        let custom_sec = parse_uci_file(&ddns_cfg)
+            .into_iter()
+            .find(|s| s.stype == "service" && s.name == "custom_sh")
+            .unwrap();
+        assert!(custom_sec.opt("service_name").is_none());
+
+        // 4. Adding custom update_url with omitted service_name succeeds & redacts literal password on GET
+        let custom_url_resp = handle_services_ddns_post_with_cfg(
+            &make_post(
+                "/api/services/ddns",
+                r#"{"action":"add","name":"custom_url","update_url":"https://user:s3cr3t@ddns.example.net/update?host=[DOMAIN]&ip=[IP]","domain":"u.example.net","enabled":true}"#,
+            ),
+            &state,
+            &ddns_cfg,
+            &board,
+            "ddns-c3",
+        );
+        assert_eq!(custom_url_resp.status, 200, "{}", resp_body(&custom_url_resp));
+        let get_after_url = resp_body(&handle_services_ddns_get(Some(&sysroot), &board));
+        assert!(!get_after_url.contains("s3cr3t"), "{get_after_url}");
+        assert!(get_after_url.contains("***REDACTED***"), "{get_after_url}");
+
+        // 5. Toggling custom entry on works even with empty service_name
+        let toggle_custom = handle_services_ddns_post_with_cfg(
+            &make_post(
+                "/api/services/ddns",
+                r#"{"action":"toggle","name":"custom_sh","enabled":true}"#,
+            ),
+            &state,
+            &ddns_cfg,
+            &board,
+            "ddns-c4",
+        );
+        assert_eq!(toggle_custom.status, 200, "{}", resp_body(&toggle_custom));
+
+        // 6. Invalid update_script (relative / traversal) & invalid ttl are rejected
+        let bad_script = handle_services_ddns_post_with_cfg(
+            &make_post(
+                "/api/services/ddns",
+                r#"{"action":"add","name":"bad_sh","update_script":"../evil.sh","domain":"a.example.com","enabled":true}"#,
+            ),
+            &state,
+            &ddns_cfg,
+            &board,
+            "ddns-c5",
+        );
+        assert_eq!(bad_script.status, 400);
+
+        let bad_ttl = handle_services_ddns_post_with_cfg(
+            &make_post(
+                "/api/services/ddns",
+                r#"{"action":"edit","name":"alidns_v4","ttl":"0"}"#,
+            ),
+            &state,
+            &ddns_cfg,
+            &board,
+            "ddns-c6",
+        );
+        assert_eq!(bad_ttl.status, 400);
 
         let _ = fs::remove_dir_all(&dir);
     }

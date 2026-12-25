@@ -138,7 +138,7 @@ function openLineModal(ctx, { mode, line, physPorts, existingIds, onSaved }) {
   const vlanIn = mkIn(initDev.vlan > 0 ? initDev.vlan : '', '0 或留空无 VLAN', dis, { type: 'number', min: 0, max: 4094 });
   const metricIn = mkIn(isEdit ? (line.metric ?? 10) : Math.max(10, (existingIds.length + 1) * 10), '10', dis, { type: 'number', min: 1, max: 9999 });
   const userIn = mkIn(line?.username || '', '宽带拨号账号', dis);
-  const passIn = h('input', { class: 'input mono', type: 'password', style: { flex: '1', minWidth: '0' }, disabled: dis, placeholder: isEdit ? '留空保持原密码' : '宽带拨号密码' });
+  const passIn = h('input', { class: 'input mono', type: 'password', disabled: dis, placeholder: isEdit ? '留空保持原密码' : '宽带拨号密码' });
   const kaIn = mkIn(line?.keepalive || '', '如 6 30（留空清除）', dis);
   const v6Sel = renderSelect(V6_MODES, String(line?.ipv6 || 'auto'), { disabled: dis });
   const ipIn = mkIn(line?.ip || line?.ipaddr || '', '192.168.1.2', dis);
@@ -147,7 +147,7 @@ function openLineModal(ctx, { mode, line, physPorts, existingIds, onSaved }) {
 
   const pppoeBox = h('div', { class: 'form-grid' },
     renderField('宽带账号', userIn),
-    renderField('宽带密码', h('div', { class: 'row', style: { flexWrap: 'nowrap', gap: '6px' } }, passIn, renderPasswordToggle(passIn, 'btn btn-sm'))),
+    renderField('宽带密码', h('div', { class: 'input-action-row' }, passIn, renderPasswordToggle(passIn, 'btn btn-sm'))),
     renderField('LCP 保活', kaIn, '失败次数 间隔秒'),
     renderField('IPv6 协商', v6Sel));
   const staticBox = h('div', { class: 'form-grid' },
@@ -351,15 +351,15 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
       const isBr = wm.mode === 'bridge', protoL = PROTO_LBL[wm.wan_proto] || String(wm.wan_proto || 'PPPoE').toUpperCase();
       const upDev = isBr ? (wm.bridge_upstream || (wm.bridge_vlan_mode === 'passthrough' ? (wm.wan_base_device || 'pon') : (wm.wan_device || 'pon'))) : (wm.wan_device || 'pon');
       host.appendChild(h('section', { class: 'card wan-mode-card' },
-        h('div', { class: 'spread', style: { gap: '12px', flexWrap: 'wrap' } },
-          h('div', { class: 'stack', style: { gap: '4px', minWidth: '0', flex: '1 1 260px' } },
-            h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } },
-              h('strong', { style: { fontSize: '15px' } }, '上网工作模式'),
-              renderBadge(isBr ? 'info' : 'ok', isBr ? '光猫桥接' : `路由 · ${protoL}`)),
-            h('div', { class: 'hint' }, isBr
+        h('div', { class: 'spread' },
+          h('div', { class: 'stack wan-tight-stack wan-mode-info' },
+            h('div', { class: 'row' },
+              h('strong', { class: 't-title' }, '上网工作模式'),
+              renderBadge(isBr ? 'info' : 'ok', isBr ? '光猫桥接' : `路由 · ${protoL}`, true)),
+            h('div', { class: 'mono t-caption t-muted' }, isBr
               ? `桥接通道 ${upDev} ↔ ${pShort(wm.bridge_port || 'lan1')} · 管理地址 ${wm.lan_ip || '192.168.10.1'}`
               : `拨号出口 ${upDev}${wm.wan_username ? ` · 账号 ${wm.wan_username}` : ''}`)),
-          h('div', { class: 'row', style: { gap: '8px' } },
+          h('div', { class: 'row' },
             isBr ? renderButton('调整桥接口', 'btn-sm', () => openWanModeModal(ctx, 'bridge', wm, loadAll), { disabled: dis }) : null,
             renderButton(isBr ? '切回路由模式' : '切换为桥接模式', isBr ? 'btn-sm btn-primary' : 'btn-sm', () => openWanModeModal(ctx, isBr ? 'router' : 'bridge', wm, loadAll), { disabled: dis })))));
     }
@@ -445,34 +445,34 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
 
     const mkWeights = () => {
       if (!wans.length) return h('div', { class: 'empty-box' }, '暂无可用线路');
-      const bar = h('div', { style: { display: 'flex', height: '10px', borderRadius: '999px', overflow: 'hidden', background: 'var(--line)', gap: '2px' } });
+      const bar = h('div', { class: 'mwan-split-bar' });
       const pcts = new Map();
       const sync = () => {
         clearEl(bar);
         const tot = wans.reduce((a, w) => a + (wVals.get(w.iface) || 1), 0);
         wans.forEach((w, i) => {
           const v = wVals.get(w.iface) || 1, pc = tot ? Math.round((v / tot) * 100) : 0;
-          bar.appendChild(h('div', { style: { flex: String(v), background: BAR_COLS[i % BAR_COLS.length] } }));
+          bar.appendChild(h('div', { class: 'mwan-split-seg mono t-micro', style: { flex: String(v), background: BAR_COLS[i % BAR_COLS.length] } }, pc >= 16 ? `${w.iface.toUpperCase()} ${pc}%` : ''));
           if (pcts.has(w.iface)) pcts.get(w.iface).textContent = `${pc}%`;
         });
       };
       const rows = wans.map((w, i) => {
-        const col = BAR_COLS[i % BAR_COLS.length], pc = h('span', { class: 'mono', style: { fontWeight: '650', minWidth: '42px', textAlign: 'right' } }, '');
+        const col = BAR_COLS[i % BAR_COLS.length], pc = h('span', { class: 'mono t-sub mwan-pct' }, '');
         pcts.set(w.iface, pc);
-        const rng = h('input', { type: 'range', min: 1, max: 100, value: String(wVals.get(w.iface)), disabled: dis, style: { flex: '1', accentColor: col } });
-        const num = mkIn(wVals.get(w.iface), '1', dis, { type: 'number', min: 1, max: 100, style: { width: '70px', height: '32px', padding: '0 8px' } });
+        const rng = h('input', { type: 'range', class: 'mwan-range', min: 1, max: 100, value: String(wVals.get(w.iface)), disabled: dis, style: { accentColor: col } });
+        const num = mkIn(wVals.get(w.iface), '1', dis, { type: 'number', min: 1, max: 100, class: 'input mono mwan-weight-num' });
         const upd = (v) => { const c = Math.max(1, Math.min(100, Math.round(Number(v) || 1))); wVals.set(w.iface, c); rng.value = num.value = String(c); sync(); };
         rng.addEventListener('input', () => upd(rng.value)); num.addEventListener('change', () => upd(num.value));
-        return h('div', { class: 'soft-panel stack', style: { gap: '8px', padding: '12px' } },
+        return h('div', { class: 'metric-cell mwan-weight-row' },
           h('div', { class: 'spread' },
-            h('div', { class: 'row', style: { gap: '8px' } },
-              h('span', { style: { width: '10px', height: '10px', borderRadius: '50%', background: col } }),
-              h('strong', { class: 'mono' }, w.iface.toUpperCase()), renderBadge(w.up ? 'ok' : 'muted', w.up ? '在线' : '离线'),
+            h('div', { class: 'row' },
+              h('span', { class: 'mwan-dot', style: { background: col } }),
+              h('strong', { class: 'mono t-body' }, w.iface.toUpperCase()), renderBadge(w.up ? 'ok' : 'muted', w.up ? '在线' : '离线', w.up),
               w.ip ? h('span', { class: 'mono hint' }, w.ip) : null), pc),
-          h('div', { class: 'row', style: { gap: '10px', flexWrap: 'nowrap' } }, rng, num));
+          h('div', { class: 'mwan-slider-row' }, rng, num));
       });
       sync();
-      return h('div', { class: 'stack', style: { gap: '10px' } }, bar, ...rows);
+      return h('div', { class: 'stack wan-tight-stack' }, bar, ...rows);
     };
 
     const drawMode = () => {
@@ -482,26 +482,30 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
         modeBody.appendChild(h('div', { class: 'field' }, h('label', null, '带宽流量分配比例'), mkWeights()));
         modeBody.appendChild(renderSwitchRow('源 IP 黏性保持（推荐）', '防网银/游戏切线掉线', stickyChk));
       } else if (curMode === 'isp_routing') {
+        const totIspPkts = ISPS.reduce((acc, [id]) => acc + Number(ispById.get(id)?.packets || 0), 0);
         modeBody.appendChild(h('div', { class: 'field' }, h('label', null, '运营商目标地址库分流'),
-          h('div', { class: 'grid-2', style: { gap: '12px' } }, ...ISPS.map(([id, t, c]) => {
+          h('div', { class: 'grid-2' }, ...ISPS.map(([id, t, c]) => {
             const info = ispById.get(id) || {}, pk = Number(info.packets || 0), by = Number(info.bytes || 0);
-            return h('div', { class: 'soft-panel stack', style: { gap: '10px', padding: '14px' } },
+            const hitPct = totIspPkts > 0 ? Math.min(100, (pk / totIspPkts) * 100) : 0;
+            return h('div', { class: 'metric-cell mwan-isp-card' },
               h('div', { class: 'spread' },
-                h('div', { class: 'row', style: { gap: '6px' } }, h('strong', null, t), h('span', { class: 'mono hint' }, c)),
-                h('div', { class: 'row', style: { gap: '6px' } }, renderBadge('muted', `${Number(info.cidr_count || 0)} 段`), pk > 0 ? renderBadge('ok', `命中 ${pk}${by > 0 ? ` · ${fmtBytes(by)}` : ''}`) : null)),
+                h('div', { class: 'row' }, h('strong', { class: 't-sub' }, t), h('span', { class: 'mono hint' }, c)),
+                h('div', { class: 'row' }, renderBadge('muted', `${Number(info.cidr_count || 0)} 段`), pk > 0 ? renderBadge('ok', `命中 ${pk}${by > 0 ? ` · ${fmtBytes(by)}` : ''}`) : null)),
+              totIspPkts > 0 ? h('div', { class: 'meter-track' }, h('i', { class: 'is-info', style: { width: `${hitPct.toFixed(1)}%` } })) : null,
               renderSelect(ispWanOpts, ispVals.get(id) || '', { disabled: dis, onChange: (e) => ispVals.set(id, e.target.value) }, (v) => v.toUpperCase()));
           }))));
         modeBody.appendChild(h('details', { class: 'details-card' },
           h('summary', null, h('span', null, '未匹配流量兜底权重与黏性'), h('span', { class: 'hint' }, '可选')),
-          h('div', { class: 'details-body stack', style: { gap: '12px' } }, mkWeights(), renderSwitchRow('源 IP 黏性保持', '保持同设备出口稳定', stickyChk))));
+          h('div', { class: 'details-body stack' }, mkWeights(), renderSwitchRow('源 IP 黏性保持', '保持同设备出口稳定', stickyChk))));
       } else {
         const sorted = [...wans].sort((a, b) => Number(a.metric ?? 10) - Number(b.metric ?? 10));
-        modeBody.appendChild(h('div', { class: 'stack', style: { gap: '8px' } },
-          h('label', { style: { fontSize: '13px', fontWeight: '600' } }, '主备顺序（按跃点数升序）'),
+        modeBody.appendChild(h('div', { class: 'stack wan-tight-stack' },
+          h('label', { class: 't-caption t-muted' }, '主备顺序（按跃点数升序）'),
           ...(sorted.length
-            ? sorted.map((w, i) => h('div', { class: 'soft-panel spread', style: { padding: '12px' } },
-                h('div', { class: 'row', style: { gap: '8px' } }, renderBadge(i === 0 ? 'info' : 'muted', i === 0 ? '主线' : `备线 ${i}`), h('strong', { class: 'mono' }, w.iface.toUpperCase()), w.ip ? h('span', { class: 'mono hint' }, w.ip) : null),
-                h('div', { class: 'row', style: { gap: '8px' } }, h('span', { class: 'mono hint' }, `跃点 ${w.metric ?? 10}`), renderBadge(w.up ? 'ok' : 'muted', w.up ? '在线' : '离线'))))
+            ? sorted.map((w, i) => h('div', { class: 'metric-cell mwan-failover-row' },
+                h('div', { class: 'spread' },
+                  h('div', { class: 'row' }, renderBadge(i === 0 ? 'info' : 'muted', i === 0 ? '主线' : `备线 ${i}`), h('strong', { class: 'mono' }, w.iface.toUpperCase()), w.ip ? h('span', { class: 'mono hint' }, w.ip) : null),
+                  h('div', { class: 'row' }, h('span', { class: 'mono hint' }, `跃点 ${w.metric ?? 10}`), renderBadge(w.up ? 'ok' : 'muted', w.up ? '在线' : '离线', w.up)))))
             : [h('div', { class: 'empty-box' }, '暂无可用宽带线路')])));
       }
     };
@@ -546,7 +550,7 @@ export async function renderMultiwanTab(ctx, subRoute = '') {
       renderDataTable([
         { key: 'name', label: '规则名称', render: (r) => h('strong', null, r.name || '--') },
         { key: 'src_cidr', label: '源终端 / 网段', mono: true, render: (r) => r.src_cidr || h('span', { class: 'hint' }, '全部内网') },
-        { key: 'value', label: '目标', render: (r) => h('div', { class: 'row', style: { gap: '6px', flexWrap: 'wrap' } }, renderBadge(r.match_type === 'domain' ? 'info' : 'muted', r.match_type === 'domain' ? '域名' : 'CIDR'), h('span', { class: 'mono', style: { fontSize: '12.5px' } }, r.value || '--')) },
+        { key: 'value', label: '目标', render: (r) => h('div', { class: 'row' }, renderBadge(r.match_type === 'domain' ? 'info' : 'muted', r.match_type === 'domain' ? '域名' : 'CIDR'), h('span', { class: 'mono t-caption wan-break' }, r.value || '--')) },
         { key: 'wan_iface', label: '出口', render: (r) => renderBadge('ok', String(r.wan_iface || 'wan').toUpperCase()) },
         {
           key: 'enabled', label: '启用',

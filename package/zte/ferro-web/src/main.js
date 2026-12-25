@@ -7,7 +7,18 @@ import { createSseClient } from './lib/sse.js';
 import { parseHash } from './lib/router.js';
 import { mountAppShell, topicsForRoute } from './shell/app-shell.js';
 
+function installMobilePinchLock() {
+  if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+  const blockPinch = (ev) => { ev.preventDefault(); };
+  document.addEventListener('gesturestart', blockPinch, { passive: false });
+  document.addEventListener('gesturechange', blockPinch, { passive: false });
+  document.addEventListener('touchmove', (ev) => {
+    if (ev.touches && ev.touches.length > 1) ev.preventDefault();
+  }, { passive: false });
+}
+
 async function bootstrap() {
+  installMobilePinchLock();
   const rootEl = document.getElementById('app');
   if (!rootEl) return;
 

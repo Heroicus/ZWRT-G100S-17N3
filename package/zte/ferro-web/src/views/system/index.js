@@ -59,8 +59,8 @@ const ST_BRK = { wordBreak: 'break-all' };
 const ST_WRAP = { gap: '10px', flexWrap: 'wrap' };
 const ST_END = { justifyContent: 'flex-end' };
 const MN = { class: 'mono' };
-const MN_B = { class: 'mono', style: ST_BRK };
-const MN_S = { class: 'mono', style: { ...ST_BRK, fontSize: '12px' } };
+const MN_B = { class: 'mono sys-brk' };
+const MN_S = { class: 'mono t-caption sys-brk' };
 
 const p2 = (n) => String(n).padStart(2, '0');
 const isRo = (ctx) => Boolean(ctx.api?.isReplayMode?.() || ctx.store?.getState?.()?.viewMode === 'replay');
@@ -257,7 +257,7 @@ function mountProbe(ctx, host, getCard, { waitSec = 60, title, detail, prevBootI
   const reloadPage = () => { if (typeof location !== 'undefined' && typeof location.reload === 'function') location.reload(); };
   if (onBadge) onBadge('warn', '重启恢复中');
 
-  const cdEl = h('strong', { class: 'mono', style: { fontSize: '15px' } }, `预计剩余 ${waitSec} 秒`);
+  const cdEl = h('strong', { class: 'mono t-sub' }, `预计剩余 ${waitSec} 秒`);
   const stEl = hint('重启中，请勿断电…');
   const fill = h('div', { style: { width: '4%', background: 'var(--amber-dot)' } });
   const alHost = h('div', null, A('warn', title, detail));
@@ -365,7 +365,7 @@ function genCard(ctx, g, genErr, ota, reload) {
       swRow('NTP 时间同步', g.current_time_utc ? `UTC ${g.current_time_utc}` : '自动校时', ntpChk),
       fld('NTP 服务器', ntpIn, hint('多个地址用逗号或空格分隔')),
       h('div', { class: 'soft-panel spread', style: { gap: '10px' } },
-        h('div', null, h('div', { style: { fontWeight: 600, fontSize: '13.5px' } }, '一键满速优化向导'), hint('Wi-Fi 7 固定信道、NPU 卸载与 DNS 体检')),
+        h('div', null, h('div', { class: 'sub-head' }, '一键满速优化向导'), hint('Wi-Fi 7 固定信道、NPU 卸载与 DNS 体检')),
         mkB('打开向导', 'btn-sm', () => ctx.store.navigate('system/setup'))
       )
     )
@@ -581,7 +581,7 @@ function localFlashSec(ctx, ota, g) {
       const pct = tot > 0 ? Math.min(100, Math.round((done / tot) * 100)) : 0;
       setB('info', `上传中 ${pct}%`);
       host.appendChild(h('div', { class: 'stack soft-panel' },
-        h('div', { class: 'spread' }, h('strong', { class: 'mono', style: { fontSize: '13px', ...ST_BRK } }, fName), h('span', { class: 'mono hint' }, `${fmtBytes(done)}/${fmtBytes(tot)} (${pct}%)`)),
+        h('div', { class: 'spread' }, h('strong', { class: 'mono t-body sys-brk' }, fName), h('span', { class: 'mono hint' }, `${fmtBytes(done)}/${fmtBytes(tot)} (${pct}%)`)),
         h('div', { class: 'pbar' }, h('div', { style: { width: `${Math.max(2, pct)}%`, background: 'var(--accent)' } })),
         h('div', { class: 'spread' }, hint(note), mkB('取消上传', 'btn-sm btn-danger', cancelUp))
       ));
@@ -607,7 +607,7 @@ function localFlashSec(ctx, ota, g) {
     if (err) host.appendChild(A('danger', '固件校验异常', err));
     if (nandRo) host.appendChild(A('warn', 'NAND 只读守卫生效', '已锁定写盘操作以防误刷。'));
     const dz = h('div', { class: 'stack soft-panel drop-zone' },
-      h('div', { style: { fontWeight: 620, fontSize: '14px' } }, dis ? (locked ? '回放只读已锁定' : 'NAND 只读保护已锁定') : '拖放 .bin 固件至此或点击选择'),
+      h('div', { class: 'sub-head' }, dis ? (locked ? '回放只读已锁定' : 'NAND 只读保护已锁定') : '拖放 .bin 固件至此或点击选择'),
       hint('自动校验 SHA-256 与 sysupgrade --test（拦截 .itb）'),
       mkB('选择本地固件 (.bin)', 'btn-primary', () => { if (!dis) fIn.click(); }, { disabled: dis })
     );
@@ -742,7 +742,7 @@ async function otaTab(ctx, reload) {
   const mkKeep = () => {
     const dis = locked || keepLocked || autoAp || busyP(st.phase) || st.phase === 'flashing';
     const c = h('input', { type: 'checkbox', checked: keep, disabled: dis, onChange: () => { keep = c.checked; } });
-    return h('label', { class: 'row', style: { gap: '8px', cursor: dis ? 'not-allowed' : 'pointer', fontSize: '13px' } }, c, h('span', null, '保留当前配置'));
+    return h('label', { class: `ota-keep-lbl${dis ? ' is-disabled' : ''}` }, c, h('span', null, '保留当前配置'));
   };
 
   function paintOta(s, at, prevBootId = '') {
@@ -821,15 +821,15 @@ async function otaTab(ctx, reload) {
   let liveMemT = memT;
   let liveMemA = memA;
   const fmtMeta = () => [liveHost, liveZone, liveUp != null ? `已运行 ${fmtDuration(liveUp)}` : '', liveMemA > 0 && liveMemT > 0 ? `内存 ${fmtBytes(liveMemA)}/${fmtBytes(liveMemT)}` : ''].filter(Boolean).join(' · ');
-  const metaEl = h('div', { style: { fontSize: '13px', color: 'var(--ink-2)' } }, fmtMeta());
+  const metaEl = h('div', { class: 't-caption t-muted mono' }, fmtMeta());
   hero = C(null, stk(14,
     oErr ? errRetry('读取升级状态失败', oErr, reload) : null,
-    h('div', { class: 'spread', style: { gap: '16px', alignItems: 'center' } },
-      h('div', { class: 'row', style: { gap: '14px', flexWrap: 'nowrap', minWidth: 0 } },
-        renderBrandLogoSvg(),
-        stk(4,
+    h('div', { class: 'ota-hero-row' },
+      h('div', { class: 'ota-hero-id' },
+        renderBrandLogoSvg({ size: 36, variant: 'brand' }),
+        h('div', { class: 'ota-hero-copy' },
           row(8, h('h2', { class: 'section-title' }, ota.board_label || ota.board_id || ctx.board?.model || 'FerroOS 路由器'), B('info', ver),
-            h('span', { class: 'row hint', style: { gap: '5px', fontSize: '12px' } }, dot(ota.boot_confirmed ? 'ok' : 'warn'), ota.boot_confirmed ? '引导已确认' : '引导待确认')),
+            h('span', { class: 'ota-boot-chip' }, dot(ota.boot_confirmed ? 'ok' : 'warn'), ota.boot_confirmed ? '引导已确认' : '引导待确认')),
           metaEl
         )
       ),
@@ -926,7 +926,11 @@ async function svcPanel(ctx, reload, stateRef) {
       },
     });
     chk.checked = on;
-    return swRow(row(8, h('span', null, lbl), runBdg, h('span', { class: 'mono hint' }, id)), `${runBdg ? (s.enabled ? '开机自启' : '未设自启') : st} · ${fMb(s.rss_kb)}`, chk);
+    return swRow(
+      row(6, h('span', null, lbl), h('span', { class: 'mono hint' }, id)),
+      row(6, runBdg, h('span', null, `${runBdg ? (s.enabled ? '开机自启' : '未设自启') : st} · ${fMb(s.rss_kb)}`)),
+      chk
+    );
   });
 
   async function act(b, name, op, lbl, tone = 'ok') {
@@ -1163,13 +1167,20 @@ async function logsTab(ctx, initMode = 'syslog') {
     cBdg.textContent = hits.length === raw.length ? `${raw.length} 行` : `${hits.length}/${raw.length}`;
     metaEl.textContent = `最近 ${raw.length} 行（接口上限 200 行）${ts}`;
     if (!hits.length) { bHost.appendChild(h('div', { class: 'empty-box' }, raw.length ? '无匹配日志' : '暂无日志')); return; }
-    bHost.appendChild(h('div', { class: 'code-block', style: { maxHeight: '520px', padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: '2px' } },
-      ...hits.map((it) => {
-        const st = { display: 'grid', gridTemplateColumns: '42px 1fr', gap: '10px', padding: '2px 6px', borderRadius: '6px', alignItems: 'baseline' };
-        if (it.l === 'error') { st.background = 'var(--rose)'; st.color = 'var(--red)'; }
-        else if (it.l === 'warn') { st.background = 'var(--amber-soft)'; st.color = 'var(--amber)'; }
-        return h('div', { style: st }, h('span', { style: { textAlign: 'right', color: 'var(--sub)', userSelect: 'none', fontSize: '12px' } }, String(it.idx)), h('span', null, it.text));
-      })));
+    bHost.appendChild(
+      h('div', { class: 'console-well' },
+        h('div', { class: 'console-bar' },
+          row(6, dot('ok'), h('span', { class: 'mono' }, mode === 'dmesg' ? 'dmesg --kernel' : '/var/log/syslog')),
+          h('span', { class: 'mono' }, `${hits.length}/${raw.length} 行${stamp[mode] ? ` · ${stamp[mode]}` : ''}`)
+        ),
+        h('div', { class: 'console-body' },
+          ...hits.map((it) => h('div', { class: `log-row${it.l === 'error' ? ' is-error' : it.l === 'warn' ? ' is-warn' : ''}` },
+            h('span', { class: 'log-ln' }, String(it.idx)),
+            h('span', { class: 'log-txt' }, it.text)
+          ))
+        )
+      )
+    );
   }
 
   const tabs = mkTabs([['syslog', '系统日志'], ['dmesg', '内核 dmesg'], ['processes', '运行进程']], mode, '日志与进程', (id) => load(id, false));
@@ -1430,11 +1441,24 @@ function netTxLedgerCard(ctx, led, lE, reload) {
   const phase = String(led?.current_phase || (pend ? pend.phase || 'pending_confirm' : 'idle'));
   const sha = String(led?.live_config_sha256 || '').trim();
   const pkgs = +(led?.package_count || 0);
+  const srcTag = String(led?.config_source || 'native_uci');
   const txId = String(pend?.tx_id || rawPend?.tx_id || rawPend?.id || '').trim();
   const txKind = String(pend?.tx_kind || rawPend?.tx_kind || rawPend?.kind || led?.tx_kind || '').trim();
   const txPayload = { tx_id: txId, ...(txKind ? { tx_kind: txKind } : {}) };
   const scopeLabel = formatTxDomains(pend || led) || '配置';
+  const scopeChips = scopeLabel.split('、').filter(Boolean);
   const remSec = pend ? (pend.deadline_remaining_s ?? +(rawPend?.remaining_sec || 0)) : 0;
+  const totSec = Math.max(1, Number(rawPend?.rollback_timeout_s || pend?.rollback_timeout_s || remSec || 90));
+  const remPct = Math.max(0, Math.min(100, Math.round((Math.max(0, remSec) / totSec) * 100)));
+  const entries = Array.isArray(led?.entries) ? led.entries : (Array.isArray(led?.history) ? led.history : []);
+  const phaseMeta = (p) => {
+    const k = String(p || '').toLowerCase();
+    if (k === 'confirmed') return ['ok', '已确认'];
+    if (k === 'rolled_back' || k === 'reverted' || k === 'expired') return ['warn', '已回滚'];
+    if (k === 'rollback_failed' || k === 'reload_failed') return ['danger', '异常'];
+    if (k === 'pending_confirm' || k === 'applied' || k === 'pending') return ['warn', '待确认'];
+    return ['muted', k || 'idle'];
+  };
   let busyOps = 0;
   const acts = [];
   if (pend && !locked) {
@@ -1468,19 +1492,79 @@ function netTxLedgerCard(ctx, led, lE, reload) {
     });
     acts.push(cfBtn, rbBtn);
   }
+
+  const isErrPhase = phase === 'rollback_failed' || phase === 'reload_failed';
+  const shaChip = sha
+    ? h('button', {
+        type: 'button',
+        class: 'sha-chip mono',
+        title: `点击复制完整 SHA-256：${sha}`,
+        onClick: () => copyText(ctx, sha, `已复制配置指纹 ${sha.slice(0, 12)}`),
+      }, `# ${sha.slice(0, 12)}`)
+    : h('span', { class: 'badge badge-muted mono' }, '# --');
+
+  const commitBar = h('div', { class: 'ledger-commit-bar' },
+    row(8,
+      B(pend ? 'warn' : isErrPhase ? 'danger' : 'ok', pend ? '90s 护盾激活' : isErrPhase ? '回滚异常' : '稳定基线', true),
+      shaChip,
+      B('muted', srcTag),
+      B('info', `${pkgs} 个 UCI 包`)
+    ),
+    h('span', { class: 't-caption t-muted mono' }, pend ? `tx:${txId || '--'}` : `phase:${phase}`)
+  );
+
+  const pendingCard = pend ? h('div', { class: 'ledger-pending' },
+    h('div', { class: 'spread' },
+      row(6,
+        dot('warn'),
+        h('strong', { class: 't-sub' }, `待确认的${scopeLabel}变更`),
+        ...scopeChips.map((lbl) => B('warn', lbl)),
+        txId ? h('span', { class: 'tx-id-chip mono' }, `tx:${txId}`) : null
+      ),
+      h('span', { class: 'tx-timer-pill mono' }, `剩余 ${remSec} 秒`)
+    ),
+    h('div', { class: 'pbar' }, h('div', { style: { width: `${remPct}%`, background: remSec <= 15 ? 'var(--danger)' : 'var(--warn)' } })),
+    h('div', { class: 'spread' },
+      hint(pend.detail ? `${pend.detail} · 超时自动恢复上一稳定基线` : `阶段 ${pend.phase || phase} · 如连接正常请确认，超时自动回滚原配置`),
+      acts.length ? row(8, ...acts) : null
+    )
+  ) : null;
+
+  const timelineRows = entries.length
+    ? entries.map((e) => {
+        const [tone, label] = phaseMeta(e?.phase);
+        const eDomains = formatTxDomains(e);
+        const eChips = eDomains ? eDomains.split('、').filter(Boolean) : [];
+        return h('div', { class: 'ledger-entry' },
+          h('div', { class: 'ledger-entry-main' },
+            row(6,
+              B(tone, label, true),
+              e?.tx_id ? h('span', { class: 'tx-id-chip mono' }, `tx:${String(e.tx_id).slice(0, 12)}`) : null,
+              ...eChips.map((d) => B('muted', d))
+            ),
+            h('span', { class: 't-caption t-muted' }, e?.detail || `${eDomains || '配置'}事务记录`)
+          ),
+          e?.mono_ms != null ? h('span', { class: 't-micro t-sub-ink mono' }, `${Math.round(+e.mono_ms / 1000)}s`) : null
+        );
+      })
+    : [h('div', { class: 'ledger-entry' },
+        h('div', { class: 'ledger-entry-main' },
+          row(6, B('ok', '原生基线', true), h('span', { class: 't-body' }, '当前无待确认或近期异常回滚事务')),
+          h('span', { class: 't-caption t-muted' }, String(led?.receipt?.summary || '系统与网络配置以原生 /etc/config/* 为准，高风险变更自动启用 90 秒限时回滚保护。'))
+        ),
+        sha ? h('span', { class: 't-micro t-sub-ink mono' }, sha.slice(0, 12)) : null
+      )];
+
   const body = stk(12,
     lE ? A('warn', '读取配置事务状态失败', lE) : null,
-    pend
-      ? A('warn', `存在待确认的${scopeLabel}变更（剩余 ${remSec} 秒自动回滚）`, `事务 ID：${txId || '--'} · 阶段：${pend.phase || phase}。若连接正常请点击确认，超时将自动恢复原配置。`)
-      : A('ok', '当前无待确认的配置回滚事务', '所有系统与网络配置均直接以 OpenWrt 原生 /etc/config/* 为准；高风险变更自动启用 90 秒限时回滚保护。'),
-    h('div', { class: 'stat-grid' },
-      S('当前状态', pend ? '待确认' : '空闲', pend ? `ID ${txId || '--'}` : phase, pend ? 'warn' : 'ok'),
-      S('原生 UCI 包', `${pkgs} 个`, '/etc/config/*', 'info'),
-      S('配置摘要', sha ? sha.slice(0, 12) : '--', '原生 UCI SHA-256', 'neutral')
-    ),
-    acts.length ? row(8, ...acts) : null
+    commitBar,
+    pendingCard,
+    stk(8,
+      h('div', { class: 'spread' }, h('span', { class: 'sub-head' }, '原子事务审计记录'), h('span', { class: 't-micro t-muted mono' }, `${entries.length} 条回执`)),
+      h('div', { class: 'ledger-timeline' }, ...timelineRows)
+    )
   );
-  const card = C(hd(row(8, h('h3', null, '配置事务与回滚状态'), B(pend ? 'warn' : 'ok', pend ? '待确认' : '原生空闲')), mkB('刷新', 'btn-sm', reload)), body);
+  const card = C(hd(row(8, h('h3', null, '配置事务与回滚账本'), B(pend ? 'warn' : isErrPhase ? 'danger' : 'ok', pend ? '待确认' : isErrPhase ? '异常' : '原生空闲', true)), mkB('刷新', 'btn-sm', reload)), body);
   card._busy = () => busyOps > 0;
   return card;
 }

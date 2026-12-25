@@ -180,8 +180,18 @@ export function renderReceiptBadge(receipt) {
   return h('span', { class: `badge badge-${meta.tone}` }, meta.label);
 }
 
-export function renderBadge(tone, text) {
-  return h('span', { class: `badge badge-${tone || 'muted'}` }, text);
+export function renderBadge(tone, text, dot = false) {
+  const t = tone || 'muted';
+  return h(
+    'span',
+    { class: `badge badge-${t}` },
+    dot ? h('span', { class: `status-dot is-${t}` }) : null,
+    text
+  );
+}
+
+export function renderSubHead(title, right) {
+  return h('div', { class: 'spread sub-head-row' }, h('strong', { class: 'sub-head' }, title), right || null);
 }
 
 export function renderSectionHeader(title, subtitle, rightSlot) {
@@ -222,16 +232,17 @@ export function renderAlert(tone, title, body) {
   );
 }
 
-export function renderDataTable(columns, rows, emptyText = '暂无记录') {
+export function renderDataTable(columns, rows, emptyText = '暂无记录', opts = {}) {
   if (!rows || rows.length === 0) {
     return h('div', { class: 'empty-box' }, emptyText);
   }
+  const tableCls = opts?.scrollOnly ? 'data-table is-scroll-table' : 'data-table';
   return h(
     'div',
     { class: 'table-wrap' },
     h(
       'table',
-      { class: 'data-table' },
+      { class: tableCls },
       h('thead', null, h('tr', null, ...columns.map((c) => h('th', { class: c.align ? `ta-${c.align}` : null }, c.label)))),
       h(
         'tbody',
@@ -240,13 +251,14 @@ export function renderDataTable(columns, rows, emptyText = '暂无记录') {
           h(
             'tr',
             null,
-            ...columns.map((c) =>
-              h(
+            ...columns.map((c) => {
+              const cls = [c.mono ? 'mono' : '', c.align ? `ta-${c.align}` : ''].filter(Boolean).join(' ') || null;
+              return h(
                 'td',
-                { class: c.mono ? 'mono' : c.align ? `ta-${c.align}` : null },
+                { class: cls, 'data-label': c.label || '' },
                 typeof c.render === 'function' ? c.render(row) : row[c.key] ?? '--'
-              )
-            )
+              );
+            })
           )
         )
       )
@@ -276,7 +288,7 @@ export function renderTabs(items, activeId, onChange) {
 
 export function renderSignalBars(dbm) {
   if (dbm === null || dbm === undefined || Number.isNaN(Number(dbm))) {
-    return h('span', { class: 'mono', style: { color: 'var(--muted)' } }, '--');
+    return h('span', { class: 'mono t-caption t-muted' }, '--');
   }
   const n = Number(dbm);
   const level = n >= -55 ? 4 : n >= -66 ? 3 : n >= -76 ? 2 : 1;
@@ -289,7 +301,7 @@ export function renderSignalBars(dbm) {
       { class: `sig-bars ${cls}`.trim() },
       ...[4, 7, 10, 13].map((ht, i) => h('i', { class: i < level ? 'on' : '', style: { height: `${ht}px` } }))
     ),
-    h('span', { class: 'mono', style: { fontSize: '12.5px' } }, `${n} dBm`)
+    h('span', { class: 'mono t-caption' }, `${n} dBm`)
   );
 }
 

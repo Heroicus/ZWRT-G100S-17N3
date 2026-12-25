@@ -22,13 +22,13 @@ function exportFile(fmt) {
   setTimeout(() => a.remove(), 500);
 }
 
-function renderChart(series) {
+function renderChart(series, summaryText) {
   if (!Array.isArray(series) || !series.some((s) => Number(s?.rx_bytes || 0) > 0 || Number(s?.tx_bytes || 0) > 0)) {
     return h('div', { class: 'empty-box' }, '当前所选周期暂无流量记录，后台每 10 秒自动采样');
   }
-  const W = 760, H = 212, pL = 72, pR = 16, pT = 16, pB = 28, pW = W - pL - pR, pH = H - pT - pB, bY = pT + pH;
+  const W = 720, H = 168, pT = 8, pB = 4, pH = H - pT - pB, bY = pT + pH;
   const maxB = Math.max(1024, ...series.map((s) => Math.max(Number(s.rx_bytes || 0), Number(s.tx_bytes || 0)) * 1.15));
-  const n = series.length, slotW = pW / n, bW = Math.max(3, Math.min(18, slotW * 0.34)), gap = Math.max(1.5, Math.min(3.5, slotW * 0.08)), step = Math.max(1, Math.ceil(n / 7));
+  const n = series.length, slotW = W / n, bW = Math.max(3, Math.min(18, slotW * 0.34)), gap = Math.max(1.5, Math.min(3.5, slotW * 0.08));
   const gradId = `fhGrad${++chartUid}`;
   const nodes = [
     svgEl('defs', {}, svgEl('linearGradient', { id: gradId, x1: 0, y1: 0, x2: 0, y2: 1 },
@@ -38,13 +38,10 @@ function renderChart(series) {
 
   for (const r of [1, 0.5, 0]) {
     const y = (pT + (1 - r) * pH).toFixed(1);
-    nodes.push(
-      svgEl('line', { x1: pL, y1: y, x2: W - pR, y2: y, stroke: 'var(--line)', 'stroke-width': 1, 'stroke-dasharray': r ? '4,4' : null }),
-      svgEl('text', { x: pL - 8, y: (+y + 3.5).toFixed(1), 'text-anchor': 'end', fill: 'var(--muted)', 'font-size': 10.5, 'font-family': 'var(--mono)' }, r ? fmtBytes(maxB * r) : '0')
-    );
+    nodes.push(svgEl('line', { x1: 0, y1: y, x2: W, y2: y, stroke: 'var(--line)', 'stroke-width': 1, 'stroke-dasharray': r ? '4,4' : null }));
   }
   if (n >= 2) {
-    const pts = series.map((it, i) => [pL + (i + 0.5) * slotW, bY - Math.min(1, Math.max(0, Number(it?.rx_bytes || 0)) / maxB) * pH]);
+    const pts = series.map((it, i) => [(i + 0.5) * slotW, bY - Math.min(1, Math.max(0, Number(it?.rx_bytes || 0)) / maxB) * pH]);
     const lineD = pts.map(([x, y], i) => `${i ? 'L' : 'M'} ${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
     nodes.push(
       svgEl('path', { d: `${lineD} L ${pts[n - 1][0].toFixed(1)},${bY} L ${pts[0][0].toFixed(1)},${bY} Z`, fill: `url(#${gradId})` }),
@@ -52,42 +49,57 @@ function renderChart(series) {
     );
   }
 
-  const band = svgEl('rect', { x: pL, y: pT, width: slotW.toFixed(1), height: pH, rx: 4, fill: 'var(--hl)', opacity: '0.7', style: 'display:none' });
+  const band = svgEl('rect', { x: 0, y: pT, width: slotW.toFixed(1), height: pH, rx: 4, fill: 'var(--hl)', opacity: '0.7', style: 'display:none' });
   nodes.push(band);
 
   for (let i = 0; i < n; i++) {
     const it = series[i] || {}, rx = Math.max(0, Number(it.rx_bytes || 0)), tx = Math.max(0, Number(it.tx_bytes || 0));
-    const sX = pL + i * slotW, x0 = sX + (slotW - bW * 2 - gap) / 2;
+    const sX = i * slotW, x0 = sX + (slotW - bW * 2 - gap) / 2;
     const rxH = rx ? Math.max(2, Math.min(1, rx / maxB) * pH) : 0;
     const txH = tx ? Math.max(2, Math.min(1, tx / maxB) * pH) : 0;
     nodes.push(svgEl('g', {},
-      rxH ? svgEl('rect', { x: x0.toFixed(1), y: (bY - rxH).toFixed(1), width: bW.toFixed(1), height: rxH.toFixed(1), rx: 2.5, fill: 'var(--chart-down)' }) : null,
-      txH ? svgEl('rect', { x: (x0 + bW + gap).toFixed(1), y: (bY - txH).toFixed(1), width: bW.toFixed(1), height: txH.toFixed(1), rx: 2.5, fill: 'var(--chart-up)' }) : null));
-    const isLast = i === n - 1, nearLast = isLast && n > 1 && (n - 1) % step !== 0 && ((n - 1) % step) < step * 0.45;
-    if ((i % step === 0 && !nearLast) || isLast) {
-      nodes.push(svgEl('text', { x: Math.min(W - pR - 14, Math.max(pL + 14, sX + slotW / 2)).toFixed(1), y: H - 8, 'text-anchor': 'middle', fill: 'var(--muted)', 'font-size': 10.5, 'font-family': 'var(--mono)' }, String(it.label || `#${i + 1}`)));
-    }
+      rxH ? svgEl('rect', { x: x0.toFixed(1), y: (bY - rxH).toFixed(1), width: bW.toFixed(1), height: rxH.toFixed(1), rx: 2, fill: 'var(--chart-down)' }) : null,
+      txH ? svgEl('rect', { x: (x0 + bW + gap).toFixed(1), y: (bY - txH).toFixed(1), width: bW.toFixed(1), height: txH.toFixed(1), rx: 2, fill: 'var(--chart-up)' }) : null));
   }
 
-  const svg = svgEl('svg', { viewBox: `0 0 ${W} ${H}`, style: 'width:100%;height:auto;max-height:240px;display:block', role: 'img', 'aria-label': '流量趋势图' }, ...nodes);
-  const tip = h('div', { class: 'chart-tip mono', style: { display: 'none' } });
-  const wrap = h('div', { style: { position: 'relative', width: '100%', cursor: 'crosshair' } }, svg, tip);
+  const svg = svgEl('svg', { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none', class: 'hist-plot-svg', role: 'img', 'aria-label': '流量趋势图' }, ...nodes);
+  const readout = h('div', { class: 'hist-readout mono t-caption t-muted' }, summaryText);
+  const yAxis = h('div', { class: 'hist-y-axis mono t-micro t-muted' },
+    h('span', null, fmtBytes(maxB)),
+    h('span', null, fmtBytes(maxB * 0.5)),
+    h('span', null, '0'));
+
+  const pickIdx = n <= 4 ? series.map((_, i) => i) : [0, Math.floor((n - 1) / 3), Math.floor(((n - 1) * 2) / 3), n - 1];
+  const uniqIdx = [...new Set(pickIdx)];
+  const xAxis = h('div', { class: 'hist-x-axis mono t-micro t-muted' },
+    ...uniqIdx.map((i) => h('span', null, String(series[i]?.label || `#${i + 1}`))));
+
+  const plotWrap = h('div', { class: 'hist-plot-wrap' }, svg);
   const showAt = (cx) => {
     const rect = svg.getBoundingClientRect ? svg.getBoundingClientRect() : null;
     if (!rect || !rect.width) return;
-    const sx = ((cx - rect.left) / rect.width) * W;
-    if (sx < pL || sx > W - pR) { band.style.display = tip.style.display = 'none'; return; }
-    const idx = Math.max(0, Math.min(n - 1, Math.floor((sx - pL) / slotW)));
+    const ratio = Math.max(0, Math.min(0.9999, (cx - rect.left) / rect.width));
+    const idx = Math.max(0, Math.min(n - 1, Math.floor(ratio * n)));
     const it = series[idx] || {}, rx = Math.max(0, Number(it.rx_bytes || 0)), tx = Math.max(0, Number(it.tx_bytes || 0));
-    band.setAttribute('x', (pL + idx * slotW).toFixed(1));
-    band.style.display = tip.style.display = '';
-    tip.textContent = `${it.label || `#${idx + 1}`} · ↓ ${fmtBytes(rx)} · ↑ ${fmtBytes(tx)} · 合计 ${fmtBytes(rx + tx)}`;
+    band.setAttribute('x', (idx * slotW).toFixed(1));
+    band.style.display = '';
+    readout.textContent = `${it.label || `#${idx + 1}`} · ↓ ${fmtBytes(rx)} · ↑ ${fmtBytes(tx)} · 合计 ${fmtBytes(rx + tx)}`;
+    readout.className = 'hist-readout mono t-caption is-active';
   };
-  wrap.addEventListener('mousemove', (e) => showAt(e.clientX));
-  wrap.addEventListener('touchstart', (e) => { if (e.touches?.[0]) showAt(e.touches[0].clientX); }, { passive: true });
-  wrap.addEventListener('touchmove', (e) => { if (e.touches?.[0]) showAt(e.touches[0].clientX); }, { passive: true });
-  wrap.addEventListener('mouseleave', () => { band.style.display = tip.style.display = 'none'; });
-  return wrap;
+  const resetReadout = () => {
+    band.style.display = 'none';
+    readout.textContent = summaryText;
+    readout.className = 'hist-readout mono t-caption t-muted';
+  };
+  plotWrap.addEventListener('mousemove', (e) => showAt(e.clientX));
+  plotWrap.addEventListener('touchstart', (e) => { if (e.touches?.[0]) showAt(e.touches[0].clientX); }, { passive: true });
+  plotWrap.addEventListener('touchmove', (e) => { if (e.touches?.[0]) showAt(e.touches[0].clientX); }, { passive: true });
+  plotWrap.addEventListener('mouseleave', resetReadout);
+
+  return h('div', { class: 'hist-chart stack' },
+    readout,
+    h('div', { class: 'hist-chart-grid' }, yAxis, plotWrap),
+    xAxis);
 }
 
 export async function renderHistoryTab(ctx, _reload, readOnly = false) {
@@ -136,19 +148,19 @@ export async function renderHistoryTab(ctx, _reload, readOnly = false) {
     const saveInt = renderButton('保存', 'btn-sm btn-primary', async () => refreshFlushTs(await postHistory({ action: 'set_config', flush_interval_sec: Number(intSel.value) }, '自动保存周期已更新', saveInt)), { disabled: readOnly });
     const flushBtn = renderButton('立即保存至闪存', 'btn-sm', async () => refreshFlushTs(await postHistory({ action: 'flush' }, '统计已落盘保存', flushBtn)), { disabled: readOnly });
 
-    ctx.store.openDrawer('统计设置与导出', h('div', { class: 'stack', style: { gap: '14px' } },
-      h('div', { class: 'soft-panel', style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
-        h('strong', { style: { fontSize: '13.5px' } }, '数据导出'),
-        h('div', { class: 'row', style: { gap: '8px' } }, renderButton('导出 CSV', 'btn-sm btn-primary', () => exportFile('csv')), renderButton('导出 JSON', 'btn-sm', () => exportFile('json')))
+    ctx.store.openDrawer('统计设置与导出', h('div', { class: 'stack' },
+      h('div', { class: 'soft-panel stack wan-tight-stack' },
+        h('strong', { class: 'sub-head' }, '数据导出'),
+        h('div', { class: 'row' }, renderButton('导出 CSV', 'btn-sm btn-primary', () => exportFile('csv')), renderButton('导出 JSON', 'btn-sm', () => exportFile('json')))
       ),
-      h('div', { class: 'soft-panel', style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
-        h('strong', { style: { fontSize: '13.5px' } }, '持久化配置'),
-        renderField('自动落盘间隔', h('div', { class: 'row', style: { gap: '8px' } }, intSel, saveInt)),
+      h('div', { class: 'soft-panel stack wan-tight-stack' },
+        h('strong', { class: 'sub-head' }, '持久化配置'),
+        renderField('自动落盘间隔', h('div', { class: 'input-action-row' }, intSel, saveInt)),
         h('dl', { class: 'kv-list' }, h('dt', null, '路径'), h('dd', { class: 'mono' }, data?.persist_path || '/etc/ferro/traffic-stats.json'), h('dt', null, '上次保存'), lastFlushDd),
         h('div', { class: 'row' }, flushBtn)
       ),
-      h('div', { class: 'soft-panel', style: { display: 'flex', flexDirection: 'column', gap: '8px', borderColor: 'var(--rose-border)' } },
-        h('strong', { style: { fontSize: '13.5px', color: 'var(--red)' } }, '维护操作'),
+      h('div', { class: 'soft-panel stack wan-tight-stack hist-danger-box' },
+        h('strong', { class: 'sub-head t-danger' }, '维护操作'),
         h('div', { class: 'row' }, renderButton('清空全部历史统计', 'btn-sm btn-danger', openClear, { disabled: readOnly }))
       )
     ), { subtitle: '导出备份与持久化管理' });
@@ -193,14 +205,14 @@ export async function renderHistoryTab(ctx, _reload, readOnly = false) {
       ),
       renderCard(
         headRow('流量趋势', renderBadge('muted', rObj.label), renderButton('刷新', 'btn-sm', load)),
-        h('div', { class: 'stack', style: { gap: '10px' } },
-          h('div', { class: 'spread', style: { fontSize: '12.5px', color: 'var(--ink-2)' } },
+        h('div', { class: 'stack wan-tight-stack' },
+          h('div', { class: 'spread t-caption' },
             h('div', { class: 'res-legend' },
               h('span', null, h('i', { class: 'res-dot', style: { background: 'var(--chart-down)' } }), '下载 RX'),
               h('span', null, h('i', { class: 'res-dot', style: { background: 'var(--chart-up)' } }), '上传 TX')),
-            h('span', { class: 'mono hint' }, `合计 ${fmtBytes(rxTot + txTot)}`)
+            h('span', { class: 'mono hint' }, '悬停或点按查看分时段详情')
           ),
-          renderChart(series)
+          renderChart(series, `${rObj.label} 合计 ${fmtBytes(rxTot + txTot)} · ↓ ${fmtBytes(rxTot)} · ↑ ${fmtBytes(txTot)}`)
         )
       ),
       renderCard(
@@ -210,16 +222,16 @@ export async function renderHistoryTab(ctx, _reload, readOnly = false) {
           {
             key: 'hostname', label: '终端设备',
             render: (r) => h('div', null,
-              h('button', { type: 'button', class: 'res-link', style: { fontSize: '13.5px', fontWeight: 620, textAlign: 'left' }, onClick: () => ctx.store.navigate('clients/list') }, r.hostname || '未命名终端'),
+              h('button', { type: 'button', class: 'res-link t-sub hist-host-btn', onClick: () => ctx.store.navigate('clients/list') }, r.hostname || '未命名终端'),
               h('div', { class: 'mono hint' }, [r.ip, r.mac].filter(Boolean).join(' · ') || '--')),
           },
           {
             key: 'share', label: '占比',
             render: (r) => {
               const pct = totCli > 0 ? Math.min(100, ((Number(r.rx_bytes || 0) + Number(r.tx_bytes || 0)) / totCli) * 100) : 0;
-              return h('div', { class: 'row', style: { gap: '8px', minWidth: '120px', flexWrap: 'nowrap' } },
-                h('div', { class: 'pbar', style: { flex: 1 } }, h('i', { style: { width: `${pct.toFixed(1)}%`, background: 'var(--chart-down)' } })),
-                h('span', { class: 'mono', style: { fontSize: '12px', minWidth: '42px', textAlign: 'right' } }, `${pct.toFixed(1)}%`));
+              return h('div', { class: 'share-bar-cell' },
+                h('div', { class: 'meter-track' }, h('i', { style: { width: `${pct.toFixed(1)}%` } })),
+                h('span', { class: 'mono t-caption share-bar-pct' }, `${pct.toFixed(1)}%`));
             },
           },
           { key: 'rx_bytes', label: '下载', align: 'right', render: (r) => monoR(fmtBytes(r.rx_bytes)) },

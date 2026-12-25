@@ -3856,3 +3856,178 @@ fn test_sqm_v6_autorate_q0_cap_and_set_weights_errors() {
         assert!(!calls.iter().any(|c| c.get(1).map(String::as_str) == Some("commit")));
     }
 }
+
+#[test]
+fn test_ikuai_ctrl_kernel_dpi_bridge_chunking_flags_and_mac_guard_sig() {
+    use crate::policy::{
+        load_ikuai_app_policies, merge_ikuai_mac_policies, parse_ikuai_oaf_app_policies,
+        IKUAI_CTRL_JSON_PATH,
+    };
+
+    let tmp = TempRoot::new("ikuai_dpi_bridge");
+    let io = MockCtlIo::new(&tmp.dir);
+
+    // 1. Missing /etc/ferro/ikuai-ctrl.json returns empty gracefully
+    assert!(load_ikuai_app_policies(&io).is_empty());
+
+    // 2. build_mac_guard_sig hashes ALL non-zero app_ids[0..8], not only app_ids[0]!
+    let doc_sig1 = UciDoc::parse(
+        "config mac_policy 'm1'\n\toption enabled '1'\n\toption mac 'aa:bb:cc:dd:ee:01'\n\toption mode 'block'\n\toption apps '5201,5101'\n",
+    );
+    let doc_sig2 = UciDoc::parse(
+        "config mac_policy 'm1'\n\toption enabled '1'\n\toption mac 'aa:bb:cc:dd:ee:01'\n\toption mode 'block'\n\toption apps '5201,5203'\n",
+    );
+    let pols1 = collect_uci_mac_policies(&doc_sig1, 1, 600);
+    let pols2 = collect_uci_mac_policies(&doc_sig2, 1, 600);
+    let (eff1, _) = dedup_effective_mac_policies(&pols1);
+    let (eff2, _) = dedup_effective_mac_policies(&pols2);
+    let sig1 = build_mac_guard_sig(480, 0, 0, &eff1, &pols1);
+    let sig2 = build_mac_guard_sig(480, 0, 0, &eff2, &pols2);
+    assert_ne!(
+        sig1, sig2,
+        "changing 2nd app_id MUST invalidate MAC-guard signature"
+    );
+    assert!(sig1.contains(":5201,5101:"), "{sig1}");
+    assert!(sig2.contains(":5201,5203:"), "{sig2}");
+
+    // 3. Build ZOAF v2 oaf.db + ikuai-ctrl.json with:
+    //    - 10 per-MAC block apps on aa:bb:cc:dd:ee:01 (chunks into 8 + 2, flags=0x08 QUIC_DROP ONLY, NO 0x10 GUARD_DOH!)
+    //    - 2 per-MAC limit apps (5 Mbps -> 5000 kbps) on aa:bb:cc:dd:ee:02
+    //    - 1 global "all" block app (oaf:5201 -> zte_app_block4/6 + blocked_ports)
+    //    - 1 global "all" limit app (oaf:5203, 12 Mbps -> flow-cap set group any any any any any 12000 12000 0 app:5203)
+    //    - non-oaf custom app & disabled policy (ignored cleanly)
+    let mut db = ZoafDb::new();
+    for aid in 5101..=5110u16 {
+        db.upsert_app(aid, 5, false, &format!("App{aid}"));
+        db.add_domain(&format!("app{aid}.example.cn"), 2, 5, aid, false);
+    }
+    db.upsert_app(5201, 4, false, "抖音");
+    db.add_domain("douyin.com", 4, 4, 5201, false);
+    db.add_sig("b5201_p", 17, 0, 0, 1935, 1935, "", "", "", 4, 4, 5201, false);
+    db.upsert_app(5203, 4, false, "哔哩哔哩");
+    db.add_domain("bilibili.com", 4, 4, 5203, false);
+    tmp.write(ZTE_OAF_DB_DEFAULT_PATH, &db.encode_v2());
+
+    let ikuai_json = r#"{
+      "custom_apps": [{"id":"c_1","name":"Custom {brace}","category":"其他","ports":"tcp:8443","domains":"c.test","cidrs":"","enabled":true}],
+      "app_policies": [
+        {"id":"p1","app_id":"oaf:5101","app_name":"App5101","target_mac":"aa:bb:cc:dd:ee:01","action":"block","rate_mbps":0,"wan_iface":"","enabled":true},
+        {"id":"p2","app_id":"oaf:5102","app_name":"App5102","target_mac":"aa:bb:cc:dd:ee:01","action":"block","rate_mbps":0,"wan_iface":"","enabled":true},
+        {"id":"p3","app_id":"oaf:5103","app_name":"App5103","target_mac":"aa:bb:cc:dd:ee:01","action":"block","rate_mbps":0,"wan_iface":"","enabled":true},
+        {"id":"p4","app_id":"oaf:5104","app_name":"App5104","target_mac":"aa:bb:cc:dd:ee:01","action":"block","rate_mbps":0,"wan_iface":"","enabled":true},
+        {"id":"p5","app_id":"oaf:5105","app_name":"App5105","target_mac":"aa:bb:cc:dd:ee:01","action":"block","rate_mbps":0,"wan_iface":"","enabled":true},
+        {"id":"p6","app_id":"oaf:5106","app_name":"App5106","target_mac":"aa:bb:cc:dd:ee:01","action":"block","rate_mbps":0,"wan_iface":"","enabled":true},
+        {"id":"p7","app_id":"oaf:5107","app_name":"App5107","target_mac":"aa:bb:cc:dd:ee:01","action":"block","rate_mbps":0,"wan_iface":"","enabled":true},
+        {"id":"p8","app_id":"oaf:5108","app_name":"App5108","target_mac":"aa:bb:cc:dd:ee:01","action":"block","rate_mbps":0,"wan_iface":"","enabled":true},
+        {"id":"p9","app_id":"oaf:5109","app_name":"App5109","target_mac":"aa:bb:cc:dd:ee:01","action":"block","rate_mbps":0,"wan_iface":"","enabled":true},
+        {"id":"p10","app_id":"oaf:5110","app_name":"App5110","target_mac":"aa:bb:cc:dd:ee:01","action":"block","rate_mbps":0,"wan_iface":"","enabled":true},
+        {"id":"pl1","app_id":"oaf:5201","app_name":"抖音","target_mac":"aa:bb:cc:dd:ee:02","action":"limit","rate_mbps":5,"wan_iface":"","enabled":true},
+        {"id":"pl2","app_id":"oaf:5203","app_name":"哔哩哔哩","target_mac":"aa:bb:cc:dd:ee:02","action":"limit","rate_mbps":5,"wan_iface":"","enabled":true},
+        {"id":"pall_b","app_id":"oaf:5201","app_name":"抖音","target_mac":"all","action":"block","rate_mbps":0,"wan_iface":"","enabled":true},
+        {"id":"pall_l","app_id":"oaf:5203","app_name":"哔哩哔哩","target_mac":"all","action":"limit","rate_mbps":12,"wan_iface":"","enabled":true},
+        {"id":"pcust","app_id":"c_1","app_name":"Custom","target_mac":"all","action":"block","rate_mbps":0,"wan_iface":"","enabled":true},
+        {"id":"pdis","app_id":"oaf:5101","app_name":"Off","target_mac":"all","action":"block","rate_mbps":0,"wan_iface":"","enabled":false}
+      ],
+      "conn_limits": [],
+      "schedules": []
+    }"#;
+    tmp.write(IKUAI_CTRL_JSON_PATH, ikuai_json.as_bytes());
+
+    let parsed = parse_ikuai_oaf_app_policies(ikuai_json);
+    assert_eq!(parsed.len(), 14);
+    let mut synth = Vec::new();
+    merge_ikuai_mac_policies(&mut synth, &parsed);
+    assert_eq!(synth.len(), 3, "10 block apps -> 2 chunks (8+2), 2 limit apps -> 1 chunk");
+    for sp in &synth {
+        assert_eq!(sp.flags, 0x08, "MUST set QUIC_DROP (0x08) ONLY, NEVER GUARD_DOH (0x10)");
+        assert!(sp.has_l7_or_quota);
+        assert!(sp.active_now);
+    }
+    let (eff_synth, _) = dedup_effective_mac_policies(&synth);
+    assert!(
+        eff_synth.iter().all(|e| e.act == 0 && e.no_quic && !e.no_doh),
+        "L7 per-app policies must enable QUIC fallback without whole-MAC block or DoH/VPN block"
+    );
+
+    // 4. End-to-end `sqm-npu-ctl apply` + `sync-mac-policy` verification
+    let pon_drv = tmp.path("/sys/class/net/pon/device");
+    fs::create_dir_all(&pon_drv).unwrap();
+    symlink("../../../zx279133-pon", pon_drv.join("driver")).unwrap();
+    tmp.write(
+        "/etc/config/firewall",
+        b"config zone\n\toption name 'wan'\n\tlist network 'wan'\n",
+    );
+    tmp.write(
+        "/etc/config/network",
+        b"config interface 'wan'\n\toption device 'pon'\n",
+    );
+    tmp.write(
+        "/etc/config/sqm-npu",
+        b"config wan 'wan'\n\toption enabled '1'\n\toption profile 'smart'\n\toption upload '100000'\n\toption download '500000'\n",
+    );
+    {
+        let mut st = io.state.lock().unwrap();
+        st.qos_status = Some(zte_npu_qos_status::default());
+        st.sqm_snap = Some(zte_npu_sqm_snap_req::default());
+    }
+
+    assert_eq!(run_sqm_npu_ctl(&io, &sv(&["sqm-npu-ctl", "apply"])), 0, "{}", io.take_stderr());
+    {
+        let st = io.state.lock().unwrap();
+        let all_kcmds = st.sqm_cmds.concat();
+        assert!(
+            all_kcmds.contains(
+                "mac-policy add aa:bb:cc:dd:ee:01 block 0x7f 0 1440 0 0 0x0 5101,5102,5103,5104,5105,5106,5107,5108 0 0 0x08"
+            ),
+            "{all_kcmds}"
+        );
+        assert!(
+            all_kcmds.contains(
+                "mac-policy add aa:bb:cc:dd:ee:01 block 0x7f 0 1440 0 0 0x0 5109,5110 0 0 0x08"
+            ),
+            "{all_kcmds}"
+        );
+        assert!(
+            all_kcmds.contains(
+                "mac-policy add aa:bb:cc:dd:ee:02 low 0x7f 0 1440 5000 5000 0x0 5201,5203 0 0 0x08"
+            ),
+            "{all_kcmds}"
+        );
+        assert!(
+            all_kcmds.contains("flow-cap set group any any any any any 12000 12000 0 app:5203"),
+            "{all_kcmds}"
+        );
+        let nft = &st.piped_cmds.last().unwrap().1;
+        assert!(nft.contains("set zte_app_block4"), "{nft}");
+        assert!(nft.contains("udp dport 1935 counter ct mark set 0x5300fffe"), "{nft}");
+        assert!(nft.contains("add element inet zte_sqm zte_mac_noquic { aa:bb:cc:dd:ee:01 }"), "{nft}");
+        assert!(nft.contains("add element inet zte_sqm zte_mac_noquic { aa:bb:cc:dd:ee:02 }"), "{nft}");
+        assert!(!nft.contains("add element inet zte_sqm zte_mac_nodoh"), "must NEVER populate zte_mac_nodoh");
+        assert!(!nft.contains("add element inet zte_sqm zte_mac_block"), "must NEVER populate whole-device zte_mac_block");
+    }
+    let dns_sets = fs::read_to_string(tmp.path("/tmp/dnsmasq.d/sqm-npu-sets.conf")).unwrap();
+    assert!(
+        dns_sets.contains("nftset=/douyin.com/4#inet#zte_sqm#zte_app_block4,6#inet#zte_sqm#zte_app_block6"),
+        "{dns_sets}"
+    );
+
+    // Non-forced sync-mac-policy immediately after apply hits cache cleanly (0 extra nft calls)
+    let nft_before = io.state.lock().unwrap().piped_cmds.len();
+    assert_eq!(run_sqm_npu_ctl(&io, &sv(&["sqm-npu-ctl", "sync-mac-policy"])), 0);
+    assert_eq!(io.state.lock().unwrap().piped_cmds.len(), nft_before);
+
+    // Updating ikuai-ctrl.json invalidates cache and syncs updated per-MAC + global limits!
+    tmp.write(
+        IKUAI_CTRL_JSON_PATH,
+        br#"{"app_policies":[
+          {"id":"p1","app_id":"oaf:5101","target_mac":"aa:bb:cc:dd:ee:01","action":"block","rate_mbps":0,"enabled":true},
+          {"id":"pall_l","app_id":"oaf:5203","target_mac":"all","action":"limit","rate_mbps":20,"enabled":true}
+        ]}"#,
+    );
+    io.state.lock().unwrap().sqm_cmds.clear();
+    assert_eq!(run_sqm_npu_ctl(&io, &sv(&["sqm-npu-ctl", "sync-mac-policy"])), 0);
+    assert_eq!(io.state.lock().unwrap().piped_cmds.len(), nft_before + 1);
+    let sync_kcmds = io.state.lock().unwrap().sqm_cmds.concat();
+    assert!(sync_kcmds.contains("mac-policy add aa:bb:cc:dd:ee:01 block 0x7f 0 1440 0 0 0x0 5101 0 0 0x08"));
+    assert!(sync_kcmds.contains("flow-cap set group any any any any any 20000 20000 0 app:5203"));
+}

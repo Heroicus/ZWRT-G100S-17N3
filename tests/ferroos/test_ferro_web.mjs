@@ -30,6 +30,9 @@ import { NAV_DOMAINS, SIDEBAR_SUBMENUS, getAllCanonicalRoutes, getSearchableRout
 import { renderView as renderOverviewView } from '../../package/zte/ferro-web/src/views/overview/index.js';
 import { renderView as renderClientsView } from '../../package/zte/ferro-web/src/views/clients/index.js';
 import { renderView as renderTrafficView } from '../../package/zte/ferro-web/src/views/traffic/index.js';
+import { renderIkuaiPoliciesTab } from '../../package/zte/ferro-web/src/views/traffic/ikuai.js';
+import { createAppMultiPicker } from '../../package/zte/ferro-web/src/lib/app-picker.js';
+import { matchAppIdentity } from '../../package/zte/ferro-web/src/lib/app-icons-map.js';
 import {
   devNorm,
   devMeta,
@@ -4167,6 +4170,214 @@ test('FerroOS 6.0 final audit fixes: P1-1 backhaul_policy, P1-2 sticky .wb-banne
     delete globalThis.window?.__ferroPendingHealthAudit;
     globalThis.window = prevWin;
     ft.restore();
+    dom.restore();
+  }
+});
+
+test('FerroOS 6.0.1 Pillar 4C: app-icons-map, createAppMultiPicker, per-device multi-app control, ikuai multi-create & peak EQ bars', async () => {
+  // 1. app-icons-map newly added apps + specific-before-general ordering
+  assert.equal(matchAppIdentity('汽水音乐')?.code, '汽');
+  assert.equal(matchAppIdentity('Kimi')?.code, 'KM');
+  assert.equal(matchAppIdentity('腾讯元宝')?.code, '元');
+  assert.equal(matchAppIdentity('通义千问')?.code, '问');
+  assert.equal(matchAppIdentity('得物')?.code, '物');
+  assert.equal(matchAppIdentity('BOSS直聘')?.code, '聘');
+  assert.equal(matchAppIdentity('酷安')?.code, '酷');
+  assert.equal(matchAppIdentity('懂车帝')?.code, '车');
+  assert.equal(matchAppIdentity('百度贴吧')?.code, '吧', '百度贴吧 must match before generic 百度');
+  assert.equal(matchAppIdentity('百度搜索')?.code, '度');
+
+  const dom = installMiniDom();
+  try {
+    // 2. createAppMultiPicker: search, category filter, multi-select, select-all/clear, existingMap badges
+    const sampleApps = [
+      { id: 'oaf:5201', name: '抖音', category: '影音流媒' },
+      { id: 'oaf:5210', name: '汽水音乐', category: '影音流媒' },
+      { id: 'oaf:6101', name: '王者荣耀', category: '游戏对战' },
+      { id: 'oaf:4103', name: 'Kimi', category: '办公协作' },
+    ];
+    let lastChanged = [];
+    const existingMap = new Map([['oaf:5201', { action: 'block', enabled: true }]]);
+    const picker = createAppMultiPicker({
+      apps: sampleApps,
+      existingMap,
+      onChange: (ids) => { lastChanged = ids; },
+    });
+    assert.ok(dom.collectText(picker.el).includes('已阻断'), 'picker must render existing rule badge');
+
+    // Category filter -> 影音流媒 (2 apps) -> 全选当前
+    const mediaChip = dom.findAll(picker.el, (n) => n.tagName === 'BUTTON' && dom.collectText(n).trim() === '影音流媒')[0];
+    await mediaChip.click();
+    assert.equal(dom.findAll(picker.el, (n) => n.tagName === 'INPUT' && n.attrs?.type === 'checkbox').length, 2);
+    const selectAllBtn = dom.findAll(picker.el, (n) => n.tagName === 'BUTTON' && dom.collectText(n).trim() === '全选当前')[0];
+    await selectAllBtn.click();
+    assert.deepEqual(picker.getSelected(), ['oaf:5201', 'oaf:5210']);
+    assert.deepEqual(lastChanged, ['oaf:5201', 'oaf:5210']);
+
+    // Search filter -> Kimi -> toggle checkbox adds 3rd app
+    const allChip = dom.findAll(picker.el, (n) => n.tagName === 'BUTTON' && dom.collectText(n).trim() === '全部')[0];
+    await allChip.click();
+    const searchIn = dom.findAll(picker.el, (n) => n.tagName === 'INPUT' && n.attrs?.type === 'search')[0];
+    searchIn.value = 'Kimi';
+    await searchIn.dispatch('input');
+    const kimiChk = dom.findAll(picker.el, (n) => n.tagName === 'INPUT' && n.attrs?.['data-app-id'] === 'oaf:4103')[0];
+    assert.ok(kimiChk, 'search must narrow checklist to Kimi');
+    kimiChk.checked = true;
+    await kimiChk.dispatch('change');
+    assert.deepEqual(picker.getSelected(), ['oaf:5201', 'oaf:5210', 'oaf:4103']);
+    assert.ok(dom.collectText(picker.el).includes('已选 3 个应用'));
+
+    // Clear all
+    const clearBtn = dom.findAll(picker.el, (n) => n.tagName === 'BUTTON' && dom.collectText(n).trim() === '清空已选')[0];
+    await clearBtn.click();
+    assert.deepEqual(picker.getSelected(), []);
+
+    // 3. clients/index.js: per-device app_policies badge + drawer 应用与时段管控 tab + + 多选添加应用 modal -> save_app_policies
+    const cliStore = createStore();
+    const cliPosts = [];
+    const ikuaiState = {
+      nft_active: true,
+      connlimit_kmod_ready: true,
+      conn_limits: [],
+      schedules: [],
+      builtin_apps: sampleApps,
+      custom_apps: [{ id: 'c_lab', name: '内网云盘', category: '自定义', enabled: true }],
+      app_policies: [
+        { id: 'ap_1', app_id: 'oaf:5201', app_name: '抖音', target_mac: 'aa:bb:cc:11:22:33', action: 'block', rate_mbps: 0, wan_iface: '', enabled: true },
+        { id: 'ap_all', app_id: 'oaf:6101', app_name: '王者荣耀', target_mac: 'all', action: 'limit', rate_mbps: 5, wan_iface: '', enabled: true },
+      ],
+    };
+    const cliCtx = {
+      store: cliStore,
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => {
+          if (url === '/api/clients/list') {
+            return { clients: [{ mac: 'aa:bb:cc:11:22:33', hostname: 'Kids-iPad', ip: '192.168.10.33', online: true, access_type: 'wifi' }] };
+          }
+          if (url === '/api/traffic/ikuai') return ikuaiState;
+          if (url === '/api/wan/multiwan') return { lines: [{ logical_wan_id: 'wan', proto: 'pppoe', link_up: true }] };
+          return {};
+        },
+        post: async (url, body) => {
+          cliPosts.push({ url, body });
+          if (url === '/api/traffic/ikuai' && body.action === 'save_app_policies') {
+            for (const appId of body.app_ids) {
+              if (!ikuaiState.app_policies.some((p) => p.app_id === appId && p.target_mac === body.target_mac)) {
+                ikuaiState.app_policies.push({ id: `ap_${appId}`, app_id: appId, app_name: appId, target_mac: body.target_mac, action: body.policy_action, rate_mbps: body.rate_mbps, wan_iface: body.wan_iface, enabled: body.enabled });
+              }
+            }
+            return { ok: true, applied: true, kernel_dpi_synced: true, saved_count: body.app_ids.length };
+          }
+          return { ok: true, applied: true };
+        },
+        del: async () => ({ ok: true }),
+      },
+    };
+    const cView = await renderClientsView(cliCtx, 'list');
+    assert.ok(dom.collectText(cView).includes('应用 1'), 'clients table must show 应用 1 badge');
+
+    // Click status cell -> opens drawer directly on 应用与时段管控 tab
+    const appBadge = dom.findAll(cView, (n) => n.className === 'badge badge-info' && dom.collectText(n).trim() === '应用 1')[0];
+    const clickCell = dom.findAll(cView, (n) => String(n.className).includes('cli-click-cell') && dom.findAll(n, (x) => x === appBadge).length > 0)[0];
+    await clickCell.click();
+    const drwTxt = dom.collectText(cliStore.getState().drawer.content);
+    assert.ok(drwTxt.includes('应用与时段管控') && drwTxt.includes('应用管控 (1)') && drwTxt.includes('抖音'), `drawer control tab must render per-device app policies: ${drwTxt}`);
+    assert.ok(drwTxt.includes('另有 1 条全网应用策略'), 'drawer must show subtle global policy notice');
+
+    // Open + 多选添加应用 modal, pick 2 apps, submit atomic save_app_policies
+    const addMultiBtn = dom.findAll(cliStore.getState().drawer.content, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('多选添加应用'))[0];
+    await addMultiBtn.click();
+    const modalContent = cliStore.getState().modal.content;
+    const modalFooter = cliStore.getState().modal.footer;
+    assert.ok(dom.collectText(modalContent).includes('内网云盘'), 'modal picker must include enabled custom apps');
+    const c1 = dom.findAll(modalContent, (n) => n.tagName === 'INPUT' && n.attrs?.['data-app-id'] === 'oaf:5210')[0];
+    const c2 = dom.findAll(modalContent, (n) => n.tagName === 'INPUT' && n.attrs?.['data-app-id'] === 'oaf:4103')[0];
+    c1.checked = true; await c1.dispatch('change');
+    c2.checked = true; await c2.dispatch('change');
+    const submitMulti = dom.findAll(modalFooter, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('批量生效 (2 个应用)'))[0];
+    assert.ok(submitMulti, 'submit button must show 批量生效 (2 个应用)');
+    await submitMulti.click();
+    assert.equal(cliPosts.length, 1);
+    assert.deepEqual(cliPosts[0], {
+      url: '/api/traffic/ikuai',
+      body: {
+        action: 'save_app_policies',
+        target_mac: 'aa:bb:cc:11:22:33',
+        app_ids: ['oaf:5210', 'oaf:4103'],
+        policy_action: 'block',
+        rate_mbps: 0,
+        wan_iface: '',
+        enabled: true,
+      },
+    });
+    assert.equal(cliStore.getState().modal.open, false);
+    assert.ok(dom.collectText(cliStore.getState().drawer.content).includes('应用管控 (3)'), 'drawer must refresh with newly added policies');
+    cliStore.closeDrawer();
+    cView._cleanup?.();
+
+    // 4. traffic/ikuai.js create drawer multi-select posts save_app_policies
+    const ikStore = createStore();
+    const ikPosts = [];
+    const ikCtx = {
+      store: ikStore,
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => {
+          if (url === '/api/traffic/ikuai') return ikuaiState;
+          if (url === '/api/wan/multiwan') return { lines: [{ logical_wan_id: 'wan', proto: 'pppoe', link_up: true }] };
+          if (url === '/api/clients/list') return { clients: [] };
+          return {};
+        },
+        post: async (url, body) => { ikPosts.push({ url, body }); return { ok: true, applied: true, saved_count: body.app_ids?.length || 1 }; },
+      },
+    };
+    const ikView = await renderIkuaiPoliciesTab(ikCtx, false);
+    const newPolBtn = dom.findAll(ikView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('+ 新建策略'))[0];
+    await newPolBtn.click();
+    const ikDrw = ikStore.getState().drawer.content;
+    const ikC1 = dom.findAll(ikDrw, (n) => n.tagName === 'INPUT' && n.attrs?.['data-app-id'] === 'oaf:5201')[0];
+    const ikC2 = dom.findAll(ikDrw, (n) => n.tagName === 'INPUT' && n.attrs?.['data-app-id'] === 'oaf:6101')[0];
+    ikC1.checked = true; await ikC1.dispatch('change');
+    ikC2.checked = true; await ikC2.dispatch('change');
+    const createBatchBtn = dom.findAll(ikDrw, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('批量创建 (2 条策略)'))[0];
+    assert.ok(createBatchBtn, 'ikuai create drawer must show 批量创建 (2 条策略)');
+    await createBatchBtn.click();
+    assert.equal(ikPosts.length, 1);
+    assert.equal(ikPosts[0].body.action, 'save_app_policies');
+    assert.deepEqual(ikPosts[0].body.app_ids, ['oaf:5201', 'oaf:6101']);
+    ikView._cleanup?.();
+
+    // 5. Carbon NPU 8-Queue EQ bar peak-relative --fill polish (exact pct text preserved, dominant 30% queue scales to 100% fill)
+    const qosView = await renderTrafficView({
+      store: createStore(),
+      api: {
+        isReplayMode: () => false,
+        get: async () => ({
+          enabled: true,
+          profile: 'smart',
+          sqm_live: {
+            qos_available: true,
+            queues: [
+              { id: 0, flows: 5, bytes: 100 },
+              { id: 1, flows: 20, bytes: 300 },
+              { id: 2, flows: 10, bytes: 150 },
+              { id: 3, flows: 10, bytes: 150 },
+              { id: 4, flows: 10, bytes: 150 },
+              { id: 5, flows: 10, bytes: 150 },
+              { id: 6, flows: 0, bytes: 0 },
+              { id: 7, flows: 0, bytes: 0 },
+            ],
+          },
+        }),
+      },
+    }, 'qos');
+    const meters = dom.findAll(qosView, (n) => n.className === 'npu-ch-meter');
+    assert.equal(meters.length, 8);
+    assert.equal(meters[1].style['--fill'], '100.0%', 'dominant 30% queue must scale --fill to 100.0%');
+    assert.ok(dom.collectText(qosView).includes('30.0%'), 'exact 30.0% readout must be preserved');
+    qosView._cleanup?.();
+  } finally {
     dom.restore();
   }
 });

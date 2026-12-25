@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 4.2 Security Domain: Global Proxy, VPN, Firewall, Port Forwarding & Access/DDNSTO
+// FerroOS 6.0.1 Security Domain: Global Proxy, VPN, Firewall, Port Forwarding & Access/DDNSTO
 
 import {
   h, copyText, clearEl, renderButton as mkBtn, renderModalActions as mkFoot,
   renderPasswordToggle, fmtTimestamp as fmtTs, fmtBytes, fmtDuration,
-  renderAlert, renderBadge, renderCard, renderDataTable, renderTabs,
+  renderAlert, renderBadge, renderCard, renderDataTable, renderTabs, renderSubHead,
 } from '../../lib/ui-kit.js';
 import { normalizeTxPayload, isTxPending } from '../../lib/api.js';
 import {
-  SOFT_BOX, LONG_OPTS, SEC_API, isReplay, errMsg, muted, fmtRemain, statusDot,
+  LONG_OPTS, SEC_API, isReplay, errMsg, muted, fmtRemain, statusDot,
   stk, fgrid, rowBox, spread, warn, intRange, sBtn, subBtn, extA, headB, detailsBox,
-  tiles, mIn, nIn, validIpv4, validIpv4OrCidr, validCidrList, validPortSpec,
+  telGrid, mIn, nIn, validIpv4, validIpv4OrCidr, validCidrList, validPortSpec,
   validSafeName, utf8ByteLen, mkField, mkHead, mkInput, mkSelect, mkSwitch,
   inlineToggle, mkSecret, confirmModal, renderLoadError, createRevMount, installBanner,
   postAct, editDel, renderGlobalProxyView, renderPortalTab, renderPppoeServerTab,
@@ -27,7 +27,7 @@ const clean = (v) => String(v ?? '').replace(/[\t\r\n]+/g, ' ').trim();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const shortKey = (k) => { const s = String(k || ''); return !s ? '--' : s.length <= 16 ? s : `${s.slice(0, 10)}…${s.slice(-6)}`; };
 const devLbl = (c, fb = '在线设备') => (c.hostname && c.hostname !== '*' ? c.hostname : fb);
-const mkPwField = (l, i) => mkField(l, h('div', { class: 'row', style: { flexWrap: 'nowrap', gap: '8px' } }, i, renderPasswordToggle(i)));
+const mkPwField = (l, i) => mkField(l, h('div', { class: 'sec-input-row' }, i, renderPasswordToggle(i)));
 
 function normProto(p) {
   const s = String(p ?? '').toLowerCase().trim();
@@ -35,14 +35,27 @@ function normProto(p) {
   if (s === 'tcp+udp' || s === 'tcp_udp' || s === 'both' || s === 'tcp/udp' || (s.includes('tcp') && s.includes('udp'))) return 'tcp udp';
   return s;
 }
-const protoLbl = (p) => { const n = normProto(p); return n === 'tcp udp' ? 'TCP+UDP' : n === 'all' ? '全部' : n.toUpperCase(); };
-const policyB = (p) => { const u = String(p || 'REJECT').toUpperCase(); return renderBadge(u === 'ACCEPT' ? 'ok' : u === 'DROP' ? 'danger' : u === 'REJECT' ? 'warn' : 'muted', u); };
+const protoLbl = (p) => { const n = normProto(p); return n === 'tcp udp' ? 'TCP+UDP' : n === 'all' ? 'ALL' : n.toUpperCase(); };
+const policyB = (p) => {
+  const u = String(p || 'REJECT').toUpperCase();
+  const tone = u === 'ACCEPT' ? 'ok' : u === 'DROP' ? 'danger' : u === 'REJECT' ? 'warn' : 'muted';
+  const el = renderBadge(tone, u, true);
+  el.className = `${el.className} sec-policy`;
+  return el;
+};
 const zoneTag = (n, _dest) => {
   const r = String(n ?? '').trim();
-  if (!r) return renderBadge('muted', '本机');
-  if (r === '*' || r === 'any') return renderBadge('muted', '任意');
-  const l = r.toLowerCase();
-  return renderBadge(l === 'lan' ? 'ok' : l === 'wan' ? 'danger' : 'info', r.toUpperCase());
+  let tone = 'info';
+  let label = r.toUpperCase();
+  if (!r) { tone = 'muted'; label = 'LOCAL'; }
+  else if (r === '*' || r === 'any') { tone = 'muted'; label = 'ANY'; }
+  else {
+    const l = r.toLowerCase();
+    tone = l === 'lan' ? 'ok' : l === 'wan' ? 'danger' : 'info';
+  }
+  const el = renderBadge(tone, label);
+  el.className = `${el.className} sec-zone`;
+  return el;
 };
 
 const mkBusy = () => {
@@ -94,7 +107,7 @@ function fmtHs(ts) {
   const n = Number(ts || 0);
   if (!n) return { text: '未握手', fresh: false };
   const ago = Math.max(0, Math.floor(Date.now() / 1000) - n);
-  return { text: ago < 180 ? `${ago} 秒前` : `${fmtDuration(ago)}前`, fresh: ago < 180 };
+  return { text: ago < 180 ? `${ago}s 前` : `${fmtDuration(ago)}前`, fresh: ago < 180 };
 }
 
 // =========================================================================
@@ -114,12 +127,12 @@ function openWgIfaceModal(ctx, ex, list, reload, track = passTrack) {
   const privBox = mkSecret({ label: '接口私钥', placeholder: ex?.has_private_key ? '已保存（留空不变）' : '输入或生成密钥对', hasSaved: Boolean(ex?.has_private_key), savedText: '已配置' });
 
   let genPub = String(ex?.public_key || '');
-  const pubHost = h('div', { class: 'spread', style: { ...SOFT_BOX, display: genPub ? 'flex' : 'none' } });
+  const pubHost = h('div', { class: 'spread sec-panel', style: { display: genPub ? 'flex' : 'none' } });
   const paintPub = () => {
     clearEl(pubHost);
     pubHost.style.display = genPub ? 'flex' : 'none';
     if (!genPub) return;
-    pubHost.appendChild(h('div', { style: { minWidth: 0, wordBreak: 'break-all' } }, muted('接口公钥'), h('div', { class: 'mono', style: { fontSize: '12px' } }, genPub)));
+    pubHost.appendChild(h('div', { class: 'sec-break' }, muted('接口公钥'), h('div', { class: 'mono t-caption' }, genPub)));
     pubHost.appendChild(mkBtn('复制公钥', 'btn-sm', () => copyText(ctx, genPub, '已复制公钥')));
   };
   paintPub();
@@ -208,7 +221,7 @@ function renderWgSection(ctx, wg, reload, track = passTrack) {
     { label: '端口', mono: true, render: (r) => String(r.listen_port || '51820') },
     { label: '地址', mono: true, render: (r) => Array.isArray(r.addresses) ? (r.addresses.join(', ') || '--') : (r.addresses || r.ipaddr || '--') },
     { label: '本机公钥', render: (r) => rowBox(6, r.public_key ? mkBtn(shortKey(r.public_key), 'btn-sm btn-ghost mono', () => copyText(ctx, r.public_key, '已复制公钥')) : muted('拉起后生成'), !r.has_private_key ? renderBadge('warn', '缺私钥') : null) },
-    { label: '状态', render: (r) => rowBox(6, statusDot(!r.disabled ? 'ok' : 'muted'), !r.disabled ? '启用' : '停用') },
+    { label: '状态', render: (r) => renderBadge(!r.disabled ? 'ok' : 'muted', !r.disabled ? 'UP' : 'DOWN', true) },
     { label: '操作', align: 'right', render: (r) => editDel(() => openWgIfaceModal(ctx, r, ifaces, reload, track), trackedCfmBtn(track, ctx, '删除', '删除接口', `确定删除「${r.name}」吗？`, `${SEC_API}wireguard`, { action: 'delete_interface', name: r.name }, `已删除 ${r.name}`, reload, rp), rp || !inst) },
   ], ifaces, '暂无 WireGuard 接口');
 
@@ -217,13 +230,17 @@ function renderWgSection(ctx, wg, reload, track = passTrack) {
     { label: '对端公钥', render: (r) => r.public_key ? mkBtn(shortKey(r.public_key), 'btn-sm btn-ghost mono', () => copyText(ctx, r.public_key, '已复制公钥')) : muted('--') },
     { label: '允许网段', mono: true, render: (r) => Array.isArray(r.allowed_ips) ? (r.allowed_ips.join(', ') || '--') : (r.allowed_ips || '--') },
     { label: '端点', mono: true, render: (r) => r.endpoint_host ? `${r.endpoint_host}${r.endpoint_port ? `:${r.endpoint_port}` : ''}` : '--' },
-    { label: '握手 / 流量', render: (r) => { const hs = fmtHs(r.latest_handshake); return h('div', null, rowBox(6, statusDot(hs.fresh ? 'ok' : 'muted'), hs.text), (r.rx_bytes != null || r.tx_bytes != null) ? muted(`↓${fmtBytes(r.rx_bytes || 0)} ↑${fmtBytes(r.tx_bytes || 0)}`, true) : null); } },
+    { label: '握手 / 流量', render: (r) => { const hs = fmtHs(r.latest_handshake); return h('div', { class: 'stack', style: { gap: '3px' } }, renderBadge(hs.fresh ? 'ok' : 'muted', hs.text, true), (r.rx_bytes != null || r.tx_bytes != null) ? muted(`↓${fmtBytes(r.rx_bytes || 0)} ↑${fmtBytes(r.tx_bytes || 0)}`, true) : null); } },
     { label: '操作', align: 'right', render: (r) => editDel(() => openWgPeerModal(ctx, r, ifaces, reload, track), trackedCfmBtn(track, ctx, '删除', '删除对端', `确定删除「${r.description || shortKey(r.public_key)}」吗？`, `${SEC_API}wireguard`, { action: 'delete_peer', id: r.id || '', interface: r.interface || '', public_key: r.public_key || '' }, '已删除对端', reload, rp), rp || !inst) },
   ], peers, ifaces.length ? '暂无对端' : '请先创建接口');
 
   return renderCard(
     mkHead(headB('WireGuard VPN', ifaces.length ? 'info' : 'muted', `${ifaces.length} 接口 · ${peers.length} 对端`), sBtn('+ 新建接口', 'btn-sm btn-primary', () => openWgIfaceModal(ctx, null, ifaces, reload, track), rp || !inst)),
-    stk(banner, h('div', { class: 'stack', style: { gap: '8px' } }, h('strong', { style: { fontSize: '13px' } }, '本地接口'), ifTable), h('div', { class: 'stack', style: { gap: '8px' } }, spread(h('strong', { style: { fontSize: '13px' } }, '对端节点 (Peers)'), sBtn('+ 添加对端', 'btn-sm', () => openWgPeerModal(ctx, null, ifaces, reload, track), rp || !inst || !ifaces.length)), peerTable))
+    stk(
+      banner,
+      h('div', { class: 'stack', style: { gap: '8px' } }, renderSubHead('本地接口'), ifTable),
+      h('div', { class: 'stack', style: { gap: '8px' } }, renderSubHead('对端节点 (Peers)', sBtn('+ 添加对端', 'btn-sm', () => openWgPeerModal(ctx, null, ifaces, reload, track), rp || !inst || !ifaces.length)), peerTable)
+    )
   );
 }
 
@@ -238,18 +255,26 @@ async function renderVpnView(ctx) {
       const vpn = vpnRes.value || {};
       const sec = parseSec(vpn.sec_stats_raw);
       const tone = sec.kat === 'FAILED' ? 'danger' : vpn.sec_debugfs_present ? 'ok' : 'muted';
-      parts.push(h('div', { class: 'spread', style: SOFT_BOX }, rowBox(8, statusDot(tone), h('strong', { style: { fontSize: '13px' } }, 'ZX279133 SEC 硬件加密'), muted(sec.kat === 'FAILED' ? '自检异常' : vpn.sec_debugfs_present ? (sec.aesGcm ? 'AES-GCM-256 硬解就绪' : 'SEC 已加载') : '软件加密路径')), mkBtn('硬件详情 →', 'btn-sm btn-ghost', () => ctx.store.navigate?.('lab/hwdiag'))));
+      parts.push(h('div', { class: 'spread sec-panel' },
+        rowBox(8,
+          statusDot(tone),
+          h('strong', { class: 'sub-head' }, 'ZX279133 SEC 硬件加密'),
+          renderBadge(tone, sec.kat === 'FAILED' ? 'KAT FAILED' : vpn.sec_debugfs_present ? (sec.aesGcm ? 'AES-GCM-256 HW' : 'SEC LOADED') : 'SW CRYPTO'),
+          sec.kat && sec.kat !== 'FAILED' ? renderBadge('ok', `KAT ${sec.kat}`) : null
+        ),
+        mkBtn('硬件详情 →', 'btn-sm btn-ghost', () => ctx.store.navigate?.('lab/hwdiag'))
+      ));
     }
     parts.push(wgRes.status === 'fulfilled' ? renderWgSection(ctx, wgRes.value || {}, reload, track) : renderLoadError('WireGuard 加载失败', wgRes.reason, reload));
 
     if (vpnRes.status === 'fulfilled') {
       const vpn = vpnRes.value || {};
-      const tunnels = (vpn.tunnels || []).map((t) => ({ name: t.name || '--', endpoint: t.gateway || '--', cipher: t.cipher || 'aes128gcm16', path: vpn.sec_debugfs_present ? 'SEC 硬解 + XFRM' : '内核 XFRM', enabled: t.enabled !== false }));
+      const tunnels = (vpn.tunnels || []).map((t) => ({ name: t.name || '--', endpoint: t.gateway || '--', cipher: t.cipher || 'aes128gcm16', path: vpn.sec_debugfs_present ? 'SEC HW + XFRM' : 'KERNEL XFRM', enabled: t.enabled !== false }));
       parts.push(renderCard(
         mkHead(headB('站点到站点 IPsec VPN', tunnels.length ? 'info' : 'muted', `${tunnels.length} 条`)),
         tunnels.length
-          ? renderDataTable([{ key: 'name', label: '隧道' }, { key: 'endpoint', label: '对端网关', mono: true }, { key: 'cipher', label: '套件', mono: true }, { key: 'path', label: '路径' }, { label: '状态', align: 'right', render: (r) => renderBadge(r.enabled ? 'ok' : 'muted', r.enabled ? '启用' : '停用') }], tunnels)
-          : h('div', { class: 'spread', style: SOFT_BOX }, muted('暂无传统站点 IPsec 隧道；硬件加速分流代理请前往「全局代理」。'), mkBtn('前往全局代理 →', 'btn-sm btn-ghost', () => ctx.store.navigate?.('security/proxy')))
+          ? renderDataTable([{ key: 'name', label: '隧道' }, { key: 'endpoint', label: '对端网关', mono: true }, { key: 'cipher', label: '套件', mono: true }, { key: 'path', label: '路径', mono: true }, { label: '状态', align: 'right', render: (r) => renderBadge(r.enabled ? 'ok' : 'muted', r.enabled ? 'ENABLED' : 'DISABLED', r.enabled) }], tunnels)
+          : h('div', { class: 'spread sec-panel' }, muted('暂无传统站点 IPsec 隧道；硬件加速分流代理请前往「全局代理」。'), mkBtn('前往全局代理 →', 'btn-sm btn-ghost', () => ctx.store.navigate?.('security/proxy')))
       ));
     } else parts.push(renderLoadError('IPsec 加载失败', vpnRes.reason, reload));
     return stk(...parts);
@@ -260,7 +285,7 @@ async function renderVpnView(ctx) {
 }
 
 // =========================================================================
-// 2. 防火墙（全局卸载 + 通信规则 / 网络区域 / SNAT 分段）
+// 2. 防火墙（规则优先 + 折叠全局策略摘要 + 网络区域 / SNAT）
 // =========================================================================
 
 function openZoneModal(ctx, z, reload, track = passTrack) {
@@ -386,11 +411,11 @@ async function renderFirewallView(ctx) {
     const rules = rOk ? (rRes.value?.rules || []) : [];
     const enR = rules.filter((r) => r.enabled !== false).length;
 
-    const kpiRow = tiles([
-      ['卸载配置', def.hw ? 'NPU 硬件卸载' : def.sw ? '软件流卸载' : '已关闭', def.hw ? '硬件流表已启用' : def.sw ? '内核快速路径' : '逐包转发', def.hw ? 'ok' : def.sw ? 'info' : 'neutral'],
-      ['转发 / 防护', def.forward, `入站 ${def.input} · SYN ${def.syn ? '开' : '关'}`, def.syn ? 'ok' : 'neutral'],
-      ['规则与区域', rOk ? `${enR}/${rules.length} 启用` : '加载失败', `${zones.length} 区域 · ${snat.length} SNAT`, rOk ? 'info' : 'warn'],
-    ]);
+    const kpiRow = telGrid([
+      ['FLOW OFFLOAD', def.hw ? 'NPU HW' : def.sw ? 'SW FASTPATH' : 'DISABLED', def.hw ? 'ZX279133 硬件流表' : def.sw ? '内核软件流卸载' : '逐包转发路径', def.hw ? 'ok' : def.sw ? 'info' : 'neutral'],
+      ['DEFAULT POLICY', `${def.input} / ${def.forward}`, `IN ${def.input} · OUT ${def.output} · SYN ${def.syn ? 'ON' : 'OFF'}`, def.syn ? 'ok' : 'neutral'],
+      ['RULE MATRIX', rOk ? `${enR} / ${rules.length}` : 'ERROR', `${zones.length} 区域 · ${snat.length} SNAT · FC ${def.fc ? 'ON' : 'OFF'}`, rOk ? 'info' : 'warn'],
+    ], 3);
 
     const swF = mkSwitch('软件流量卸载', '内核快速转发', def.sw, (c) => { if (!c) hwF.chk.checked = false; }, rp);
     const hwF = mkSwitch('NPU 硬件加速卸载', '卸载至 ZX279133 硬件流表', def.hw, (c) => { if (c) swF.chk.checked = true; }, rp);
@@ -401,13 +426,22 @@ async function renderFirewallView(ctx) {
     const fwdS = mkSelect(POLICY_OPTS, def.forward, { disabled: rp });
     const saveB = subBtn('保存全局设置', rp);
 
+    const gSummary = h('div', { class: 'sec-fw-summary' },
+      h('span', { class: 'sub-head' }, '全局防火墙与卸载策略'),
+      h('div', { class: 'sec-chips' },
+        renderBadge(def.hw ? 'ok' : def.sw ? 'info' : 'muted', def.hw ? 'NPU HW' : def.sw ? 'SW' : 'OFFLOAD OFF', def.hw),
+        renderBadge(def.syn ? 'ok' : 'muted', `SYN ${def.syn ? 'ON' : 'OFF'}`),
+        renderBadge(def.fc ? 'info' : 'muted', `FullCone ${def.fc ? 'ON' : 'OFF'}`),
+        h('span', { class: 'sec-chip' }, `IN:${def.input} · OUT:${def.output} · FWD:${def.forward}`)
+      )
+    );
     const gCard = fw
-      ? renderCard('全局防火墙与卸载策略', h('form', {
+      ? detailsBox(gSummary, h('form', {
         class: 'stack',
         onInput: () => { localDirty = true; },
         onChange: () => { localDirty = true; },
         onSubmit: async (ev) => { ev.preventDefault(); await track(() => postAct(ctx, `${SEC_API}firewall`, { action: 'update_defaults', flow_offloading: swF.chk.checked, flow_offloading_hw: hwF.chk.checked, synflood_protect: synS.chk.checked, fullcone: fcS.chk.checked, input: inS.value, output: outS.value, forward: fwdS.value }, '全局设置已保存', reload, saveB)); },
-      }, h('div', { class: 'grid-2' }, hwF.row, swF.row, synS.row, fcS.row), fgrid(mkField('默认入站', inS), mkField('默认出站', outS), mkField('默认转发', fwdS)), spread(muted('过滤规则优先于流表准入执行。'), saveB)))
+      }, h('div', { class: 'sec-switch-grid' }, hwF.row, swF.row, synS.row, fcS.row), fgrid(mkField('默认入站', inS), mkField('默认出站', outS), mkField('默认转发', fwdS)), spread(muted('过滤规则优先于流表准入执行。'), saveB)), false)
       : renderLoadError('防火墙策略加载失败', fwRes.reason, reload);
 
     const subHost = stk();
@@ -419,9 +453,9 @@ async function renderFirewallView(ctx) {
           mkHead(headB('通信规则', enR ? 'ok' : 'muted', `${enR}/${rules.length} 启用`), sBtn('+ 新建规则', 'btn-sm btn-primary', () => openRuleModal(ctx, null, zones, reload, track), rp)),
           renderDataTable([
             { label: '规则', render: (r) => h('strong', null, r.name || r.id || '--') },
-            { label: '方向', render: (r) => rowBox(6, zoneTag(r.src), muted('→'), zoneTag(r.dest, true)) },
-            { label: '协议', mono: true, render: (r) => protoLbl(r.proto) },
-            { label: '目标端口', mono: true, render: (r) => r.dest_port || '全部' },
+            { label: '方向', render: (r) => h('span', { class: 'sec-flow' }, zoneTag(r.src), h('span', { class: 't-muted' }, '→'), zoneTag(r.dest, true)) },
+            { label: '协议', mono: true, render: (r) => h('span', { class: 'sec-chip' }, protoLbl(r.proto)) },
+            { label: '目标端口', mono: true, render: (r) => r.dest_port || 'ANY' },
             { label: '动作', render: (r) => policyB(r.target) },
             toggleCell(ctx, `${SEC_API}rules`, (r, next) => ({ action: 'edit', id: r.id || r.name, name: r.name || r.id, src: String(r.src ?? ''), dest: String(r.dest ?? ''), proto: r.proto || 'all', family: r.family || '', dest_port: r.dest_port || '', target: r.target || 'ACCEPT', enabled: next }), (r) => `规则「${r.name || r.id}」`, reload, rp, track),
             {
@@ -441,8 +475,8 @@ async function renderFirewallView(ctx) {
             { label: '入站', render: (r) => policyB(r.input) },
             { label: '出站', render: (r) => policyB(r.output) },
             { label: '转发', render: (r) => policyB(r.forward) },
-            { label: 'NAT', render: (r) => renderBadge(r.masq ? 'ok' : 'muted', r.masq ? '开' : '关') },
-            { label: 'MSS', render: (r) => renderBadge(r.mtu_fix ? 'info' : 'muted', r.mtu_fix ? '开' : '关') },
+            { label: 'NAT', render: (r) => renderBadge(r.masq ? 'ok' : 'muted', r.masq ? 'ON' : 'OFF') },
+            { label: 'MSS', render: (r) => renderBadge(r.mtu_fix ? 'info' : 'muted', r.mtu_fix ? 'ON' : 'OFF') },
             { label: '操作', align: 'right', render: (r) => sBtn('编辑', 'btn-sm', () => openZoneModal(ctx, r, reload, track), rp) },
           ], zones, '暂无区域')
         ));
@@ -452,9 +486,9 @@ async function renderFirewallView(ctx) {
           renderDataTable([
             { label: '名称', render: (r) => h('strong', null, r.name || r.id || '--') },
             { label: '出口', render: (r) => zoneTag(r.src || 'wan') },
-            { label: '协议', mono: true, render: (r) => protoLbl(r.proto || 'all') },
-            { label: '源 → 目标', mono: true, render: (r) => `${r.src_ip || '任意'} → ${r.dest_ip || '任意'}` },
-            { label: '方式', render: (r) => rowBox(6, renderBadge(r.target === 'MASQUERADE' ? 'ok' : 'info', r.target || 'SNAT'), r.snat_ip ? h('span', { class: 'mono' }, `${r.snat_ip}${r.snat_port ? `:${r.snat_port}` : ''}`) : null) },
+            { label: '协议', mono: true, render: (r) => h('span', { class: 'sec-chip' }, protoLbl(r.proto || 'all')) },
+            { label: '源 → 目标', mono: true, render: (r) => `${r.src_ip || 'ANY'} → ${r.dest_ip || 'ANY'}` },
+            { label: '方式', render: (r) => rowBox(6, renderBadge(r.target === 'MASQUERADE' ? 'ok' : 'info', r.target || 'SNAT'), r.snat_ip ? h('span', { class: 'mono t-caption' }, `${r.snat_ip}${r.snat_port ? `:${r.snat_port}` : ''}`) : null) },
             toggleCell(ctx, `${SEC_API}firewall`, (r, next) => ({ action: 'edit_snat', id: r.id || r.name, name: r.name || r.id, src: r.src || 'wan', proto: r.proto || 'all', src_ip: r.src_ip || '', dest_ip: r.dest_ip || '', target: r.target || 'SNAT', snat_ip: r.snat_ip || '', snat_port: r.snat_port || '', enabled: next }), (r) => `SNAT「${r.name || r.id}」`, reload, rp, track),
             { label: '操作', align: 'right', render: (r) => editDel(() => openSnatModal(ctx, r, zones, reload, track), trackedCfmBtn(track, ctx, '删除', '删除 SNAT', `确定删除「${r.name || r.id}」吗？`, `${SEC_API}firewall`, { action: 'del_snat', id: r.id || r.name, name: r.name || r.id }, `已删除 ${r.name || r.id}`, reload, rp), rp) },
           ], snat, '暂无 SNAT 规则')
@@ -462,7 +496,7 @@ async function renderFirewallView(ctx) {
       }
     };
     paintSub();
-    return stk(kpiRow, gCard, subHost);
+    return stk(kpiRow, subHost, gCard);
   });
   host._sseBusy = () => localDirty || busy();
   await refresh();
@@ -517,7 +551,7 @@ function openNatModal(ctx, ex, clients, cliErr, reload, track = passTrack) {
   ctx.store.openModal(edit ? `编辑转发 · ${old}` : '新建端口转发', stk(
     fgrid(mkField('名称', nameIn), mkField('协议', proS), mkField('外网端口', srcIn), mkField('内网端口', dpIn)),
     mkField('内网 IPv4', ipIn),
-    h('div', { class: 'stack', style: { gap: '8px', ...SOFT_BOX } }, h('strong', { style: { fontSize: '12.5px' } }, `在线设备 (${on.length})`), cliErr ? muted('列表不可用，请手填') : (on.length ? pillHost : muted('无在线设备')), extraS),
+    h('div', { class: 'stack sec-panel', style: { gap: '8px' } }, h('strong', { class: 't-caption' }, `在线设备 (${on.length})`), cliErr ? muted('列表不可用，请手填') : (on.length ? pillHost : muted('无在线设备')), extraS),
     enSw.row
   ), mkFoot(ctx, saveB));
 }
@@ -541,9 +575,9 @@ async function renderNatView(ctx) {
     const rulesCard = renderCard(
       mkHead(headB('端口转发规则', enCnt ? 'ok' : 'muted', `${enCnt}/${rows.length} 启用`), sBtn('+ 新建转发', 'btn-sm btn-primary', () => openNatModal(ctx, null, clients, cliErr, reload, track), rp)),
       renderDataTable([
-        { label: '规则', render: (r) => h('div', null, h('strong', null, r.name || r.id || '--'), muted(`${String(r.src || 'wan').toUpperCase()} → ${String(r.dest || 'lan').toUpperCase()}`)) },
+        { label: '规则', render: (r) => h('div', null, h('strong', null, r.name || r.id || '--'), muted(`${String(r.src || 'wan').toUpperCase()} → ${String(r.dest || 'lan').toUpperCase()}`, true)) },
         { label: '协议', render: (r) => renderBadge('info', protoLbl(r.proto)) },
-        { label: '外网端口', mono: true, render: (r) => r.src_dport || '全部' },
+        { label: '外网端口', mono: true, render: (r) => r.src_dport || 'ANY' },
         { label: '内网目标', render: (r) => h('div', null, h('div', { class: 'mono' }, `${r.dest_ip || '--'}:${r.dest_port || r.src_dport || '--'}`), ipHost.get(r.dest_ip) ? muted(ipHost.get(r.dest_ip)) : null) },
         toggleCell(ctx, `${SEC_API}nat`, (r, next) => ({ action: 'edit', id: r.id || r.name, old_name: r.name || r.id, name: r.name || r.id, src: r.src || 'wan', dest: r.dest || 'lan', proto: r.proto || 'tcp', src_dport: r.src_dport, dest_ip: r.dest_ip, dest_port: r.dest_port || r.src_dport, enabled: next }), (r) => `「${r.name || r.id}」`, reload, rp, track),
         { label: '操作', align: 'right', render: (r) => editDel(() => openNatModal(ctx, r, clients, cliErr, reload, track), trackedCfmBtn(track, ctx, '删除', '删除转发', `确定删除「${r.name || r.id}」吗？`, `${SEC_API}nat`, { action: 'delete', id: r.id || r.name, name: r.name || r.id }, `已删除 ${r.name || r.id}`, reload, rp), rp) },
@@ -563,7 +597,7 @@ async function renderNatView(ctx) {
     const saveDmz = (enabled, ip) => track(async () => { await ctx.api.post(`${SEC_API}nat`, { action: 'set_dmz', enabled, dest_ip: ip, src_zone: dmzZ }, LONG_OPTS); ctx.store.toast(enabled ? `DMZ 已指向 ${ip}` : 'DMZ 已关闭', 'ok'); await reload(); });
 
     return stk(rulesCard, detailsBox(
-      rowBox(8, h('strong', null, 'DMZ 宿主机（高级 · 全端口暴露）'), renderBadge(dmzEn ? 'warn' : 'muted', dmzEn ? `已暴露 · ${dmzIp || '--'}` : '已关闭')),
+      rowBox(8, h('strong', { class: 'sub-head' }, 'DMZ 宿主机（高级 · 全端口暴露）'), renderBadge(dmzEn ? 'warn' : 'muted', dmzEn ? `已暴露 · ${dmzIp || '--'}` : '已关闭', dmzEn)),
       h('form', {
         class: 'stack',
         onInput: () => { localDirty = true; },
@@ -603,7 +637,7 @@ function openSshKeyModal(ctx, reload, track = passTrack) {
 }
 
 async function openDdnstoLogs(ctx) {
-  const pre = h('pre', { class: 'code-block', style: { minHeight: '160px', maxHeight: '55vh' } }, '读取中…');
+  const pre = h('pre', { class: 'code-block sec-log-modal' }, '读取中…');
   let raw = '';
   const load = async () => {
     pre.textContent = '读取中…';
@@ -620,7 +654,7 @@ async function openDdnstoLogs(ctx) {
 async function renderAccountTab(ctx, reload, track = passTrack, setDraftCheck = null) {
   const rp = isReplay(ctx);
   const pwEmpty = Boolean(ctx.store?.getState?.()?.auth?.passwordEmpty);
-  const pwIn = (ac, ph) => mkInput({ class: 'input', type: 'password', autocomplete: ac, placeholder: ph, disabled: rp, style: { flex: '1', minWidth: 0 } });
+  const pwIn = (ac, ph) => mkInput({ class: 'input', type: 'password', autocomplete: ac, placeholder: ph, disabled: rp });
   const curIn = pwIn('current-password', pwEmpty ? '当前为空可留空' : '当前密码');
   const newIn = pwIn('new-password', '至少 4 位');
   const cfmIn = pwIn('new-password', '再次输入');
@@ -701,7 +735,7 @@ async function renderSshTab(ctx, reload, track = passTrack, setDraftCheck = null
   const saveB = subBtn('保存访问策略', rp);
 
   const cfgCard = renderCard(
-    mkHead(headB('SSH 与 HTTPS 策略', uhHttps ? 'ok' : 'muted', uhHttps ? '强制 HTTPS' : '允许 HTTP')),
+    mkHead(headB('SSH 与 HTTPS 策略', uhHttps ? 'ok' : 'muted', uhHttps ? '强制 HTTPS' : '允许 HTTP', uhHttps)),
     h('form', {
       class: 'stack',
       onInput: () => { dirty = true; },
@@ -735,7 +769,7 @@ async function renderSshTab(ctx, reload, track = passTrack, setDraftCheck = null
                     `${rem} 秒自动回滚保护已启动`,
                     `请点击下方按钮前往新地址，并在顶部横幅确认保留。若 ${protoName} 无法访问或证书异常，请勿断电，系统将在 ${rem} 秒倒计时结束后自动回滚至原协议。`
                   ),
-                  h('div', { class: 'mono', style: { fontWeight: 600, wordBreak: 'break-all' } }, targetUrl)
+                  h('div', { class: 'mono sec-break t-sub' }, targetUrl)
                 ),
                 rowBox(
                   8,
@@ -760,7 +794,7 @@ async function renderSshTab(ctx, reload, track = passTrack, setDraftCheck = null
           await reload();
         });
       },
-    }, fgrid(mkField('SSH 端口', portIn), mkField('监听接口', ifSel)), h('div', { class: 'grid-3' }, pwSw.row, rootSw.row, httpsSw.row), spread(muted(`当前监听：${db.iface ? db.iface.toUpperCase() : '全部接口'} :${db.port}`), saveB))
+    }, fgrid(mkField('SSH 端口', portIn), mkField('监听接口', ifSel)), h('div', { class: 'sec-switch-grid' }, pwSw.row, rootSw.row, httpsSw.row), spread(muted(`当前监听：${db.iface ? db.iface.toUpperCase() : '全部接口'} :${db.port}`, true), saveB))
   );
 
   const keysCard = renderCard(
@@ -810,12 +844,11 @@ async function renderDdnstoTab(ctx, reload, track = passTrack, setDraftCheck = n
     } catch (e) { ctx.store.toast(`操作失败：${errMsg(e)}`, 'danger'); actB.disabled = rp; }
   }), rp);
 
-  const strip = { ...SOFT_BOX, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' };
   const stCard = renderCard(
-    mkHead(headB('DDNSTO 远程控制', run ? 'ok' : 'muted', run ? (pid ? `运行中 · PID ${pid}` : '运行中') : '已停用', run ? 'ok' : 'muted'), mkBtn('运行日志', 'btn-sm btn-ghost', () => openDdnstoLogs(ctx)), actB),
+    mkHead(headB('DDNSTO 远程控制', run ? 'ok' : 'muted', run ? (pid ? `RUNNING · PID ${pid}` : 'RUNNING') : 'STOPPED', run), mkBtn('运行日志', 'btn-sm btn-ghost', () => openDdnstoLogs(ctx)), actB),
     h('div', { class: 'grid-2' },
-      h('div', { style: strip }, h('div', { style: { minWidth: 0 } }, muted(`设备 ID · #${idxV}${ver ? ` · v${ver}` : ''}`), h('div', { class: 'mono', style: { fontWeight: 600, wordBreak: 'break-all' } }, devId || '启动后生成')), sBtn('复制', 'btn-sm', () => copyText(ctx, devId, '已复制'), !devId)),
-      h('div', { style: strip }, h('div', { style: { minWidth: 0 } }, muted('远程访问地址'), href ? extA(href, addr, 'mono') : h('div', { class: 'mono', style: { color: addr ? 'var(--ink)' : 'var(--muted)' } }, addr || '控制台分配')), href ? extA(href, '打开') : null)
+      h('div', { class: 'spread sec-panel' }, h('div', { class: 'sec-break' }, muted(`设备 ID · #${idxV}${ver ? ` · v${ver}` : ''}`, true), h('div', { class: 'mono t-sub' }, devId || '启动后生成')), sBtn('复制', 'btn-sm', () => copyText(ctx, devId, '已复制'), !devId)),
+      h('div', { class: 'spread sec-panel' }, h('div', { class: 'sec-break' }, muted('远程访问地址'), href ? extA(href, addr, 'mono t-body') : h('div', { class: `mono t-body${addr ? '' : ' t-muted'}` }, addr || '控制台分配')), href ? extA(href, '打开 ↗') : null)
     )
   );
 
@@ -857,7 +890,7 @@ async function renderDdnstoTab(ctx, reload, track = passTrack, setDraftCheck = n
     },
   },
   enSw.row, tokBox.wrap, fgrid(mkField('设备编号 (0–99)', idxIn), mkField('自定义地址', addrIn)), logSw.row,
-  detailsBox(rowBox(8, h('strong', null, 'WebDAV 与远程桌面'), renderBadge(featOn ? 'info' : 'muted', featOn ? `端口 ${featP}` : '未开启')), stk(featSw.row, fgrid(mkField('端口', fpIn), mkField('共享目录', diskIn), mkField('用户名', userIn)), pwBox.wrap), featOn),
+  detailsBox(rowBox(8, h('strong', { class: 'sub-head' }, 'WebDAV 与远程桌面'), renderBadge(featOn ? 'info' : 'muted', featOn ? `端口 ${featP}` : '未开启')), stk(featSw.row, fgrid(mkField('端口', fpIn), mkField('共享目录', diskIn), mkField('用户名', userIn)), pwBox.wrap), featOn),
   spread(muted('Token 与密码单向写入不回显。'), saveB))));
 }
 

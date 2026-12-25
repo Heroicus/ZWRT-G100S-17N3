@@ -14,20 +14,24 @@ const SUBS = new Set(['dhcp', 'dns', 'lan', 'access', 'ddns', 'storage', 'tools'
 const S = '/api/services/';
 const API = { dhcp: `${S}dhcp`, dns: `${S}dns`, lan: `${S}lan`, rt: `${S}routes`, np: `${S}netports`, ddns: `${S}ddns`, upnp: `${S}upnp`, sc: `${S}socat`, st: `${S}storage`, ft: `${S}filetransfer`, tl: `${S}tools`, ifs: '/api/wan/interfaces' };
 const DNS_PRE = [['阿里', '223.5.5.5'], ['腾讯', '119.29.29.29'], ['114DNS', '114.114.114.114'], ['Cloudflare', '1.1.1.1']];
-const DDNS_BUILT_IN = new Set(['duckdns.org', 'dynv6.com', '3322.org', 'oray.com']);
+const DDNS_BUILT_IN = new Set([
+  'duckdns.org', 'dynv6.com', '3322.org', 'oray.com',
+  'alidns.com', 'aliyun.com', 'dnspod.cn', 'dnspod.cn-v3', 'cloudflare.com-v4', 'no-ip.com',
+]);
 const DDNS_SVCS = [
+  ['alidns.com', 'alidns.com (内置)'],
+  ['dnspod.cn', 'dnspod.cn (内置)'],
+  ['dnspod.cn-v3', 'dnspod.cn-v3 (内置)'],
+  ['cloudflare.com-v4', 'cloudflare.com-v4 (内置)'],
   ['duckdns.org', 'duckdns.org (内置)'],
   ['dynv6.com', 'dynv6.com (内置)'],
+  ['no-ip.com', 'no-ip.com (内置)'],
   ['3322.org', '3322.org (内置)'],
   ['oray.com', 'oray.com (内置)'],
-  ['cloudflare.com-v4', 'cloudflare.com-v4 (需扩展包)'],
-  ['dnspod.cn', 'dnspod.cn (需扩展包)'],
-  ['no-ip.com', 'no-ip.com (需扩展包)'],
-  ['alidns.com', 'alidns.com (需扩展包)'],
 ];
 const LTO = { timeoutMs: 60000 }, STO = { timeoutMs: 30000 };
 const SM = 'btn btn-sm', PRI = 'btn btn-primary btn-sm', DNG = 'btn btn-danger btn-sm', GHO = 'btn btn-ghost btn-sm';
-const REND = { justifyContent: 'flex-end', gap: '6px' }, MUTED = { fontSize: '12.5px', color: 'var(--muted)' };
+const REND = { justifyContent: 'flex-end', gap: '6px' };
 
 // --- Compact DOM & Action Primitives ---
 
@@ -41,7 +45,12 @@ const rw = (...k) => el('div', 'row', ...k);
 const re = (...k) => h('div', { class: 'row', style: REND }, ...k);
 const gr = (...k) => el('div', 'form-grid', ...k);
 const mn = (t, b) => h(b ? 'strong' : 'span', { class: 'mono' }, t);
-const mt = (t) => h('div', { style: MUTED }, t);
+const mt = (t) => h('div', { class: 'hint' }, t);
+const dot = (t) => h('span', { class: `status-dot${t ? ` is-${t}` : ''}`, 'aria-hidden': 'true' });
+const epChip = (c, nodes, copyVal, label) => h('button', {
+  type: 'button', class: 'ep-chip', title: '点击复制',
+  onClick: () => copyText(c, copyVal, label || `已复制 ${copyVal}`),
+}, ...(Array.isArray(nodes) ? nodes : [nodes]));
 const inp = (v, ph, o, cls = 'input mono') => h('input', { class: typeof o === 'string' ? o : cls, value: v ?? '', placeholder: ph || '', ...(typeof o === 'object' ? o : null) });
 const num = (v, min, max) => inp(String(v), String(v), { type: 'number', min: String(min), max: String(max) });
 const chk = (c, ex) => h('input', { type: 'checkbox', checked: Boolean(c), ...ex });
@@ -50,8 +59,8 @@ const on = (x, e, fn) => x.addEventListener(e, fn);
 const loc = () => typeof location !== 'undefined' ? location : {};
 const kv = (...ps) => el('dl', 'kv-list', ...ps.flatMap(([k, v, m]) => [h('dt', null, k), h('dd', m ? { class: 'mono' } : null, v)]));
 const det = (s, b, o) => h('details', o ? { class: 'details-card', open: true } : { class: 'details-card' }, h('summary', null, s), el('div', 'details-body', b));
-const pwdR = (x) => h('div', { class: 'row', style: { flexWrap: 'nowrap' } }, x, pwdEye(x, SM));
-const head = (t, b, r) => h('div', { class: 'spread', style: { width: '100%' } }, b ? rw(h('h3', null, t), b) : h('h3', null, t), r || null);
+const pwdR = (x) => h('div', { class: 'svc-pwd-row' }, x, pwdEye(x, 'icon-btn'));
+const head = (t, b, r, dtTone) => h('div', { class: 'spread', style: { width: '100%' } }, rw(h('h3', null, dtTone ? dot(dtTone) : null, t), b || null), r || null);
 const card = (t, b, r, ...body) => cd(head(t, b, r), body.length === 1 ? body[0] : st(...body));
 const modal = (c, t, b, f) => c.store.openModal(t, b, f);
 const goHash = (u) => () => { if (globalThis.location) globalThis.location.hash = u; };
@@ -264,8 +273,13 @@ async function renderDhcp(c, rel, vs) {
   }
   on(qI, 'input', paint); paint();
 
+  const lanTile = h('div', { class: 'stat-tile stat-info' },
+    h('div', { class: 'stat-label' }, 'LAN 范围'),
+    h('div', { class: 'svc-kpi-val-compact mono' }, lanP ? poolRng(lanIp, lanP.start, lanP.limit) : `${pf}.100 – ${pf}.249`),
+    h('div', { class: 'stat-sub' }, `活跃租约 ${leases.length}`));
+
   return st(
-    el('div', 'stat-grid', tile('LAN 范围', lanP ? poolRng(lanIp, lanP.start, lanP.limit) : `${pf}.100 – ${pf}.249`, `租约 ${leases.length}`, 'info'), tile('静态绑定', String(statics.length), '固定预留', 'ok'), tile('ARP / NDP 邻居', String(neighs.length), '内核快照', 'neutral')),
+    el('div', 'svc-kpi-grid', lanTile, tile('静态绑定', String(statics.length), '固定预留', 'ok'), tile('ARP / NDP 邻居', String(neighs.length), '内核快照', 'neutral')),
     card('DHCP 地址池', bg('muted', `${pools.length} 接口`), bt('刷新', rel), tbl([
       ['interface', '接口', (r) => mn(r.interface || r.name, 1)],
       ['start', 'IPv4 范围', 1, (r) => r.ignore ? '不分配' : `${r.start ?? 100} 起 · ${r.limit ?? 150} 台`],
@@ -289,18 +303,18 @@ async function renderDns(c, rel) {
   const d = await c.api.get(API.dns);
   let hosts = [...arr(d.hosts || d.custom_hosts || d.domains)], srvs = [...arr(d.servers)], dnsDirty = false;
   const csI = num(d.cachesize ?? 1500, 0, 50000), nrC = chk(asB(d.noresolv)), rbC = chk(d.rebind_protection !== false);
-  const newI = inp('', '223.5.5.5 或 1.1.1.1#53，回车添加', { style: { flex: '1', minWidth: '200px', maxWidth: '360px' } }), sH = rw();
+  const newI = inp('', '223.5.5.5 或 1.1.1.1#53，回车添加'), sH = rw();
 
   function paintS() {
     clearEl(sH);
     if (!srvs.length) { sH.appendChild(mt(nrC.checked ? '已忽略运营商 DNS，请添加上游。' : '自动使用宽带 DNS。')); return; }
     for (const s of srvs) {
-      sH.appendChild(h('span', { class: 'badge badge-info mono' }, s, ' ', bt('×', () => {
+      sH.appendChild(h('span', { class: 'svc-chip mono' }, s, bt('×', () => {
         if (!gW(c)) return;
         srvs = srvs.filter((x) => x !== s); dnsDirty = true;
         if (!srvs.length && nrC.checked) { nrC.checked = false; msg(c, '已自动取消忽略运营商 DNS'); }
         paintS();
-      }, '', { disabled: isRep(c), 'data-mutates-hw': 'true', style: { border: 0, background: 'transparent', color: 'inherit', cursor: 'pointer', fontWeight: 700 } })));
+      }, 'svc-chip-x', { disabled: isRep(c), 'data-mutates-hw': 'true', 'aria-label': `移除 ${s}` })));
     }
   }
   on(nrC, 'change', paintS); paintS();
@@ -331,7 +345,7 @@ async function renderDns(c, rel) {
     },
   },
     d.managed_by ? al('info', `DNS 由 ${d.managed_by} 接管`, '修改上游前请确认分流链路，并勾选下方确认覆盖。') : null,
-    sH, rw(newI, aBtn(c, '+ 添加', () => addS(newI.value))),
+    sH, el('div', 'svc-inline-bar', newI, aBtn(c, '+ 添加', () => addS(newI.value))),
     pills(DNS_PRE.map(([l, ip]) => [`+ ${l}`, ip]), addS, { disabled: isRep(c), 'data-mutates-hw': 'true' }),
     sw('忽略运营商 DNS (noresolv)', '仅转发自定义全局上游', nrC),
     ovrC ? sw(`确认覆盖 ${d.managed_by} 策略`, '强制写入 custom upstream', ovrC) : null,
@@ -562,10 +576,11 @@ async function renderDdns(c, rel, vs) {
 
   function openDdns(ex = null) {
     if (!gW(c)) return;
-    const ed = Boolean(ex), cur = ex?.service_name || DDNS_SVCS[0][0];
-    const inList = DDNS_SVCS.some(([v]) => v === cur);
+    const ed = Boolean(ex), cur = tr(ex?.service_name || (ed ? '' : DDNS_SVCS[0][0]));
+    const inList = cur && DDNS_SVCS.some(([v]) => v === cur);
+    const selVal = !cur ? '__none__' : inList ? cur : '__custom__';
     const nI = inp(ex?.name || '', 'myddns_v4', { disabled: ed });
-    const sS = so([...DDNS_SVCS, ['__custom__', '自定义服务商…']], inList ? cur : '__custom__');
+    const sS = so([...DDNS_SVCS, ['__custom__', '自定义服务商…'], ['__none__', '无服务商（自定义脚本 / URL）']], selVal);
     const scI = inp(inList ? '' : cur, '例如 afraid.org');
     const scBox = fi('自定义服务商标识', scI);
     scBox.style.display = sS.value === '__custom__' ? '' : 'none';
@@ -586,19 +601,34 @@ async function renderDdns(c, rel, vs) {
     on(ipSrcS, 'change', sync);
     on(ifS, 'change', () => { v6C.checked = ifS.value === 'wan6' || ifS.value === 'wan_6'; sync(); });
     on(v6C, 'change', sync); sync();
-    const uI = inp(ex?.username || '', '账号 / AK', 'input'), pI = inp('', ed && ex?.has_password ? '留空不变' : 'Token', { type: 'password' }, 'input');
+    const uI = inp(ex?.username || '', '账号 / AK', 'input'), pI = inp('', ed && ex?.has_password ? '留空不变' : 'Token / SK', { type: 'password' }, 'input');
     const clrC = ed && ex?.has_password ? chk(false) : null, enC = chk(ex ? Boolean(ex.enabled) : true);
+    const zI = inp(ex?.zone || '', '如 example.org'), lnI = inp(ex?.line || '', '如 default');
+    const ttlI = inp(ex?.ttl ? String(ex.ttl) : '', '如 600', { type: 'number', min: '1', max: '86400' });
+    const poI = inp(ex?.param_opt || '', '附加参数'), uuI = inp(ex?.update_url || '', 'https://.../[IP]', 'input mono');
+    const usI = inp(ex?.update_script || '', '/usr/lib/ddns/update_custom.sh', 'input mono');
+    const hasAdv = Boolean(ex?.zone || ex?.line || ex?.ttl || ex?.param_opt || ex?.update_url || ex?.update_script || !cur);
 
     const sv = mSave(c, ed ? '保存修改' : '添加 DDNS', () => {
       const name = tr(nI.value), domain = tr(dI.value), lookup_host = tr(lhI.value) || domain;
-      const service_name = sS.value === '__custom__' ? tr(scI.value) : sS.value;
-      if ((!ed && !isUci(name)) || !domain || /\s/.test(domain) || !service_name || /\s/.test(service_name)) { msg(c, '名称（禁用 -）、服务商或域名无效', 'warn'); return null; }
-      const b = { action: ed ? 'edit' : 'add', name, service_name, domain, lookup_host, ip_source: ipSrcS.value, interface: ipSrcS.value === 'web' ? '' : ifS.value, use_ipv6: v6C.checked, use_https: httpsC.checked, username: tr(uI.value), enabled: enC.checked };
+      const service_name = sS.value === '__none__' ? '' : sS.value === '__custom__' ? tr(scI.value) : sS.value;
+      const zone = tr(zI.value), line = tr(lnI.value), ttl = tr(ttlI.value), param_opt = tr(poI.value);
+      const update_url = tr(uuI.value), update_script = tr(usI.value);
+      if ((!ed && !isUci(name)) || !domain || /\s/.test(domain) || (service_name && /\s/.test(service_name)) || (!service_name && !update_url && !update_script)) {
+        msg(c, '名称（禁用 -）、域名无效，或须选择服务商 / 填写自定义脚本或 URL', 'warn'); return null;
+      }
+      const b = {
+        action: ed ? 'edit' : 'add', name, service_name, domain, lookup_host,
+        ip_source: ipSrcS.value, interface: ipSrcS.value === 'web' ? '' : ifS.value,
+        use_ipv6: v6C.checked, use_https: httpsC.checked, username: tr(uI.value), enabled: enC.checked,
+        zone, line, ttl, param_opt, update_url, update_script,
+      };
       if (pI.value) b.password = pI.value; else if (clrC?.checked) b.clear_password = true;
       return { u: API.ddns, b, ok: `DDNS ${name} 已保存` };
     }, rel);
     modal(c, ed ? `编辑 DDNS — ${ex.name}` : '新增 DDNS', st(
       gr(fi('配置名', nI), fi('服务商', sS), scBox, fi('动态域名 (domain)', dI), fi('查询域名 (lookup_host)', lhI), fi('取址方式', ipSrcS), ifBox, fi('账号', uI), fi('密钥', pwdR(pI))),
+      det('高级参数（Zone / 线路 / TTL / 自定义脚本与 URL）', gr(fi('主域 (zone)', zI), fi('线路 (line)', lnI), fi('TTL (秒)', ttlI), fi('附加参数 (param_opt)', poI), fi('自定义 URL (update_url)', uuI), fi('自定义脚本 (update_script)', usI)), hasAdv),
       sw('IPv6 (AAAA)', '选 wan6 / wan_6 自动开启', v6C), sw('启用 HTTPS (cacert)', '使用 /etc/ssl/certs 校验证书', httpsC), hint, clrC ? sw('清空密钥', '清除已存密钥', clrC) : null, sw('启用更新', '自动同步', enC)
     ), mf(c, sv));
   }
@@ -655,7 +685,11 @@ async function renderDdns(c, rel, vs) {
         dd.installed === false ? al('warn', '未安装 ddns-scripts', '请先在软件商店安装。') : null,
         tbl([
           ['name', '配置名', (r) => mn(r.name || '--', 1)],
-          ['service_name', '服务商', (r) => rw(mn(r.service_name || '--'), r.service_name ? bg(DDNS_BUILT_IN.has(r.service_name) ? 'ok' : 'warn', DDNS_BUILT_IN.has(r.service_name) ? '内置' : '扩展') : null)],
+          ['service_name', '服务商', (r) => {
+            const sn = tr(r.service_name);
+            if (!sn) return bg('info', r.update_script ? '自定义脚本' : r.update_url ? '自定义 URL' : '自定义');
+            return rw(mn(sn), bg(DDNS_BUILT_IN.has(sn) ? 'ok' : 'info', DDNS_BUILT_IN.has(sn) ? '内置' : '自定义'));
+          }],
           ['domain', '域名', (r) => { const v = asB(r.use_ipv6, r.interface === 'wan6' || r.interface === 'wan_6'); return st(rw(mn(r.domain || '--'), bg(v ? 'info' : 'muted', v ? 'IPv6' : 'IPv4')), r.last_log ? mt(r.last_log) : null); }],
           ['has_password', '密钥', (r) => bg(r.has_password ? 'info' : 'muted', r.has_password ? '已配' : '未配')],
           ['enabled', '状态', (r) => onBg(r.enabled)],
@@ -705,45 +739,47 @@ async function renderDdns(c, rel, vs) {
       else goHash('#system/extensions')();
     };
 
-    return card(
-      'IPv4/IPv6 端口转发 (socat)',
-      stBdg,
-      rw(
+    const scBody = rules.length ? el('div', 'svc-matrix', ...rules.map((r) => {
+      const en = r.enabled !== false;
+      const lEp = fmtEp(r.listen_addr, r.listen_port, lo(r.proto).includes('6') ? '::' : '0.0.0.0');
+      const dEp = fmtEp(r.dest_addr, r.dest_port, '--');
+      const tSw = chk(en, { class: 'apple-switch', disabled: rep, 'data-mutates-hw': 'true' });
+      on(tSw, 'change', async () => {
+        if (!gW(c)) { tSw.checked = !tSw.checked; return; }
+        tSw.disabled = true;
+        try {
+          await post(c, API.sc, { action: 'toggle', id: r.id, enabled: tSw.checked }, { ok: (res) => res?.message || (tSw.checked ? '规则已启用' : '规则已停用'), rel });
+        } catch (e) {
+          tSw.checked = !tSw.checked;
+          msg(c, eTxt(e), 'danger');
+          tSw.disabled = isRep(c);
+        }
+      });
+      return el('article', 'svc-card',
+        el('div', 'svc-card-head',
+          el('div', 'svc-card-title', dot(en && gEn && gRun ? 'ok' : en ? 'info' : ''), mn(r.name || r.id || '--', 1), bg(lo(r.proto).includes('6') ? 'info' : 'muted', up(r.proto || 'tcp6'))),
+          tSw),
+        epChip(c, [h('span', null, lEp), h('span', { class: 'ep-arrow' }, '→'), h('span', null, dEp)], `${lEp} -> ${dEp}`),
+        el('div', 'svc-card-foot',
+          rw(onBg(en), bg(asB(r.open_wan) ? 'warn' : 'muted', asB(r.open_wan) ? 'WAN 放行' : '仅内网')),
+          el('div', 'svc-card-ops',
+            aBtn(c, '编辑', () => openSocat(r)),
+            delB(c, r.name || r.id, API.sc, { action: 'delete', id: r.id }, rel))));
+    })) : h('div', { class: 'empty-box' }, '暂无端口转发规则');
+
+    return cd(
+      head('IPv4/IPv6 端口转发 (socat)', stBdg, rw(
         inst ? aBtn(c, '重启', busy(c, () => post(c, API.sc, { action: 'restart' }, { ok: (r) => r?.message || 'Socat 服务已重启', rel }))) : null,
         aBtn(c, '+ 新增规则', () => openSocat(null), { cls: PRI })
-      ),
-      !inst ? el('div', 'soft-panel spread',
-        al('warn', '未安装 socat', '可先保存转发规则，前往软件商店一键安装 socat 后即自动生效。'),
-        bt('去软件商店安装 ↗', jumpStore, PRI)
-      ) : null,
-      sw('启用 Socat 端口转发服务', '支持 IPv6 公网端口转发至内网 IPv4 / IPv6 服务（结构化校验防注入）', gSw),
-      tbl([
-        ['name', '名称', (r) => st(mn(r.name || r.id || '--', 1), r.id && r.name && r.id !== r.name ? mt(r.id) : null)],
-        ['proto', '协议', (r) => bg(lo(r.proto).includes('6') ? 'info' : 'muted', up(r.proto || 'tcp6'))],
-        ['listen_port', '监听', 1, (r) => fmtEp(r.listen_addr, r.listen_port, lo(r.proto).includes('6') ? '::' : '0.0.0.0')],
-        ['dest_addr', '目标', 1, (r) => fmtEp(r.dest_addr, r.dest_port, '--')],
-        ['open_wan', 'WAN 放行', (r) => bg(asB(r.open_wan) ? 'warn' : 'muted', asB(r.open_wan) ? '已放行' : '未放行')],
-        ['enabled', '状态', (r) => {
-          const en = r.enabled !== false;
-          const tSw = chk(en, { class: 'apple-switch', disabled: rep, 'data-mutates-hw': 'true' });
-          on(tSw, 'change', async () => {
-            if (!gW(c)) { tSw.checked = !tSw.checked; return; }
-            tSw.disabled = true;
-            try {
-              await post(c, API.sc, { action: 'toggle', id: r.id, enabled: tSw.checked }, { ok: (res) => res?.message || (tSw.checked ? '规则已启用' : '规则已停用'), rel });
-            } catch (e) {
-              tSw.checked = !tSw.checked;
-              msg(c, eTxt(e), 'danger');
-              tSw.disabled = isRep(c);
-            }
-          });
-          return rw(tSw, onBg(en));
-        }],
-        ['_ops', '操作', 2, (r) => re(
-          aBtn(c, '编辑', () => openSocat(r)),
-          delB(c, r.name || r.id, API.sc, { action: 'delete', id: r.id }, rel)
-        )],
-      ], rules, '暂无端口转发规则')
+      ), !inst ? 'warn' : gRun ? 'ok' : gEn ? 'info' : ''),
+      st(
+        !inst ? el('div', 'soft-panel svc-banner-row',
+          al('warn', '未安装 socat', '可先保存转发规则，前往软件商店一键安装 socat 后即自动生效。'),
+          bt('去软件商店安装 ↗', jumpStore, PRI)
+        ) : null,
+        sw('启用 Socat 端口转发服务', '支持 IPv6 公网端口转发至内网 IPv4 / IPv6 服务（结构化校验防注入）', gSw),
+        scBody
+      )
     );
   }
 
@@ -913,56 +949,82 @@ async function renderStorage(c, rel, vs) {
       },
     }, sw('启用 ksmbd SMB 共享', '无外接盘建议关闭省内存', enC), gr(fi('工作组', wgI), fi('服务器名', snI), fi('描述', dsI), fi('接口', ifI)), re(kRun ? aBtn(c, '重启', busy(c, () => post(c, API.st, { action: 'restart' }, { ok: 'ksmbd 已重启', to: LTO, rel }))) : null, svB));
 
+    const totalDiskBytes = Math.max(1, ...disks.map((x) => Number(x.size_bytes || 0)));
+    const diskBody = disks.length ? el('div', 'svc-matrix', ...disks.map((r) => {
+      const bs = [], w = isWhole(r), b = smartDev(r.device);
+      const hasPart = w && disks.some((dx) => !isWhole(dx) && tr(dx.device).startsWith(tr(r.device)));
+      const allowWholeMount = w && /^\/dev\/sd[a-z]$/.test(tr(r.device)) && (r.mounted || !hasPart);
+      if (!w || allowWholeMount) bs.push(r.mounted ? delB(c, r.device, API.st, { action: 'umount', device: r.device, mountpoint: r.mountpoint }, rel, { lb: '卸载', t: '卸载分区', m: `卸载「${r.device}」？`, okL: '确认卸载', ok: `已卸载 ${r.device}`, to: LTO }) : aBtn(c, '挂载', () => openMnt(r)));
+      if (b && (w || !wholeSet.has(b))) bs.push(aBtn(c, 'SMART', () => openSmart(r), { cls: GHO }));
+      if (!w && canFmt(r)) bs.push(aBtn(c, '格式化', () => openFmt(r), { cls: DNG }));
+      const sz = Number(r.size_bytes || 0);
+      const hasUsed = Number.isFinite(Number(r.used_bytes)) && sz > 0;
+      const pct = hasUsed
+        ? Math.min(100, Math.max(2, Math.round((Number(r.used_bytes) / sz) * 100)))
+        : (sz > 0 ? Math.min(100, Math.max(6, Math.round((sz / totalDiskBytes) * 100))) : 0);
+      const barTone = hasUsed ? (pct >= 90 ? 'is-danger' : pct >= 75 ? 'is-warn' : 'is-ok') : (r.mounted ? 'is-ok' : 'is-muted');
+      const capText = hasUsed ? `${fmtBytes(r.used_bytes)} / ${fmtBytes(sz)} (${pct}%)` : fmtBytes(sz);
+      return el('article', 'svc-card',
+        el('div', 'svc-card-head',
+          el('div', 'svc-card-title', dot(r.mounted ? 'ok' : ''), mn(r.device || '--', 1), w ? bg('muted', '整盘') : bg('info', r.fstype || '--')),
+          onBg(r.mounted, '已挂载', '未挂载')),
+        el('div', 'stor-meter',
+          el('div', 'spread', h('span', { class: 't-caption t-muted' }, r.label || r.model || (w ? 'USB 存储设备' : '磁盘分区')), h('span', { class: 'mono t-caption' }, capText)),
+          h('div', { class: 'stor-bar' }, h('i', { class: barTone, style: { width: `${pct}%` } }))),
+        r.mountpoint ? epChip(c, r.mountpoint, r.mountpoint) : mt('未挂载'),
+        el('div', 'svc-card-foot', h('span', { class: 'mono t-micro t-muted' }, r.fstype || '--'), el('div', 'svc-card-ops', ...bs)));
+    })) : h('div', { class: 'empty-box' }, '未检测到 USB 磁盘');
+
+    const shareBody = shares.length ? el('div', 'svc-matrix', ...shares.map((r) => {
+      const rwLbl = asB(r.read_only) ? '只读' : '读写';
+      const guest = asB(r.guest_ok, true);
+      const authBdg = guest
+        ? bg('muted', '免密')
+        : r.has_password
+          ? bg('ok', '认证 · 已设密')
+          : bg('warn', '认证 · 未设密');
+      const unc = `\\\\${host}\\${r.name || ''}`;
+      return el('article', 'svc-card',
+        el('div', 'svc-card-head',
+          el('div', 'svc-card-title', dot(kRun ? 'ok' : ''), mn(r.name || '--', 1), onBg(asB(r.browseable, true), '可见', '隐藏')),
+          bg(asB(r.read_only) ? 'muted' : 'info', rwLbl)),
+        epChip(c, unc, unc, `已复制 ${unc}`),
+        el('div', 'spread', h('span', { class: 'mono t-caption t-muted' }, r.path || '--'), rw(authBdg, !guest && r.users ? h('span', { class: 'mono t-micro t-muted' }, r.users) : null)),
+        el('div', 'svc-card-foot',
+          h('span', { class: 't-micro t-muted' }, guest ? '访客访问' : '凭据加密认证'),
+          el('div', 'svc-card-ops', aBtn(c, '编辑', () => openShare(r)), delB(c, r.name, API.st, { action: 'del_share', name: r.name, path: r.path }, rel, { to: LTO }))));
+    })) : h('div', { class: 'empty-box' }, '暂无 SMB 共享目录');
+
     return st(
-      !kInst ? el('div', 'soft-panel spread', al('info', '未安装 ksmbd-server', '前往软件商店安装。'), bt('软件商店 ↗', goHash('#system/extensions'))) : null,
-      el('div', 'stat-grid', tile('外接磁盘', String(disks.length), `已挂载 ${mntL.length}`, disks.length ? 'ok' : 'neutral'), tile('SMB 服务', kRun ? '运行中' : '已停用', k.workgroup || 'WORKGROUP', kRun ? 'ok' : 'neutral'), tile('共享目录', String(shares.length), btrfsOk ? 'Btrfs/exFAT/ext4' : 'exFAT/ext4/NTFS3', 'info')),
-      card('USB 磁盘与分区', bg('muted', `${disks.length} 项`), bt('刷新磁盘', rel), tbl([
-        ['device', '设备', 1, (r) => rw(mn(r.device || '--', 1), isWhole(r) ? bg('muted', '整盘') : null)],
-        ['model', '型号/卷标', (r) => r.label || r.model || '--'], ['size_bytes', '容量', 1, (r) => fmtBytes(r.size_bytes)], ['fstype', '格式', 1], ['mountpoint', '挂载点', 1, (r) => r.mountpoint || '未挂载'],
-        ['mounted', '状态', (r) => onBg(r.mounted, '已挂载', '未挂载')],
-        ['_ops', '操作', 2, (r) => {
-          const bs = [], w = isWhole(r), b = smartDev(r.device);
-          const hasPart = w && disks.some((d) => !isWhole(d) && tr(d.device).startsWith(tr(r.device)));
-          const allowWholeMount = w && /^\/dev\/sd[a-z]$/.test(tr(r.device)) && (r.mounted || !hasPart);
-          if (!w || allowWholeMount) bs.push(r.mounted ? delB(c, r.device, API.st, { action: 'umount', device: r.device, mountpoint: r.mountpoint }, rel, { lb: '卸载', t: '卸载分区', m: `卸载「${r.device}」？`, okL: '确认卸载', ok: `已卸载 ${r.device}`, to: LTO }) : aBtn(c, '挂载', () => openMnt(r)));
-          if (b && (w || !wholeSet.has(b))) bs.push(aBtn(c, 'SMART', () => openSmart(r), { cls: GHO }));
-          if (!w && canFmt(r)) bs.push(aBtn(c, '格式化', () => openFmt(r), { cls: DNG }));
-          return re(...bs);
-        }],
-      ], disks, '未检测到 USB 磁盘')),
-      card('SMB 共享目录', bg('muted', `${shares.length} 个`), aBtn(c, '+ 添加共享目录', () => openShare(null), { cls: PRI }), tbl([
-        ['name', '共享名', (r) => bt(r.name || '--', () => copyText(c, `\\\\${host}\\${r.name}`, `已复制 \\\\${host}\\${r.name}`), `${GHO} mono`)],
-        ['path', '路径', 1], ['_p', '权限', (r) => {
-          const rwLbl = asB(r.read_only) ? '只读' : '读写';
-          const guest = asB(r.guest_ok, true);
-          const authBdg = guest
-            ? bg('muted', '免密')
-            : r.has_password
-              ? bg('ok', '认证 · 已设密')
-              : bg('warn', '认证 · 未设密');
-          return rw(h('span', null, rwLbl), authBdg, !guest && r.users ? mt(r.users) : null);
-        }],
-        ['browseable', '可见', (r) => onBg(asB(r.browseable, true), '可见', '隐藏')],
-        ['_ops', '操作', 2, (r) => re(aBtn(c, '编辑', () => openShare(r)), delB(c, r.name, API.st, { action: 'del_share', name: r.name, path: r.path }, rel, { to: LTO }))],
-      ], shares)),
-      det(rw(h('span', null, 'SMB 全局设置 (ksmbd)'), onBg(kRun, '运行中', '已停用')), gForm, kRun || kEn)
+      !kInst ? el('div', 'soft-panel svc-banner-row', al('info', '未安装 ksmbd-server', '前往软件商店安装。'), bt('软件商店 ↗', goHash('#system/extensions'))) : null,
+      el('div', 'svc-kpi-grid', tile('外接磁盘', String(disks.length), `已挂载 ${mntL.length}`, disks.length ? 'ok' : 'neutral'), tile('SMB 服务', kRun ? '运行中' : '已停用', k.workgroup || 'WORKGROUP', kRun ? 'ok' : 'neutral'), tile('共享目录', String(shares.length), btrfsOk ? 'Btrfs/exFAT/ext4' : 'exFAT/ext4/NTFS3', 'info')),
+      card('USB 磁盘与分区', bg('muted', `${disks.length} 项`), bt('刷新磁盘', rel), diskBody),
+      card('SMB 共享目录', bg('muted', `${shares.length} 个`), aBtn(c, '+ 添加共享目录', () => openShare(null), { cls: PRI }), shareBody),
+      det(rw(dot(kRun ? 'ok' : ''), h('span', null, 'SMB 全局设置 (ksmbd)'), onBg(kRun, '运行中', '已停用')), gForm, kRun || kEn)
     );
   }
 
   function buildCifs() {
     if (!sOk) return errC('远程 CIFS', d, rel);
+    const cifsBody = cifs.length ? el('div', 'svc-matrix', ...cifs.map((r) => {
+      const m = asB(r.mounted);
+      const remote = `//${r.server || '--'}/${r.share || ''}`;
+      return el('article', 'svc-card',
+        el('div', 'svc-card-head',
+          el('div', 'svc-card-title', dot(m ? 'ok' : ''), mn(remote, 1)),
+          onBg(m, '已挂载', '未挂载')),
+        epChip(c, [h('span', null, remote), h('span', { class: 'ep-arrow' }, '→'), h('span', null, r.mountpoint || '--')], r.mountpoint || remote),
+        rw(bg('info', `SMB ${r.smbver || '3.0'}`), bg(r.mode === 'ro' ? 'muted' : 'ok', r.mode === 'ro' ? '只读' : '读写'), bg(r.has_password ? 'ok' : 'muted', `${r.username || '访客'}${r.has_password ? ' · 已设密' : ''}`)),
+        el('div', 'svc-card-foot',
+          h('span', { class: 'mono t-micro t-muted' }, r.iocharset || 'utf8'),
+          el('div', 'svc-card-ops',
+            aBtn(c, m ? '卸载' : '挂载', busy(c, () => post(c, API.st, { action: m ? 'cifs_umount' : 'cifs_mount', id: r.id, mountpoint: r.mountpoint }, { ok: `${m ? '已卸载' : '已挂载'} ${r.mountpoint}`, to: LTO, rel }), () => !m && !cifsOk), { dis: !m && !cifsOk }),
+            aBtn(c, '编辑', () => openCifs(r)),
+            delB(c, remote, API.st, { action: 'cifs_del', id: r.id, mountpoint: r.mountpoint }, rel, { to: LTO }))));
+    })) : h('div', { class: 'empty-box' }, '暂无远程 CIFS 挂载');
     return card('远程 CIFS 挂载', bg('muted', `${cifs.length} 项`), aBtn(c, '+ 添加远程共享', () => openCifs(null), { cls: PRI }),
       !cifsOk ? al('warn', '缺少 kmod-fs-cifs', '挂载已禁用。') : null,
-      tbl([
-        ['server', '远端路径', 1, (r) => mn(`//${r.server || '--'}/${r.share || ''}`, 1)], ['mountpoint', '挂载点', 1],
-        ['_m', '协议', (r) => `${r.username || '访客'}${r.has_password ? '(密)' : ''} · SMB ${r.smbver || '3.0'} · ${r.mode === 'ro' ? '只读' : '读写'}`],
-        ['mounted', '状态', (r) => onBg(asB(r.mounted), '已挂载', '未挂载')],
-        ['_ops', '操作', 2, (r) => {
-          const m = asB(r.mounted);
-          return re(aBtn(c, m ? '卸载' : '挂载', busy(c, () => post(c, API.st, { action: m ? 'cifs_umount' : 'cifs_mount', id: r.id, mountpoint: r.mountpoint }, { ok: `${m ? '已卸载' : '已挂载'} ${r.mountpoint}`, to: LTO, rel }), () => !m && !cifsOk), { dis: !m && !cifsOk }),
-            aBtn(c, '编辑', () => openCifs(r)), delB(c, `//${r.server}/${r.share}`, API.st, { action: 'cifs_del', id: r.id, mountpoint: r.mountpoint }, rel, { to: LTO }));
-        }],
-      ], cifs)
+      cifsBody
     );
   }
 
@@ -1023,9 +1085,9 @@ async function renderTools(c, rel) {
   const netT = [...(wanGw ? [[`宽带网关 (${wanGw})`, wanGw]] : []), ...(lanIp ? [[`本机管理口 (${lanIp})`, lanIp]] : []), ...DNS_PRE.slice(0, 2), DNS_PRE[3]];
 
   const tS = so([['ping', 'Ping'], ['nslookup', 'DNS'], ['traceroute', '路由追踪'], ['wol', '唤醒 (WOL)']], 'ping');
-  const tgI = inp(wanGw || '223.5.5.5', '目标 IP / 域名'), tgL = h('label', null, '目标地址'), qH = h('div');
-  const runB = aBtn(c, '开始测试', null, { type: 'submit', cls: 'btn btn-primary' }), outT = mn('', 1), outS = h('span'), outP = h('pre', { class: 'code-block' });
-  const outW = h('div', { class: 'stack', style: { display: 'none' } }, el('div', 'spread', rw(outT, outS), rw(bt('复制', () => copyText(c, outP.textContent, '已复制')), bt('清空', () => { outP.textContent = ''; outW.style.display = 'none'; }))), outP);
+  const tgI = inp(wanGw || '223.5.5.5', '目标 IP / 域名'), tgL = h('label', null, '目标地址'), qH = h('div', { class: 'svc-target-pills' });
+  const runB = aBtn(c, '开始测试', null, { type: 'submit', cls: 'btn btn-primary' }), outT = mn('', 1), outS = h('span'), outP = h('pre', { class: 'svc-console-pre' });
+  const outW = h('div', { class: 'console-well', style: { display: 'none' } }, el('div', 'svc-console-bar', rw(dot('info'), outT, outS), rw(bt('复制', () => copyText(c, outP.textContent, '已复制')), bt('清空', () => { outP.textContent = ''; outW.style.display = 'none'; }))), outP);
   let runBsy = false, seq = 0, rec = [...arr(info.recent_tasks)]; const recH = h('div');
   const tBg = (s) => { const x = lo(s); return /^(completed|done|ok)$/.test(x) ? bg('ok', '已完成') : /^(failed|error)$/.test(x) ? bg('danger', '失败') : /^timed?_?out$/.test(x) ? bg('warn', '超时') : /^(queued|running)$/.test(x) ? bg('info', '执行中') : bg('muted', x === 'cancelled' ? '已取消' : (s || '未知')); };
 
@@ -1052,7 +1114,7 @@ async function renderTools(c, rel) {
     if (tool === 'wol') { cl = up(cl).replace(/-/g, ':'); if (!isMac(cl)) return msg(c, 'MAC 无效', 'warn'); tgI.value = cl; }
     else if (/[\s'"`$;|&\\<>\/]/.test(cl)) return msg(c, '目标含非法字符', 'warn');
     const id = ++seq; runBsy = true; runB.disabled = true; runB.textContent = '执行中…'; paintQ(); paintR();
-    outW.style.display = 'flex'; outT.textContent = `${tool} ${cl}`; clearEl(outS); outS.appendChild(bg('info', '执行中')); outP.textContent = `执行 ${tool} ${cl}…`;
+    outW.style.display = 'block'; outT.textContent = `$ ${tool} ${cl}`; clearEl(outS); outS.appendChild(bg('info', '执行中')); outP.textContent = `执行 ${tool} ${cl}…`;
     try {
       const r = await c.api.post(`${API.tl}/run`, { tool, target: cl }, LTO); if (id !== seq) return;
       const out = r?.output || r?.stdout || r?.stderr || '', isTo = /timed?\s*out/i.test(tr(r?.status)) || /timed out/i.test(out);
@@ -1097,13 +1159,13 @@ async function renderTools(c, rel) {
   const openB = bt(tRun ? '打开终端 ↗' : '启动并打开终端 ↗', openT, PRI, { disabled: !tCfg || (isRep(c) && !tRun), ...(tRun ? {} : { 'data-mutates-hw': 'true' }) });
   const node = st(
     card('网络诊断与唤醒', null, null, h('form', { class: 'stack', onSubmit: (e) => { e.preventDefault(); run(tS.value, tgI.value); } }, qH, gr(fi('工具', tS), el('div', 'field', tgL, tgI)), re(runB), outW)),
-    card('Web 终端 (ttyd)', !tCfg ? bg('warn', '未配置') : onBg(tRun, '运行中', '按需休眠'), bt('刷新', rel),
+    cd(head('Web 终端 (ttyd)', !tCfg ? bg('warn', '未配置') : onBg(tRun, '运行中', '按需休眠'), bt('刷新', rel), !tCfg ? 'warn' : tRun ? 'ok' : ''), st(
       !tCfg ? al('warn', '未检测到 ttyd', '请安装或改用 SSH。') : null,
       isHttps && !ty.ssl ? al('info', 'HTTPS 提示', `ttyd 监听明文 :${tP}，远程受限时用 SSH。`) : null,
       mt(tRun ? '用毕可点「停止释放内存」回收约 4 MB。' : '默认休眠省内存；点击将按需启动。'),
-      kv(['端口', tP, 1], ['接口', ty.interface || '@lan', 1], ['地址', tUrl, 1]),
+      kv(['端口', tP, 1], ['接口', ty.interface || '@lan', 1], ['地址', epChip(c, tUrl, tUrl), 0]),
       tRun ? rw(openB, aBtn(c, '重启', ctlT('restart', '重启')), aBtn(c, '停止释放内存', ctlT('stop', '停止'), { cls: DNG })) : rw(openB)
-    ),
+    )),
     recH
   );
   node._sseBusy = () => runBsy || tBsy || outW.style.display !== 'none';

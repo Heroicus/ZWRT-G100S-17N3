@@ -3,8 +3,10 @@
 //! kernel command buffer builders, nftables `inet zte_sqm` table generator,
 //! deterministic MAC-guard state signature, and autorate args builder.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::Path;
 use std::str::FromStr;
 
 use zte_sqm_engine::qos_v6::ZteNpuQosOpReqV6;
@@ -19,6 +21,419 @@ use crate::parse::{
 };
 use crate::uci::{UciDoc, UciSec};
 
+pub const IKUAI_CTRL_JSON_PATH: &str = "/etc/ferro/ikuai-ctrl.json";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IkuaiOafAppPolicy {
+    pub id: String,
+    pub app_id: u16,
+    pub target_mac: Option<[u8; 6]>, // None => global "all", Some(mac) => per-MAC
+    pub action: String,              // "block" | "limit"
+    pub rate_mbps: u32,
+}
+
+fn json_skip_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn json_read_string(s: &str, start_quote: usize) -> Option<(String, usize)> {
+    let b = s.as_bytes();
+    if start_quote >= b.len() || b[start_quote] != b'"' {
+        return None;
+    }
+    let mut i = start_quote + 1;
+    let mut out = String::new();
+    while i < b.len() {
+        let c = b[i];
+        if c == b'"' {
+            return Some((out, i + 1));
+        }
+        if c == b'\\' {
+            i += 1;
+            if i >= b.len() {
+                return None;
+            }
+            match b[i] {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'u' => {
+                    if i + 4 >= b.len() {
+                        return None;
+                    }
+                    let hex = std::str::from_utf8(&b[i + 1..i + 5]).ok()?;
+                    if let Ok(cp) = u32::from_str_radix(hex, 16) {
+                        if let Some(ch) = char::from_u32(cp) {
+                            out.push(ch);
+                        }
+                    }
+                    i += 4;
+                }
+                other => out.push(other as char),
+            }
+            i += 1;
+        } else {
+            let ch = s[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    None
+}
+
+fn json_skip_value(s: &str, start: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let i = json_skip_ws(b, start);
+    if i >= b.len() {
+        return None;
+    }
+    match b[i] {
+        b'"' => json_read_string(s, i).map(|(_, next)| next),
+        b'{' | b'[' => {
+            let open = b[i];
+            let close = if open == b'{' { b'}' } else { b']' };
+            let mut depth = 1usize;
+            let mut p = i + 1;
+            while p < b.len() {
+                if b[p] == b'"' {
+                    p = json_read_string(s, p)?.1;
+                    continue;
+                }
+                if b[p] == open {
+                    depth += 1;
+                } else if b[p] == close {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(p + 1);
+                    }
+                }
+                p += 1;
+            }
+            None
+        }
+        _ => {
+            let mut p = i;
+            while p < b.len() && !b[p].is_ascii_whitespace() && !matches!(b[p], b',' | b'}' | b']')
+            {
+                p += 1;
+            }
+            Some(p)
+        }
+    }
+}
+
+/// Pure-`std` parser extracting enabled `oaf:<id>` `block`/`limit` entries from
+/// `/etc/ferro/ikuai-ctrl.json` (`app_policies` array).
+pub fn parse_ikuai_oaf_app_policies(raw: &str) -> Vec<IkuaiOafAppPolicy> {
+    let b = raw.as_bytes();
+    let mut i = json_skip_ws(b, 0);
+    if i >= b.len() || b[i] != b'{' {
+        return Vec::new();
+    }
+    i += 1;
+    let mut arr_start = None;
+    while i < b.len() {
+        i = json_skip_ws(b, i);
+        if i >= b.len() || b[i] == b'}' {
+            break;
+        }
+        if b[i] == b',' {
+            i += 1;
+            continue;
+        }
+        let Some((key, after_k)) = json_read_string(raw, i) else {
+            break;
+        };
+        i = json_skip_ws(b, after_k);
+        if i >= b.len() || b[i] != b':' {
+            break;
+        }
+        i = json_skip_ws(b, i + 1);
+        if key == "app_policies" && i < b.len() && b[i] == b'[' {
+            arr_start = Some(i + 1);
+            break;
+        }
+        let Some(next_i) = json_skip_value(raw, i) else {
+            break;
+        };
+        i = next_i;
+    }
+
+    let Some(mut p) = arr_start else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    while p < b.len() && out.len() < 256 {
+        p = json_skip_ws(b, p);
+        if p >= b.len() || b[p] == b']' {
+            break;
+        }
+        if b[p] == b',' {
+            p += 1;
+            continue;
+        }
+        if b[p] != b'{' {
+            let Some(next_p) = json_skip_value(raw, p) else {
+                break;
+            };
+            p = next_p;
+            continue;
+        }
+        let mut q = p + 1;
+        let mut id = String::new();
+        let mut app_id_str = String::new();
+        let mut target_mac_str = String::from("all");
+        let mut action_str = String::new();
+        let mut rate_mbps = 0u32;
+        let mut rate_kbps = 0u32;
+        let mut enabled = true;
+
+        let mut ok_obj = false;
+        while q < b.len() {
+            q = json_skip_ws(b, q);
+            if q >= b.len() {
+                break;
+            }
+            if b[q] == b'}' {
+                q += 1;
+                ok_obj = true;
+                break;
+            }
+            if b[q] == b',' {
+                q += 1;
+                continue;
+            }
+            let Some((fk, after_fk)) = json_read_string(raw, q) else {
+                break;
+            };
+            q = json_skip_ws(b, after_fk);
+            if q >= b.len() || b[q] != b':' {
+                break;
+            }
+            q = json_skip_ws(b, q + 1);
+            if q >= b.len() {
+                break;
+            }
+            let Some(val_end) = json_skip_value(raw, q) else {
+                break;
+            };
+            match fk.as_str() {
+                "id" => {
+                    if let Some((v, _)) = json_read_string(raw, q) {
+                        id = v;
+                    }
+                }
+                "app_id" => {
+                    if let Some((v, _)) = json_read_string(raw, q) {
+                        app_id_str = v;
+                    }
+                }
+                "target_mac" => {
+                    if let Some((v, _)) = json_read_string(raw, q) {
+                        target_mac_str = v;
+                    }
+                }
+                "action" | "policy_action" => {
+                    if let Some((v, _)) = json_read_string(raw, q) {
+                        if action_str.is_empty() || fk == "policy_action" {
+                            action_str = v;
+                        }
+                    }
+                }
+                "rate_mbps" => {
+                    if let Ok(n) = raw[q..val_end].trim().parse::<u64>() {
+                        rate_mbps = n.min(10_000) as u32;
+                    }
+                }
+                "rate_kbps" => {
+                    if let Ok(n) = raw[q..val_end].trim().parse::<u64>() {
+                        rate_kbps = n.min(10_000_000) as u32;
+                    }
+                }
+                "enabled" => {
+                    let lit = raw[q..val_end].trim();
+                    if lit == "false" {
+                        enabled = false;
+                    } else if lit == "true" {
+                        enabled = true;
+                    }
+                }
+                _ => {}
+            }
+            q = val_end;
+        }
+        if !ok_obj {
+            break;
+        }
+        p = q;
+        if !enabled {
+            continue;
+        }
+        let Some(aid_raw) = app_id_str.trim().strip_prefix("oaf:") else {
+            continue;
+        };
+        let Ok(app_id) = aid_raw.parse::<u16>() else {
+            continue;
+        };
+        if app_id == 0 {
+            continue;
+        }
+        let act = action_str.trim().to_ascii_lowercase();
+        if !matches!(act.as_str(), "block" | "limit") {
+            continue;
+        }
+        if act == "limit" && rate_mbps == 0 && rate_kbps > 0 {
+            rate_mbps = ((rate_kbps + 999) / 1000).clamp(1, 10_000);
+        }
+        if act == "limit" && rate_mbps == 0 {
+            continue;
+        }
+        let tm = target_mac_str.trim();
+        let target_mac = if tm.is_empty() || tm.eq_ignore_ascii_case("all") {
+            None
+        } else {
+            match parse_mac_str(tm) {
+                Some(m) if m != [0u8; 6] => Some(m),
+                _ => continue,
+            }
+        };
+        out.push(IkuaiOafAppPolicy {
+            id: truncate_utf8(&id, 39),
+            app_id,
+            target_mac,
+            action: act,
+            rate_mbps,
+        });
+    }
+    out
+}
+
+pub fn load_ikuai_app_policies_from_path(path: &Path) -> Vec<IkuaiOafAppPolicy> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => parse_ikuai_oaf_app_policies(&raw),
+        Err(_) => Vec::new(),
+    }
+}
+
+pub fn load_ikuai_app_policies(io: &dyn crate::io_adapter::CtlIo) -> Vec<IkuaiOafAppPolicy> {
+    load_ikuai_app_policies_from_path(&io.resolve_path(IKUAI_CTRL_JSON_PATH))
+}
+
+/// Synthesize and append per-MAC kernel L7 `ParsedMacPol` chunks (max 8 `app_ids` per rule,
+/// `flags = 0x08` `QUIC_DROP` ONLY — NEVER `0x10` `GUARD_DOH`!) respecting `ZTE_NPU_SQM_MAX_MPOL_BATCH`.
+pub fn merge_ikuai_mac_policies(
+    pols: &mut Vec<ParsedMacPol>,
+    ikuai_pols: &[IkuaiOafAppPolicy],
+) {
+    let mut blocks_by_mac: BTreeMap<[u8; 6], Vec<u16>> = BTreeMap::new();
+    let mut blocked_set: BTreeSet<([u8; 6], u16)> = BTreeSet::new();
+    for p in ikuai_pols {
+        let Some(mac) = p.target_mac else { continue };
+        if p.action == "block" {
+            let entry = blocks_by_mac.entry(mac).or_default();
+            if !entry.contains(&p.app_id) {
+                entry.push(p.app_id);
+                blocked_set.insert((mac, p.app_id));
+            }
+        }
+    }
+
+    let mut limits_by_mac_rate: BTreeMap<([u8; 6], u32), Vec<u16>> = BTreeMap::new();
+    let mut seen_limit_app: BTreeSet<([u8; 6], u16)> = BTreeSet::new();
+    for p in ikuai_pols {
+        let Some(mac) = p.target_mac else { continue };
+        if p.action == "limit" && p.rate_mbps > 0 && !blocked_set.contains(&(mac, p.app_id)) {
+            if seen_limit_app.insert((mac, p.app_id)) {
+                limits_by_mac_rate
+                    .entry((mac, p.rate_mbps))
+                    .or_default()
+                    .push(p.app_id);
+            }
+        }
+    }
+
+    let mut seq = 0usize;
+    for (mac, apps) in blocks_by_mac {
+        let mac_s = format_mac_str(&mac);
+        for chunk in apps.chunks(ZTE_NPU_SQM_RULE_APPS_MAX) {
+            if pols.len() >= ZTE_NPU_SQM_MAX_MPOL_BATCH {
+                return;
+            }
+            let mut app_ids = [0u16; ZTE_NPU_SQM_RULE_APPS_MAX];
+            for (i, &aid) in chunk.iter().enumerate() {
+                app_ids[i] = aid;
+            }
+            seq += 1;
+            pols.push(ParsedMacPol {
+                mac,
+                action: 1,
+                days_mask: 0x7f,
+                target_q: 1,
+                flags: 0x08, // QUIC_DROP only (NEVER 0x10 GUARD_DOH!)
+                start_min: 0,
+                end_min: 1440,
+                cat_mask: 0,
+                app_ids,
+                quota_min: 0,
+                quota_mb: 0,
+                up_kbps: 0,
+                down_kbps: 0,
+                active_now: true,
+                has_l7_or_quota: true,
+                sec_id: format!("ikuai_blk_{seq}"),
+                name: "FerroAppBlock".to_string(),
+                hostname: String::new(),
+                configured_mac: mac_s.clone(),
+                mac_source: "static",
+                resolved: true,
+            });
+        }
+    }
+
+    for ((mac, rate_mbps), apps) in limits_by_mac_rate {
+        let mac_s = format_mac_str(&mac);
+        let kbps = rate_mbps.saturating_mul(1000).max(64);
+        for chunk in apps.chunks(ZTE_NPU_SQM_RULE_APPS_MAX) {
+            if pols.len() >= ZTE_NPU_SQM_MAX_MPOL_BATCH {
+                return;
+            }
+            let mut app_ids = [0u16; ZTE_NPU_SQM_RULE_APPS_MAX];
+            for (i, &aid) in chunk.iter().enumerate() {
+                app_ids[i] = aid;
+            }
+            seq += 1;
+            pols.push(ParsedMacPol {
+                mac,
+                action: 2,
+                days_mask: 0x7f,
+                target_q: 1,
+                flags: 0x08, // QUIC_DROP only (NEVER 0x10 GUARD_DOH!)
+                start_min: 0,
+                end_min: 1440,
+                cat_mask: 0,
+                app_ids,
+                quota_min: 0,
+                quota_mb: 0,
+                up_kbps: kbps,
+                down_kbps: kbps,
+                active_now: true,
+                has_l7_or_quota: true,
+                sec_id: format!("ikuai_lim_{seq}"),
+                name: "FerroAppLimit".to_string(),
+                hostname: String::new(),
+                configured_mac: mac_s.clone(),
+                mac_source: "static",
+                resolved: true,
+            });
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedAppRule {
     pub sec_id: String,
@@ -136,7 +551,38 @@ pub fn collect_uci_app_rules(doc: &UciDoc) -> Vec<ParsedAppRule> {
 /// against `oaf.db` into kernel OAF `@1:` override commands, dnsmasq nftset targets, and
 /// L4 port rules for `mac_guard` (`ct mark set 0x5300fffe`).
 pub fn build_app_rule_oaf_overrides(doc: &UciDoc, db: Option<&ZoafDb>) -> AppRuleOafOverrides {
-    let rules = collect_uci_app_rules(doc);
+    build_app_rule_oaf_overrides_with_ikuai(doc, db, &[])
+}
+
+pub fn build_app_rule_oaf_overrides_with_ikuai(
+    doc: &UciDoc,
+    db: Option<&ZoafDb>,
+    ikuai_pols: &[IkuaiOafAppPolicy],
+) -> AppRuleOafOverrides {
+    let mut rules = collect_uci_app_rules(doc);
+    for ipol in ikuai_pols {
+        if ipol.target_mac.is_some() || ipol.action != "block" {
+            continue;
+        }
+        if let Some(existing) = rules.iter_mut().find(|r| r.app_id == ipol.app_id) {
+            if existing.action != "ignore" {
+                existing.action = "block".to_string();
+                existing.queue = None;
+            }
+        } else if rules.len() < 256 {
+            rules.push(ParsedAppRule {
+                sec_id: if ipol.id.is_empty() {
+                    format!("ikuai_all_blk_{}", ipol.app_id)
+                } else {
+                    ipol.id.clone()
+                },
+                app_id: ipol.app_id,
+                name: String::new(),
+                action: "block".to_string(),
+                queue: None,
+            });
+        }
+    }
     let mut ov = AppRuleOafOverrides::default();
     if rules.is_empty() {
         return ov;
@@ -717,12 +1163,29 @@ pub fn emit_kernel_mac_policy_line(kcmd: &mut String, mp: &ParsedMacPol) {
 }
 
 pub fn emit_kernel_app_limits(doc: &UciDoc, kcmd: &mut String) {
+    emit_kernel_app_limits_with_ikuai(doc, &[], kcmd);
+}
+
+pub fn emit_kernel_app_limits_with_ikuai(
+    doc: &UciDoc,
+    ikuai_pols: &[IkuaiOafAppPolicy],
+    kcmd: &mut String,
+) {
+    let ignored_apps: Vec<u16> = collect_uci_app_rules(doc)
+        .into_iter()
+        .filter(|r| r.action == "ignore")
+        .map(|r| r.app_id)
+        .collect();
     let alims = collect_uci_app_limits(doc);
     kcmd.push_str("flow-cap clear-l7\n");
+    let mut emitted_global_apps: BTreeSet<u16> = BTreeSet::new();
     for al in &alims {
         let lip = if al.has_mac {
             format!("mac:{}", format_mac_str(&al.mac))
         } else {
+            if al.app_id > 0 {
+                emitted_global_apps.insert(al.app_id);
+            }
             "any".to_string()
         };
         let tag = if al.app_id > 0 {
@@ -734,6 +1197,22 @@ pub fn emit_kernel_app_limits(doc: &UciDoc, kcmd: &mut String) {
             kcmd,
             "flow-cap set group any {} any any any {} {} 0 {}",
             lip, al.up_kbps, al.down_kbps, tag
+        );
+    }
+    for ipol in ikuai_pols {
+        if ipol.target_mac.is_some()
+            || ipol.action != "limit"
+            || ipol.rate_mbps == 0
+            || ignored_apps.contains(&ipol.app_id)
+            || !emitted_global_apps.insert(ipol.app_id)
+        {
+            continue;
+        }
+        let kbps = ipol.rate_mbps.saturating_mul(1000);
+        let _ = writeln!(
+            kcmd,
+            "flow-cap set group any any any any any {} {} 0 app:{}",
+            kbps, kbps, ipol.app_id
         );
     }
 }
@@ -855,6 +1334,19 @@ pub fn build_mac_guard_sig(
     }
     for (i, p) in pols.iter().enumerate() {
         let ms = format_mac_str(&p.mac);
+        let mut apps_sig = String::new();
+        for &aid in &p.app_ids {
+            if aid == 0 {
+                break;
+            }
+            if !apps_sig.is_empty() {
+                apps_sig.push(',');
+            }
+            let _ = write!(apps_sig, "{aid}");
+        }
+        if apps_sig.is_empty() {
+            apps_sig.push('0');
+        }
         let _ = write!(
             sb,
             "r{}={}:{}:{:x}:{}:{}:{:x}:{}:{}:{}:{}:{:x};",
@@ -865,7 +1357,7 @@ pub fn build_mac_guard_sig(
             p.start_min,
             p.end_min,
             p.cat_mask,
-            p.app_ids[0],
+            apps_sig,
             p.quota_min,
             p.quota_mb,
             p.target_q,
@@ -1008,6 +1500,33 @@ pub fn build_nft_table_with_app_blocks(
     blocked_app_ports: &[BlockedPortRule],
     stderr_cb: &mut dyn FnMut(&str),
 ) -> String {
+    build_nft_table_with_app_overrides(
+        doc,
+        wan_sec,
+        is_smart,
+        eff,
+        arps,
+        leases,
+        neigh6,
+        false,
+        blocked_app_ports,
+        stderr_cb,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_nft_table_with_app_overrides(
+    doc: Option<&UciDoc>,
+    wan_sec: Option<&UciSec>,
+    is_smart: bool,
+    eff: &[EffMacPol],
+    arps: &[ArpEntry],
+    leases: &[LeaseEntry],
+    neigh6: &[ArpEntry],
+    force_has_app_block: bool,
+    blocked_app_ports: &[BlockedPortRule],
+    stderr_cb: &mut dyn FnMut(&str),
+) -> String {
     const STEMS: [&str; 9] = [
         "zte_q0", "zte_q1", "zte_q2", "zte_q3", "zte_q4", "zte_q5", "zte_game", "zte_bulk",
         "zte_bt",
@@ -1016,7 +1535,8 @@ pub fn build_nft_table_with_app_blocks(
         0x5300_18c0, 0x5300_18c1, 0x5300_18c2, 0x5300_18c3, 0x5300_18c4, 0x5300_18c5,
         0x5300_1ac1, 0x5300_1cc6, 0x5300_18e7,
     ];
-    let has_app_block = !blocked_app_ports.is_empty()
+    let has_app_block = force_has_app_block
+        || !blocked_app_ports.is_empty()
         || doc
             .map(|d| collect_uci_app_rules(d).iter().any(|r| r.action == "block"))
             .unwrap_or(false);
@@ -1031,7 +1551,7 @@ pub fn build_nft_table_with_app_blocks(
          \tset zte_block_ip4 { type ipv4_addr; }\n\
          \tset zte_block_ip6 { type ipv6_addr; }\n",
     );
-    if has_app_block {
+    if is_smart || has_app_block {
         nb.push_str(
             "\tset zte_app_block4 { type ipv4_addr; flags interval,timeout; timeout 2h; }\n\
              \tset zte_app_block6 { type ipv6_addr; flags interval,timeout; timeout 2h; }\n",
@@ -1052,11 +1572,13 @@ pub fn build_nft_table_with_app_blocks(
         "\tchain mac_guard {\n\
          \t\ttype filter hook forward priority filter - 10; policy accept;\n",
     );
-    if has_app_block {
+    if is_smart || has_app_block {
         nb.push_str(
             "\t\tip daddr @zte_app_block4 counter ct mark set 0x5300fffe comment \"SQM_RULE:L7_App_Policy_Drop\"\n\
              \t\tip6 daddr @zte_app_block6 counter ct mark set 0x5300fffe comment \"SQM_RULE:L7_App_Policy_Drop\"\n",
         );
+    }
+    if has_app_block {
         for bp in blocked_app_ports {
             let protos: &[&str] = match bp.proto {
                 6 => &["tcp"],
@@ -1606,6 +2128,31 @@ pub fn build_apply_kcmd_prefix(
     stage_enabled_zero: bool,
     stderr_cb: &mut dyn FnMut(&str),
 ) -> String {
+    build_apply_kcmd_prefix_with_ikuai(
+        doc,
+        &[],
+        wan,
+        params,
+        wan_l3,
+        tz_min,
+        pols,
+        stage_enabled_zero,
+        stderr_cb,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_apply_kcmd_prefix_with_ikuai(
+    doc: &UciDoc,
+    ikuai_pols: &[IkuaiOafAppPolicy],
+    wan: &UciSec,
+    params: &ApplyParams,
+    wan_l3: &str,
+    tz_min: i32,
+    pols: &[ParsedMacPol],
+    stage_enabled_zero: bool,
+    stderr_cb: &mut dyn FnMut(&str),
+) -> String {
     let mut kcmd = String::with_capacity(4096);
     let safe_wan_l3 = if !wan_l3.is_empty() && (wan_l3 == "auto" || valid_ifname(wan_l3)) {
         wan_l3
@@ -1681,7 +2228,7 @@ pub fn build_apply_kcmd_prefix(
     }
 
     if params.is_smart {
-        emit_kernel_app_limits(doc, &mut kcmd);
+        emit_kernel_app_limits_with_ikuai(doc, ikuai_pols, &mut kcmd);
     } else {
         kcmd.push_str("flow-cap clear-l7\n");
     }

@@ -13,12 +13,12 @@ case "$G100_VARIANT" in
 	17n3|464m)
 		MIG_DEVICE="zte_g100s-17n3-migrate"
 		MIG_DTB_NAME="zx279133-zte-g100s-17n3-migrate.dtb"
-		DEF_OUT_NAME="FerroOS-G100-17N3-6.0.0-transit.itb"
+		DEF_OUT_NAME="FerroOS-G100-17N3-6.0.1-transit.itb"
 		;;
 	17n6)
 		MIG_DEVICE="zte_g100p-17n6-migrate"
 		MIG_DTB_NAME="zx279133-zte-g100p-17n6-migrate.dtb"
-		DEF_OUT_NAME="FerroOS-G100-17N6-6.0.0-transit.itb"
+		DEF_OUT_NAME="FerroOS-G100-17N6-6.0.1-transit.itb"
 		;;
 	*)
 		echo "Unknown G100_VARIANT=$G100_VARIANT (expected 17n3, 464m or 17n6)" >&2

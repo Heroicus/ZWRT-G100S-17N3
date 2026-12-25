@@ -33,7 +33,6 @@ const FIRST_SCREEN_REL_PATHS = new Set([
   'lib/router.js',
   'shell/app-shell.js',
   'views/overview/index.js',
-  'assets/app-icons.webp',
 ]);
 
 function parseOutDir(argv) {

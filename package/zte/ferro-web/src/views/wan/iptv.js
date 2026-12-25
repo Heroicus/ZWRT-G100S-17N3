@@ -154,7 +154,7 @@ export async function renderIptvTab(ctx) {
     const staticMaskIn = mkIn(iptv.static_netmask || '', '如 255.255.255.0', dis);
     const staticGwIn = mkIn(iptv.static_gateway || '', '可选，如 10.20.30.1', dis);
 
-    const laaIn = mkIn(iptv.laa_mac || iptv.macaddr || '', iptv.suggested_laa_mac ? `默认 ${iptv.suggested_laa_mac}` : '留空自动派生', dis, { style: { flex: '1', minWidth: '0' } });
+    const laaIn = mkIn(iptv.laa_mac || iptv.macaddr || '', iptv.suggested_laa_mac ? `默认 ${iptv.suggested_laa_mac}` : '留空自动派生', dis);
 
     // Conditional panels per auth_type
     const boxNone = h('div', { class: 'hint' }, '自动通过 DHCP 获取专网 IP，不额外发送 Option 60。');
@@ -195,14 +195,14 @@ export async function renderIptvTab(ctx) {
       return b;
     };
 
-    const dialSection = h('div', { class: 'stack soft-panel', style: { gap: '12px' } },
-      h('div', { class: 'spread', style: { gap: '8px' } },
-        h('strong', { style: { fontSize: '13.5px' } }, 'IPTV 拨号与认证方式'),
+    const dialSection = h('div', { class: 'stack soft-panel' },
+      h('div', { class: 'spread' },
+        h('strong', { class: 'sub-head' }, 'IPTV 拨号与认证方式'),
         mkDialBadge()),
       renderField('认证方式', authSel),
       boxNone, boxAscii, boxHex, boxAuth, boxPppoe, boxStatic,
-      renderField('克隆机顶盒 MAC / 专用 MAC', h('div', { class: 'row', style: { flexWrap: 'nowrap', gap: '6px' } }, laaIn,
-        renderButton('随机', 'btn-sm', () => { laaIn.value = genLaaMac(); localDirty = true; }, { disabled: dis, style: { height: '38px' } })), 'IPoE BRAS 常绑定机顶盒 MAC，留空自动派生或避免主线冲突'));
+      renderField('克隆机顶盒 MAC / 专用 MAC', h('div', { class: 'input-action-row' }, laaIn,
+        renderButton('随机', 'btn-sm', () => { laaIn.value = genLaaMac(); localDirty = true; }, { disabled: dis })), 'IPoE BRAS 常绑定机顶盒 MAC，留空自动派生或避免主线冲突'));
 
     // Advanced DHCP / VLAN options
     const hostnameIn = mkIn(iptv.hostname || '', '留空不发送', dis);
@@ -241,9 +241,37 @@ export async function renderIptvTab(ctx) {
     authSel.addEventListener('change', syncDialUi);
     syncDialUi();
 
-    const portHost = h('div', { class: 'stack', style: { gap: '8px' } });
-    const portGrid = h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(112px, 1fr))', gap: '8px' } });
+    const portHost = h('div', { class: 'stack wan-tight-stack' });
+    const portGrid = h('div', { class: 'iptv-port-grid' });
     const portHint = h('div', { class: 'hint' });
+
+    const pipeHost = h('div', { class: 'iptv-pipe' });
+    const MODE_SHORT = { ipoe_bridge: '二层桥接', ipoe_route: '路由专网', ipoe_wan_only: '仅 WAN 代理' };
+    const AUTH_SHORT = { none: 'DHCP 免认证', ascii: 'Opt60 文本', hex: 'Opt60 Hex', auth: '动态 Opt60', pppoe: 'PPPoE 拨号', static_unauth: '静态 IP' };
+    function drawPipeline() {
+      clearEl(pipeHost);
+      const on = Boolean(enChk.checked);
+      const v = String(vidIn.value || iptv.vlan_id || 45).trim();
+      const mv = String(mvidIn.value || '').trim();
+      const m = modeSel.value;
+      const needDial = m !== 'ipoe_bridge' || bridgeIpoeChk.checked;
+      const bound = (m === 'ipoe_bridge' || m === 'ipoe_route') ? [...selPorts].filter((p) => p !== brPort) : [];
+      const proxies = [igmpChk.checked && 'IGMP', msdChk.checked && 'zte_msd', omcChk.checked && 'omcproxy'].filter(Boolean);
+      const node = (step, title, main, sub, tone) => h('div', { class: `metric-cell iptv-pipe-node${on ? '' : ' is-off'}` },
+        h('div', { class: 'spread' }, h('span', { class: 'mono t-micro t-muted' }, step), renderBadge(on ? tone : 'muted', title)),
+        h('strong', { class: 'mono t-body' }, main),
+        h('span', { class: 't-micro t-muted' }, sub));
+      const arrow = () => h('span', { class: 'iptv-pipe-arrow mono t-muted', 'aria-hidden': 'true' }, '→');
+      pipeHost.appendChild(node('01 UPLINK', 'PON / 光口', `VLAN ${v || '--'}${mv && mv !== '0' ? ` + MCAST ${mv}` : ''}`,
+        [vlanPrioIn.value.trim() && `PCP ${vlanPrioIn.value.trim()}`, mcastPrioIn.value.trim() && `MPCP ${mcastPrioIn.value.trim()}`].filter(Boolean).join(' · ') || '802.1Q 单/双标签接入', 'info'));
+      pipeHost.appendChild(arrow());
+      pipeHost.appendChild(node('02 ENGINE', MODE_SHORT[m] || m, needDial ? (AUTH_SHORT[authSel.value] || authSel.value) : '透明二层直通',
+        routerDialActive && iptv.ipoe_ip ? `已分配 ${iptv.ipoe_ip}` : (needDial ? '路由器专网建链' : '由机顶盒自主拨号'), routerDialActive && iptv.ipoe_up ? 'ok' : 'info'));
+      pipeHost.appendChild(arrow());
+      pipeHost.appendChild(node('03 EGRESS', bound.length ? `${bound.length} 专口` : '软代理',
+        bound.length ? bound.map((x) => x.toUpperCase()).join(' · ') : (proxies.length ? proxies.join(' / ') : '未绑定出口'),
+        proxies.length ? `组播组件：${proxies.join(' · ')}` : '未启用组播代理', bound.length || proxies.length ? 'ok' : 'warn'));
+    }
 
     function drawPorts() {
       clearEl(portGrid);
@@ -264,19 +292,20 @@ export async function renderIptvTab(ctx) {
             else selPorts.add(p);
             localDirty = true;
             drawPorts();
+            drawPipeline();
           },
         },
         h('div', { class: 'spread', style: { width: '100%' } },
-          h('strong', { class: 'mono', style: { fontSize: '13.5px' } }, p.toUpperCase()),
+          h('strong', { class: 'mono t-sub' }, p.toUpperCase()),
           on ? renderBadge('info', 'IPTV') : usedBr ? renderBadge('warn', '桥接') : renderBadge('muted', 'LAN')),
         h('span', { class: 'hint' }, usedBr ? '光猫桥接口' : on ? '已绑机顶盒' : lock ? '保留管理口' : (p === 'lan1' ? '2.5G 可选' : '千兆可选'))));
       }
       if (m === 'ipoe_bridge' && selPorts.size === 0) {
         portHint.textContent = '二层桥接须至少绑定 1 个物理口（自动保留 1 个 LAN 管理口）。';
-        portHint.style.color = 'var(--amber)';
+        portHint.className = 'hint t-warn';
       } else {
         portHint.textContent = selPorts.size ? `已绑定 ${[...selPorts].map((x) => x.toUpperCase()).join('、')}，停用后自动归还局域网。` : '路由模式不选口时仅通过单播/组播代理观看。';
-        portHint.style.color = 'var(--muted)';
+        portHint.className = 'hint';
       }
     }
     portHost.appendChild(h('div', { class: 'field' }, h('label', null, '绑定机顶盒物理网口'), portGrid, portHint));
@@ -294,7 +323,7 @@ export async function renderIptvTab(ctx) {
           }
           localDirty = true;
           presetHint.textContent = `已填充「${sp.label}」（${sp.desc}），核对后请保存`;
-          drawPorts(); syncPills(); syncDialUi();
+          drawPorts(); syncPills(); syncDialUi(); drawPipeline();
         },
       }, sp.label);
       return { sp, btn };
@@ -303,10 +332,10 @@ export async function renderIptvTab(ctx) {
       const v = Number(vidIn.value), mv = Number(mvidIn.value || 0), m = modeSel.value;
       for (const { sp, btn } of pills) btn.className = `scenario-pill${m === sp.preset && v === sp.vlan_id && mv === sp.mcast_vlan ? ' active' : ''}`;
     };
-    modeSel.addEventListener('change', () => { drawPorts(); syncPills(); syncDialUi(); });
-    vidIn.addEventListener('input', syncPills);
-    mvidIn.addEventListener('input', syncPills);
-    drawPorts(); syncPills();
+    modeSel.addEventListener('change', () => { drawPorts(); syncPills(); syncDialUi(); drawPipeline(); });
+    for (const el of [vidIn, mvidIn, vlanPrioIn, mcastPrioIn]) el.addEventListener('input', () => { syncPills(); drawPipeline(); });
+    for (const el of [enChk, bridgeIpoeChk, authSel, igmpChk, msdChk, omcChk]) el.addEventListener('change', drawPipeline);
+    drawPorts(); syncPills(); drawPipeline();
 
     const errHost = h('div', null);
     const saveBtn = h('button', { type: 'submit', class: 'btn btn-sm btn-primary', disabled: dis }, '保存并应用');
@@ -441,11 +470,12 @@ export async function renderIptvTab(ctx) {
       },
     },
     renderCard(
-      mkHead('IPTV 专网', renderBadge(iptv.enabled ? 'ok' : 'muted', iptv.enabled ? `已启用 · VLAN ${iptv.vlan_id || 45}` : '未启用'), saveBtn),
-      h('div', { class: 'stack', style: { gap: '16px' } },
+      mkHead('IPTV 专网', renderBadge(iptv.enabled ? 'ok' : 'muted', iptv.enabled ? `已启用 · VLAN ${iptv.vlan_id || 45}` : '未启用', Boolean(iptv.enabled)), saveBtn),
+      h('div', { class: 'stack' },
         errHost,
+        pipeHost,
         h('div', { class: 'scenario-bar' },
-          h('div', { class: 'stack', style: { gap: '2px' } }, h('strong', { style: { fontSize: '13.5px' } }, '运营商参考预设'), presetHint),
+          h('div', { class: 'stack wan-tight-stack' }, h('strong', { class: 'sub-head' }, '运营商参考预设'), presetHint),
           h('div', { class: 'scenario-pills' }, ...pills.map((x) => x.btn))),
         renderSwitchRow('启用 IPTV 专网', '开启建立隔离通道，关闭自动归还已绑网口', enChk),
         h('div', { class: 'form-grid' },

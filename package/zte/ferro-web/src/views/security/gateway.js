@@ -1,29 +1,25 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 4.2 Global Proxy Workspace, Captive Portal, PPPoE Server & Shared Security Helpers
+// FerroOS 6.0.1 Global Proxy Workbench, Captive Portal, PPPoE Server & Shared Security Helpers
 
 import {
   h, copyText, clearEl, renderButton as mkBtn, renderModalActions as mkFoot,
   renderSwitchRow, renderSelect, renderPasswordToggle, fmtTimestamp as fmtTs,
   fmtBytes, fmtDuration, renderAlert, renderBadge, renderCard, renderDataTable,
-  renderStatTile,
+  renderStatTile, renderTabs,
 } from '../../lib/ui-kit.js';
 import { openMihomoUpload } from '../../lib/mihomo-upload.js';
 
-export const ROW_END = { justifyContent: 'flex-end', gap: '6px' };
-export const SOFT_BOX = { padding: '12px 14px', borderRadius: '12px', background: 'var(--soft)', border: '1px solid var(--line)' };
 export const LONG_OPTS = { timeoutMs: 60000 };
 export const INSTALL_OPTS = { timeoutMs: 180000 };
 export const SEC_API = '/api/security/';
 
-const MUTED = { fontSize: '12px', color: 'var(--muted)' };
-const ENGINE_GRID = { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))', gap: '14px' };
 const P_HTTP = ['http', '://'].join('');
 const P_HTTPS = ['https', '://'].join('');
 const UNSAFE_RE = /[\x00-\x1f\x7f'"`$;|&]/;
 
 export const isReplay = (ctx) => Boolean(ctx.api?.isReplayMode?.() || ctx.store?.getState?.()?.viewMode === 'replay');
 export const errMsg = (e) => String(e?.message || e || '未知错误');
-export const muted = (t, mono) => h('div', { class: mono ? 'mono' : null, style: MUTED }, t);
+export const muted = (t, mono) => h('div', { class: mono ? 'mono t-caption t-muted' : 't-caption t-muted' }, t);
 export const fmtNum = (n) => (Number.isFinite(Number(n || 0)) ? Number(n || 0).toLocaleString('en-US') : '0');
 export const statusDot = (t = 'muted') => h('span', { class: `status-dot${t && t !== 'muted' && t !== 'neutral' ? ` is-${t}` : ''}` });
 export const stk = (...c) => h('div', { class: 'stack' }, ...c);
@@ -35,9 +31,16 @@ export const intRange = (v, lo, hi) => { const n = Number(v); return Number.isIn
 export const sBtn = (l, cls, fn, dis) => mkBtn(l, cls, fn, dis ? { disabled: true } : undefined);
 export const subBtn = (l, dis) => h('button', { type: 'submit', class: 'btn btn-primary', disabled: Boolean(dis) }, l);
 export const extA = (href, text, cls = 'btn btn-sm') => h('a', { href, target: '_blank', rel: 'noopener noreferrer', class: cls }, text);
-export const headB = (title, tone, text, dot) => h('span', { class: 'row', style: { gap: '8px' } }, dot ? statusDot(dot) : null, h('h3', null, title), text != null ? renderBadge(tone, text) : null);
+export const headB = (title, tone, text, dot = false) => h('span', { class: 'row', style: { gap: '8px' } },
+  h('h3', null, title),
+  text != null ? renderBadge(tone, text, Boolean(dot)) : null);
 export const detailsBox = (sum, body, open = false) => h('details', { class: 'details-card', open: Boolean(open) }, h('summary', null, sum), h('div', { class: 'details-body stack' }, body));
 export const tiles = (a) => h('div', { class: 'stat-grid' }, ...a.map(([l, v, s, t]) => renderStatTile(l, v, s, t)));
+export const telGrid = (items, cols = 4) => h('div', { class: cols === 3 ? 'sec-tel-grid is-3' : 'sec-tel-grid' },
+  ...items.map(([label, val, sub, tone]) => h('div', { class: `sec-tel-cell${tone && tone !== 'neutral' ? ` is-${tone}` : ''}` },
+    h('div', { class: 'sec-tel-label' }, label),
+    h('div', { class: 'sec-tel-val' }, val),
+    sub ? h('div', { class: 'sec-tel-sub mono' }, sub) : null)));
 export const mIn = (v, ph, dis, ex = {}) => mkInput({ class: 'input mono', value: v ?? '', placeholder: ph, disabled: dis, ...ex });
 export const nIn = (v, min, max, ph, dis) => mIn(v != null && v !== '' ? String(v) : '', ph, dis, { type: 'number', min, max });
 
@@ -81,11 +84,11 @@ export function inlineToggle(checked, disabled, onToggle, aria) {
 }
 
 export function mkSecret({ label, placeholder, hasSaved, savedText = '已保存', clearText = '', disabled = false }) {
-  const input = mkInput({ class: 'input mono', type: 'password', autocomplete: 'new-password', placeholder, disabled: Boolean(disabled), style: { flex: '1', minWidth: 0 } });
+  const input = mkInput({ class: 'input mono', type: 'password', autocomplete: 'new-password', placeholder, disabled: Boolean(disabled) });
   const clearChk = h('input', { type: 'checkbox', disabled: Boolean(disabled), onChange: () => { if (clearChk.checked) input.value = ''; input.disabled = Boolean(disabled) || clearChk.checked; } });
-  const wrap = h('div', { class: 'stack', style: { gap: '6px', minWidth: 0 } },
-    mkField(label, h('div', { class: 'row', style: { flexWrap: 'nowrap', gap: '8px' } }, input, renderPasswordToggle(input)), renderBadge(hasSaved ? 'ok' : 'muted', hasSaved ? savedText : '未配置')),
-    hasSaved && clearText ? h('label', { class: 'row', style: { gap: '6px', ...MUTED, cursor: disabled ? 'not-allowed' : 'pointer' } }, clearChk, h('span', null, clearText)) : null
+  const wrap = h('div', { class: 'stack', style: { gap: '6px' } },
+    mkField(label, h('div', { class: 'sec-input-row' }, input, renderPasswordToggle(input)), renderBadge(hasSaved ? 'ok' : 'muted', hasSaved ? savedText : '未配置')),
+    hasSaved && clearText ? h('label', { class: 'row t-caption t-muted', style: { gap: '6px', cursor: disabled ? 'not-allowed' : 'pointer' } }, clearChk, h('span', null, clearText)) : null
   );
   return { wrap, input, clearChk };
 }
@@ -161,7 +164,7 @@ const mkBusy = () => {
 
 export function installBanner(ctx, title, desc, pkg, btnText, reload, dis, cls = 'btn-sm btn-primary', track = null) {
   const b = sBtn(btnText, cls, () => (track ? track(() => installPkg(ctx, pkg, b, pkg, reload)) : installPkg(ctx, pkg, b, pkg, reload)), dis);
-  return h('div', { class: 'ota-box ota-box-hi spread', style: { gap: '12px', flexWrap: 'wrap' } }, h('div', { class: 'stack', style: { gap: '3px' } }, h('strong', { style: { color: 'var(--accent)' } }, title), muted(desc)), b);
+  return h('div', { class: 'ota-box ota-box-hi spread' }, h('div', { class: 'stack', style: { gap: '2px' } }, h('strong', { class: 't-sub t-accent' }, title), muted(desc)), b);
 }
 
 export async function postAct(ctx, url, body, okMsg, reload, btn, opts = LONG_OPTS) {
@@ -181,7 +184,7 @@ export const cfmBtn = (ctx, lbl, title, message, url, body, okMsg, reload, dis, 
     onConfirm: async () => { const r = await ctx.api.post(url, body, LONG_OPTS); ctx.store.toast(r?.message || okMsg, 'ok'); await reload(); },
   }), dis);
 
-export const editDel = (onEdit, delBtn, dis) => h('div', { class: 'row', style: ROW_END }, sBtn('编辑', 'btn-sm', onEdit, dis), delBtn);
+export const editDel = (onEdit, delBtn, dis) => h('div', { class: 'row sec-row-end' }, sBtn('编辑', 'btn-sm', onEdit, dis), delBtn);
 
 const validMac = (m) => /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(String(m || '').trim().replace(/-/g, ':'));
 function uiUrl(port, p = '/ui') {
@@ -192,7 +195,7 @@ function uiUrl(port, p = '/ui') {
 }
 
 // ============================================================================
-// 1. Global Proxy Workspace (Option A: Hardware IPsec-GW + Option B: Proxy Cores)
+// 1. Global Proxy Workbench (Option A: BTTL SEC IPsec-GW + Option B: Proxy Cores)
 // ============================================================================
 
 function openIpsecGwModal(ctx, gw, reload) {
@@ -244,7 +247,7 @@ function renderIpsecGwSection(ctx, gw, reload, activeProxy, track = null) {
   const ready = rf.filter(Boolean).length;
   const rSz = Number(gw.geoip_v4_bytes || gw.geoip_v4_size || 0) + Number(gw.geoip_v6_bytes || gw.geoip_v6_size || 0) + Number(gw.cn_domains_bytes || gw.cn_domains_size || 0);
   const tone = !inst ? 'warn' : up ? 'ok' : en ? 'warn' : 'muted';
-  const lbl = !inst ? '未安装' : hwActive ? '在线 · 硬解生效' : up ? '隧道在线' : en ? '待建连' : '已关闭';
+  const lbl = !inst ? '未安装' : hwActive ? 'ESTABLISHED · HW' : up ? 'ESTABLISHED' : en ? 'STANDBY' : 'OFFLINE';
   const wrap = (fn) => (track ? track(fn) : fn());
 
   const runAct = (action, text, trig, onFail) => {
@@ -286,42 +289,55 @@ function renderIpsecGwSection(ctx, gw, reload, activeProxy, track = null) {
   const setMode = (next) => {
     if (rp || !inst || busy || next === (isG ? 'global' : 'split')) return;
     return wrap(async () => {
-      busy = true; sPill.disabled = gPill.disabled = true;
+      busy = true; sBtnMode.disabled = gBtnMode.disabled = true;
       try { const r = await ctx.api.post(`${SEC_API}ipsec-gw`, { action: 'set_mode', route_mode: next }, LONG_OPTS); ctx.store.toast(r?.message || (en ? '路由模式已切换' : '模式已保存（开启生效）'), 'ok'); await reload(); }
-      catch (e) { ctx.store.toast(`切换失败：${errMsg(e)}`, 'danger'); busy = false; sPill.disabled = gPill.disabled = rp || !inst; }
+      catch (e) { ctx.store.toast(`切换失败：${errMsg(e)}`, 'danger'); busy = false; sBtnMode.disabled = gBtnMode.disabled = rp || !inst; }
     });
   };
-  const sPill = h('button', { type: 'button', class: `scenario-pill ${!isG ? 'active' : ''}`.trim(), disabled: rp || !inst, onClick: () => setMode('split') }, '国内直连 / 海外分流');
-  const gPill = h('button', { type: 'button', class: `scenario-pill ${isG ? 'active' : ''}`.trim(), disabled: rp || !inst, onClick: () => setMode('global') }, '全局代理');
+  const sBtnMode = h('button', { type: 'button', class: `subtab${!isG ? ' active' : ''}`, disabled: rp || !inst, onClick: () => setMode('split') }, '国内直连 / 海外分流');
+  const gBtnMode = h('button', { type: 'button', class: `subtab${isG ? ' active' : ''}`, disabled: rp || !inst, onClick: () => setMode('global') }, '全局代理');
+
+  const localEp = gw.xfrm0_v4 || gw.local_v4 || gw.tunnel_v4 || '';
+  const remoteEp = gw.remote_v4 || gw.server_v4 || gw.remote_host || gw.remote_id || '';
+  const mkEpPill = (prefix, val, emptyTxt) => (val
+    ? h('button', { type: 'button', class: 'sec-ep-pill', title: `点击复制 ${val}`, onClick: () => copyText(ctx, val, `已复制 ${val}`) }, `${prefix}${val}`)
+    : h('span', { class: 'sec-ep-pill t-muted' }, `${prefix}${emptyTxt}`));
+
+  const epStrip = h('div', { class: 'sec-panel sec-endpoint-strip' },
+    h('div', { class: 'sec-ep-chain' },
+      mkEpPill('xfrm0 · ', localEp, '未分配'),
+      h('span', { class: 't-caption t-muted mono' }, '⇄'),
+      mkEpPill('', remoteEp, '未配置远端'),
+      renderBadge(hwActive ? 'ok' : gw.hw_enabled ? 'info' : 'muted', gw.hw_enabled ? 'AES-GCM-128 HW' : 'SW XFRM', hwActive)
+    ),
+    h('div', { class: 'subtabs', role: 'group', 'aria-label': '出站分流模式' }, sBtnMode, gBtnMode)
+  );
 
   const rcB = sBtn('重连隧道', 'btn-sm', () => runAct('restart', '重连', rcB), rp || !inst || !en);
   const rlB = sBtn('更新规则库', 'btn-sm', () => runAct('update_rules', '更新规则', rlB), rp || !inst);
 
   return renderCard(
     mkHead(
-      headB('硬件加速 IPsec 分流网关', tone, rowBox(5, statusDot(tone), lbl)),
-      rowBox(10, h('label', { class: 'row', style: { gap: '6px', cursor: rp || !inst ? 'not-allowed' : 'pointer' } }, muted('开关'), sw), sBtn('节点配置', 'btn-sm btn-primary', () => openIpsecGwModal(ctx, gw, reload), rp))
+      headB('BTTL SEC 硬件加速 IPsec 网关', tone, lbl, true),
+      rowBox(10, h('label', { class: 'row t-caption t-muted', style: { gap: '6px', cursor: rp || !inst ? 'not-allowed' : 'pointer' } }, h('span', null, '开关'), sw), sBtn('节点配置', 'btn-sm btn-primary', () => openIpsecGwModal(ctx, gw, reload), rp))
     ),
     stk(
       !inst ? renderAlert('warn', '未检测到 ferro-ipsec-gw', '请先安装 strongSwan 与 IPsec 网关组件。') : null,
-      h('div', { class: 'spread', style: SOFT_BOX },
-        h('div', { class: 'stack', style: { gap: '3px', minWidth: 0 } },
-          h('strong', { style: { fontSize: '13.5px' } }, '出站分流模式'),
-          muted(isG ? '非局域网 IPv4 流量全部经 xfrm0 硬解隧道转发（自动绕过远端网关）' : '大陆 IP 与国内域名直连，海外流量经 xfrm0 硬件隧道转发')
-        ),
-        h('div', { class: 'scenario-pills' }, sPill, gPill)
-      ),
-      tiles([
-        ['隧道状态', !inst ? '未安装' : up ? '已建立' : en ? '待建连' : '已关闭', [gw.xfrm0_v4, gw.xfrm0_v6].filter(Boolean).join(' · ') || 'xfrm0 接口', tone],
-        ['AES-GCM 硬解', hwActive ? fmtBytes(gw.hw_bytes || 0) : gw.hw_enabled ? '已就绪' : '未启用', hwActive ? `${fmtNum(hwPkts)} 包 · ${fmtNum(hwFbk)} 回退 · ${fmtNum(hwErr)} 错` : '产生隧道流量后统计', hwActive ? (hwErr || hwFbk ? 'warn' : 'ok') : 'neutral'],
-        ['分流命中', inst && en ? fmtBytes(gw.routed_bytes || 0) : '--', inst && en ? `${fmtNum(rtPkts)} 包经 xfrm0` : '开启后统计', en && rtPkts > 0 ? 'info' : 'neutral'],
-        ['GeoIP / 域名库', `${ready} / 3`, `v4 ${rf[0] ? '✓' : '×'} · v6 ${rf[1] ? '✓' : '×'} · 域名 ${rf[2] ? '✓' : '×'}${rSz ? ` (${fmtBytes(rSz)})` : ''}`, ready === 3 ? 'ok' : ready ? 'warn' : 'neutral'],
+      epStrip,
+      telGrid([
+        ['TUNNEL', !inst ? 'UNINSTALLED' : up ? 'ESTABLISHED' : en ? 'STANDBY' : 'OFFLINE', [gw.xfrm0_v4, gw.xfrm0_v6].filter(Boolean).join(' · ') || 'xfrm0 接口', tone === 'muted' ? 'neutral' : tone],
+        ['BTTL HW OFFLOAD', hwActive ? fmtBytes(gw.hw_bytes || 0) : gw.hw_enabled ? 'READY' : 'OFF', hwActive ? `${fmtNum(hwPkts)} pkts · ${fmtNum(hwErr)} err · ${fmtNum(hwFbk)} fbk` : '产生隧道流量后统计', hwActive ? (hwErr || hwFbk ? 'warn' : 'ok') : 'neutral'],
+        ['ROUTED · XFRM0', inst && en ? fmtBytes(gw.routed_bytes || 0) : '--', inst && en ? `${fmtNum(rtPkts)} pkts · ${isG ? 'global' : 'split'}` : '开启后统计', en && rtPkts > 0 ? 'info' : 'neutral'],
+        ['RULE DB', `${ready} / 3`, `v4 ${rf[0] ? '✓' : '×'} · v6 ${rf[1] ? '✓' : '×'} · dom ${rf[2] ? '✓' : '×'}${rSz ? ` (${fmtBytes(rSz)})` : ''}`, ready === 3 ? 'ok' : ready ? 'warn' : 'neutral'],
       ]),
       spread(
-        muted(gw.custom_swanctl ? `手调配置：${(gw.custom_swanctl_files || []).join(', ') || 'custom.conf'}` : (gw.remote_v4 || gw.server_v4 ? `远端：${gw.remote_v4 || gw.server_v4}` : '点击右上角「节点配置」填写服务器')),
+        muted(gw.custom_swanctl ? `custom swanctl: ${(gw.custom_swanctl_files || []).join(', ') || 'custom.conf'}` : (remoteEp ? `IKEv2 PSK · ${remoteEp}` : '点击右上角「节点配置」填写远端服务器'), Boolean(remoteEp || gw.custom_swanctl)),
         rowBox(8, rcB, rlB)
       ),
-      gw.sa_summary ? detailsBox('隧道 SA 摘要（脱敏）', h('div', { class: 'mono', style: { fontSize: '12px', wordBreak: 'break-all' } }, gw.sa_summary)) : null
+      gw.sa_summary ? detailsBox('隧道 SA 摘要（脱敏）', stk(
+        spread(muted('当前活跃 Security Association 摘要'), mkBtn('复制', 'btn-sm btn-ghost', () => copyText(ctx, gw.sa_summary, '已复制 SA 摘要'))),
+        h('pre', { class: 'code-block sec-log-pre' }, gw.sa_summary)
+      )) : null
     )
   );
 }
@@ -332,7 +348,7 @@ const PROXY_CORES = [
   { id: 'sing-box', t: 'Sing-box', sub: '多协议透明代理 (JSON)', cfg: '/etc/sing-box/config.json', off: 1, dw: 9090, dt: 7895, json: 1, wu: 1 },
   { id: 'xray-core', t: 'Xray-core', sub: 'VLESS / Reality (JSON)', cfg: '/etc/xray/config.json', off: 1, dw: 0, dt: 12345, json: 1 },
 ];
-const PROXY_MODES = [{ value: 'tproxy', label: 'TPROXY 透明代理（推荐）' }, { value: 'tun', label: 'TUN 网卡' }, { value: 'mixed', label: 'Mixed 混合端口' }];
+const PROXY_MODES = [{ value: 'tproxy', label: 'TPROXY 透明' }, { value: 'tun', label: 'TUN 网卡' }, { value: 'mixed', label: 'Mixed 混合' }];
 const validSubUrl = (u) => { const s = String(u || '').trim(); const l = s.toLowerCase(); return s.length > 0 && s.length <= 1024 && !/[\x00-\x20\x7f'"`$;|\\<>(){}]/.test(s) && (l.startsWith(P_HTTP) || l.startsWith(P_HTTPS)); };
 
 async function installMihomo(ctx, btn, reload) {
@@ -386,7 +402,7 @@ async function openProxyDrawer(ctx, c, reload, ipsecOn = false, focusSub = false
         message: '方案一硬件 IPsec 已开启，建议先关闭避免路由冲突。仍要启动吗？', onConfirm: fn,
       }));
 
-      const subIn = mkInput({ class: 'input mono', type: 'url', disabled: rp, style: { flex: '1', minWidth: 0 }, placeholder: hasSub ? '已保存（留空刷新或粘贴覆盖）' : `粘贴${c.rec ? 'Clash YAML' : 'JSON'}订阅 (${P_HTTPS}...)` });
+      const subIn = mkInput({ class: 'input mono', type: 'url', disabled: rp, placeholder: hasSub ? '已保存（留空刷新或粘贴覆盖）' : `粘贴${c.rec ? 'Clash YAML' : 'JSON'}订阅 (${P_HTTPS}...)` });
       const subB = sBtn('立即拉取订阅', 'btn-sm btn-primary', async () => {
         const u = subIn.value.trim();
         if (u && !validSubUrl(u)) return warn(ctx, `须以 ${P_HTTP}/${P_HTTPS} 开头`, subIn);
@@ -395,28 +411,52 @@ async function openProxyDrawer(ctx, c, reload, ipsecOn = false, focusSub = false
         await applyCore({ action: 'fetch_sub', ...(u ? { sub_url: u } : {}) }, '拉取订阅', false, subB);
         subB.textContent = o;
       }, rp);
-      const subBox = h('div', { class: 'stack', style: { ...SOFT_BOX, gap: '8px', ...(c.rec || wantFocus ? { background: 'var(--hl)', borderColor: 'var(--hl-border)' } : {}) } },
-        spread(rowBox(8, h('strong', { style: { fontSize: '13.5px' } }, c.rec ? 'Clash 订阅导入' : '订阅导入'), renderBadge(hasSub ? 'ok' : 'muted', hasSub ? '已绑定' : '未绑定')), d?.sub_updated_at ? muted(fmtTs(d.sub_updated_at), true) : null),
-        hasSub && subPrev ? muted(subPrev, true) : null,
-        h('div', { class: 'row', style: { gap: '8px', flexWrap: 'nowrap' } }, subIn, subB),
-        muted(c.rec ? '拉取 Clash YAML（最大 2 MiB），按已保存的 TPROXY 设置同步端口和标记，运行中自动重载。' : '拉取 JSON 订阅（<=2 MiB）或下方手填。')
+      const subBox = h('div', { class: `stack sec-panel${c.rec || wantFocus ? ' sec-panel-hi' : ''}`, style: { gap: '8px' } },
+        spread(rowBox(8, h('strong', { class: 'sub-head' }, c.rec ? 'Clash 订阅导入' : '订阅导入'), renderBadge(hasSub ? 'ok' : 'muted', hasSub ? '已绑定' : '未绑定')), d?.sub_updated_at ? muted(fmtTs(d.sub_updated_at), true) : null),
+        hasSub && subPrev ? h('div', { class: 'sec-chip is-ok', title: subPrev }, subPrev) : null,
+        h('div', { class: 'sec-input-row sec-sub-bar' }, subIn, subB),
+        muted(c.rec ? '拉取 Clash YAML（最大 2 MiB），自动同步 TPROXY 端口与 self_mark，运行中热重载。' : '拉取 JSON 订阅（<=2 MiB）或下方手填配置。')
       );
 
       const enSw = mkSwitch('开机自启动', '重启自动拉起', cfg.enabled ?? d?.enabled ?? false, null, rp);
-      const modeS = mkSelect(PROXY_MODES, String(cfg.mode || d?.mode || 'tproxy').toLowerCase(), { disabled: rp });
+      const rawMode = String(cfg.mode || d?.mode || 'tproxy').toLowerCase();
+      let curMode = PROXY_MODES.some((m) => m.value === rawMode) ? rawMode : 'tproxy';
       const tpIn = nIn(cfg.tproxy_port ?? d?.tproxy_port ?? c.dt, 1, 65535, String(c.dt), rp);
       const wuIn = c.wu ? nIn(cfg.webui_port ?? d?.webui_port ?? c.dw, 0, 65535, '0 关闭', rp) : null;
       const tpField = mkField('TPROXY 端口', tpIn, renderBadge('info', `self_mark: ${mark}`), `出站标记须设为 ${mark} (255)`);
-      const syncM = () => { tpField.style.display = modeS.value === 'tproxy' ? 'flex' : 'none'; };
-      modeS.addEventListener('change', syncM); syncM();
+      const syncM = () => { tpField.style.display = curMode === 'tproxy' ? 'flex' : 'none'; };
+      const modeTabsHost = h('div');
+      const paintModeTabs = () => {
+        clearEl(modeTabsHost);
+        modeTabsHost.appendChild(h('div', { class: 'subtabs', role: 'radiogroup', 'aria-label': '代理模式' },
+          ...PROXY_MODES.map((m) => h('button', {
+            type: 'button',
+            class: `subtab${curMode === m.value ? ' active' : ''}`,
+            disabled: rp,
+            onClick: () => { if (!rp && curMode !== m.value) { curMode = m.value; paintModeTabs(); syncM(); } },
+          }, m.label))));
+      };
+      paintModeTabs();
+      syncM();
 
-      const area = h('textarea', { class: 'textarea mono', rows: 10, spellcheck: false, disabled: rp, placeholder: `完整 ${c.json ? 'JSON' : 'YAML'} 配置（<= 512 KiB，订阅 <= 2 MiB）`, style: { fontSize: '12px', lineHeight: '1.5' } });
+      const area = h('textarea', { class: 'textarea mono sec-cfg-area', rows: 10, spellcheck: false, disabled: rp, placeholder: `完整 ${c.json ? 'JSON' : 'YAML'} 配置（<= 512 KiB，订阅 <= 2 MiB）` });
       area.value = String(d?.config_content ?? cfg.config_content ?? d?.raw_config ?? '');
       let dirty = false;
-      const szB = renderBadge('muted', `${fmtBytes(utf8ByteLen(area.value))} / 512 KB`);
-      area.addEventListener('input', () => { dirty = true; const b = utf8ByteLen(area.value); szB.textContent = `${fmtBytes(b)} / 512 KB`; szB.className = `badge badge-${b > 524288 ? 'danger' : 'muted'}`; });
+      const initBytes = utf8ByteLen(area.value);
+      const szB = renderBadge(initBytes > 524288 ? 'danger' : 'muted', `${fmtBytes(initBytes)} / 512 KB`);
+      const szFill = h('i', { style: { width: `${Math.min(100, Math.round((initBytes / 524288) * 100))}%`, background: initBytes > 524288 ? 'var(--danger)' : initBytes > 409600 ? 'var(--warn)' : 'var(--accent)' } });
+      const szBar = h('div', { class: 'pbar' }, szFill);
+      area.addEventListener('input', () => {
+        dirty = true;
+        const b = utf8ByteLen(area.value);
+        const pct = Math.min(100, Math.round((b / 524288) * 100));
+        szB.textContent = `${fmtBytes(b)} / 512 KB`;
+        szB.className = `badge badge-${b > 524288 ? 'danger' : b > 409600 ? 'warn' : 'muted'}`;
+        szFill.style.width = `${pct}%`;
+        szFill.style.background = b > 524288 ? 'var(--danger)' : b > 409600 ? 'var(--warn)' : 'var(--accent)';
+      });
 
-      const pre = h('pre', { class: 'code-block', style: { maxHeight: '200px' } }, fmtLog(d) || '暂无日志。');
+      const pre = h('pre', { class: 'code-block sec-log-pre' }, fmtLog(d) || '暂无日志。');
       const logB = mkBtn('刷新日志', 'btn-sm', async (ev) => {
         ev.preventDefault(); ev.stopPropagation(); logB.disabled = true;
         try { pre.textContent = fmtLog(rp ? await ctx.api.get(`${APP_API}?app=${encodeURIComponent(c.id)}`) : await ctx.api.post(APP_API, { app: c.id, action: 'logs' })) || '暂无日志。'; }
@@ -425,7 +465,7 @@ async function openProxyDrawer(ctx, c, reload, ipsecOn = false, focusSub = false
 
       const doSave = (restart, btn) => {
         const tp = Number(tpIn.value || c.dt);
-        if (modeS.value === 'tproxy' && !intRange(tp, 1, 65535)) return warn(ctx, 'TPROXY 端口须为 1–65535', tpIn);
+        if (curMode === 'tproxy' && !intRange(tp, 1, 65535)) return warn(ctx, 'TPROXY 端口须为 1–65535', tpIn);
         const wp = c.wu && wuIn.value.trim() ? Number(wuIn.value) : 0;
         if (c.wu && !intRange(wp, 0, 65535)) return warn(ctx, 'WebUI 端口须为 0–65535', wuIn);
         const sendCfg = dirty || utf8ByteLen(area.value) <= 524288;
@@ -434,7 +474,7 @@ async function openProxyDrawer(ctx, c, reload, ipsecOn = false, focusSub = false
         if (sendCfg && c.json && area.value.trim()) {
           try { const v = JSON.parse(area.value); if (!v || typeof v !== 'object' || Array.isArray(v)) throw 0; } catch { return warn(ctx, 'JSON 须为合法对象', area); }
         }
-        const go = () => applyCore({ action: 'save', enabled: enSw.chk.checked, mode: modeS.value, tproxy_port: tp, webui_port: wp, restart, ...(sendCfg ? { config_content: area.value } : {}) }, restart ? '保存并应用' : '保存', restart, btn);
+        const go = () => applyCore({ action: 'save', enabled: enSw.chk.checked, mode: curMode, tproxy_port: tp, webui_port: wp, restart, ...(sendCfg ? { config_content: area.value } : {}) }, restart ? '保存并应用' : '保存', restart, btn);
         return restart ? guardIpsec(go) : go();
       };
 
@@ -455,21 +495,23 @@ async function openProxyDrawer(ctx, c, reload, ipsecOn = false, focusSub = false
       if (!inst && c.id === 'mihomo') {
         ctls.push(sBtn('离线恢复', 'btn-sm', () => openMihomoUpload(ctx, recoverReload, track), rp));
       }
-      if (webH) ctls.push(extA(webH, '打开面板'));
+      if (webH) ctls.push(extA(webH, '打开面板 ↗'));
 
       const s1 = sBtn('保存配置', '', () => doSave(false, s1), rp);
       const s2 = inst ? sBtn('保存并应用', 'btn-primary', () => doSave(true, s2), rp) : null;
       const stTone = !inst ? (hasSaved ? 'warn' : 'muted') : run ? 'ok' : 'muted';
-      const stLabel = !inst ? (hasSaved ? '待恢复内核' : '未安装') : run ? (d?.pid ? `运行中 · PID ${d.pid}` : '运行中') : '已停止';
+      const stLabel = !inst ? (hasSaved ? '待恢复内核' : '未安装') : run ? (d?.pid ? `RUNNING · PID ${d.pid}` : 'RUNNING') : 'STOPPED';
       clearEl(body);
       body.appendChild(stk(
         errHost,
         !inst ? renderAlert('warn', '内核程序未安装，历史配置已安全保留', '您的配置文件与订阅链接均已完整保留，点击「一键恢复内核」即可安装核心并按原配置无损恢复。') : null,
-        h('div', { class: 'spread', style: SOFT_BOX }, rowBox(8, renderBadge(stTone, rowBox(5, statusDot(stTone), stLabel)), muted(cfgP, true)), rowBox(6, ...ctls)),
-        subBox, enSw.row,
-        fgrid(mkField('代理模式', modeS), c.wu ? mkField('WebUI 端口', wuIn, null, '0 关闭') : null),
-        tpField, mkField(`配置 (${cfgP})`, area, szB),
-        h('div', { class: 'row', style: ROW_END }, s1, s2),
+        h('div', { class: 'sec-panel sec-drawer-bar' }, rowBox(8, renderBadge(stTone, stLabel, true), muted(cfgP, true)), rowBox(6, ...ctls)),
+        subBox,
+        enSw.row,
+        mkField('代理模式', modeTabsHost),
+        fgrid(tpField, c.wu ? mkField('WebUI 端口', wuIn, null, '0 关闭') : null),
+        h('div', { class: 'stack', style: { gap: '6px' } }, mkField(`配置 (${cfgP})`, area, szB), szBar),
+        h('div', { class: 'row sec-row-end' }, s1, s2),
         detailsBox(h('span', { class: 'spread', style: { width: '100%' } }, '最近日志（60 行）', logB), pre, Boolean(errBanner))
       ));
       if (wantFocus) setTimeout(() => subIn.focus?.(), 30);
@@ -482,11 +524,14 @@ function buildEnginesCard(ctx, apps, reload, ipsecOn = false, track = null) {
   const rp = isReplay(ctx);
   const map = new Map((apps || []).map((a) => [a.id, a]));
   const running = PROXY_CORES.find((c) => { const a = map.get(c.id); return a?.installed && a?.running; });
+  const anyInstalled = PROXY_CORES.some((c) => Boolean(map.get(c.id)?.installed));
   const savedUninst = PROXY_CORES.find((c) => {
     const a = map.get(c.id);
     return !a?.installed && Boolean(a?.has_saved_config || a?.has_sub_url || Number(a?.config_bytes || 0) > 0);
   });
-  const guide = h('div', { class: 'row', style: { ...SOFT_BOX, gap: '8px', flexWrap: 'wrap' } }, renderBadge('info', '① 一键安装内核'), muted('→'), renderBadge('info', '② 粘贴机场订阅链接 / 配置文件'), muted('→'), renderBadge('ok', '③ 选择模式并开启透明代理'));
+  const guide = !running && !anyInstalled && !savedUninst
+    ? h('div', { class: 'row sec-panel', style: { gap: '8px' } }, renderBadge('info', '① 一键安装内核'), muted('→'), renderBadge('info', '② 导入订阅链接 / 配置'), muted('→'), renderBadge('ok', '③ 选择模式并启动'))
+    : null;
   const wrap = (fn) => (track ? track(fn) : fn());
 
   const cards = PROXY_CORES.map((c) => {
@@ -505,32 +550,46 @@ function buildEnginesCard(ctx, apps, reload, ipsecOn = false, track = null) {
         : [(() => { const b = sBtn(hasSaved ? '一键恢复内核' : '一键安装 Mihomo', 'btn-sm btn-primary', () => wrap(() => installMihomo(ctx, b, reload)), rp); return b; })(),
           hasSaved ? mkBtn('查看配置', 'btn-sm', () => openProxyDrawer(ctx, c, reload, ipsecOn, false, track)) : null,
           sBtn('离线恢复', 'btn-sm btn-ghost', () => openMihomoUpload(ctx, reload, track), rp)].filter(Boolean))
-      : [c.rec ? mkBtn('导入订阅', 'btn-sm btn-primary', () => openProxyDrawer(ctx, c, reload, ipsecOn, true, track)) : null, mkBtn('配置与启停', run && !c.rec ? 'btn-sm btn-primary' : 'btn-sm', () => openProxyDrawer(ctx, c, reload, ipsecOn, false, track)), href ? extA(href, '打开面板', 'btn btn-sm btn-ghost') : null].filter(Boolean);
-    const meta = [mode.toUpperCase(), mode === 'tproxy' ? `TPROXY :${Number(a.tproxy_port || c.dt)}` : '', mode === 'tproxy' ? `self_mark ${a.self_mark || '0xff'}` : '', c.wu && wp > 0 ? `UI :${wp}` : ''].filter(Boolean).join(' · ');
-    const savedInfo = !inst && hasSaved
-      ? `已保留${cfgBytes > 0 ? `配置 (${fmtBytes(cfgBytes)})` : ''}${cfgBytes > 0 && a.has_sub_url ? '与' : ''}${a.has_sub_url ? '订阅' : ''} · ${meta}`
-      : '';
-    const subInfo = a.has_sub_url ? `订阅：${a.sub_url_preview || a.sub_url_host}${a.sub_updated_at ? ` · ${fmtTs(a.sub_updated_at)}` : ''}` : '';
+      : [c.rec ? mkBtn('导入订阅', 'btn-sm btn-primary', () => openProxyDrawer(ctx, c, reload, ipsecOn, true, track)) : null, mkBtn('配置与启停', run && !c.rec ? 'btn-sm btn-primary' : 'btn-sm', () => openProxyDrawer(ctx, c, reload, ipsecOn, false, track)), href ? extA(href, '打开面板 ↗', 'btn btn-sm btn-ghost') : null].filter(Boolean);
+
+    const chips = [];
+    if (inst || hasSaved) {
+      chips.push(h('span', { class: 'sec-chip' }, mode === 'tproxy' ? `TPROXY :${Number(a.tproxy_port || c.dt)}` : mode.toUpperCase()));
+      if (mode === 'tproxy') chips.push(h('span', { class: 'sec-chip' }, `mark ${a.self_mark || '0xff'}`));
+      if (c.wu && wp > 0) chips.push(h('span', { class: 'sec-chip' }, `UI :${wp}`));
+      if (!inst && hasSaved && cfgBytes > 0) chips.push(h('span', { class: 'sec-chip' }, fmtBytes(cfgBytes)));
+    } else {
+      chips.push(h('span', { class: 'sec-chip' }, c.cfg));
+    }
+    const subPrev = a.sub_url_preview || a.sub_url_host || '';
+    if (a.has_sub_url && subPrev) {
+      const subTxt = `${subPrev}${a.sub_updated_at ? ` · ${fmtTs(a.sub_updated_at, false)}` : ''}`;
+      chips.push(h('span', { class: 'sec-chip is-ok', title: subTxt }, subTxt));
+    }
+
     const bTone = !inst ? (hasSaved ? 'warn' : 'muted') : run ? 'ok' : 'info';
-    const bText = !inst ? (hasSaved ? '待恢复内核' : '未安装') : run ? '运行中' : '已安装';
-    return h('div', { class: 'stack', style: { ...SOFT_BOX, gap: '10px', justifyContent: 'space-between', borderColor: run ? 'var(--mint-border)' : (!inst && hasSaved) ? 'var(--amber-border, var(--blue-line))' : c.rec ? 'var(--blue-line)' : 'var(--line)' } },
-      h('div', { class: 'stack', style: { gap: '6px' } },
-        spread(rowBox(6, h('strong', { style: { fontSize: '15px' } }, c.t), c.rec ? renderBadge('info', '推荐') : null, !inst && hasSaved ? renderBadge('ok', '已保留配置') : null), renderBadge(bTone, bText)),
+    const bText = !inst ? (hasSaved ? '待恢复内核' : '未安装') : run ? 'RUNNING' : '已安装';
+    const cardCls = `sec-engine-card${run ? ' is-running' : (!inst && hasSaved) ? ' is-saved' : c.rec ? ' is-rec' : ''}`;
+    return h('div', { class: cardCls },
+      h('div', { class: 'stack', style: { gap: '8px' } },
+        spread(
+          rowBox(6, h('strong', { class: 'sub-head' }, c.t), c.rec ? renderBadge('info', '推荐') : null, !inst && hasSaved ? renderBadge('ok', '已保留配置') : null),
+          renderBadge(bTone, bText, run)
+        ),
         muted(c.sub),
-        h('div', { class: 'mono', style: { fontSize: '11.5px', color: 'var(--sub)' } }, inst ? meta : (savedInfo || c.cfg)),
-        subInfo ? h('div', { class: 'mono', style: { fontSize: '11.5px', color: 'var(--green)' } }, subInfo) : null
+        h('div', { class: 'sec-chips' }, ...chips)
       ),
-      rowBox(8, ...acts)
+      h('div', { class: 'sec-card-foot' }, ...acts)
     );
   });
 
   return renderCard(
-    mkHead(headB('机场订阅代理内核', running ? 'ok' : savedUninst ? 'warn' : 'muted', running ? `${running.t} 运行中` : savedUninst ? `${savedUninst.t} 已保留配置 · 待恢复` : '未启用')),
+    mkHead(headB('机场订阅代理内核', running ? 'ok' : savedUninst ? 'warn' : 'muted', running ? `${running.t} 运行中` : savedUninst ? `${savedUninst.t} 已保留配置 · 待恢复` : '未启用', Boolean(running))),
     stk(
       guide,
       savedUninst ? renderAlert('warn', `已保留 ${savedUninst.t} 配置与订阅`, '系统升级后已完整保留原有配置文件与订阅信息，点击「一键恢复内核」即可无损恢复运行，也可先点击「查看配置」核对。') : null,
       ipsecOn ? renderAlert('warn', '硬件 IPsec 运行中', '与透明代理互斥，建议先切回方案一关闭 IPsec。') : null,
-      h('div', { style: ENGINE_GRID }, ...cards)
+      h('div', { class: 'sec-engine-grid' }, ...cards)
     )
   );
 }
@@ -557,25 +616,25 @@ export async function renderGlobalProxyView(ctx) {
 
     const gwNode = gwOk ? renderIpsecGwSection(ctx, gw, reload, activeProxy || null, track) : renderLoadError('硬件加速 IPsec 分流网关', gwRes.reason, reload);
     const engNode = appRes.status === 'rejected' ? renderLoadError('机场订阅代理内核', appRes.reason, reload) : buildEnginesCard(ctx, apps, reload, ipsecEn, track);
-    const ipB = !gwOk ? ['warn', '异常'] : !gw.installed ? ['warn', '未安装'] : hwOn ? ['ok', '运行中 · 硬解'] : ipsecUp ? ['ok', '运行中'] : ipsecEn ? ['warn', '待建连'] : ['muted', '未开启'];
-    const pxB = anyRun ? ['ok', `运行中 · ${anyRun.t}`] : anySavedProxy ? ['warn', `已保留配置 · ${anySavedProxy.t}`] : ['muted', '未启用'];
+    const ipB = !gwOk ? ['warn', '异常'] : !gw.installed ? ['warn', '未安装'] : hwOn ? ['ok', 'RUNNING · HW'] : ipsecUp ? ['ok', 'ESTABLISHED'] : ipsecEn ? ['warn', '待建连'] : ['muted', '未开启'];
+    const pxB = anyRun ? ['ok', `RUNNING · ${anyRun.t}`] : anySavedProxy ? ['warn', `待恢复 · ${anySavedProxy.t}`] : ['muted', '未启用'];
 
     const panel = h('div');
     const btns = [];
     const sync = () => {
-      for (const b of btns) Object.assign(b.el.style, { background: b.id === tab ? 'var(--hl)' : 'var(--paper)', borderColor: b.id === tab ? 'var(--blue)' : 'var(--border)', boxShadow: b.id === tab ? 'var(--ring)' : 'var(--shadow)' });
+      for (const b of btns) b.el.className = `sec-plan-btn${b.id === tab ? ' is-active' : ''}`;
       clearEl(panel); panel.appendChild(tab === 'proxy' ? engNode : gwNode);
     };
-    const mkScen = (id, title, [t, l], desc) => {
-      const el = h('button', { type: 'button', style: { ...SOFT_BOX, borderWidth: '1.5px', textAlign: 'left', cursor: 'pointer', display: 'flex', flexDirection: 'column', gap: '6px' }, onClick: () => { if (tab !== id) { tab = vs.proxyTab = id; sync(); } } },
-        spread(h('strong', { style: { fontSize: '14px', color: 'var(--ink)' } }, title), renderBadge(t, rowBox(5, statusDot(t), l))),
-        muted(desc)
+    const mkScen = (id, title, [t, l], spec) => {
+      const el = h('button', { type: 'button', class: 'sec-plan-btn', onClick: () => { if (tab !== id) { tab = vs.proxyTab = id; sync(); } } },
+        spread(h('strong', { class: 'sub-head' }, title), renderBadge(t, l, t === 'ok')),
+        muted(spec, true)
       );
       btns.push({ id, el }); return el;
     };
-    const sw = h('div', { style: ENGINE_GRID },
-      mkScen('ipsec', '方案一 · 自建 VPS 专线（硬件加速 IPsec）', ipB, '对接自建海外 IPsec VPS · 中兴 BTTL 芯片硬解 AES-GCM，低延迟零 CPU 占用，不支持 Clash 订阅'),
-      mkScen('proxy', '方案二 · 机场订阅代理（Mihomo / Sing-box / Xray）', pxB, '对接第三方机场 Clash / VLESS / Reality 订阅 · 与硬件 IPsec 二选一互斥')
+    const sw = h('div', { class: 'sec-plan-grid' },
+      mkScen('ipsec', '方案一 · 自建 VPS 专线（BTTL IPsec）', ipB, 'BTTL SEC AES-GCM HW · xfrm0 · 零 CPU 占用'),
+      mkScen('proxy', '方案二 · 机场订阅代理（Mihomo / Sing-box / Xray）', pxB, 'Clash YAML / VLESS / Reality · TPROXY / TUN')
     );
     sync();
     return stk(sw, panel);
@@ -607,7 +666,7 @@ function openVoucherModal(ctx, reload) {
     await postAct(ctx, `${SEC_API}portal`, { action: 'add_voucher', code, note: nIn2.value.trim(), ttl_min: +tIn.value, max_uses: +mIn3.value, enabled: enSw.chk.checked }, `授权码「${code}」已创建`, async () => { ctx.store.closeModal(); await reload(); }, saveB);
   });
   ctx.store.openModal('新增授权码', stk(
-    mkField('授权码', h('div', { class: 'row', style: { flexWrap: 'nowrap', gap: '8px' } }, cIn, mkBtn('随机', 'btn-sm', () => { cIn.value = genCode(); }))),
+    mkField('授权码', h('div', { class: 'sec-input-row' }, cIn, mkBtn('随机', 'btn-sm', () => { cIn.value = genCode(); }))),
     mkField('备注', nIn2), fgrid(mkField('时长 (分钟)', tIn), mkField('最大次数', mIn3)), enSw.row
   ), mkFoot(ctx, saveB));
 }
@@ -657,7 +716,7 @@ export async function renderPortalTab(ctx, externalReload) {
     const saveB = subBtn('保存并生效', rp);
 
     const cfgCard = renderCard(
-      mkHead(headB('访客认证 Web Portal', stT, stL), mkBtn('预览认证页', 'btn-sm', () => globalThis.open?.('/portal', '_blank', 'noopener,noreferrer'))),
+      mkHead(headB('访客认证 Web Portal', stT, stL, active), mkBtn('预览认证页', 'btn-sm', () => globalThis.open?.('/portal', '_blank', 'noopener,noreferrer'))),
       h('form', {
         class: 'stack',
         onSubmit: async (ev) => {
@@ -702,7 +761,7 @@ export async function renderPortalTab(ctx, externalReload) {
       { label: '操作', align: 'right', render: (r) => cfmBtn(ctx, '删除', '删除授权码', `确定删除「${r.code}」吗？`, `${SEC_API}portal`, { action: 'delete_voucher', code: r.code }, `已删除 ${r.code}`, reload, rp) },
     ], vouchers, '暂无授权码');
     const addV = sBtn('+ 新增授权码', 'btn-sm btn-primary', () => openVoucherModal(ctx, reload), rp);
-    const vCard = mode === 'voucher' ? renderCard(mkHead(headB('限时授权码', vOk ? 'info' : 'muted', `${vOk}/${vouchers.length} 有效`), addV), vTable) : detailsBox(`限时授权码 (${vouchers.length}) · 授权码模式生效`, stk(h('div', { class: 'row', style: ROW_END }, addV), vTable));
+    const vCard = mode === 'voucher' ? renderCard(mkHead(headB('限时授权码', vOk ? 'info' : 'muted', `${vOk}/${vouchers.length} 有效`), addV), vTable) : detailsBox(`限时授权码 (${vouchers.length}) · 授权码模式生效`, stk(h('div', { class: 'row sec-row-end' }, addV), vTable));
 
     const wlCard = renderCard(
       mkHead(headB('免认证 MAC 白名单', 'muted', `${wl.length} 台`), sBtn('+ 添加白名单', 'btn-sm btn-primary', () => openWhitelistModal(ctx, reload), rp)),
@@ -714,8 +773,8 @@ export async function renderPortalTab(ctx, externalReload) {
     );
 
     return stk(
-      tiles([
-        ['门户状态', stL, en && !active ? '未检测到 nftables 规则，请重存' : `${iface} · ${subnet}`, stT === 'muted' ? 'neutral' : stT],
+      telGrid([
+        ['PORTAL 状态', stL, en && !active ? '未检测到 nftables 规则，请重存' : `${iface} · ${subnet}`, stT === 'muted' ? 'neutral' : stT],
         ['认证方式', AUTH_LBL[mode] || mode, `单次 ${ttl} 分钟`, 'info'],
         ['在线访客', String(d.active_session_count ?? sess.length), '已放行终端', sess.length ? 'ok' : 'neutral'],
         ['白名单 / 授权码', `${wl.length} / ${vOk}`, '免认证 / 有效码', vOk || wl.length ? 'info' : 'neutral'],
@@ -797,7 +856,7 @@ export async function renderPppoeServerTab(ctx, externalReload) {
     const saveB = subBtn('保存配置', dis);
 
     const cfgCard = renderCard(
-      mkHead(headB('PPPoE 拨号服务器', tone === 'neutral' ? 'muted' : tone, lbl), svcB),
+      mkHead(headB('PPPoE 拨号服务器', tone === 'neutral' ? 'muted' : tone, lbl, run), svcB),
       h('form', {
         class: 'stack',
         onSubmit: async (ev) => {
@@ -847,7 +906,7 @@ export async function renderPppoeServerTab(ctx, externalReload) {
     );
 
     return stk(
-      tiles([
+      telGrid([
         ['服务状态', lbl, !inst ? '需安装组件' : run ? (d.pid ? `PID ${d.pid}` : '在线') : '已停止', tone],
         ['监听接口', iface, `网关 ${lip}`, 'info'],
         ['地址池', d.pool_end ? `${ps}–${d.pool_end}` : `${ps} (+${pc})`, `MTU ${mtu}${dns1 ? ` · ${dns1}` : ''}`, 'neutral'],

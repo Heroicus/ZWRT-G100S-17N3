@@ -1956,10 +1956,8 @@ pub fn apply_aql_profile(aql_root: &Path, profile: AqlProfile) -> u32 {
         let mut wrote_any = false;
         if lim_path.exists() {
             for (ac, lo, hi) in profile.txq_limits() {
-                if let Ok(mut f) = OpenOptions::new().write(true).open(&lim_path) {
-                    if writeln!(f, "{ac} {lo} {hi}").is_ok() {
-                        wrote_any = true;
-                    }
+                if fs::write(&lim_path, format!("{ac} {lo} {hi}\n")).is_ok() {
+                    wrote_any = true;
                 }
             }
         }
@@ -2319,16 +2317,19 @@ fn decide_fw4_debounce_expiry(net_root: &Path, retries_used: u32) -> (bool, u32,
     }
 }
 
-fn trigger_fw4_reload_if_offloading(paths: &LowlatPaths) {
+static FW4_RELOAD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+fn fw4_reload_bins(paths: &LowlatPaths) -> Option<(PathBuf, PathBuf)> {
     if !firewall_flow_offloading_enabled(paths) {
-        return;
+        return None;
     }
     let fw_init = sysfs::resolve_path("/etc/init.d/firewall");
     let fw4 = sysfs::resolve_path("/sbin/fw4");
-    if !fw_init.exists() || !fw4.exists() {
-        return;
-    }
-    let enabled = Command::new(&fw_init)
+    (fw_init.exists() && fw4.exists()).then_some((fw_init, fw4))
+}
+
+fn run_fw4_reload(fw_init: &Path, fw4: &Path) {
+    let enabled = Command::new(fw_init)
         .arg("enabled")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2337,12 +2338,36 @@ fn trigger_fw4_reload_if_offloading(paths: &LowlatPaths) {
         .map(|s| s.success())
         .unwrap_or(false);
     if enabled {
-        let _ = Command::new(&fw4)
+        let _ = Command::new(fw4)
             .arg("reload")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+    }
+}
+
+fn trigger_fw4_reload_if_offloading(paths: &LowlatPaths) {
+    if let Some((fw_init, fw4)) = fw4_reload_bins(paths) {
+        run_fw4_reload(&fw_init, &fw4);
+    }
+}
+
+fn spawn_fw4_reload_if_offloading(paths: &LowlatPaths) {
+    let Some((fw_init, fw4)) = fw4_reload_bins(paths) else {
+        return;
+    };
+    if FW4_RELOAD_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if std::thread::Builder::new()
+        .spawn(move || {
+            run_fw4_reload(&fw_init, &fw4);
+            FW4_RELOAD_IN_FLIGHT.store(false, Ordering::Release);
+        })
+        .is_err()
+    {
+        FW4_RELOAD_IN_FLIGHT.store(false, Ordering::Release);
     }
 }
 
@@ -2587,7 +2612,7 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
                     decide_fw4_debounce_expiry(&net_root, fw4_bridge_retries);
                 fw4_bridge_retries = next_retries;
                 if do_reload {
-                    trigger_fw4_reload_if_offloading(paths);
+                    spawn_fw4_reload_if_offloading(paths);
                     reloaded = true;
                     post_fw4_repin_countdown = POST_FW4_REPIN_SEC;
                 } else {
@@ -3496,13 +3521,14 @@ config mac_policy 'ipad_vip'\n\
         fs::File::create(&lim).unwrap();
         fs::File::create(&thr).unwrap();
 
-        assert_eq!(apply_aql_profile(&tmp, AqlProfile::Gaming), 1);
-        assert_eq!(fs::read_to_string(&thr).unwrap().trim(), "12000");
-        assert_eq!(fs::read_to_string(&lim).unwrap().trim(), "3 1500 3000");
-
         assert_eq!(apply_aql_profile(&tmp, AqlProfile::Throughput), 1);
         assert_eq!(fs::read_to_string(&thr).unwrap().trim(), "24000");
-        assert_eq!(fs::read_to_string(&lim).unwrap().trim(), "3 5000 12000");
+        assert_eq!(fs::read_to_string(&lim).unwrap(), "3 5000 12000\n");
+
+        // Shorter gaming payload must cleanly replace longer throughput payload via atomic fs::write.
+        assert_eq!(apply_aql_profile(&tmp, AqlProfile::Gaming), 1);
+        assert_eq!(fs::read_to_string(&thr).unwrap().trim(), "12000");
+        assert_eq!(fs::read_to_string(&lim).unwrap(), "3 1500 3000\n");
 
         let rewritten = rewrite_aql_mode_in_uci("config wan 'wan'\n\toption enabled '1'\n", AqlMode::Gaming);
         assert_eq!(parse_aql_mode_from_uci(&rewritten), AqlMode::Gaming);

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.0 Clean Single-Level Shell (On-Demand Per-Route SSE Push Across All Pages)
+// FerroOS 6.0.1 Clean Single-Level Shell (On-Demand Per-Route SSE Push Across All Pages)
 
 import { h, clearEl as clear, ponInfo, renderAlert, fmtDuration, fmtSpeedPair, fmtTimestamp, renderForgeField, isUserBusyIn, preserveUiState } from '../lib/ui-kit.js';
 import { normalizeTxPayload, isTxPending, isTxFailed, formatTxDomains } from '../lib/api.js';
@@ -12,7 +12,7 @@ import {
   resolveSidebarSubItem,
 } from '../lib/router.js';
 
-import { renderNavIconSvg, renderBrandLogoSvg, renderGatewayHeroSvg } from '../lib/icons.js';
+import { renderNavIconSvg, renderBrandLogoSvg } from '../lib/icons.js';
 
 export const ROUTE_TOPIC_MAP = {
   overview: ['overview', 'clients'],
@@ -148,6 +148,9 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
   let txConfirmBtnEl = null;
   let txRollbackBtnEl = null;
   let txProgressBarEl = null;
+  let txBannerEl = null;
+  let txTimerEl = null;
+  let txUrgent = false;
   let txFormatText = null;
   let cmdkClientsCache = null;
   let viewEnterTimer = null;
@@ -244,18 +247,17 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
   let lastRouteDomain = '';
   let expandedDomains = new Set([store.getState().route?.domain || 'overview']);
 
-  let sidebarHost, topbarHost, bannerHost, viewHost, drawerHost, modalHost, cmdkHost, toastHost, veilHost;
-  let loginSubEl, loginModelEl, loginArt;
-  let sbClientCountEl = null, sbModelEl = null, sbUptimeEl = null;
+  let sidebarHost, topbarHost, bannerHost, subnavHost, viewHost, dockHost, moreSheetHost, drawerHost, modalHost, cmdkHost, toastHost, veilHost;
+  let loginSubEl, loginModelEl;
+  let sbClientCountEl = null, sbModelEl = null, sbUptimeEl = null, dockClientCountEl = null;
   let tbStatusEl = null, tbStatusTextEl = null, tbRttEl = null, tbSepEl = null, tbUptimeEl = null;
   let tbRateSepEl = null, tbRateEl = null, tbRateDnEl = null, tbRateUpEl = null;
   let txCountdownEl = null;
 
   function syncLoginBoard(st) {
     const b = extractBoardIdentity(st);
-    if (loginSubEl) loginSubEl.textContent = `${b.model} · 路由器管理中心`;
+    if (loginSubEl) loginSubEl.textContent = `${b.model} · LOCAL CONSOLE`;
     if (loginModelEl) loginModelEl.textContent = b.model;
-    if (loginArt) loginArt.replaceChildren(renderGatewayHeroSvg({ model: b.model }));
   }
 
   async function probeSetupStatus() {
@@ -460,6 +462,8 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
 
   function renderLoginScreen() {
     shellMounted = false;
+    dockClientCountEl = null;
+    subnavHost = dockHost = moreSheetHost = null;
     rootEl.className = '';
     clear(rootEl);
     const st = store.getState();
@@ -478,8 +482,8 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     });
     const passInput = loginPw.input;
     const emptyHintBox = h('div', {
-      class: 'alert alert-info',
-      style: { display: pwEmpty ? 'block' : 'none', marginTop: '8px', padding: '8px 12px', fontSize: '12.5px', lineHeight: '1.45' },
+      class: 'alert alert-info login-notice',
+      style: { display: pwEmpty ? 'block' : 'none' },
     }, '尚未设置密码，可直接点击登录');
 
     const errBox = h(
@@ -549,9 +553,13 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       h(
         'div',
         { class: 'login-brand' },
-        renderBrandLogoSvg(),
-        h('div', null, h('h1', null, 'FerroOS'), (loginSubEl = h('p', null, `${board.model} · 路由器管理中心`))),
-        (loginArt = h('div', { class: 'login-art' }, renderGatewayHeroSvg({ model: board.model })))
+        renderBrandLogoSvg({ size: 48, variant: 'hero' }),
+        h(
+          'div',
+          { class: 'login-brand-copy' },
+          h('h1', null, 'FerroOS'),
+          (loginSubEl = h('p', { class: 'mono' }, `${board.model} · LOCAL CONSOLE`))
+        )
       ),
       errBox,
       h(
@@ -572,11 +580,11 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
         'div',
         { class: 'login-meta-strip' },
         (loginModelEl = h('span', { class: 'mono login-meta-model' }, board.model)),
-        h('span', { class: 'login-meta-note' }, '本地安全会话 · 离线控制台')
+        h('span', { class: 'login-meta-note' }, h('span', { class: 'status-dot is-ok', 'aria-hidden': 'true' }), '本地加密会话 · v6.0.1')
       )
     );
 
-    rootEl.appendChild(h('div', { class: 'login-page' }, h('div', { class: 'login-bezel' }, form)));
+    rootEl.appendChild(h('div', { class: 'login-page' }, form));
     const probeId = ++loginProbeSeq;
     if (typeof api?.authStatus === 'function') {
       api.authStatus().then((info) => {
@@ -593,12 +601,13 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
 
   function ensureShellDom() {
     if (shellMounted) return;
-    loginSubEl = loginModelEl = loginArt = null;
+    loginSubEl = loginModelEl = null;
     rootEl.className = '';
     clear(rootEl);
     sidebarHost = h('aside', { class: 'wb-sidebar', 'aria-label': '主导航' });
     topbarHost = h('header', { class: 'wb-topbar' });
     bannerHost = h('div', { class: 'wb-banners' });
+    subnavHost = h('nav', { class: 'wb-subnav-pills', 'aria-label': '子页面切换' });
     viewHost = h('main', { class: 'view-host' });
     const markViewDirty = (ev) => {
       const t = ev?.target;
@@ -613,15 +622,19 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     viewHost.addEventListener?.('input', markViewDirty);
     viewHost.addEventListener?.('change', markViewDirty);
     viewHost.addEventListener?.('submit', () => { viewDirty = false; });
-    const mainCol = h('div', { class: 'wb-main-col' }, topbarHost, bannerHost, viewHost);
+    const mainCol = h('div', { class: 'wb-main-col' }, topbarHost, bannerHost, subnavHost, viewHost);
+    dockHost = h('nav', { class: 'wb-bottom-dock', 'aria-label': '底部导航' });
     veilHost = h('div', null);
+    moreSheetHost = h('div', null);
     drawerHost = h('div', null);
     modalHost = h('div', null);
     cmdkHost = h('div', null);
     toastHost = h('div', { class: 'toast-stack', 'aria-live': 'polite' });
 
     rootEl.appendChild(h('div', { class: 'wb-root' }, sidebarHost, mainCol));
+    rootEl.appendChild(dockHost);
     rootEl.appendChild(veilHost);
+    rootEl.appendChild(moreSheetHost);
     rootEl.appendChild(drawerHost);
     rootEl.appendChild(modalHost);
     rootEl.appendChild(cmdkHost);
@@ -644,11 +657,20 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
         sbClientCountEl.style.display = 'none';
       }
     }
+    if (dockClientCountEl) {
+      if (clientTotal != null) {
+        const txt = String(clientTotal);
+        if (dockClientCountEl.textContent !== txt) dockClientCountEl.textContent = txt;
+        if (dockClientCountEl.style.display === 'none') dockClientCountEl.style.display = '';
+      } else if (dockClientCountEl.style.display !== 'none') {
+        dockClientCountEl.style.display = 'none';
+      }
+    }
     if (sbModelEl && sbModelEl.textContent !== board.model) {
       sbModelEl.textContent = board.model;
     }
     if (sbUptimeEl) {
-      const upTxt = uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 6.0.0';
+      const upTxt = uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 6.0.1';
       if (sbUptimeEl.textContent !== upTxt) sbUptimeEl.textContent = upTxt;
     }
   }
@@ -677,7 +699,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       { class: 'sb-brand' },
       renderBrandLogoSvg(),
       h('strong', null, 'FerroOS'),
-      h('span', { class: 'sb-ver' }, '6.0.0')
+      h('span', { class: 'sb-ver' }, '6.0.1')
     );
 
     const groups = [
@@ -755,7 +777,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     }
 
     sbModelEl = h('b', null, board.model);
-    sbUptimeEl = h('small', null, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 6.0.0');
+    sbUptimeEl = h('small', null, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 6.0.1');
     const deviceCard = h(
       'div',
       { class: 'sb-device-wrap' },
@@ -782,6 +804,233 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     if (st.mobileNavOpen) {
       veilHost.appendChild(h('div', { class: 'overlay-backdrop', onClick: () => store.setMobileNav(false) }));
     }
+    renderMobileSubnav(st);
+    renderBottomDock(st);
+    renderMoreSheet(st);
+  }
+
+  function renderMobileSubnav(st = store.getState()) {
+    if (!subnavHost) return;
+    clear(subnavHost);
+    const activeDomain = st.route.domain || 'overview';
+    const subItems = SIDEBAR_SUBMENUS[activeDomain] || [];
+    if (subItems.length <= 1) {
+      subnavHost.hidden = true;
+      subnavHost.setAttribute('hidden', '');
+      return;
+    }
+    subnavHost.hidden = false;
+    subnavHost.removeAttribute('hidden');
+    const activeSub = resolveSidebarSubItem(activeDomain, st.route.subRoute);
+    const activeSubRoute = activeSub ? activeSub.route : '';
+    for (const sub of subItems) {
+      const isCur = sub.route === activeSubRoute;
+      subnavHost.appendChild(
+        h(
+          'button',
+          {
+            type: 'button',
+            class: `wb-subnav-pill${isCur ? ' active' : ''}`,
+            'aria-current': isCur ? 'page' : null,
+            onClick: () => {
+              store.setMobileNav(false);
+              store.navigate(sub.route);
+            },
+          },
+          sub.title
+        )
+      );
+    }
+  }
+
+  function renderBottomDock(st = store.getState()) {
+    if (!dockHost) return;
+    clear(dockHost);
+    dockClientCountEl = null;
+    const activeDomain = st.route.domain || 'overview';
+    const clientTotal = st.overview?.home?.clients?.total;
+    const coreTabs = [
+      { key: 'overview', route: 'overview', icon: 'grid', label: '总览' },
+      { key: 'clients', route: 'clients/list', icon: 'clients', label: '终端' },
+      { key: 'wireless', route: 'wireless/radios', icon: 'wifi', label: '无线' },
+      { key: 'traffic', route: 'traffic/qos', icon: 'sliders', label: '加速' },
+    ];
+    const coreKeys = new Set(coreTabs.map((t) => t.key));
+    for (const tab of coreTabs) {
+      const isAct = !st.mobileNavOpen && activeDomain === tab.key;
+      let countBadge = null;
+      if (tab.key === 'clients') {
+        dockClientCountEl = h('span', {
+          class: 'wb-dock-badge mono',
+          style: clientTotal == null ? { display: 'none' } : null,
+        }, clientTotal != null ? String(clientTotal) : '');
+        countBadge = dockClientCountEl;
+      }
+      dockHost.appendChild(
+        h(
+          'button',
+          {
+            type: 'button',
+            class: `wb-dock-btn${isAct ? ' active' : ''}`,
+            'aria-current': isAct ? 'page' : null,
+            onClick: () => {
+              store.setMobileNav(false);
+              store.navigate(tab.route);
+            },
+          },
+          h('span', { class: 'wb-dock-ic' }, renderNavIconSvg(tab.icon, 'nav-ic'), countBadge),
+          h('span', { class: 'wb-dock-lbl' }, tab.label)
+        )
+      );
+    }
+    const moreActive = Boolean(st.mobileNavOpen || !coreKeys.has(activeDomain));
+    dockHost.appendChild(
+      h(
+        'button',
+        {
+          type: 'button',
+          class: `wb-dock-btn${moreActive ? ' active' : ''}`,
+          'aria-expanded': st.mobileNavOpen ? 'true' : 'false',
+          onClick: () => store.setMobileNav(!st.mobileNavOpen),
+        },
+        h('span', { class: 'wb-dock-ic' }, renderNavIconSvg('menu', 'nav-ic')),
+        h('span', { class: 'wb-dock-lbl' }, '更多')
+      )
+    );
+  }
+
+  function renderMoreSheet(st = store.getState()) {
+    if (!moreSheetHost) return;
+    clear(moreSheetHost);
+    if (!st.mobileNavOpen) return;
+    const board = extractBoardIdentity(st);
+    const uptime = st.overview?.home?.device?.uptime_sec;
+    const activeDomain = st.route.domain || 'overview';
+    const activeSub = resolveSidebarSubItem(activeDomain, st.route.subRoute);
+    const activeSubRoute = activeSub ? activeSub.route : '';
+    const subItems = SIDEBAR_SUBMENUS[activeDomain] || [];
+
+    const domainGrid = h(
+      'div',
+      { class: 'wb-more-grid' },
+      ...NAV_DOMAINS.map((dom) =>
+        h(
+          'button',
+          {
+            type: 'button',
+            class: `wb-more-tile${dom.key === activeDomain ? ' active' : ''}`,
+            onClick: () => {
+              store.setMobileNav(false);
+              store.navigate(dom.key === 'overview' ? 'overview' : `${dom.key}/${dom.defaultSub}`);
+            },
+          },
+          renderNavIconSvg(dom.icon, 'nav-ic'),
+          h('span', null, dom.title)
+        )
+      )
+    );
+
+    const subStrip = subItems.length > 1
+      ? h(
+          'div',
+          { class: 'wb-more-subs' },
+          h('div', { class: 'wb-more-sec-lbl' }, `${findDomain(activeDomain).title} · 子页面`),
+          h(
+            'div',
+            { class: 'wb-more-sub-list' },
+            ...subItems.map((sub) =>
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: `wb-subnav-pill${sub.route === activeSubRoute ? ' active' : ''}`,
+                  onClick: () => {
+                    store.setMobileNav(false);
+                    store.navigate(sub.route);
+                  },
+                },
+                sub.title
+              )
+            )
+          )
+        )
+      : null;
+
+    moreSheetHost.appendChild(
+      h(
+        'aside',
+        { class: 'wb-more-sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': '全部功能导航' },
+        h(
+          'div',
+          { class: 'wb-more-head' },
+          h(
+            'div',
+            { class: 'wb-more-brand' },
+            renderBrandLogoSvg(),
+            h(
+              'div',
+              { style: { minWidth: 0 } },
+              h('strong', null, board.model),
+              h('small', { class: 'mono' }, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 6.0.1')
+            )
+          ),
+          h(
+            'div',
+            { class: 'row' },
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn-sm',
+                onClick: () => {
+                  store.setMobileNav(false);
+                  store.setCmdkOpen(true);
+                },
+              },
+              renderNavIconSvg('search', 'nav-ic'),
+              '搜索'
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn-sm',
+                onClick: () => store.setMobileNav(false),
+              },
+              '关闭'
+            )
+          )
+        ),
+        h('div', { class: 'wb-more-sheet-body' }, domainGrid, subStrip),
+        h(
+          'div',
+          { class: 'wb-more-foot' },
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-sm',
+              onClick: () => store.setTheme(st.theme === 'dark' ? 'light' : 'dark'),
+            },
+            renderNavIconSvg(st.theme === 'dark' ? 'sun' : 'moon', 'nav-ic'),
+            st.theme === 'dark' ? '浅色外观' : '深色外观'
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-sm btn-danger',
+              onClick: async () => {
+                store.setMobileNav(false);
+                if (typeof onLogout === 'function') await onLogout();
+              },
+            },
+            renderNavIconSvg('logout', 'nav-ic'),
+            '退出登录'
+          )
+        )
+      )
+    );
   }
 
   function patchTopbarLive(st) {
@@ -951,6 +1200,20 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
         'button',
         {
           type: 'button',
+          class: 'icon-btn tb-mobile-search',
+          title: '快速跳转 (⌘K)',
+          'aria-label': '快速搜索',
+          onClick: () => {
+            store.setMobileNav(false);
+            store.setCmdkOpen(true);
+          },
+        },
+        renderNavIconSvg('search')
+      ),
+      h(
+        'button',
+        {
+          type: 'button',
           class: 'icon-btn',
           title: st.theme === 'dark' ? '切换浅色外观' : '切换深色外观',
           onClick: () => store.setTheme(st.theme === 'dark' ? 'light' : 'dark'),
@@ -961,7 +1224,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
         'button',
         {
           type: 'button',
-          class: 'icon-btn',
+          class: 'icon-btn tb-logout-btn',
           title: '退出登录',
           onClick: async () => { if (typeof onLogout === 'function') await onLogout(); },
         },
@@ -1016,6 +1279,9 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     txConfirmBtnEl = null;
     txRollbackBtnEl = null;
     txProgressBarEl = null;
+    txBannerEl = null;
+    txTimerEl = null;
+    txUrgent = false;
     txFormatText = null;
     if (isFailed) {
       txBannerKey = '';
@@ -1037,13 +1303,13 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       bannerHost.appendChild(
         h(
           'div',
-          { role: 'alert' },
+          { class: 'tx-banner-alert', role: 'alert' },
           renderAlert(
             'danger',
             errTitle,
             h(
               'div',
-              { class: 'spread', style: { gap: '10px', flexWrap: 'wrap' } },
+              { class: 'spread' },
               h('span', null, errBody),
               h('button', {
                 type: 'button',
@@ -1090,18 +1356,52 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
         ...(cleanTxKind ? { tx_kind: cleanTxKind } : {}),
       };
       const scopeLabel = formatTxDomains(tx) || '新配置';
+      const domainChips = scopeLabel.split('、').filter(Boolean);
       const formatTxText = (sec, exhausted = txExpireExhausted) => (
         sec <= 0
           ? (exhausted
-            ? `${scopeLabel}自动恢复核验超时，请点击「重新检测」重新确认状态。`
+            ? `${scopeLabel}自动恢复核验超时，请点击「重新检测」确认状态。`
             : `${scopeLabel}确认已超时，正在核验自动恢复状态…`)
-          : `${scopeLabel}正在生效确认期（剩余 ${sec} 秒），如连接正常请点击确认；若失联请勿断电，倒计时结束自动恢复。`
+          : `连接正常请点击确认；失联请勿断电，超时自动回滚（剩余 ${sec} 秒）。`
       );
-      txFormatText = formatTxText;
-      txCountdownEl = h('span', null, formatTxText(txRemainingLocal, txExpireExhausted));
+      const formatTimerChip = (sec, exhausted = txExpireExhausted) => (
+        sec <= 0 ? (exhausted ? '核验超时' : '核验中…') : `剩余 ${sec} 秒`
+      );
+      const syncUrgency = (sec) => {
+        const nextUrgent = sec > 0 && sec <= 15;
+        txUrgent = nextUrgent;
+        if (!txBannerEl) return;
+        if (nextUrgent) txBannerEl.setAttribute?.('data-urgent', '1');
+        else txBannerEl.removeAttribute?.('data-urgent');
+      };
+      const syncCountdownDom = (sec, exhausted = false) => {
+        if (txCountdownEl) txCountdownEl.textContent = formatTxText(sec, exhausted);
+        if (txTimerEl) txTimerEl.textContent = formatTimerChip(sec, exhausted);
+        syncUrgency(sec);
+        syncTxProgress(sec);
+      };
+      txFormatText = (sec, exhausted = false) => {
+        syncCountdownDom(sec, exhausted);
+        return formatTxText(sec, exhausted);
+      };
+      txTimerEl = h('span', { class: 'tx-timer-pill mono' }, formatTimerChip(txRemainingLocal, txExpireExhausted));
+      txCountdownEl = h('span', { class: 'tx-banner-msg' }, formatTxText(txRemainingLocal, txExpireExhausted));
       txProgressBarEl = h('i', null);
       syncTxProgress(txRemainingLocal);
       const txProgressWrap = h('div', { class: 'tx-banner-progress', 'aria-hidden': 'true' }, txProgressBarEl);
+      const txMeta = h(
+        'div',
+        { class: 'tx-banner-main' },
+        h(
+          'div',
+          { class: 'tx-banner-meta' },
+          h('span', { class: 'status-dot is-warn tx-pulse-dot', 'aria-hidden': 'true' }),
+          ...domainChips.map((lbl) => h('span', { class: 'tx-domain-chip' }, lbl)),
+          cleanTxId ? h('span', { class: 'tx-id-chip mono' }, `tx:${cleanTxId.slice(0, 12)}`) : null,
+          txTimerEl
+        ),
+        txCountdownEl
+      );
       const confirmBtn = h('button', { type: 'button', class: 'btn btn-sm btn-primary' }, '确认保留');
       const rollbackBtn = h('button', { type: 'button', class: 'btn btn-sm btn-danger' }, '立即恢复');
       txConfirmBtnEl = confirmBtn;
@@ -1110,13 +1410,13 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       const redirectLink = tx.redirect_url
         ? h('a', { class: 'btn btn-sm', href: tx.redirect_url }, '前往新管理地址 ↗')
         : null;
-      const actionsRow = h('div', { class: 'row' }, redirectLink, confirmBtn, rollbackBtn);
+      const actionsRow = h('div', { class: 'row tx-banner-actions' }, redirectLink, confirmBtn, rollbackBtn);
       let retryBtn = null;
       const checkKey = txBannerKey;
       let runExpireCheck = null;
       const ensureRetryBtn = () => {
         if (shellDestroyed || txBannerKey !== checkKey) return;
-        if (txCountdownEl) txCountdownEl.textContent = formatTxText(0, true);
+        syncCountdownDom(0, true);
         if (!retryBtn) {
           retryBtn = h('button', {
             type: 'button',
@@ -1128,7 +1428,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
               txPendingWaitUsed = false;
               retryBtn.disabled = true;
               retryBtn.textContent = '检测中…';
-              if (txCountdownEl) txCountdownEl.textContent = formatTxText(0, false);
+              syncCountdownDom(0, false);
               runExpireCheck();
             },
           }, '重新检测');
@@ -1177,8 +1477,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       };
       const expireTxBanner = () => {
         confirmBtn.disabled = rollbackBtn.disabled = true;
-        if (txCountdownEl) txCountdownEl.textContent = formatTxText(0, txExpireExhausted);
-        syncTxProgress(0);
+        syncCountdownDom(0, txExpireExhausted);
         clearTxTimer(false);
         if (txExpireExhausted) {
           ensureRetryBtn();
@@ -1198,10 +1497,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
             ? Math.max(0, Math.ceil((txDeadlineAtMs - Date.now()) / 1000))
             : 0;
           if (txRemainingLocal <= 0) expireTxBanner();
-          else {
-            if (txCountdownEl) txCountdownEl.textContent = formatTxText(txRemainingLocal, false);
-            syncTxProgress(txRemainingLocal);
-          }
+          else syncCountdownDom(txRemainingLocal, false);
         }, 1000);
       }
       const sendTxAction = (url, okMsg, tone, errPrefix) => async () => {
@@ -1258,9 +1554,15 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       };
       confirmBtn.addEventListener('click', sendTxAction('/api/tx/confirm', '配置已确认生效', 'ok', '确认失败'));
       rollbackBtn.addEventListener('click', sendTxAction('/api/tx/rollback', '已撤销并恢复原配置', 'warn', '恢复失败'));
-      bannerHost.appendChild(
-        h('div', { class: 'tx-banner' }, txCountdownEl, actionsRow, txProgressWrap)
+      txBannerEl = h(
+        'div',
+        { class: 'tx-banner', ...(txRemainingLocal > 0 && txRemainingLocal <= 15 ? { 'data-urgent': '1' } : {}) },
+        txMeta,
+        actionsRow,
+        txProgressWrap
       );
+      syncUrgency(txRemainingLocal);
+      bannerHost.appendChild(txBannerEl);
     } else {
       txBannerKey = '';
       lastSyncedTxRef = null;
@@ -1268,6 +1570,9 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       txRemainingLocal = 0;
       txTotalLocal = 90;
       txProgressBarEl = null;
+      txBannerEl = null;
+      txTimerEl = null;
+      txUrgent = false;
       txExpireRefreshSent = false;
       txPendingWaitUsed = false;
       txActionInFlight = false;
@@ -1297,7 +1602,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
                 'div',
                 { style: { minWidth: 0 } },
                 h('h3', null, d.title),
-                d.subtitle ? h('p', { style: { fontSize: '12.5px', color: 'var(--muted)', marginTop: '2px' } }, d.subtitle) : null
+                d.subtitle ? h('p', { class: 't-caption t-muted drawer-sub' }, d.subtitle) : null
               ),
               h('button', { type: 'button', class: 'btn btn-sm', onClick: () => store.closeDrawer() }, '关闭')
             ),
@@ -1315,7 +1620,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
         h(
           'div',
           { class: 'drawer-head' },
-          h('div', null, h('h3', null, d.title), d.subtitle ? h('p', { style: { fontSize: '12.5px', color: 'var(--muted)', marginTop: '2px' } }, d.subtitle) : null),
+          h('div', null, h('h3', null, d.title), d.subtitle ? h('p', { class: 't-caption t-muted drawer-sub' }, d.subtitle) : null),
           h('button', { type: 'button', class: 'btn btn-sm', onClick: () => store.closeDrawer() }, '关闭')
         ),
         h('div', { class: 'drawer-body' }, d.content)
@@ -1371,6 +1676,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     const quickActions = [
       {
         kind: 'action',
+        icon: store.getState().theme === 'dark' ? 'sun' : 'moon',
         title: store.getState().theme === 'dark' ? '切换浅色外观（极昼珍珠白）' : '切换深色外观（极夜黑曜石）',
         sub: '即时切换明暗主题',
         badge: '快捷操作',
@@ -1382,6 +1688,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       },
       {
         kind: 'action',
+        icon: 'shield',
         title: '查看 6.0 事务账本',
         sub: '查看 8 域配置变更记录与一键回滚',
         badge: 'FerroOS 6.0',
@@ -1390,6 +1697,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       },
       {
         kind: 'action',
+        icon: 'bolt',
         title: '运行 6.0 全链路体检',
         sub: '光路 / NPU / WOE / SEC / MLO / 延迟 / 事务护盾 7 项实时评分',
         badge: '全链路诊断',
@@ -1436,6 +1744,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       }
     }
 
+    const hitCountEl = h('span', { class: 'cmdk-count mono' }, '');
     const input = h('input', {
       type: 'text',
       class: 'cmdk-input',
@@ -1451,12 +1760,22 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       },
     });
 
+    const domainIconOf = (route) => {
+      const domKey = String(route || '').split('/')[0];
+      return findDomain(domKey)?.icon || 'overview';
+    };
+
     const appendGroup = (label, items) => {
       if (!items.length) return;
-      listEl.appendChild(h('div', { class: 'cmdk-group' }, label));
+      listEl.appendChild(
+        h('div', { class: 'cmdk-group' }, h('span', null, label), h('span', { class: 'mono' }, String(items.length)))
+      );
       for (const hit of items) {
         const idx = currentHits.length;
         currentHits.push(hit);
+        const leadEl = hit.kind === 'client'
+          ? h('span', { class: 'cmdk-item-ic is-cli' }, h('span', { class: 'status-dot is-ok', 'aria-hidden': 'true' }))
+          : h('span', { class: `cmdk-item-ic${hit.kind === 'action' ? ' is-act' : ''}` }, renderNavIconSvg(hit.icon || 'overview', 'nav-ic'));
         const btn = h(
           'button',
           {
@@ -1465,13 +1784,19 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
             onMouseenter: () => selectIndex(idx),
             onClick: () => openHit(hit),
           },
+          leadEl,
           h(
             'div',
             { class: 'cmdk-item-main' },
             h('span', { class: 'cmdk-item-title' }, hit.title),
             hit.sub ? h('span', { class: `cmdk-item-sub${hit.monoSub ? ' mono' : ''}` }, hit.sub) : null
           ),
-          h('small', { class: hit.kind === 'action' ? 'cmdk-tag is-act' : hit.kind === 'client' ? 'cmdk-tag is-cli' : 'cmdk-tag' }, hit.badge)
+          h(
+            'div',
+            { class: 'cmdk-item-end' },
+            h('small', { class: hit.kind === 'action' ? 'cmdk-tag is-act' : hit.kind === 'client' ? 'cmdk-tag is-cli' : 'cmdk-tag' }, hit.badge),
+            h('kbd', { class: 'kbd cmdk-enter', 'aria-hidden': 'true' }, '↵')
+          )
         );
         itemEls.push(btn);
         listEl.appendChild(btn);
@@ -1510,7 +1835,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       const routeHits = allRoutes
         .filter((r) => !kw || `${r.domainTitle} ${r.title} ${r.route} ${r.keywords || ''}`.toLowerCase().includes(kw))
         .slice(0, kw ? 12 : 10)
-        .map((r) => ({ kind: 'route', title: r.title, sub: '', badge: r.domainTitle, route: r.route }));
+        .map((r) => ({ kind: 'route', icon: domainIconOf(r.route), title: r.title, sub: `#${r.route}`, monoSub: true, badge: r.domainTitle, route: r.route }));
 
       if (kw) {
         appendGroup('在线终端', clientHits);
@@ -1522,8 +1847,9 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
         appendGroup('常用页面', routeHits);
       }
 
+      hitCountEl.textContent = `${currentHits.length} 项`;
       if (!currentHits.length) {
-        listEl.appendChild(h('div', { class: 'empty-box', style: { margin: '8px' } }, '未找到匹配的功能、设备或操作'));
+        listEl.appendChild(h('div', { class: 'empty-box cmdk-empty' }, '未找到匹配的功能、设备或操作'));
       }
     }
     populate('');
@@ -1544,13 +1870,35 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     cmdkHost.appendChild(
       h(
         'div',
-        { class: 'modal-wrap', style: { alignItems: 'start', paddingTop: '11vh' }, onClick: (ev) => { if (ev.target === ev.currentTarget) closeCmdk(); } },
+        { class: 'modal-wrap cmdk-wrap', onClick: (ev) => { if (ev.target === ev.currentTarget) closeCmdk(); } },
         h(
           'div',
-          { class: 'cmdk-box' },
-          input,
+          { class: 'cmdk-box', role: 'dialog', 'aria-modal': 'true', 'aria-label': '快速命令面板' },
+          h(
+            'div',
+            { class: 'cmdk-head' },
+            renderNavIconSvg('search', 'cmdk-search-ic'),
+            input,
+            hitCountEl,
+            h('button', { type: 'button', class: 'kbd cmdk-esc', 'aria-label': '关闭命令面板', onClick: closeCmdk }, 'ESC')
+          ),
           listEl,
-          h('div', { class: 'cmdk-foot' }, h('span', null, '↑↓ 选择 · Enter 执行 · Esc 关闭'), h('span', { class: 'mono' }, 'FerroOS 6.0 ⌘K'))
+          h(
+            'div',
+            { class: 'cmdk-foot' },
+            h(
+              'span',
+              { class: 'cmdk-hints' },
+              h('kbd', { class: 'kbd' }, '↑'),
+              h('kbd', { class: 'kbd' }, '↓'),
+              h('span', null, '选择'),
+              h('kbd', { class: 'kbd' }, '↵'),
+              h('span', null, '执行'),
+              h('kbd', { class: 'kbd' }, 'ESC'),
+              h('span', null, '关闭')
+            ),
+            h('span', { class: 'mono' }, 'FerroOS 6.0.1 · ⌘K')
+          )
         )
       )
     );
@@ -1685,6 +2033,9 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       compactTopbar = nextCompact;
       if (shellMounted) renderTopbar();
     }
+    if (typeof window !== 'undefined' && window.innerWidth > 820 && store.getState().mobileNavOpen) {
+      store.setMobileNav(false);
+    }
   }
   function onOtaUpdated(ev) {
     if (ev?.detail) { otaInfo = ev.detail; if (shellMounted) renderTopbar(); }
@@ -1695,10 +2046,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       const rem = Math.max(0, Math.ceil((txDeadlineAtMs - Date.now()) / 1000));
       txRemainingLocal = rem;
       if (rem <= 0) renderBanners();
-      else {
-        if (txCountdownEl && txFormatText) txCountdownEl.textContent = txFormatText(rem, false);
-        syncTxProgress(rem);
-      }
+      else if (txFormatText) txFormatText(rem, false);
     }
   }
   if (typeof window !== 'undefined') {
@@ -1727,6 +2075,9 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       txConfirmBtnEl = null;
       txRollbackBtnEl = null;
       txProgressBarEl = null;
+      txBannerEl = null;
+      txTimerEl = null;
+      txUrgent = false;
       txFormatText = null;
       cmdkClientsCache = null;
       if (st.cmdkOpen) store.setCmdkOpen(false);
@@ -1752,7 +2103,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     }
     const wasUnmounted = !shellMounted;
     ensureShellDom();
-    if (wasUnmounted || changed.some((k) => ['route', 'capabilities', 'mobileNavOpen'].includes(k))) {
+    if (wasUnmounted || changed.some((k) => ['route', 'capabilities', 'mobileNavOpen', 'theme'].includes(k))) {
       renderSidebar();
     } else if (changed.some((k) => k === 'overview' || k === 'health')) {
       patchSidebarLive(st);

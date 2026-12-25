@@ -1,0 +1,186 @@
+Subject: [PATCH] AP MLD: fix re-auth peer_addr lock-in, partner auth_alg, and nl80211 cookie clobber
+
+1. Guard handle_auth() against wiping mld_info on an associated PMF-authorized
+   STA, and refresh peer_addr + re-add on unassociated MLD Auth(trans=1) retries
+   when the raw link MAC differs from a previously stored address.
+2. In handle_auth_cb(), discard stale non-last Auth TX status events
+   (w1.fi/hostap 86e16fe8825e) and remove the unassociated kernel STA on !ok so
+   subsequent Auth retries re-learn peer_addr cleanly.
+3. Propagate origin_sta->auth_alg to partner link STAs in
+   ieee80211_ml_process_link() and use assoc_sm->auth_alg during partner SAE
+   PMKSA validation (MediaTek 701f00e39931); refresh peer_addr after SA Query
+   timeout during MLD reassociation (w1.fi/hostap 80843bff3e3b).
+4. Keep use_cookie = 0 for noack / Probe Response frames on MLD links in
+   wpa_driver_nl80211_send_mlme() and guard send_frame_link_id updates so Probe
+   Responses never clobber drv->send_frame_cookie for pending TTLM/Auth frames.
+
+diff --git a/src/ap/ieee802_11.c b/src/ap/ieee802_11.c
+index 8f24d9b..0c9ad86 100644
+--- a/src/ap/ieee802_11.c
++++ b/src/ap/ieee802_11.c
+@@ -428,10 +428,17 @@ static int send_auth_reply(struct hostapd_data *hapd, struct sta_info *sta,
+ 	}
+ #endif /* CONFIG_SAE */
+ #endif /* CONFIG_TESTING_OPTIONS */
+-	if (hostapd_drv_send_mlme(hapd, reply, rlen, 0, NULL, 0, 0) < 0)
++	if (hostapd_drv_send_mlme(hapd, reply, rlen, 0, NULL, 0, 0) < 0) {
+ 		wpa_printf(MSG_INFO, "send_auth_reply: send failed");
+-	else
++	} else {
++		if (!sta)
++			sta = ap_get_sta(hapd, dst);
++		if (sta) {
++			sta->last_tx_auth_status = resp;
++			sta->last_tx_auth_trans = auth_transaction;
++		}
+ 		reply_res = WLAN_STATUS_SUCCESS;
++	}
+ 
+ 	os_free(buf);
+ 
+@@ -3471,8 +3478,10 @@ static void handle_auth(struct hostapd_data *hapd,
+ 	 * frame. Once the STA entry has been added to the driver, the driver
+ 	 * will translate addresses in the frame and we need to avoid overriding
+ 	 * peer_addr based on mgmt->sa which would have been translated to the
+-	 * MLD MAC address. */
+-	if (!sta->added_unassoc && auth_transaction == 1) {
++	 * MLD MAC address. Never wipe live mld_info on an associated PMF STA. */
++	if (!sta->added_unassoc && auth_transaction == 1 &&
++	    !((sta->flags & WLAN_STA_ASSOC) && (sta->flags & WLAN_STA_MFP) &&
++	      ap_sta_is_authorized(sta))) {
+ 		ap_sta_free_sta_profile(&sta->mld_info);
+ 		os_memset(&sta->mld_info, 0, sizeof(sta->mld_info));
+ 		if ((!(sta->flags & WLAN_STA_MFP) ||
+@@ -3499,6 +3508,17 @@ static void handle_auth(struct hostapd_data *hapd,
+ 			os_memcpy(sta->mld_info.links[link_id].local_addr,
+ 				  hapd->own_addr, ETH_ALEN);
+ 		}
++	} else if (sta->added_unassoc && !(sta->flags & WLAN_STA_ASSOC) &&
++		   auth_transaction == 1 && mld_sta) {
++		u8 link_id = hapd->mld_link_id;
++
++		if (!ether_addr_equal(mgmt->sa, sa) &&
++		    !ether_addr_equal(sta->mld_info.links[link_id].peer_addr,
++				      mgmt->sa)) {
++			os_memcpy(sta->mld_info.links[link_id].peer_addr,
++				  mgmt->sa, ETH_ALEN);
++			sta->added_unassoc = 0;
++		}
+ 	}
+ #endif /* CONFIG_IEEE80211BE */
+ 
+@@ -5001,6 +5021,7 @@ int ieee80211_ml_process_link(struct hostapd_data *hapd,
+ 	}
+ 
+ 	sta->flags |= origin_sta->flags | WLAN_STA_ASSOC_REQ_OK;
++	sta->auth_alg = origin_sta->auth_alg;
+ 	sta->mld_assoc_link_id = origin_sta->mld_assoc_link_id;
+ 	ap_sta_set_mld(sta, true);
+ 
+@@ -5906,6 +5927,13 @@ static void handle_assoc(struct hostapd_data *hapd,
+ 				   "MLD: Switching to assoc hapd/station");
+ 			hapd = assoc_hapd;
+ 			mld_addrs_not_translated = true;
++
++			if (sta->sa_query_timed_out) {
++				u8 _link = hapd->mld_link_id;
++
++				os_memcpy(sta->mld_info.links[_link].peer_addr,
++					  mgmt->sa, ETH_ALEN);
++			}
+ 		}
+ 	}
+ #endif /* CONFIG_IEEE80211BE */
+@@ -6961,6 +6989,17 @@ static void handle_auth_cb(struct hostapd_data *hapd,
+ 	auth_transaction = le_to_host16(mgmt->u.auth.auth_transaction);
+ 	status_code = le_to_host16(mgmt->u.auth.status_code);
+ 
++	if (sta->last_tx_auth_trans &&
++	    (status_code != sta->last_tx_auth_status ||
++	     auth_transaction != sta->last_tx_auth_trans)) {
++		wpa_printf(MSG_DEBUG,
++			   "handle_auth_cb: Discard stale TX status (status=%u/%u trans=%u/%u) for "
++			   MACSTR, status_code, sta->last_tx_auth_status,
++			   auth_transaction, sta->last_tx_auth_trans,
++			   MAC2STR(sta->addr));
++		return;
++	}
++
+ 	if (!ok) {
+ 		hostapd_logger(hapd, mgmt->da, HOSTAPD_MODULE_IEEE80211,
+ 			       HOSTAPD_LEVEL_NOTICE,
+@@ -6985,7 +7024,8 @@ fail:
+ 	if (auth_alg == WLAN_AUTH_SAE && auth_transaction == 1)
+ 		success_status = sae_status_success(hapd, status_code);
+ #endif /* CONFIG_SAE */
+-	if (!success_status && sta->added_unassoc) {
++	if ((!success_status || (!ok && !(sta->flags & WLAN_STA_ASSOC))) &&
++	    sta->added_unassoc) {
+ 		hostapd_drv_sta_remove(hapd, sta->addr);
+ 		sta->added_unassoc = 0;
+ 	}
+diff --git a/src/ap/sta_info.h b/src/ap/sta_info.h
+index 56e353f..e888338 100644
+--- a/src/ap/sta_info.h
++++ b/src/ap/sta_info.h
+@@ -236,6 +236,10 @@ struct sta_info {
+ 	/* valid only if session_timeout_set == 1 */
+ 	struct os_reltime session_timeout;
+ 
++	/* Status code and transaction in the last transmitted Authentication frame */
++	u16 last_tx_auth_status;
++	u16 last_tx_auth_trans;
++
+ 	/* Last Authentication/(Re)Association Request/Action frame sequence
+ 	 * control */
+ 	u16 last_seq_ctrl;
+diff --git a/src/ap/wpa_auth_ie.c b/src/ap/wpa_auth_ie.c
+index 0581389..e4e2323 100644
+--- a/src/ap/wpa_auth_ie.c
++++ b/src/ap/wpa_auth_ie.c
+@@ -1292,6 +1292,7 @@ wpa_validate_wpa_ie(struct wpa_authenticator *wpa_auth,
+ 		u64 drv_flags = 0;
+ 		u64 drv_flags2 = 0;
+ 		bool ap_sae_offload = false;
++		u16 auth_alg = assoc_sm ? assoc_sm->auth_alg : sm->auth_alg;
+ 
+ 		if (wpa_auth->cb->get_drv_flags &&
+ 		    wpa_auth->cb->get_drv_flags(wpa_auth->cb_ctx, &drv_flags,
+@@ -1314,7 +1315,7 @@ wpa_validate_wpa_ie(struct wpa_authenticator *wpa_auth,
+ 		 * can be used regardless of which PMKID(s) are indicated in the
+ 		 * (Re)Association Request frame. */
+ 		if (!ap_sae_offload && data.num_pmkid && !sm->pmksa &&
+-		    sm->auth_alg == WLAN_AUTH_OPEN) {
++		    auth_alg == WLAN_AUTH_OPEN) {
+ 			wpa_auth_vlogger(wpa_auth, sm->addr, LOGGER_DEBUG,
+ 					 "No PMKSA cache entry found for SAE");
+ 			return WPA_INVALID_PMKID;
+diff --git a/src/drivers/driver_nl80211.c b/src/drivers/driver_nl80211.c
+index 9829fee..a921578 100644
+--- a/src/drivers/driver_nl80211.c
++++ b/src/drivers/driver_nl80211.c
+@@ -4598,9 +4598,12 @@ static int wpa_driver_nl80211_send_mlme(struct i802_bss *bss, const u8 *data,
+ 		freq = link->freq;
+ 	}
+ 
+-	if ((noack || WLAN_FC_GET_TYPE(fc) != WLAN_FC_TYPE_MGMT ||
+-	     WLAN_FC_GET_STYPE(fc) != WLAN_FC_STYPE_ACTION) &&
+-	    link_id == NL80211_DRV_LINK_ID_NA)
++	if (noack ||
++	    (WLAN_FC_GET_TYPE(fc) == WLAN_FC_TYPE_MGMT &&
++	     WLAN_FC_GET_STYPE(fc) == WLAN_FC_STYPE_PROBE_RESP) ||
++	    ((WLAN_FC_GET_TYPE(fc) != WLAN_FC_TYPE_MGMT ||
++	      WLAN_FC_GET_STYPE(fc) != WLAN_FC_STYPE_ACTION) &&
++	     link_id == NL80211_DRV_LINK_ID_NA))
+ 		use_cookie = 0;
+ send_frame_cmd:
+ #ifdef CONFIG_TESTING_OPTIONS
+@@ -4616,7 +4619,7 @@ send_frame_cmd:
+ 	res = nl80211_send_frame_cmd(bss, freq, wait_time, data, data_len,
+ 				     use_cookie, no_cck, noack, offchanok,
+ 				     csa_offs, csa_offs_len, link_id);
+-	if (!res)
++	if (!res && use_cookie)
+ 		drv->send_frame_link_id = link_id;
+ 
+ 	return res;

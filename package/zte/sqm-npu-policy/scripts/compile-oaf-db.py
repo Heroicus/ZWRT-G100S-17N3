@@ -301,7 +301,7 @@ def compile_rules_ex(text: str) -> tuple[list[bytes], int, int, int, dict[str, i
     name_to_appid: dict[tuple[int, str], int] = {}
 
     rule_records: list[bytes] = []
-    seen_domains: dict[str, int] = {}
+    seen_domains: dict[str, tuple[int, int]] = {}
     seen_sigs: set[str] = set()
     domain_cnt = 0
     sig_cnt = 0
@@ -387,9 +387,16 @@ def compile_rules_ex(text: str) -> tuple[list[bytes], int, int, int, dict[str, i
                             if 2 <= len(hb) <= 63:
                                 rec = struct.pack("<BBBHB", 1, tgt, cat_id, aid, len(hb)) + hb
                                 if pat in seen_domains:
-                                    rule_records[seen_domains[pat]] = rec
+                                    prev_idx, prev_aid = seen_domains[pat]
+                                    if prev_aid != aid:
+                                        prev_lbl = app_meta.get(prev_aid, (0, str(prev_aid)))[1]
+                                        raise ValueError(
+                                            f"line {lineno}: domain '{pat}' collision between "
+                                            f"app {prev_aid} ({prev_lbl}) and app {aid} ({cn_label})"
+                                        )
+                                    rule_records[prev_idx] = rec
                                 else:
-                                    seen_domains[pat] = len(rule_records)
+                                    seen_domains[pat] = (len(rule_records), aid)
                                     rule_records.append(rec)
                                     domain_cnt += 1
                         continue
@@ -460,9 +467,16 @@ def compile_rules_ex(text: str) -> tuple[list[bytes], int, int, int, dict[str, i
                 raise ValueError(f"line {lineno}: domain length out of range '{pat}'")
             rec = struct.pack("<BBBHB", 1, tgt, cat_id, aid, len(pat_b)) + pat_b
             if pat in seen_domains:
-                rule_records[seen_domains[pat]] = rec
+                prev_idx, prev_aid = seen_domains[pat]
+                if prev_aid != aid:
+                    prev_lbl = app_meta.get(prev_aid, (0, str(prev_aid)))[1]
+                    raise ValueError(
+                        f"line {lineno}: domain '{pat}' collision between "
+                        f"app {prev_aid} ({prev_lbl}) and app {aid} ({cn_label})"
+                    )
+                rule_records[prev_idx] = rec
             else:
-                seen_domains[pat] = len(rule_records)
+                seen_domains[pat] = (len(rule_records), aid)
                 rule_records.append(rec)
                 domain_cnt += 1
             continue

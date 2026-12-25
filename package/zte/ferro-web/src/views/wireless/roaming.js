@@ -134,12 +134,35 @@ export async function renderRoamingTab(ctx) {
       PRESETS.find((p) => p.rssi5g === rssi5gInit && p.rssi2g === rssi2gInit)?.id ||
       'custom';
 
-    const presetDesc = h('div', { style: { fontSize: '12.5px', color: 'var(--muted)' } });
+    const presetDesc = h('div', { class: 'hint' });
     const pillNodes = [];
+
+    const mkRuler = (initVal) => {
+      const fill = h('i', { class: 'roam-ruler-fill' });
+      const pin = h('i', { class: 'roam-ruler-pin' });
+      const sync = (v) => {
+        const clamped = clamp(v, -90, -50, -72);
+        const pct = ((clamped - -90) / 40) * 100;
+        fill.style.width = `${pct.toFixed(1)}%`;
+        pin.style.left = `${pct.toFixed(1)}%`;
+      };
+      sync(initVal);
+      return {
+        sync,
+        el: h('div', { class: 'roam-ruler' },
+          h('div', { class: 'roam-ruler-track' }, fill, pin),
+          h('div', { class: 'roam-ruler-scale mono t-micro t-muted' }, h('span', null, '-90 保守'), h('span', null, '-70 均衡'), h('span', null, '-50 积极'))
+        ),
+      };
+    };
+    const ruler5g = mkRuler(rssi5gInit);
+    const ruler2g = mkRuler(rssi2gInit);
 
     function syncPresetState() {
       const c5 = Number(rssi5gIn.value);
       const c2 = Number(rssi2gIn.value);
+      ruler5g.sync(c5);
+      ruler2g.sync(c2);
       let matched = null;
       for (const { btn, preset } of pillNodes) {
         const hit = c5 === preset.rssi5g && c2 === preset.rssi2g && kChk.checked === preset.k && vChk.checked === preset.v && rChk.checked === preset.r;
@@ -258,7 +281,7 @@ export async function renderRoamingTab(ctx) {
       h(
         'div',
         { class: 'scenario-bar' },
-        h('div', { class: 'spread', style: { flexWrap: 'wrap', gap: '10px', width: '100%' } }, h('strong', { style: { fontSize: '13.5px' } }, '场景策略预设'), pillsWrap),
+        h('div', { class: 'spread', style: { flexWrap: 'wrap', gap: '10px', width: '100%' } }, h('strong', { class: 'sub-head' }, '场景策略预设'), pillsWrap),
         presetDesc
       ),
       h(
@@ -267,14 +290,16 @@ export async function renderRoamingTab(ctx) {
         h(
           'div',
           { class: 'rf-band-col' },
-          h('div', { class: 'rf-band-head' }, h('strong', { style: { fontSize: '13.5px' } }, '5 GHz 弱信号切换门限'), renderBadge('info', '主频段优先')),
+          h('div', { class: 'rf-band-head' }, h('strong', { class: 'sub-head' }, '5 GHz 弱信号切换门限'), renderBadge('info', '主频段优先')),
+          ruler5g.el,
           h('div', { class: 'field' }, h('label', null, '触发门限 (dBm · 低于该值引导漫游)'), rssi5gIn),
           h('div', { class: 'field' }, h('label', null, '微调 (-90 保守 ← → -50 积极)'), rssi5gRange)
         ),
         h(
           'div',
           { class: 'rf-band-col' },
-          h('div', { class: 'rf-band-head' }, h('strong', { style: { fontSize: '13.5px' } }, '2.4 GHz 弱信号切换门限'), renderBadge('ok', '边缘漫游')),
+          h('div', { class: 'rf-band-head' }, h('strong', { class: 'sub-head' }, '2.4 GHz 弱信号切换门限'), renderBadge('ok', '边缘漫游')),
+          ruler2g.el,
           h('div', { class: 'field' }, h('label', null, '触发门限 (dBm · 低于该值引导漫游)'), rssi2gIn),
           h('div', { class: 'field' }, h('label', null, '微调 (-90 保守 ← → -50 积极)'), rssi2gRange)
         )
@@ -314,7 +339,7 @@ export async function renderRoamingTab(ctx) {
       'div',
       { class: 'spread', style: { width: '100%', flexWrap: 'wrap', gap: '10px' } },
       h('div', { class: 'row', style: { gap: '10px' } }, h('h3', null, '无缝漫游与频段引导'), statusBadge),
-      h('label', { class: 'row', style: { gap: '8px', fontSize: '13px', fontWeight: 600, color: 'var(--ink-2)', cursor: isReplay ? 'not-allowed' : 'pointer' } }, enLabel, enChk)
+      h('label', { class: 'row t-body rf-sw-lbl', style: { cursor: isReplay ? 'not-allowed' : 'pointer' } }, enLabel, enChk)
     );
 
     host.appendChild(renderCard(head, form));

@@ -1187,6 +1187,23 @@ pub(super) fn collect_clients(
         if !is_block {
             continue;
         }
+        let has_l7_scope = ["apps", "app_ids", "cats", "cat_ids"].iter().any(|k| {
+            sec.opt(k).is_some_and(|v| !v.trim().is_empty())
+                || sec
+                    .lists
+                    .get(*k)
+                    .is_some_and(|items| items.iter().any(|v| !v.trim().is_empty()))
+        }) || sec.opt("cat_mask").is_some_and(|v| {
+            let t = v.trim();
+            if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16).ok().is_some_and(|n| n != 0)
+            } else {
+                t.parse::<u64>().ok().is_some_and(|n| n != 0)
+            }
+        });
+        if has_l7_scope {
+            continue;
+        }
         if let Some(mb) = sec.opt("mac").and_then(parse_mac_str) {
             let norm = format_mac_str(&mb);
             if let Some(e) = by_mac.get_mut(&norm) {
@@ -3700,6 +3717,47 @@ mod tests {
         assert_eq!(nas.access.port_label, "LAN2");
         let counts = count_access(offline.iter().map(|c| (c.online, c.access.kind)));
         assert_eq!((counts.wired, counts.wired_total), (0, 1));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqm_l7_app_or_cat_mac_policy_never_marks_whole_client_blocked() {
+        let dir = temp_dir("clients_l7_mac_pol_guard");
+        let sys = dir.join("sys");
+        let tx = dir.join("tx");
+        fs::create_dir_all(sys.join("tmp")).unwrap();
+        fs::create_dir_all(sys.join("proc/net")).unwrap();
+        fs::create_dir_all(sys.join("etc/config")).unwrap();
+        fs::create_dir_all(&tx).unwrap();
+
+        fs::write(
+            sys.join("tmp/dhcp.leases"),
+            "1798116234 aa:bb:cc:dd:ee:01 192.168.10.101 AppOnly *\n\
+             1798116234 aa:bb:cc:dd:ee:02 192.168.10.102 CatMaskOnly *\n\
+             1798116234 aa:bb:cc:dd:ee:03 192.168.10.103 ListAppOnly *\n\
+             1798116234 aa:bb:cc:dd:ee:04 192.168.10.104 FullBlocked *\n",
+        )
+        .unwrap();
+        fs::write(
+            sys.join("etc/config/sqm-npu"),
+            "config mac_policy 'mp_app'\n\toption enabled '1'\n\toption mac 'aa:bb:cc:dd:ee:01'\n\toption mode 'block'\n\toption apps '5201,5101'\n\n\
+             config mac_policy 'mp_cat'\n\toption enabled '1'\n\toption mac 'aa:bb:cc:dd:ee:02'\n\toption mode 'block'\n\toption cat_mask '0x10'\n\n\
+             config mac_policy 'mp_list'\n\toption enabled '1'\n\toption mac 'aa:bb:cc:dd:ee:03'\n\toption action 'block'\n\tlist app_ids '5203'\n\n\
+             config mac_policy 'ferro_blk_04'\n\toption enabled '1'\n\toption mac 'aa:bb:cc:dd:ee:04'\n\toption mode 'block'\n\toption cat_mask '0'\n",
+        )
+        .unwrap();
+
+        let hw = Mutex::new(HwRateSlotManager::new());
+        let (list, _) = collect_clients(Some(&sys), &tx, &hw);
+        let c1 = list.iter().find(|c| c.mac == "aa:bb:cc:dd:ee:01").unwrap();
+        let c2 = list.iter().find(|c| c.mac == "aa:bb:cc:dd:ee:02").unwrap();
+        let c3 = list.iter().find(|c| c.mac == "aa:bb:cc:dd:ee:03").unwrap();
+        let c4 = list.iter().find(|c| c.mac == "aa:bb:cc:dd:ee:04").unwrap();
+        assert!(!c1.blocked, "L7 apps mac_policy must not mark whole device blocked");
+        assert!(!c2.blocked, "L7 cat_mask mac_policy must not mark whole device blocked");
+        assert!(!c3.blocked, "L7 list app_ids mac_policy must not mark whole device blocked");
+        assert!(c4.blocked, "Whole-device block mac_policy must still mark device blocked");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -64,6 +64,7 @@ fi
 
 [ "$FEEDS_UPDATE" -eq 1 ] && ./scripts/feeds update -a
 ./scripts/feeds install -a
+./tools/g100s-17n3/prepare-ddns.sh
 
 cp configs/g100p-17n3-256m-istoreos-25.12.defconfig .config
 {

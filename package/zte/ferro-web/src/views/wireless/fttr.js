@@ -129,26 +129,26 @@ function buildOpticalGauge(rxDbm, txDbm, rxSupported = true) {
 
   return h(
     'div',
-    { class: 'stack', style: { gap: '10px', flex: '1 1 280px', minWidth: 0 } },
+    { class: 'stack fttr-gauge-col' },
     h(
       'div',
       { class: 'spread', style: { gap: '8px', flexWrap: 'wrap' } },
       h(
         'div',
-        { class: 'row', style: { gap: '14px', flexWrap: 'wrap' } },
+        { class: 'row fttr-power-pair' },
         h(
           'div',
-          null,
-          h('div', { style: { fontSize: '12px', color: 'var(--muted)' } }, '下行发射 (TX)'),
-          h('div', { class: 'mono', style: { fontSize: '20px', fontWeight: 700 } }, fmtNum(txDbm, 2, ' dBm'))
+          { class: 'fttr-power-item' },
+          h('div', { class: 't-caption t-muted' }, '下行发射 (TX)'),
+          h('div', { class: 'mono t-kpi' }, fmtNum(txDbm, 2, ' dBm'))
         ),
         h(
           'div',
-          null,
-          h('div', { style: { fontSize: '12px', color: 'var(--muted)' } }, '回光参考 (RX)'),
+          { class: 'fttr-power-item' },
+          h('div', { class: 't-caption t-muted' }, '回光参考 (RX)'),
           rxNum != null
-            ? h('div', { class: 'mono', style: { fontSize: '20px', fontWeight: 700, color: 'var(--blue)' } }, `${rxNum.toFixed(2)} dBm`)
-            : h('div', { style: { fontSize: '15px', fontWeight: 600, color: 'var(--muted)', marginTop: '4px' } }, '未采样')
+            ? h('div', { class: 'mono t-kpi t-accent' }, `${rxNum.toFixed(2)} dBm`)
+            : h('div', { class: 'mono t-kpi t-muted' }, '未采样')
         )
       ),
       bdg(rxQuality.tone, rxQuality.label)
@@ -163,12 +163,12 @@ function buildOpticalGauge(rxDbm, txDbm, rxSupported = true) {
       ),
       h(
         'div',
-        { class: 'pon-meter-scale' },
-        h('span', null, '-32 dBm 无光'),
-        h('span', null, '-27 dBm 下限'),
-        h('span', null, '-18 dBm 理想'),
-        h('span', null, '-8 dBm 上限'),
-        h('span', null, '-5 dBm 过载')
+        { class: 'pon-meter-scale mono t-micro t-muted' },
+        h('span', null, '-32 dBm'),
+        h('span', { class: 'fttr-mid-tick' }, '-27 下限'),
+        h('span', null, '-18 理想'),
+        h('span', { class: 'fttr-mid-tick' }, '-8 上限'),
+        h('span', null, '-5 dBm')
       )
     )
   );
@@ -587,19 +587,19 @@ export async function renderFttrTab(ctx) {
 
     const heroBody = h(
       'div',
-      { class: 'stack', style: { gap: '14px' } },
+      { class: 'stack' },
       stateBanner,
       h(
         'div',
-        { class: 'spread', style: { gap: '18px', flexWrap: 'wrap', alignItems: 'center' } },
+        { class: 'fttr-hero-grid' },
         buildOpticalGauge(rxDbm, txDbm, m.rxSupported),
         h(
           'div',
-          { class: 'rf-band-col', style: { flex: '1 1 240px', maxWidth: '360px' } },
-          h('div', { class: 'spread' }, h('span', { style: { fontSize: '12.5px', color: 'var(--muted)' } }, '配置 / 进程 / 激光'), h('span', { class: 'row', style: { gap: '4px', flexWrap: 'wrap' } }, bdg(configuredEnabled ? 'ok' : 'muted', configuredEnabled ? '配置开' : '配置关'), bdg(runState.tone, runState.running ? '运行中' : '已停'), bdg(laser.tone, `激光${laser.shortLabel}`))),
-          h('div', { class: 'spread' }, h('span', { style: { fontSize: '12.5px', color: 'var(--muted)' } }, '在线 / 已登记从光猫'), h('strong', { class: 'mono', style: { fontSize: '14px' } }, `${onlineCnt} / ${totalCnt} 台`)),
-          h('div', { class: 'spread' }, h('span', { style: { fontSize: '12.5px', color: 'var(--muted)' } }, '光模块温压与偏流'), h('span', { class: 'mono', style: { fontSize: '12.5px' } }, `${fmtNum(tempC, 1, '°C')} · ${fmtNum(vccV, 2, 'V')} · ${fmtNum(biasMa, 1, 'mA')}`)),
-          h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap', paddingTop: '4px' } }, mkBtn('刷新状态', 'btn-sm', false, loadAndRender))
+          { class: 'rf-band-col fttr-hero-meta' },
+          h('div', { class: 'spread' }, h('span', { class: 't-caption t-muted' }, '配置 / 进程 / 激光'), h('span', { class: 'row', style: { gap: '4px', flexWrap: 'wrap' } }, bdg(configuredEnabled ? 'ok' : 'muted', configuredEnabled ? '配置开' : '配置关'), bdg(runState.tone, runState.running ? '运行中' : '已停'), bdg(laser.tone, `激光${laser.shortLabel}`))),
+          h('div', { class: 'spread' }, h('span', { class: 't-caption t-muted' }, '在线 / 已登记从光猫'), h('strong', { class: 'mono t-sub' }, `${onlineCnt} / ${totalCnt} 台`)),
+          h('div', { class: 'spread' }, h('span', { class: 't-caption t-muted' }, '光模块温压与偏流'), h('span', { class: 'mono t-caption' }, `${fmtNum(tempC, 1, '°C')} · ${fmtNum(vccV, 2, 'V')} · ${fmtNum(biasMa, 1, 'mA')}`)),
+          h('div', { class: 'row fttr-hero-foot' }, mkBtn('刷新状态', 'btn-sm', false, loadAndRender))
         )
       )
     );
@@ -642,11 +642,11 @@ export async function renderFttrTab(ctx) {
                 'button',
                 {
                   type: 'button',
-                  style: { border: 0, background: 'transparent', padding: 0, textAlign: 'left', cursor: 'pointer', color: 'inherit' },
+                  class: 'fttr-onu-link',
                   onClick: () => openOnuConsole(ctx, r, data, isReplay, loadAndRender),
                 },
-                h('div', { style: { fontWeight: 600, color: 'var(--blue)' } }, title),
-                sub ? h('div', { class: 'mono', style: { fontSize: '12px', color: 'var(--muted)' } }, sub) : null
+                h('div', { class: 't-sub t-accent' }, title),
+                sub ? h('div', { class: 'mono t-caption t-muted' }, sub) : null
               );
             },
           },
@@ -669,9 +669,9 @@ export async function renderFttrTab(ctx) {
               const health = r['光链路健康'];
               return h(
                 'div',
-                { class: 'stack', style: { gap: '2px' } },
+                { class: 'stack fttr-opt-cell' },
                 h('div', { class: 'row', style: { gap: '6px' } }, h('span', null, `${fmtNum(rx, 2, ' dBm')} / ${fmtNum(tx, 2, ' dBm')}`), health ? bdg(opticalHealthTone(health), health) : null),
-                h('div', { class: 'hint', style: { fontSize: '11.5px' } }, `回光 ${isOltRxUnsupported(r) ? '未采样' : fmtOltRxText(r, '未采样')}`)
+                h('div', { class: 't-micro t-muted' }, `回光 ${isOltRxUnsupported(r) ? '未采样' : fmtOltRxText(r, '未采样')}`)
               );
             },
           },
@@ -757,7 +757,7 @@ export async function renderFttrTab(ctx) {
                       isReplay,
                     });
                   });
-              return h('div', { class: 'row', style: { gap: '6px', justifyContent: 'flex-end' } }, consoleB, softRebootB, reregB, toggleIsoB);
+              return h('div', { class: 'row cli-ops-row' }, consoleB, softRebootB, reregB, toggleIsoB);
             },
           },
         ],

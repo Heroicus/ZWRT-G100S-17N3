@@ -130,7 +130,7 @@ impl Peer {
             self.window.pop_front();
         }
         let (lo, hi) = self.window.iter().fold((s.rssi, s.rssi), |(a, b), &(_, r)| (a.min(r), b.max(r)));
-        if now - self.window[0].0 >= WINDOW && hi - lo <= 6 {
+        if now - self.window[0].0 >= WINDOW && hi - lo <= 6 && s.age <= 250 {
             self.window.clear();
             self.requested = Some(now);
             return Some(Action::Request);
@@ -308,6 +308,22 @@ mod tests {
         for t in (0..15).chain(18..39) {
             assert_eq!(p.step(t * 1000, sample(-55, 0)), None);
         }
+        // Entry requires fresh activity (age <= 250 ms), while active lock tolerates age <= 2000 ms.
+        let mut p = Peer::default();
+        for t in 0..25 {
+            assert_eq!(p.step(t * 1000, sample(-55, 0)), None);
+        }
+        let mut idle = sample(-55, 0);
+        idle.age = 400;
+        assert_eq!(p.step(25_000, idle), None);
+        let mut fresh = sample(-55, 0);
+        fresh.age = 250;
+        assert_eq!(p.step(26_000, fresh), Some(Action::Request));
+        let mut active_idle = sample(-55, 2);
+        active_idle.age = 1500;
+        assert_eq!(p.step(26_200, active_idle), None);
+        active_idle.age = 2001;
+        assert_eq!(p.step(26_400, active_idle), Some(Action::Teardown));
     }
 
     #[test]

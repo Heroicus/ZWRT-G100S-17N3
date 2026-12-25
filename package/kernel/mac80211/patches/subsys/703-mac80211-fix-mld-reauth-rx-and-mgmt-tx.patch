@@ -1,0 +1,111 @@
+Subject: [PATCH] wifi: mac80211: fix AP MLD re-auth RX link/SA poisoning and mgmt TX SA order
+
+1. On an AP MLD VIF, ignore a stale cross-band link_sta match in
+   ieee80211_rx_for_interface() when its channel center_freq differs from
+   status->freq, so link_id resolves from the receiving radio's frequency.
+2. In ieee80211_prepare_and_rx_handle(), require addr1 to match the
+   selected link's address before MLD address translation (preventing
+   half-translation of addr2) and skip MLD translation on Probe Requests
+   and initial unencrypted AP Authentication frames (auth_transaction == 1)
+   so hostapd always learns the physical over-the-air peer link address
+   even when re-authentication races prior STA teardown on the same band.
+3. In ieee80211_mgmt_tx(), avoid matching link_conf[0]->addr before checking
+   the other active links when mgmt->sa equals sdata->vif.addr for an MLO
+   station, preventing false remain-on-channel when vif.addr == link 0 MAC.
+
+--- a/net/mac80211/rx.c
++++ b/net/mac80211/rx.c
+@@ -4972,6 +4972,19 @@
+ 
+ 	stats->dropped++;
+ 	return true;
++}
++
++static bool ieee80211_is_mld_init_auth(struct ieee80211_rx_data *rx,
++				       const struct ieee80211_hdr *hdr)
++{
++	const struct ieee80211_mgmt *mgmt = (const void *)hdr;
++
++	return rx->sdata->vif.type == NL80211_IFTYPE_AP &&
++	       ieee80211_is_auth(hdr->frame_control) &&
++	       !ieee80211_has_protected(hdr->frame_control) &&
++	       rx->skb->len >= offsetofend(struct ieee80211_mgmt,
++					   u.auth.auth_transaction) &&
++	       le16_to_cpu(mgmt->u.auth.auth_transaction) == 1;
+ }
+ 
+ /*
+@@ -5033,11 +5046,13 @@
+ 
+ 	if (unlikely(rx->sta && rx->sta->sta.mlo) &&
+ 	    is_unicast_ether_addr(hdr->addr1) &&
++	    ether_addr_equal(link->conf->addr, hdr->addr1) &&
++	    !ieee80211_is_probe_req(hdr->frame_control) &&
+ 	    !ieee80211_is_probe_resp(hdr->frame_control) &&
+-	    !ieee80211_is_beacon(hdr->frame_control)) {
++	    !ieee80211_is_beacon(hdr->frame_control) &&
++	    !ieee80211_is_mld_init_auth(rx, hdr)) {
+ 		/* translate to MLD addresses */
+-		if (ether_addr_equal(link->conf->addr, hdr->addr1))
+-			ether_addr_copy(hdr->addr1, rx->sdata->vif.addr);
++		ether_addr_copy(hdr->addr1, rx->sdata->vif.addr);
+ 		if (ether_addr_equal(link_sta->addr, hdr->addr2))
+ 			ether_addr_copy(hdr->addr2, rx->sta->addr);
+ 		/* translate A3 only if it's the BSSID */
+@@ -5110,10 +5125,12 @@
+ static bool ieee80211_rx_for_interface(struct ieee80211_rx_data *rx,
+ 				       struct sk_buff *skb, bool consume)
+ {
++	struct ieee80211_rx_status *status = IEEE80211_SKB_RXCB(skb);
+ 	struct link_sta_info *link_sta;
+ 	struct ieee80211_hdr *hdr = (void *)skb->data;
+-	struct sta_info *sta;
++	struct sta_info *sta = NULL;
+ 	int link_id = -1;
++	bool stale_link_sta = false;
+ 
+ 	/*
+ 	 * Look up link station first, in case there's a
+@@ -5122,14 +5139,26 @@
+ 	 * have the link information if needed.
+ 	 */
+ 	link_sta = link_sta_info_get_bss(rx->sdata, hdr->addr2);
++	if (link_sta && rx->sdata->vif.type == NL80211_IFTYPE_AP &&
++	    ieee80211_vif_is_mld(&rx->sdata->vif) && status->freq) {
++		struct ieee80211_link_data *link;
++		struct ieee80211_chanctx_conf *conf;
++
++		link = rcu_dereference(rx->sdata->link[link_sta->link_id]);
++		conf = link ? rcu_dereference(link->conf->chanctx_conf) : NULL;
++		if (conf && conf->def.chan &&
++		    conf->def.chan->center_freq != status->freq) {
++			link_sta = NULL;
++			stale_link_sta = true;
++		}
++	}
+ 	if (link_sta) {
+ 		sta = link_sta->sta;
+ 		link_id = link_sta->link_id;
+ 	} else {
+-		struct ieee80211_rx_status *status = IEEE80211_SKB_RXCB(skb);
+-
+-		sta = sta_info_get_bss(rx->sdata, hdr->addr2);
+-		if (status->link_valid) {
++		if (!stale_link_sta)
++			sta = sta_info_get_bss(rx->sdata, hdr->addr2);
++		if (status->link_valid && !stale_link_sta) {
+ 			link_id = status->link_id;
+ 		} else if (ieee80211_vif_is_mld(&rx->sdata->vif) &&
+ 			   status->freq) {
+--- a/net/mac80211/offchannel.c
++++ b/net/mac80211/offchannel.c
+@@ -979,7 +979,8 @@
+ 				break;
+ 			}
+ 
+-			if (ether_addr_equal(conf->addr, mgmt->sa)) {
++			if (!(mlo_sta && ether_addr_equal(sdata->vif.addr, mgmt->sa)) &&
++			    ether_addr_equal(conf->addr, mgmt->sa)) {
+ 				/* If userspace requested Tx on a specific link
+ 				 * use the same link id if the link bss is matching
+ 				 * the requested chan.

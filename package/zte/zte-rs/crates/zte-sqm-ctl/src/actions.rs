@@ -37,14 +37,17 @@ use crate::limits_cmd::cmd_hist_flush;
 use crate::oaf::{oaf_build_sqm_cmds, oaf_error_to_errno, ZoafDb, ZTE_OAF_DB_DEFAULT_PATH};
 use crate::parse::{format_mac_str, parse_mac_str, parse_weights_str, valid_ifname};
 use crate::policy::{
-    append_mac_nft_set_elements, apply_oaf_app_rule_overrides, build_app_rule_oaf_overrides,
-    build_apply_kcmd_prefix, build_autorate_args_content_v6_with_caps, build_mac_guard_sig,
-    build_nft_table_with_app_blocks, collect_uci_app_rules, collect_uci_mac_policies_with_leases,
-    compute_apply_params, compute_blocked_neigh_sig, dedup_effective_mac_policies,
-    doc_has_hostname_mac_policy, emit_kernel_mac_policy_line, encode_pon_secsch_op,
-    find_client_limit_entry, find_static_host_limit, parse_pon_wrr_weights_uci_checked,
-    parse_q_caps_pct_uci_checked, parse_u8_mask_str, resolve_strict_mask_uci, validate_pcq_pair,
-    AppRuleOafOverrides, EffMacPol,
+    append_mac_nft_set_elements, apply_oaf_app_rule_overrides,
+    build_app_rule_oaf_overrides_with_ikuai, build_apply_kcmd_prefix_with_ikuai,
+    build_autorate_args_content_v6_with_caps, build_mac_guard_sig,
+    build_nft_table_with_app_overrides, collect_uci_app_rules,
+    collect_uci_mac_policies_with_leases, compute_apply_params, compute_blocked_neigh_sig,
+    dedup_effective_mac_policies, doc_has_hostname_mac_policy, emit_kernel_app_limits_with_ikuai,
+    emit_kernel_mac_policy_line, encode_pon_secsch_op, find_client_limit_entry,
+    find_static_host_limit, load_ikuai_app_policies, merge_ikuai_mac_policies,
+    parse_pon_wrr_weights_uci_checked, parse_q_caps_pct_uci_checked, parse_u8_mask_str,
+    resolve_strict_mask_uci, validate_pcq_pair, AppRuleOafOverrides, EffMacPol,
+    IkuaiOafAppPolicy,
 };
 use crate::topology::{
     collect_lan_shaper_ports, collect_wan_phys_ports, is_companion_internal_port,
@@ -679,7 +682,7 @@ pub fn sync_mac_policy_runtime(
     } else {
         Vec::new()
     };
-    let pols = collect_uci_mac_policies_with_leases(doc, &leases, cur_wday, cur_min);
+    let mut pols = collect_uci_mac_policies_with_leases(doc, &leases, cur_wday, cur_min);
 
     let wan = doc.find_named(Some("wan"), Some("wan"));
     let wan_en = wan.map(|w| w.get_bool("enabled", false)).unwrap_or(false);
@@ -687,6 +690,13 @@ pub fn sync_mac_policy_runtime(
         && wan
             .map(|w| !w.get("profile", "smart").eq_ignore_ascii_case("balanced"))
             .unwrap_or(false);
+    let ikuai_pols = if is_smart {
+        let loaded = load_ikuai_app_policies(io);
+        merge_ikuai_mac_policies(&mut pols, &loaded);
+        loaded
+    } else {
+        Vec::new()
+    };
     if !wan_en && pols.is_empty() && !has_host_pol {
         return 0;
     }
@@ -711,7 +721,8 @@ pub fn sync_mac_policy_runtime(
         (0, 0)
     };
 
-    let sig_buf = build_mac_guard_sig(tz_min, nh_sum, nh_xor, &eff, &pols);
+    let mut sig_buf = build_mac_guard_sig(tz_min, nh_sum, nh_xor, &eff, &pols);
+    append_ikuai_global_limit_sig(&mut sig_buf, &ikuai_pols);
     let st_path = io.resolve_path(MAC_GUARD_STATE_PATH);
     if !force_apply {
         if let Ok(old) = fs::read(&st_path) {
@@ -723,7 +734,7 @@ pub fn sync_mac_policy_runtime(
 
     let mut sync_ok = true;
 
-    // 1. Sync kernel timezone offset & MAC L7/time rules
+    // 1. Sync kernel timezone offset & MAC L7/time rules (+ global L7 flow-caps in smart mode)
     {
         let mut kb = String::with_capacity(1024);
         let _ = write!(kb, "config tz_offset_min={tz_min}\nmac-policy clear\n");
@@ -732,6 +743,9 @@ pub fn sync_mac_policy_runtime(
                 continue;
             }
             emit_kernel_mac_policy_line(&mut kb, p);
+        }
+        if is_smart {
+            emit_kernel_app_limits_with_ikuai(doc, &ikuai_pols, &mut kb);
         }
         if io.sqm_cmd(&kb).is_err() {
             sync_ok = false;
@@ -771,14 +785,29 @@ pub fn sync_mac_policy_runtime(
     }
 }
 
-fn load_app_rule_overrides(io: &dyn CtlIo, doc: &UciDoc) -> AppRuleOafOverrides {
-    if collect_uci_app_rules(doc).is_empty() {
+fn append_ikuai_global_limit_sig(sig_buf: &mut String, ikuai_pols: &[IkuaiOafAppPolicy]) {
+    for p in ikuai_pols {
+        if p.target_mac.is_none() && p.action == "limit" && p.rate_mbps > 0 {
+            let _ = write!(sig_buf, "gl={}:{};", p.app_id, p.rate_mbps);
+        }
+    }
+}
+
+fn load_app_rule_overrides(
+    io: &dyn CtlIo,
+    doc: &UciDoc,
+    ikuai_pols: &[IkuaiOafAppPolicy],
+) -> AppRuleOafOverrides {
+    let has_ikuai_global_block = ikuai_pols
+        .iter()
+        .any(|p| p.target_mac.is_none() && p.action == "block");
+    if collect_uci_app_rules(doc).is_empty() && !has_ikuai_global_block {
         return AppRuleOafOverrides::default();
     }
     let db_path = io.resolve_path(ZTE_OAF_DB_DEFAULT_PATH);
     let db_bytes = fs::read(db_path).ok();
     let db = db_bytes.as_deref().and_then(|b| ZoafDb::from_bytes(b).ok());
-    build_app_rule_oaf_overrides(doc, db.as_ref())
+    build_app_rule_oaf_overrides_with_ikuai(doc, db.as_ref(), ikuai_pols)
 }
 
 fn sync_dnsmasq_sets(io: &dyn CtlIo, enable_dns: bool, dnsmasq_rules: Option<&str>) {
@@ -895,7 +924,8 @@ fn cmd_oaf_reload_locked(io: &dyn CtlIo) -> i32 {
             return 1;
         }
     };
-    let app_ov = load_app_rule_overrides(io, &doc);
+    let ikuai_pols = load_ikuai_app_policies(io);
+    let app_ov = load_app_rule_overrides(io, &doc, &ikuai_pols);
     apply_oaf_app_rule_overrides(&mut built.cmd_text, &mut built.dnsmasq_text, &app_ov);
     let stats = &built.stats;
     let has_rules = stats.db_domains != 0
@@ -1290,7 +1320,15 @@ fn apply_enabled_policy_once(
     } else {
         Vec::new()
     };
-    let pols = collect_uci_mac_policies_with_leases(doc, &pre_leases, lt.wday, lt.hour * 60 + lt.min);
+    let mut pols =
+        collect_uci_mac_policies_with_leases(doc, &pre_leases, lt.wday, lt.hour * 60 + lt.min);
+    let ikuai_pols = if params.is_smart {
+        let loaded = load_ikuai_app_policies(io);
+        merge_ikuai_mac_policies(&mut pols, &loaded);
+        loaded
+    } else {
+        Vec::new()
+    };
     let (eff, has_block) = dedup_effective_mac_policies(&pols);
 
     let en_oaf = params.is_smart && wan.get_bool("enable_oaf_sigs", true);
@@ -1300,7 +1338,7 @@ fn apply_enabled_policy_once(
     let mut oaf_cmd = String::with_capacity(4096);
 
     let app_ov = if params.is_smart {
-        load_app_rule_overrides(io, doc)
+        load_app_rule_overrides(io, doc, &ikuai_pols)
     } else {
         AppRuleOafOverrides::default()
     };
@@ -1347,8 +1385,9 @@ fn apply_enabled_policy_once(
     let stage_enabled_zero = !was_nf_sqm_enabled || !params.is_smart;
     let mut kcmd = {
         let mut stderr_cb = |msg: &str| io.write_stderr(msg);
-        build_apply_kcmd_prefix(
+        build_apply_kcmd_prefix_with_ikuai(
             doc,
+            &ikuai_pols,
             wan,
             &params,
             &wan_l3,
@@ -1384,7 +1423,7 @@ fn apply_enabled_policy_once(
             (0, 0)
         };
         let mut stderr_cb = |msg: &str| io.write_stderr(msg);
-        let nb = build_nft_table_with_app_blocks(
+        let nb = build_nft_table_with_app_overrides(
             Some(doc),
             Some(wan),
             params.is_smart,
@@ -1392,10 +1431,12 @@ fn apply_enabled_policy_once(
             &arps,
             &leases,
             &neigh6,
+            app_ov.has_block,
             &app_ov.blocked_ports,
             &mut stderr_cb,
         );
-        let sig_buf = build_mac_guard_sig(tz_min, nh_sum, nh_xor, &eff, &pols);
+        let mut sig_buf = build_mac_guard_sig(tz_min, nh_sum, nh_xor, &eff, &pols);
+        append_ikuai_global_limit_sig(&mut sig_buf, &ikuai_pols);
         (Some(nb), Some(sig_buf))
     } else {
         (None, None)

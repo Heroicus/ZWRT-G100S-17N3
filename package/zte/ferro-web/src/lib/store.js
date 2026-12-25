@@ -17,12 +17,25 @@ function writePref(key, val) {
   } catch (_) {}
 }
 
+const ROOT_ATTR_KEYS = ['theme', 'density', 'viewMode', 'modal', 'drawer', 'cmdkOpen', 'mobileNavOpen'];
+const THEME_COLORS = { dark: '#090B0E', light: '#F4F5F7' };
+
+function isDesktopViewport() {
+  return typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth > 820;
+}
+
 function applyRootAttrs(state) {
   if (typeof document === 'undefined' || !document.documentElement) return;
   const root = document.documentElement;
   root.setAttribute('data-theme', state.theme);
   root.setAttribute('data-density', state.density);
   root.setAttribute('data-mode', state.viewMode);
+  const themeMeta = document.querySelector?.('meta[name="theme-color"]');
+  if (themeMeta) themeMeta.setAttribute('content', state.theme === 'dark' ? THEME_COLORS.dark : THEME_COLORS.light);
+  const overlayOpen = Boolean(
+    state.modal?.open || state.drawer?.open || state.cmdkOpen || (state.mobileNavOpen && !isDesktopViewport())
+  );
+  root.classList?.toggle?.('is-overlay-open', overlayOpen);
 }
 
 export function createStore(initial = {}) {
@@ -85,7 +98,7 @@ export function createStore(initial = {}) {
     if (!next || typeof next !== 'object') return state;
     const keys = Object.keys(next);
     state = { ...state, ...next };
-    if (keys.includes('theme') || keys.includes('density') || keys.includes('viewMode')) {
+    if (keys.some((k) => ROOT_ATTR_KEYS.includes(k))) {
       applyRootAttrs(state);
     }
     emit(keys);
@@ -179,7 +192,7 @@ export function createStore(initial = {}) {
   }
 
   function setMobileNav(open) {
-    setState({ mobileNavOpen: Boolean(open) });
+    setState({ mobileNavOpen: isDesktopViewport() ? false : Boolean(open) });
   }
 
   function setCmdkOpen(open) {

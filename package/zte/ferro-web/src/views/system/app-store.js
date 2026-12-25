@@ -18,7 +18,7 @@ import {
   renderSwitchRow as swRow,
 } from '../../lib/ui-kit.js';
 import { openMihomoUpload } from '../../lib/mihomo-upload.js';
-import { renderUiIconSvg } from '../../lib/icons.js';
+import { renderMonogramBadgeSvg, renderUiIconSvg } from '../../lib/icons.js';
 
 const CORE = new Set('base-files zte-core ferro-web ferro-base-defaults uhttpd netifd busybox dropbear kernel procd procd-ujail ubus ubox uci dnsmasq dnsmasq-full firewall4 libc libgcc1 fstools mtd apk-mbedtls apk-openssl rpcd'.split(' '));
 const PKG_RE = /^[a-zA-Z0-9._+-]+$/;
@@ -29,23 +29,23 @@ const T60 = { timeoutMs: 60000 };
 const T180 = { timeoutMs: 180000 };
 
 const CATS = {
-  mesh_remote: ['组网远程', 'globe', '#2563eb,#1d4ed8'],
-  proxy_sec: ['代理与安全', 'shield', '#7c3aed,#4f46e5'],
-  storage_dl: ['下载存储', 'down', '#059669,#0d9488'],
-  net_tools: ['网络工具', 'latency', '#0284c7,#0369a1'],
-  drivers_fs: ['驱动与文件系统', 'cpu', '#d97706,#b45309'],
-  user_ext: ['自装扩展', 'layers', '#0f766e,#115e59'],
-  system_core: ['系统基础', 'settings', '#475569,#334155'],
+  mesh_remote: ['组网远程', 'globe'],
+  proxy_sec: ['代理与安全', 'shield'],
+  storage_dl: ['下载存储', 'down'],
+  net_tools: ['网络工具', 'latency'],
+  drivers_fs: ['驱动与文件系统', 'cpu'],
+  user_ext: ['自装扩展', 'layers'],
+  system_core: ['系统基础', 'settings'],
 };
 const catKey = (c) => { const k = String(c || '').trim().toLowerCase(); return k === 'proxy_security' ? 'proxy_sec' : k; };
 const isKnownCat = (c) => Object.hasOwn(CATS, catKey(c));
 const normCat = (c) => { const k = catKey(c); return Object.hasOwn(CATS, k) ? k : 'net_tools'; };
 
 const BADGES = {
-  tailscale: ['TS', '#2563eb,#1e40af'], zerotier: ['ZT', '#f59e0b,#d97706'], frpc: ['FRP', '#0ea5e9,#0284c7'],
-  aria2: ['A2', '#10b981,#047857'], 'sing-box': ['SB', '#6366f1,#4338ca'], 'xray-core': ['XR', '#8b5cf6,#6d28d9'],
-  mihomo: ['MH', '#ec4899,#be185d'], lucky: ['LK', '#f97316,#c2410c'], ddnsto: ['DD', '#14b8a6,#0f766e'],
-  prplmesh: ['PM', '#3b82f6,#1d4ed8'], 'ipsec-gw': ['IP', '#0d9488,#115e59'], 'rp-pppoe-server': ['PP', '#0891b2,#155e75'],
+  tailscale: ['TS', '#2563EB'], zerotier: ['ZT', '#D97706'], frpc: ['FRP', '#0284C7'],
+  aria2: ['A2', '#059669'], 'sing-box': ['SB', '#6366F1'], 'xray-core': ['XR', '#7C3AED'],
+  mihomo: ['MH', '#DB2777'], lucky: ['LK', '#EA580C'], ddnsto: ['DD', '#0D9488'],
+  prplmesh: ['PM', '#2563EB'], 'ipsec-gw': ['IP', '#0F766E'], 'rp-pppoe-server': ['PP', '#0891B2'],
 };
 const ALIAS = { 'prplmesh-helper': 'prplmesh', 'ferro-ipsec-gw': 'ipsec-gw', 'kmod-fs-btrfs': 'btrfs-progs' };
 const CLI_TOOLS = new Set('wakeonlan etherwake iperf3 tcpdump mtr-nojson ethtool htop nano-full usbutils vnstat2 openssh-sftp-server'.split(' '));
@@ -74,17 +74,6 @@ const MANUAL = {
   lucky: ['安装 Lucky 工具箱', '/usr/bin/lucky', '官方源暂未收录，放入 ARM64 二进制并 chmod +x 后刷新即可托管 :16601。'],
 };
 
-const S_GRID = { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(276px, 1fr))', gap: '14px' };
-const S_CARD = { display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: '10px', padding: '14px 16px', borderRadius: '14px', background: 'var(--paper)', border: '1px solid var(--border)', boxShadow: '0 1px 2px rgba(15,23,42,0.04)', minWidth: '0' };
-const S_ICON = { width: '42px', height: '42px', borderRadius: '12px', flex: 'none', display: 'grid', placeItems: 'center', color: '#fff', fontWeight: '700', fontSize: '13px', boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.28)' };
-const S_DESC = { fontSize: '12.5px', color: 'var(--ink-2)', lineHeight: '1.48', display: '-webkit-box', WebkitLineClamp: '2', WebkitBoxOrient: 'vertical', overflow: 'hidden', minHeight: '37px' };
-const S_EL = { whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' };
-const S_SUM = { ...S_EL, fontSize: '12px', padding: '5px 9px', borderRadius: '8px', background: 'var(--soft)', border: '1px solid var(--line)' };
-const S_FOOT = { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', paddingTop: '10px', borderTop: '1px solid var(--line)' };
-const S_RED = { color: 'var(--red)' };
-const S_F13 = { fontSize: '13px' };
-const S_BRK12 = { fontSize: '12.5px', wordBreak: 'break-all' };
-
 const chk = (on, dis, cls = 'apple-switch') => { const e = h('input', { type: 'checkbox', class: cls || null, checked: Boolean(on), disabled: Boolean(dis) }); e.checked = Boolean(on); return e; };
 const inp = (o) => { const e = h('input', { class: 'input', ...o }); if (o?.value != null) e.value = String(o.value); return e; };
 const fg = (...k) => h('div', { class: 'form-grid' }, ...k);
@@ -110,15 +99,16 @@ function secFld(lbl, has, ph, dis, allowClr) {
     input, clrBox,
     node: h('div', { class: 'field' },
       h('div', { class: 'spread' }, h('label', null, lbl), bdg(has ? 'ok' : 'muted', has ? '已保存' : '未设置')),
-      h('div', { class: 'row', style: { gap: '6px', flexWrap: 'nowrap' } }, input, renderPasswordToggle(input, 'icon-btn')),
+      h('div', { class: 'svc-pwd-row' }, input, renderPasswordToggle(input, 'icon-btn')),
       clrBox ? h('label', { class: 'row hint', style: { gap: '6px', cursor: dis ? 'not-allowed' : 'pointer' } }, clrBox, '清空已存密钥') : null),
   };
 }
 
 const appIcon = (it) => {
   const sp = BADGES[it.appId] || BADGES[it.name];
+  if (sp) return h('div', { class: 'store-icon is-svg', 'aria-hidden': 'true' }, renderMonogramBadgeSvg(sp[0], sp[1], 40));
   const ct = CATS[it.category] || CATS.net_tools;
-  return h('div', { style: { ...S_ICON, background: `linear-gradient(135deg,${sp ? sp[1] : ct[2]})` }, 'aria-hidden': 'true' }, sp ? sp[0] : renderUiIconSvg(ct[1], 20));
+  return h('div', { class: 'store-icon', 'data-cat': it.category || 'net_tools', 'aria-hidden': 'true' }, renderUiIconSvg(ct[1], 18));
 };
 
 export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}) {
@@ -217,7 +207,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
     const txt = String(out || '').trim();
     if (!txt) return;
     let open = true;
-    const pre = h('pre', { class: 'code-block', style: { maxHeight: '200px' } }, txt);
+    const pre = h('pre', { class: 'code-block store-log-pre' }, txt);
     const tog = btn('收起输出', 'btn-sm btn-ghost', () => { open = !open; pre.hidden = !open; tog.textContent = open ? '收起输出' : '展开输出'; });
     cmdHost.appendChild(h('div', { class: 'soft-panel stack', style: { gap: '8px' } }, hd(bdg(tone, title), row(6, tog, btn('关闭', 'btn-sm btn-ghost', () => clr(cmdHost)))), pre));
   }
@@ -267,7 +257,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
   function openGuide(it) {
     const [title, binPath, note] = MANUAL[it.appId] || [`安装 ${it.zh_name}`, `/usr/bin/${it.appId}`, '放入可执行文件后刷新本页即可托管。'];
     store.openModal(title, stk(12, alrt('info', '暂未收录于默认软件源', note),
-      h('div', { class: 'soft-panel stack', style: { gap: '6px' } }, h('strong', { style: S_F13 }, '目标路径'), h('span', { class: 'mono', style: S_BRK12 }, `${binPath} (chmod +x)`))),
+      h('div', { class: 'soft-panel stack', style: { gap: '6px' } }, h('strong', { class: 't-sub' }, '目标路径'), h('span', { class: 'mono t-caption store-brk' }, `${binPath} (chmod +x)`))),
     row(8, btn('关闭', '', () => store.closeModal()), btn('刷新检测', 'btn-primary', async () => { store.closeModal(); await reload(); })));
   }
 
@@ -308,10 +298,10 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
         clr(lB);
         if (!logsOn) return;
         lB.appendChild(stk(6,
-          hd(h('strong', { style: { fontSize: '12.5px' } }, '运行日志（最近 60 行）'), btn('刷新日志', 'btn-sm btn-ghost', async () => {
+          hd(h('strong', { class: 't-sub' }, '运行日志（最近 60 行）'), btn('刷新日志', 'btn-sm btn-ghost', async () => {
             try { lTxt = await getLog(); paintLog(); } catch (e) { store.toast(`获取日志失败：${errS(e)}`, 'danger'); }
           })),
-          h('pre', { class: 'code-block', style: { maxHeight: '200px' } }, lTxt.trim() || '暂无日志')));
+          h('pre', { class: 'code-block store-log-pre' }, lTxt.trim() || '暂无日志')));
       };
 
       const isGen = Boolean(d.generic === true || !MODALS.has(id));
@@ -321,7 +311,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
         if (logsOn && !lTxt.trim()) { try { lTxt = await getLog(); } catch (e) { store.toast(`获取日志失败：${errS(e)}`, 'danger'); } }
         paintLog();
       });
-      const unBtn = it.apkRemovable ? dBtn('卸载', 'btn-sm btn-ghost', () => confirmRemove(it), { style: S_RED }) : null;
+      const unBtn = it.apkRemovable ? dBtn('卸载', 'btn-sm btn-ghost store-rm-btn', () => confirmRemove(it)) : null;
 
       async function act(pl, okMsg, b) {
         if (locked) return false;
@@ -376,19 +366,19 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
         body.appendChild(stk(12,
           h('div', { class: 'soft-panel stack', style: { gap: '8px' } },
             hd(row(8, dot(online ? 'ok' : run ? 'warn' : ''), bdg(online ? 'ok' : run ? 'warn' : 'muted', online ? '已上线' : run ? (d.backend_state || '待授权') : '未运行'),
-              h('span', { class: 'mono', style: { fontSize: '13px', fontWeight: '600' } }, ip || '未分配 IP')),
+              h('span', { class: 'mono t-sub' }, ip || '未分配 IP')),
             ip ? btn('复制 IP', 'btn-sm btn-ghost', () => copyText(ctx, ip, '已复制 IP')) : null),
             d.summary ? h('div', { class: 'hint' }, d.summary) : null),
           lUrl ? h('div', { class: 'ota-box ota-box-hi stack' },
-            h('strong', { style: { color: 'var(--accent)', fontSize: '13.5px' } }, '等待浏览器授权登录 (AuthURL)'),
-            h('a', { href: lUrl, target: '_blank', rel: 'noopener noreferrer', class: 'mono', style: S_BRK12 }, lUrl),
+            h('strong', { class: 't-sub t-accent' }, '等待浏览器授权登录 (AuthURL)'),
+            h('a', { href: lUrl, target: '_blank', rel: 'noopener noreferrer', class: 'mono t-caption store-brk' }, lUrl),
             row(8, extA(lUrl, '打开授权页', 'btn btn-sm btn-primary'), btn('复制链接', 'btn-sm', () => copyText(ctx, lUrl, '已复制链接')), btn('刷新状态', 'btn-sm btn-ghost', load))) : null,
           fg(fld('设备主机名', hIn, '字母、数字与 -'), fld('通告子网路由 (CIDR)', rIn, '逗号分隔如 192.168.10.0/24')),
           authF.node,
           stk(8, swRow('作为出口节点 (Exit Node)', '允许对端经本机访问公网', exSw), swRow('接收对端路由 (accept_routes)', '自动接收对端通告子网', acSw)),
           swRow('接管路由器 DNS (accept-dns)', '默认关闭，保留路由器本机解析。与 Mihomo 等透明代理共用时建议保持关闭，避免 DNS 冲突。', dnsSw),
           fld('防火墙接管模式 (netfilter-mode)', nfSel, '默认关闭以由 OpenWrt fw4 统一管理 tailscale0 区域与 NAT，避免与 Mihomo / SQM 规则冲突。'),
-          h('strong', { style: S_F13 }, `对等节点 (${peers.length})`),
+          h('strong', { class: 't-sub' }, `对等节点 (${peers.length})`),
           tbl([
             { key: 'hostname', label: '节点', render: (p) => p.hostname || p.name || p.dns_name || '--' },
             { key: 'ip', label: 'IP', mono: true, render: (p) => p.ip || p.tailscale_ip || '--' },
@@ -409,7 +399,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
         area.value = nets.join('\n');
         const joined = Array.isArray(d.live_networks) ? d.live_networks : Array.isArray(d.joined_networks) ? d.joined_networks : [];
         body.appendChild(stk(10, stBar(), swRow('启用 ZeroTier', '虚拟二层局域网服务', enSw), fld('网络 ID 列表', area, '16 位十六进制，换行或逗号分隔'),
-          h('strong', { style: S_F13 }, `已加入网络 (${joined.length})`),
+          h('strong', { class: 't-sub' }, `已加入网络 (${joined.length})`),
           tbl([
             { key: 'id', label: 'Network ID', mono: true, render: (n) => n.id || n.nwid || n.network_id || '--' },
             { key: 'name', label: '名称', render: (n) => n.name || '--' },
@@ -446,8 +436,8 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
           if (!rules.length) { pHost.appendChild(h('div', { class: 'empty-box', style: { padding: '14px' } }, '暂无隧道，点击「+ 添加隧道」')); return; }
           rules.forEach((p, i) => {
             const s5 = h('div', null, slot5(p));
-            pHost.appendChild(h('div', { class: 'soft-panel stack', style: { gap: '8px', padding: '10px 12px' } },
-              hd(h('strong', { style: { fontSize: '12.5px' } }, `隧道 #${i + 1}`), dBtn('删除', 'btn-sm btn-danger', () => { rules.splice(i, 1); paintRules(); })),
+            pHost.appendChild(h('div', { class: 'soft-panel stack' },
+              hd(h('strong', { class: 't-sub' }, `隧道 #${i + 1}`), dBtn('删除', 'btn-sm btn-danger', () => { rules.splice(i, 1); paintRules(); })),
               fg(
                 fld('名称', tIn(p.name, 'ssh', { onInput: (e) => { p.name = e.target.value; } })),
                 fld('协议', sel([['tcp', 'TCP'], ['udp', 'UDP'], ['http', 'HTTP'], ['https', 'HTTPS']], p.type, { disabled: locked, onChange: (e) => { p.type = e.target.value; if (p.type === 'http' || p.type === 'https') p.remote_port = ''; else p.custom_domains = ''; clr(s5); s5.appendChild(slot5(p)); } })),
@@ -458,7 +448,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
         };
         paintRules();
         body.appendChild(stk(10, stBar(), swRow('启用 FRPC', '连接公网 FRPS 映射内网服务', enSw), fg(fld('服务器地址', aIn), fld('端口', pIn)), tokF.node,
-          hd(h('strong', { style: S_F13 }, '代理映射隧道'), dBtn('+ 添加隧道', 'btn-sm', () => { rules.push({ name: `rule-${rules.length + 1}`, type: 'tcp', local_ip: '127.0.0.1', local_port: '80', remote_port: '', custom_domains: '' }); paintRules(); })),
+          hd(h('strong', { class: 't-sub' }, '代理映射隧道'), dBtn('+ 添加隧道', 'btn-sm', () => { rules.push({ name: `rule-${rules.length + 1}`, type: 'tcp', local_ip: '127.0.0.1', local_port: '80', remote_port: '', custom_domains: '' }); paintRules(); })),
           pHost, lB));
         const svB = dBtn('保存并应用', 'btn-primary', () => {
           const vr = [];
@@ -482,7 +472,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
         const pIn = nIn(cfg.rpc_listen_port ?? 6800, 1, 65535);
         const cIn = nIn(cfg.max_concurrent_downloads ?? 5, 1, 32);
         const secF = secFld('RPC 密钥', Boolean(d.has_secret ?? cfg.has_secret), '建议设置保护密钥', locked, true);
-        const rpc = h('span', { class: 'mono', style: S_BRK12 }, '');
+        const rpc = h('span', { class: 'mono t-caption store-brk' }, '');
         const syncR = () => { rpc.textContent = safeWeb(+(pIn.value || 6800), '/jsonrpc') || '--'; };
         pIn.addEventListener('input', syncR); syncR();
         body.appendChild(stk(10, stBar(), swRow('启用 Aria2 下载', '配合外接 USB 后台下载', enSw), fld('下载目录', dirIn), fg(fld('RPC 端口', pIn), fld('最大并发', cIn)), secF.node,
@@ -590,14 +580,14 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
           area.addEventListener('input', () => { drafts.set(String(cfgFiles[selIdx]?.path || ''), area.value); });
           const fPick = cfgFiles.length > 1
             ? sel(cfgFiles.map((f, i) => [String(i), `${f.path}${f.writable === false ? ' (只读)' : ''}`]), String(selIdx), { onChange: (e) => { selIdx = +e.target.value || 0; syncFile(); } })
-            : h('span', { class: 'mono hint', style: S_BRK12 }, String(cfgFiles[0].path || ''));
+            : h('span', { class: 'mono hint store-brk' }, String(cfgFiles[0].path || ''));
           syncFile();
-          sec.push(stk(6, hd(h('strong', { style: S_F13 }, '配置文件'), roNote), fPick, area));
+          sec.push(stk(6, hd(h('strong', { class: 't-sub' }, '配置文件'), roNote), fPick, area));
           fBs.push(svCfgB, svRstB);
         } else if (bins.length && !svc) {
           sec.push(h('div', { class: 'soft-panel stack', style: { gap: '6px' } },
-            h('strong', { style: S_F13 }, '已安装命令行工具'),
-            ...bins.map((bp) => h('span', { class: 'mono', style: S_BRK12 }, bp))));
+            h('strong', { class: 't-sub' }, '已安装命令行工具'),
+            ...bins.map((bp) => h('span', { class: 'mono t-caption store-brk' }, bp))));
           fBs.push(btn('前往终端使用', 'btn-primary', () => { store.closeModal(); store.navigate('services/tools'); }));
         }
         sec.push(lB);
@@ -670,39 +660,42 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
           : (() => { const ib = dBtn('安装', 'btn-sm btn-primary', () => pkgOp(ib, 'install', it.install_pkgs.join(','), `已安装 ${it.zh_name}`)); return ib; })();
       }
     } else if (it.hasModal) {
-      fL = h('span', { class: 'hint', style: { fontSize: '12px' } }, cLbl);
+      fL = h('span', { class: 'hint' }, cLbl);
       fR = btn('配置', 'btn-sm btn-primary', () => openModal(it));
     } else if (it.hasGenericModal) {
       const wUrl = it.running && it.webuiPort > 0 ? safeWeb(it.webuiPort, it.webuiPath) : '';
       fL = wUrl ? extA(wUrl, `打开 :${it.webuiPort}`, 'btn btn-sm')
-        : (it.apkRemovable ? dBtn('卸载', 'btn-sm btn-ghost', () => confirmRemove(it), { style: { ...S_RED, padding: '0 6px' } }) : h('span', { class: 'hint', style: { fontSize: '12px' } }, cLbl));
+        : (it.apkRemovable ? dBtn('卸载', 'btn-sm btn-ghost store-rm-btn', () => confirmRemove(it)) : h('span', { class: 'hint' }, cLbl));
       fR = btn('管理', 'btn-sm btn-primary', () => openModal(it));
     } else if (it.routeTarget) {
-      fL = it.apkRemovable ? dBtn('卸载', 'btn-sm btn-ghost', () => confirmRemove(it), { style: { ...S_RED, padding: '0 6px' } }) : bdg('info', '内置');
+      fL = it.apkRemovable ? dBtn('卸载', 'btn-sm btn-ghost store-rm-btn', () => confirmRemove(it)) : bdg('info', '内置');
       fR = btn(it.isCliTool ? '去终端' : '打开', 'btn-sm btn-primary', () => store.navigate(it.routeTarget));
     } else if (it.isLuciPkg) {
       fL = bdg('warn', '无 LuCI');
-      fR = isCore(it) ? bdg('info', '核心') : (it.apkRemovable ? dBtn('卸载', 'btn-sm btn-ghost', () => confirmRemove(it), { style: S_RED }) : bdg('muted', cLbl));
+      fR = isCore(it) ? bdg('info', '核心') : (it.apkRemovable ? dBtn('卸载', 'btn-sm btn-ghost store-rm-btn', () => confirmRemove(it)) : bdg('muted', cLbl));
     } else if (it.binPaths.length > 0) {
-      fL = it.apkRemovable ? dBtn('卸载', 'btn-sm btn-ghost', () => confirmRemove(it), { style: { ...S_RED, padding: '0 6px' } }) : bdg('muted', cLbl);
+      fL = it.apkRemovable ? dBtn('卸载', 'btn-sm btn-ghost store-rm-btn', () => confirmRemove(it)) : bdg('muted', cLbl);
       fR = btn('去终端', 'btn-sm btn-primary', () => store.navigate('services/tools'));
     } else {
       fL = bdg('muted', cLbl);
-      fR = isCore(it) ? bdg('info', '核心') : dBtn('卸载', 'btn-sm btn-ghost', () => confirmRemove(it), { style: S_RED });
+      fR = isCore(it) ? bdg('info', '核心') : dBtn('卸载', 'btn-sm btn-ghost store-rm-btn', () => confirmRemove(it));
     }
 
-    return h('article', { style: S_CARD },
-      stk(8,
-        h('div', { class: 'spread', style: { alignItems: 'flex-start', flexWrap: 'nowrap', gap: '10px' } },
-          h('div', { class: 'row', style: { gap: '10px', flexWrap: 'nowrap', minWidth: '0', flex: '1' } },
+    const stCls = `store-status${stDot ? ` is-${stDot}` : ''}`;
+    return h('article', { class: 'store-card' },
+      h('div', { class: 'store-body' },
+        h('div', { class: 'store-head' },
+          h('div', { class: 'store-id' },
             appIcon(it),
-            h('div', { style: { minWidth: '0', flex: '1' } },
-              h('div', { style: { ...S_EL, fontWeight: '650', fontSize: '14px' }, title: it.zh_name }, it.zh_name),
-              h('div', { class: 'mono', style: { ...S_EL, fontSize: '11.5px', color: 'var(--muted)' } }, it.name))),
-          h('span', { class: 'row', style: { gap: '5px', fontSize: '12px', color: it.running ? 'var(--green)' : 'var(--muted)', flexShrink: 0 } }, dot(stDot), stTxt)),
-        h('div', { style: S_DESC, title: it.zh_desc }, it.zh_desc),
-        sum ? h('div', { class: 'mono', style: { ...S_SUM, color: it.running ? 'var(--green)' : 'var(--muted)' }, title: sum }, sum) : null),
-      h('div', { style: S_FOOT }, fL, fR));
+            h('div', { class: 'store-id-text' },
+              h('div', { class: 'store-title', title: it.zh_name }, it.zh_name),
+              h('div', { class: 'store-pkg mono', title: it.name }, it.name))),
+          h('span', { class: stCls }, dot(stDot), stTxt)),
+        h('div', { class: 'store-desc', title: it.zh_desc }, it.zh_desc),
+        sum ? h('div', { class: `store-meta mono${it.running ? ' is-ok' : ''}`, title: sum }, sum) : null),
+      h('div', { class: 'store-foot' },
+        h('div', { class: 'store-foot-l' }, fL),
+        h('div', { class: 'store-foot-r' }, fR)));
   }
 
   function paintGrid() {
@@ -711,7 +704,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
       && (!q || `${it.name} ${it.zh_name} ${it.zh_desc} ${it.summary}`.toLowerCase().includes(q)));
     if (cat === 'installed') list = [...list].sort((a, b) => +b.running - +a.running);
     clr(cardHost);
-    cardHost.appendChild(list.length ? h('div', { style: S_GRID }, ...list.map(cardItem)) : h('div', { class: 'empty-box' }, q ? `未找到「${sKw}」，可点「搜索软件源」检索完整仓库` : '当前分类暂无应用'));
+    cardHost.appendChild(list.length ? h('div', { class: 'store-grid' }, ...list.map(cardItem)) : h('div', { class: 'empty-box' }, q ? `未找到「${sKw}」，可点「搜索软件源」检索完整仓库` : '当前分类暂无应用'));
   }
 
   const nameCell = (r, core) => stk(2,
@@ -737,7 +730,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
 
   let sTm = null;
   const qIn = h('input', {
-    class: 'input', type: 'search', style: { flex: '1', minWidth: '210px', height: '36px' }, placeholder: '搜索应用或包名（tailscale、frpc、sing-box…）',
+    class: 'input', type: 'search', placeholder: '搜索应用或包名（tailscale、frpc、sing-box…）',
     onInput: (e) => { sKw = e.target.value; stateRef.storeKeyword = sKw; if (!sKw.trim()) clr(srcHost); clearTimeout(sTm); sTm = setTimeout(paintGrid, 120); },
     onKeydown: (e) => { if (e.key === 'Enter') sBtn.click(); },
   });
@@ -804,7 +797,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
       hd(row(8, h('h3', null, '应用商店'), bdg(runN > 0 ? 'ok' : 'info', cfgErr ? `已装 ${instN}` : `已装 ${instN} · 运行中 ${runN}`)), updBtn),
       stk(12, locked ? alrt('info', '只读回放模式', '已锁定安装、配置与卸载。') : null,
         cfgErr ? alrt('warn', '运行态检测异常', stk(8, h('span', null, cfgErr), btn('重试', 'btn-sm', reload))) : null,
-        row(8, qIn, sBtn), srcHost, cmdHost, catBar, cardHost)),
+        h('div', { class: 'store-search-row' }, qIn, sBtn), srcHost, cmdHost, h('div', { class: 'store-cats' }, catBar), cardHost)),
     apkDet);
   root._sseBusy = () => busyOps > 0 || Boolean(srcHost.firstChild || srcHost.children?.length) || Boolean(cmdHost.firstChild || cmdHost.children?.length);
   return root;

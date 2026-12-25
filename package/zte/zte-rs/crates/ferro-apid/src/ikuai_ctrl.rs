@@ -25,7 +25,7 @@ use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use zte_sqm_ctl::oaf::{oaf_cat_name, ZoafDb, ZTE_OAF_DB_DEFAULT_PATH};
@@ -56,12 +56,15 @@ const SCHEDULE_TICK_INTERVAL_MS: u64 = 60_000;
 const MODPROBE_RETRY_INTERVAL_MS: u64 = 30_000;
 /// `META_FT_DENY_OFFLOAD` checked by fw4 patch 006 so software rate-limit rules are never offloaded.
 const META_FT_DENY_OFFLOAD: u32 = 0x0010_0000;
+const MAX_APP_POLICIES: usize = 256;
+const MAX_BATCH_APP_IDS: usize = 64;
 
 static IKUAI_LOCK: Mutex<()> = Mutex::new(());
 static LAST_MODPROBE_ATTEMPT_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_SCHED_TICK_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_ACTIVE_SCHED_FP: AtomicU64 = AtomicU64::new(u64::MAX);
 static LAST_ACTIVE_BLOCK_FP: AtomicU64 = AtomicU64::new(0);
+static KERNEL_DPI_PREV_SYNCED: AtomicBool = AtomicBool::new(false);
 static LAST_APPLIED_NFT_SCRIPT: Mutex<Option<(String, String)>> = Mutex::new(None);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -247,6 +250,8 @@ pub fn restore_on_boot(sysroot: Option<&Path>) {
     let connlimit_ready = check_connlimit_kmod(None, has_cl, false);
     let mac_addrs = read_lan_mac_addrs(None);
     if apply_rules_locked(None, &cfg, &oaf, connlimit_ready, dt, &mac_addrs, false).is_ok() {
+        let has_global_block = !active_global_oaf_blocks(&cfg).is_empty();
+        let _ = sync_kernel_dpi_live(None, &cfg, false, has_global_block);
         let fp = compute_active_schedule_fingerprint(
             None,
             &cfg.schedules,
@@ -323,14 +328,28 @@ pub fn handle_ikuai_get(sysroot: Option<&Path>, _board: &BoardCapabilities) -> H
     let has_cl = cfg.conn_limits.iter().any(|c| c.enabled);
     let connlimit_ready = check_connlimit_kmod(sysroot, has_cl, false);
     let nft_active = check_nft_active(sysroot);
+    let kernel_dpi_synced = sysroot.is_none()
+        && is_sqm_smart_dpi_enabled(sysroot)
+        && Path::new("/usr/sbin/sqm-npu-ctl").exists();
     let dt = LocalDateTime::from_unix(realtime_sec(), read_tz_offset_sec(sysroot));
-    let json = render_ikuai_json(&cfg, &oaf, connlimit_ready, nft_active, dt, None, None);
+    let json = render_ikuai_json(
+        &cfg,
+        &oaf,
+        connlimit_ready,
+        nft_active,
+        kernel_dpi_synced,
+        dt,
+        None,
+        None,
+        None,
+    );
     HttpResponse::json(200, json)
 }
 
 /// `POST /api/traffic/ikuai`
-/// Actions: `save_custom_app`, `delete_custom_app`, `save_app_policy`, `delete_app_policy`,
-/// `save_conn_limit`, `delete_conn_limit`, `save_schedule`, `delete_schedule`, `apply`.
+/// Actions: `save_custom_app`, `delete_custom_app`, `save_app_policy`, `save_app_policies`,
+/// `delete_app_policy`, `delete_app_policies`, `save_conn_limit`, `delete_conn_limit`,
+/// `save_schedule`, `delete_schedule`, `apply`.
 pub fn handle_ikuai_post(
     req: &HttpRequest,
     sysroot: Option<&Path>,
@@ -345,7 +364,9 @@ pub fn handle_ikuai_post(
 
     let _g = IKUAI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut cfg = load_config(sysroot);
+    let prev_global_oaf_blocks = active_global_oaf_blocks(&cfg);
     let oaf = load_oaf_index(sysroot);
+    let mut saved_count: Option<usize> = None;
 
     let msg = match action.as_str() {
         "save_custom_app" => {
@@ -376,36 +397,65 @@ pub fn handle_ikuai_post(
             cfg.custom_apps.retain(|x| x.id != id);
             "自定义应用特征已删除"
         }
-        "save_app_policy" => {
-            let mut item = match parse_app_policy_input(&body) {
-                Ok(v) => v,
+        "save_app_policies" => {
+            let count = match upsert_batch_app_policies(&body, &mut cfg, &oaf) {
+                Ok(n) => n,
                 Err(e) => return HttpResponse::error_json(400, "VALIDATION_ERROR", &e, req_id),
             };
-            if item.app_id == "custom" && !cfg.custom_apps.iter().any(|c| c.id == "custom") {
-                return HttpResponse::error_json(
-                    400,
-                    "VALIDATION_ERROR",
-                    "请先新增自定义应用特征或选择有效的内置应用",
-                    req_id,
-                );
-            }
-            if item.app_name.is_empty() {
-                item.app_name = resolve_app_display_name(&item.app_id, &cfg.custom_apps, &oaf);
-            }
-            if let Some(pos) = cfg.app_policies.iter().position(|x| x.id == item.id) {
-                cfg.app_policies[pos] = item;
+            saved_count = Some(count);
+            "应用管控策略已批量保存"
+        }
+        "save_app_policy" => {
+            if find_json_array_body(&body, "app_ids").is_some() {
+                let count = match upsert_batch_app_policies(&body, &mut cfg, &oaf) {
+                    Ok(n) => n,
+                    Err(e) => return HttpResponse::error_json(400, "VALIDATION_ERROR", &e, req_id),
+                };
+                saved_count = Some(count);
+                "应用管控策略已批量保存"
             } else {
-                if cfg.app_policies.len() >= 128 {
+                let has_explicit_id = !extract_json_string(&body, "id")
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty();
+                let mut item = match parse_app_policy_input(&body) {
+                    Ok(v) => v,
+                    Err(e) => return HttpResponse::error_json(400, "VALIDATION_ERROR", &e, req_id),
+                };
+                if item.app_id == "custom" && !cfg.custom_apps.iter().any(|c| c.id == "custom") {
                     return HttpResponse::error_json(
                         400,
                         "VALIDATION_ERROR",
-                        "app_policies limit reached (max 128)",
+                        "请先新增自定义应用特征或选择有效的内置应用",
                         req_id,
                     );
                 }
-                cfg.app_policies.push(item);
+                if item.app_name.is_empty() {
+                    item.app_name = resolve_app_display_name(&item.app_id, &cfg.custom_apps, &oaf);
+                }
+                if let Some(pos) = cfg.app_policies.iter().position(|x| x.id == item.id) {
+                    cfg.app_policies[pos] = item;
+                } else if let Some(pos) = (!has_explicit_id).then(|| {
+                    cfg.app_policies
+                        .iter()
+                        .position(|x| x.target_mac == item.target_mac && x.app_id == item.app_id)
+                }).flatten() {
+                    item.id = cfg.app_policies[pos].id.clone();
+                    cfg.app_policies[pos] = item;
+                } else {
+                    if cfg.app_policies.len() >= MAX_APP_POLICIES {
+                        return HttpResponse::error_json(
+                            400,
+                            "VALIDATION_ERROR",
+                            "app_policies limit reached (max 256)",
+                            req_id,
+                        );
+                    }
+                    cfg.app_policies.push(item);
+                }
+                saved_count = Some(1);
+                "应用管控策略已保存"
             }
-            "应用管控策略已保存"
         }
         "delete_app_policy" => {
             let id = extract_json_string(&body, "id").unwrap_or_default();
@@ -414,6 +464,14 @@ pub fn handle_ikuai_post(
             }
             cfg.app_policies.retain(|x| x.id != id);
             "应用管控策略已删除"
+        }
+        "delete_app_policies" => {
+            let ids = match parse_ids_array(&body, "ids") {
+                Ok(v) => v,
+                Err(e) => return HttpResponse::error_json(400, "VALIDATION_ERROR", &e, req_id),
+            };
+            cfg.app_policies.retain(|x| !ids.iter().any(|id| id == &x.id));
+            "应用管控策略已批量删除"
         }
         "save_conn_limit" => {
             let item = match parse_conn_limit_input(&body) {
@@ -515,6 +573,36 @@ pub fn handle_ikuai_post(
         }
     }
 
+    // Sync kernel DPI L7 policies AFTER persisting `/etc/ferro/ikuai-ctrl.json` so
+    // `sqm-npu-ctl` reads the newly saved `app_policies`, and re-flush NPU HW offloaded flows
+    // if any L7 block/limit rule is active. Global `"all"` `oaf:*` blocks require full
+    // `sqm-npu-ctl apply` to rebuild/flush `inet zte_sqm` (`zte_app_block4/6` + `blocked_ports`)
+    // and `zte-sqm-sets.conf`.
+    let cur_global_oaf_blocks = active_global_oaf_blocks(&cfg);
+    let global_oaf_block_rebuild = cur_global_oaf_blocks != prev_global_oaf_blocks
+        || (action == "apply" && !cur_global_oaf_blocks.is_empty());
+    let kernel_dpi_synced = sync_kernel_dpi_live(
+        sysroot,
+        &cfg,
+        matches!(
+            action.as_str(),
+            "apply"
+                | "save_app_policy"
+                | "save_app_policies"
+                | "delete_app_policy"
+                | "delete_app_policies"
+        ),
+        global_oaf_block_rebuild,
+    );
+    if kernel_dpi_synced
+        && cfg
+            .app_policies
+            .iter()
+            .any(|p| p.enabled && matches!(p.action.as_str(), "block" | "limit"))
+    {
+        flush_npu_offload_only();
+    }
+
     let nft_active = if sysroot.is_none() {
         check_nft_active(sysroot)
     } else {
@@ -525,9 +613,11 @@ pub fn handle_ikuai_post(
         &oaf,
         connlimit_ready,
         nft_active,
+        kernel_dpi_synced,
         dt,
         Some(applied),
         Some(msg),
+        saved_count,
     );
     HttpResponse::json(200, json)
 }
@@ -699,33 +789,117 @@ fn collect_active_block_targets(
     }
 
     for pol in &cfg.app_policies {
-        if !pol.enabled || pol.action != "block" {
+        if !pol.enabled || !matches!(pol.action.as_str(), "block" | "limit") {
             continue;
         }
         let (domains, cidrs, ports) = resolve_app_matchers(&pol.app_id, &cfg.custom_apps, oaf);
-        if domains.is_empty() && cidrs.is_empty() && ports.is_empty() {
+        if domains.is_empty()
+            && cidrs.is_empty()
+            && ports.is_empty()
+            && !pol.app_id.starts_with("oaf:")
+        {
             continue;
         }
         has_any = true;
         mix(&mut h, pol.id.as_bytes());
         mix(&mut h, pol.app_id.as_bytes());
         mix(&mut h, pol.target_mac.as_bytes());
-        // Do NOT add per-app block client IPs to IP-wide `conntrack -D -s/-d <ip>` flush list,
+        mix(&mut h, pol.action.as_bytes());
+        mix(&mut h, &pol.rate_mbps.to_le_bytes());
+        // Do NOT add per-app block/limit client IPs to IP-wide `conntrack -D -s/-d <ip>` flush list,
         // so unrelated sessions on that client stay alive.
     }
 
     (if has_any { h } else { 0 }, ips.into_iter().collect(), has_any)
 }
 
-fn flush_flows_for_block(blocked_ips: &[String]) {
+fn flush_npu_offload_only() {
     let flush_path = Path::new("/sys/kernel/debug/zx279133-np/flush_wanid");
     if flush_path.exists() {
         let _ = fs::write(flush_path, "all\n");
     }
+}
+
+fn flush_flows_for_block(blocked_ips: &[String]) {
+    flush_npu_offload_only();
     for ip in blocked_ips.iter().take(32) {
         let _ = run_cmd_capture_timeout("conntrack", &["-D", "-s", ip], 1500);
         let _ = run_cmd_capture_timeout("conntrack", &["-D", "-d", ip], 1500);
     }
+}
+
+fn is_sqm_smart_dpi_enabled(sysroot: Option<&Path>) -> bool {
+    let sqm_path = resolve_in_sysroot(sysroot, "/etc/config/sqm-npu");
+    if !sqm_path.exists() {
+        return false;
+    }
+    let secs = parse_uci_file(&sqm_path);
+    let wan = secs
+        .iter()
+        .find(|s| s.stype == "wan" && s.name == "wan")
+        .or_else(|| secs.iter().find(|s| s.stype == "wan"));
+    let Some(w) = wan else {
+        return false;
+    };
+    w.opt_bool("enabled", false)
+        && !w
+            .opt("profile")
+            .unwrap_or("smart")
+            .eq_ignore_ascii_case("balanced")
+}
+
+fn active_global_oaf_blocks(cfg: &IkuaiCtrlConfig) -> BTreeSet<String> {
+    cfg.app_policies
+        .iter()
+        .filter(|p| {
+            p.enabled
+                && p.target_mac == "all"
+                && p.action == "block"
+                && p.app_id.starts_with("oaf:")
+        })
+        .map(|p| p.app_id.clone())
+        .collect()
+}
+
+/// Sync `/etc/ferro/ikuai-ctrl.json` `oaf:<id>` policies into kernel DPI (`nf_sqm`) on live hardware.
+/// Never fails the caller POST if `sqm-npu` is disabled; returns accurate `kernel_dpi_synced`.
+fn sync_kernel_dpi_live(
+    sysroot: Option<&Path>,
+    cfg: &IkuaiCtrlConfig,
+    force: bool,
+    rebuild_global_blocks: bool,
+) -> bool {
+    if sysroot.is_some() {
+        return false;
+    }
+    let ctl_path = Path::new("/usr/sbin/sqm-npu-ctl");
+    if !ctl_path.exists() {
+        KERNEL_DPI_PREV_SYNCED.store(false, Ordering::Relaxed);
+        return false;
+    }
+    let smart_enabled = is_sqm_smart_dpi_enabled(None);
+    let has_oaf_pols = !cfg.app_policies.is_empty();
+    let prev_synced = KERNEL_DPI_PREV_SYNCED.load(Ordering::Relaxed);
+    if !has_oaf_pols && !prev_synced && !force && !rebuild_global_blocks {
+        return smart_enabled;
+    }
+    let cmd_ok = if smart_enabled && rebuild_global_blocks {
+        matches!(
+            run_cmd_capture_timeout("/usr/sbin/sqm-npu-ctl", &["apply"], 6000),
+            Ok((0, _, _))
+        )
+    } else {
+        matches!(
+            run_cmd_capture_timeout(
+                "/usr/sbin/sqm-npu-ctl",
+                &["sync-mac-policy", "--force"],
+                4000,
+            ),
+            Ok((0, _, _))
+        )
+    };
+    KERNEL_DPI_PREV_SYNCED.store(has_oaf_pols && cmd_ok, Ordering::Relaxed);
+    smart_enabled && cmd_ok
 }
 
 /// Resolve member MACs for a client group from `<sysroot>/etc/ferro/client-meta.json`
@@ -1073,6 +1247,7 @@ fn build_ikuai_artifacts_inner(
 
         match pol.action.as_str() {
             "block" => {
+                // Upload direction (client -> app)
                 if has_domains {
                     forward_rules.push(format!("{target_prefix}ip daddr @{set4_name} drop"));
                     forward_rules.push(format!("{target_prefix}ip6 daddr @{set6_name} drop"));
@@ -1082,6 +1257,67 @@ fn build_ikuai_artifacts_inner(
                 }
                 for &ps in &ports {
                     emit_port_rules(&mut forward_rules, &target_prefix, ps, false, "drop");
+                }
+                // Return / Download direction (app -> client)
+                if target_is_all {
+                    if has_domains {
+                        forward_rules.push(format!("ip saddr @{set4_name} drop"));
+                        forward_rules.push(format!("ip6 saddr @{set6_name} drop"));
+                    }
+                    for cidr in &cidrs {
+                        forward_rules.push(format!("ip saddr {cidr} drop"));
+                    }
+                    for &ps in &ports {
+                        emit_port_rules(&mut forward_rules, "", ps, true, "drop");
+                    }
+                } else {
+                    let addrs = mac_addrs.get(&pol.target_mac);
+                    let has_v4 = addrs.is_some_and(|a| !a.ipv4.is_empty());
+                    let has_v6 = addrs.is_some_and(|a| !a.ipv6.is_empty());
+                    let pfx_dl = format!("ether daddr {} ", pol.target_mac);
+
+                    if let Some(a) = addrs {
+                        for ip4 in &a.ipv4 {
+                            if has_domains {
+                                forward_rules
+                                    .push(format!("ip saddr @{set4_name} ip daddr {ip4} drop"));
+                            }
+                            for cidr in &cidrs {
+                                forward_rules.push(format!("ip saddr {cidr} ip daddr {ip4} drop"));
+                            }
+                            let pfx4 = format!("ip daddr {ip4} ");
+                            for &ps in &ports {
+                                emit_port_rules(&mut forward_rules, &pfx4, ps, true, "drop");
+                            }
+                        }
+                        for ip6 in &a.ipv6 {
+                            if has_domains {
+                                forward_rules
+                                    .push(format!("ip6 saddr @{set6_name} ip6 daddr {ip6} drop"));
+                            }
+                            let pfx6 = format!("ip6 daddr {ip6} ");
+                            for &ps in &ports {
+                                emit_port_rules(&mut forward_rules, &pfx6, ps, true, "drop");
+                            }
+                        }
+                    }
+
+                    if !has_v4 {
+                        if has_domains {
+                            forward_rules.push(format!("{pfx_dl}ip saddr @{set4_name} drop"));
+                        }
+                        for cidr in &cidrs {
+                            forward_rules.push(format!("{pfx_dl}ip saddr {cidr} drop"));
+                        }
+                    }
+                    if !has_v6 && has_domains {
+                        forward_rules.push(format!("{pfx_dl}ip6 saddr @{set6_name} drop"));
+                    }
+                    if !has_v4 && !has_v6 {
+                        for &ps in &ports {
+                            emit_port_rules(&mut forward_rules, &pfx_dl, ps, true, "drop");
+                        }
+                    }
                 }
             }
             "limit" => {
@@ -1800,44 +2036,27 @@ fn parse_custom_app_input(json: &str) -> Result<CustomApp, String> {
     })
 }
 
-fn parse_app_policy_input(json: &str) -> Result<AppPolicy, String> {
-    let raw_id = extract_json_string(json, "id").unwrap_or_default();
-    let id = if raw_id.trim().is_empty() {
-        format!("p_{}", &random_hex_token()[..8])
-    } else {
-        let t = raw_id.trim();
-        if !is_valid_id(t) {
-            return Err("invalid app policy id".to_string());
-        }
-        t.to_string()
-    };
-    let app_id = extract_json_string(json, "app_id")
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if app_id.is_empty()
-        || app_id.len() > 40
-        || !app_id
+fn is_valid_app_id(app_id: &str) -> bool {
+    !app_id.is_empty()
+        && app_id.len() <= 40
+        && app_id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
-    {
-        return Err("invalid app_id".to_string());
-    }
-    let app_name = sanitize_label(
-        &extract_json_string(json, "app_name").unwrap_or_default(),
-        64,
-    );
+}
+
+fn parse_app_policy_common_fields(
+    json: &str,
+) -> Result<(String, String, u32, String, bool), String> {
     let target_mac = normalize_mac_or_all(
         &extract_json_string(json, "target_mac").unwrap_or_else(|| "all".to_string()),
         true,
     )?;
 
-    // In POST /api/traffic/ikuai, top-level `action` is "save_app_policy", so read `policy_action`
-    // (or `rule_action`) first; for persisted JSON records, fall back to `action`.
     let raw_act = extract_json_string(json, "policy_action")
         .or_else(|| extract_json_string(json, "rule_action"))
         .or_else(|| {
-            extract_json_string(json, "action").filter(|a| a != "save_app_policy")
+            extract_json_string(json, "action")
+                .filter(|a| !matches!(a.as_str(), "save_app_policy" | "save_app_policies"))
         })
         .unwrap_or_default()
         .trim()
@@ -1866,13 +2085,170 @@ fn parse_app_policy_input(json: &str) -> Result<AppPolicy, String> {
         return Err("invalid wan_iface".to_string());
     }
     let enabled = extract_json_bool(json, "enabled").unwrap_or(true);
+    Ok((
+        target_mac,
+        raw_act,
+        rate_mbps.min(10_000),
+        wan_iface,
+        enabled,
+    ))
+}
+
+fn parse_app_ids_array(json: &str) -> Result<Vec<String>, String> {
+    let Some(arr_body) = find_json_array_body(json, "app_ids") else {
+        return Err("app_ids array is required".to_string());
+    };
+    let mut out = Vec::new();
+    for tok in arr_body.split(',') {
+        let t = tok.trim().trim_matches('"').trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !is_valid_app_id(t) {
+            return Err(format!("invalid app_id '{t}'"));
+        }
+        if !out.iter().any(|x| x == t) {
+            out.push(t.to_string());
+            if out.len() > MAX_BATCH_APP_IDS {
+                return Err(format!(
+                    "app_ids count exceeds batch limit (max {MAX_BATCH_APP_IDS})"
+                ));
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("app_ids must contain at least one valid app_id".to_string());
+    }
+    Ok(out)
+}
+
+fn parse_ids_array(json: &str, field: &str) -> Result<Vec<String>, String> {
+    let Some(arr_body) = find_json_array_body(json, field) else {
+        return Err(format!("{field} array is required"));
+    };
+    let mut out = Vec::new();
+    for tok in arr_body.split(',') {
+        let t = tok.trim().trim_matches('"').trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !is_valid_id(t) {
+            return Err(format!("invalid id '{t}'"));
+        }
+        if !out.iter().any(|x| x == t) {
+            out.push(t.to_string());
+            if out.len() > MAX_APP_POLICIES {
+                return Err(format!("too many ids (max {MAX_APP_POLICIES})"));
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(format!("{field} must contain at least one id"));
+    }
+    Ok(out)
+}
+
+fn next_unique_policy_id(existing: &[AppPolicy]) -> String {
+    for attempt in 0..16u32 {
+        let cand = if attempt == 0 {
+            format!("p_{}", &random_hex_token()[..8])
+        } else {
+            format!("p_{}_{attempt}", &random_hex_token()[..8])
+        };
+        if !existing.iter().any(|x| x.id == cand) {
+            return cand;
+        }
+    }
+    format!("p_{}", random_hex_token())
+}
+
+fn upsert_batch_app_policies(
+    json: &str,
+    cfg: &mut IkuaiCtrlConfig,
+    oaf: &OafAppIndex,
+) -> Result<usize, String> {
+    let app_ids = parse_app_ids_array(json)?;
+    let (target_mac, act, rate_mbps, wan_iface, enabled) = parse_app_policy_common_fields(json)?;
+    let has_custom_placeholder = cfg.custom_apps.iter().any(|c| c.id == "custom");
+    let mut needed_new = 0usize;
+    for aid in &app_ids {
+        if aid == "custom" && !has_custom_placeholder {
+            return Err("请先新增自定义应用特征或选择有效的内置应用".to_string());
+        }
+        if !cfg
+            .app_policies
+            .iter()
+            .any(|x| x.target_mac == target_mac && &x.app_id == aid)
+        {
+            needed_new += 1;
+        }
+    }
+    if cfg.app_policies.len() + needed_new > MAX_APP_POLICIES {
+        return Err(format!(
+            "app_policies limit reached (max {MAX_APP_POLICIES})"
+        ));
+    }
+
+    for aid in &app_ids {
+        let app_name = resolve_app_display_name(aid, &cfg.custom_apps, oaf);
+        if let Some(pos) = cfg
+            .app_policies
+            .iter()
+            .position(|x| x.target_mac == target_mac && &x.app_id == aid)
+        {
+            cfg.app_policies[pos].app_name = app_name;
+            cfg.app_policies[pos].action = act.clone();
+            cfg.app_policies[pos].rate_mbps = rate_mbps;
+            cfg.app_policies[pos].wan_iface = wan_iface.clone();
+            cfg.app_policies[pos].enabled = enabled;
+        } else {
+            let id = next_unique_policy_id(&cfg.app_policies);
+            cfg.app_policies.push(AppPolicy {
+                id,
+                app_id: aid.clone(),
+                app_name,
+                target_mac: target_mac.clone(),
+                action: act.clone(),
+                rate_mbps,
+                wan_iface: wan_iface.clone(),
+                enabled,
+            });
+        }
+    }
+    Ok(app_ids.len())
+}
+
+fn parse_app_policy_input(json: &str) -> Result<AppPolicy, String> {
+    let raw_id = extract_json_string(json, "id").unwrap_or_default();
+    let id = if raw_id.trim().is_empty() {
+        format!("p_{}", &random_hex_token()[..8])
+    } else {
+        let t = raw_id.trim();
+        if !is_valid_id(t) {
+            return Err("invalid app policy id".to_string());
+        }
+        t.to_string()
+    };
+    let app_id = extract_json_string(json, "app_id")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if !is_valid_app_id(&app_id) {
+        return Err("invalid app_id".to_string());
+    }
+    let app_name = sanitize_label(
+        &extract_json_string(json, "app_name").unwrap_or_default(),
+        64,
+    );
+    let (target_mac, raw_act, rate_mbps, wan_iface, enabled) =
+        parse_app_policy_common_fields(json)?;
     Ok(AppPolicy {
         id,
         app_id,
         app_name,
         target_mac,
         action: raw_act,
-        rate_mbps: rate_mbps.min(10_000),
+        rate_mbps,
         wan_iface,
         enabled,
     })
@@ -2204,22 +2580,29 @@ fn write_schedules(w: &mut JsonWriter, items: &[TimeSchedule], dt: Option<LocalD
     w.end_arr();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_ikuai_json(
     cfg: &IkuaiCtrlConfig,
     oaf: &OafAppIndex,
     connlimit_ready: bool,
     nft_active: bool,
+    kernel_dpi_synced: bool,
     dt: LocalDateTime,
     applied: Option<bool>,
     message: Option<&str>,
+    saved_count: Option<usize>,
 ) -> String {
     let mut w = JsonWriter::with_capacity(4096);
     w.begin_obj();
     w.kv_bool("ok", true);
     w.kv_bool("connlimit_kmod_ready", connlimit_ready);
     w.kv_bool("nft_active", nft_active);
+    w.kv_bool("kernel_dpi_synced", kernel_dpi_synced);
     if let Some(a) = applied {
         w.kv_bool("applied", a);
+    }
+    if let Some(sc) = saved_count {
+        w.kv_u64("saved_count", sc as u64);
     }
     if let Some(m) = message {
         w.kv_str("message", m);
@@ -2997,6 +3380,164 @@ mod tests {
         assert!(sched_has);
         assert!(sched_ips.contains(&"192.168.10.25".to_string()));
         assert!(sched_ips.contains(&"2001:db8:10::25".to_string()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_app_batch_save_upsert_delete_bidirectional_block_and_limit_eviction() {
+        let dir = mk_sysroot("multi_app_p4", true);
+        let board = BoardCapabilities::g100s_17n3();
+
+        let mut db = ZoafDb::new();
+        db.upsert_app(5201, 4, false, "抖音");
+        db.add_domain("douyin.com", 4, 4, 5201, false);
+        db.upsert_app(5101, 5, false, "微信");
+        db.add_domain("weixin.qq.com", 2, 5, 5101, false);
+        db.upsert_app(5021, 1, false, "Steam游戏");
+        db.add_domain("steampowered.com", 8, 1, 5021, false);
+        db.add_sig("b5021_0", 17, 0, 0, 4379, 4380, "", "", "", 8, 1, 5021, false);
+        let oaf_path = dir.join("usr/share/sqm-npu/oaf.db");
+        fs::create_dir_all(oaf_path.parent().unwrap()).unwrap();
+        fs::write(&oaf_path, db.encode_v2()).unwrap();
+
+        // 1. Batch save_app_policies deduplicates app_ids, resolves display names, and returns saved_count + kernel_dpi_synced
+        let r_batch = handle_ikuai_post(
+            &mk_req(
+                r#"{"action":"save_app_policies","target_mac":"AA:BB:CC:DD:EE:01","app_ids":["oaf:5201","oaf:5101","oaf:5201","oaf:5021"],"policy_action":"block","rate_mbps":0,"wan_iface":"","enabled":true}"#,
+            ),
+            Some(&dir),
+            &board,
+            "req-b1",
+        );
+        assert_eq!(r_batch.status, 200);
+        let body_b1 = String::from_utf8(r_batch.body).unwrap();
+        assert!(body_b1.contains("\"saved_count\":3"), "{body_b1}");
+        assert!(body_b1.contains("\"kernel_dpi_synced\":false"), "{body_b1}");
+        assert!(body_b1.contains("\"app_name\":\"抖音\""), "{body_b1}");
+        assert!(body_b1.contains("\"app_name\":\"微信\""), "{body_b1}");
+        assert!(body_b1.contains("\"app_name\":\"Steam游戏\""), "{body_b1}");
+
+        let cfg1 = load_config(Some(&dir));
+        assert_eq!(cfg1.app_policies.len(), 3);
+        let orig_dy_id = cfg1
+            .app_policies
+            .iter()
+            .find(|p| p.app_id == "oaf:5201")
+            .unwrap()
+            .id
+            .clone();
+
+        // 2. Re-saving overlapping multi-select updates (target_mac, app_id) IN PLACE (zero duplicate rows!)
+        //    and save_app_policy also accepts app_ids: [...]
+        let r_upsert = handle_ikuai_post(
+            &mk_req(
+                r#"{"action":"save_app_policy","target_mac":"aa:bb:cc:dd:ee:01","app_ids":["oaf:5201","oaf:5101"],"policy_action":"limit","rate_kbps":5000,"wan_iface":"","enabled":true}"#,
+            ),
+            Some(&dir),
+            &board,
+            "req-b2",
+        );
+        assert_eq!(r_upsert.status, 200);
+        let cfg2 = load_config(Some(&dir));
+        assert_eq!(cfg2.app_policies.len(), 3, "upsert must never duplicate rows");
+        let dy_after = cfg2
+            .app_policies
+            .iter()
+            .find(|p| p.app_id == "oaf:5201")
+            .unwrap();
+        assert_eq!(dy_after.id, orig_dy_id, "existing rule id preserved on upsert");
+        assert_eq!(dy_after.action, "limit");
+        assert_eq!(dy_after.rate_mbps, 5);
+
+        // 3. Bidirectional block nftables rules: known IPv4/IPv6 client + unknown-IP fallback + global "all"
+        let mut blk_cfg = IkuaiCtrlConfig::default();
+        blk_cfg.app_policies.push(AppPolicy {
+            id: "p_known".to_string(),
+            app_id: "oaf:5021".to_string(),
+            app_name: "Steam游戏".to_string(),
+            target_mac: "aa:bb:cc:dd:ee:01".to_string(),
+            action: "block".to_string(),
+            rate_mbps: 0,
+            wan_iface: String::new(),
+            enabled: true,
+        });
+        blk_cfg.app_policies.push(AppPolicy {
+            id: "p_unknown".to_string(),
+            app_id: "oaf:5201".to_string(),
+            app_name: "抖音".to_string(),
+            target_mac: "aa:bb:cc:dd:ee:77".to_string(),
+            action: "block".to_string(),
+            rate_mbps: 0,
+            wan_iface: String::new(),
+            enabled: true,
+        });
+        blk_cfg.app_policies.push(AppPolicy {
+            id: "p_all".to_string(),
+            app_id: "oaf:5101".to_string(),
+            app_name: "微信".to_string(),
+            target_mac: "all".to_string(),
+            action: "block".to_string(),
+            rate_mbps: 0,
+            wan_iface: String::new(),
+            enabled: true,
+        });
+        let dt = LocalDateTime {
+            year: 2026,
+            month: 3,
+            day: 2,
+            hour: 12,
+            minute: 0,
+            weekday: 1,
+        };
+        let oaf = load_oaf_index(Some(&dir));
+        let mac_addrs = read_lan_mac_addrs(Some(&dir));
+        let (nft, _) = build_ikuai_artifacts(Some(&dir), &blk_cfg, &oaf, true, dt, &mac_addrs);
+        // Known client aa:bb:cc:dd:ee:01 (192.168.10.25 / 2001:db8:10::25): upload + return IPv4/IPv6 + reverse ports
+        assert!(nft.contains("ether saddr aa:bb:cc:dd:ee:01 ip daddr @app_dom_oaf_5021 drop"));
+        assert!(nft.contains("ether saddr aa:bb:cc:dd:ee:01 ip6 daddr @app_dom6_oaf_5021 drop"));
+        assert!(nft.contains("ip saddr @app_dom_oaf_5021 ip daddr 192.168.10.25 drop"));
+        assert!(nft.contains("ip6 saddr @app_dom6_oaf_5021 ip6 daddr 2001:db8:10::25 drop"));
+        assert!(nft.contains("ether saddr aa:bb:cc:dd:ee:01 udp dport 4379-4380 drop"));
+        assert!(nft.contains("ip daddr 192.168.10.25 udp sport 4379-4380 drop"));
+        assert!(nft.contains("ip6 daddr 2001:db8:10::25 udp sport 4379-4380 drop"));
+        // Unknown-IP client aa:bb:cc:dd:ee:77: upload + ether daddr return fallback
+        assert!(nft.contains("ether saddr aa:bb:cc:dd:ee:77 ip daddr @app_dom_oaf_5201 drop"));
+        assert!(nft.contains("ether daddr aa:bb:cc:dd:ee:77 ip saddr @app_dom_oaf_5201 drop"));
+        assert!(nft.contains("ether daddr aa:bb:cc:dd:ee:77 ip6 saddr @app_dom6_oaf_5201 drop"));
+        // Global "all": upload + download drop
+        assert!(nft.contains("ip daddr @app_dom_oaf_5101 drop"));
+        assert!(nft.contains("ip saddr @app_dom_oaf_5101 drop"));
+        assert!(nft.contains("ip6 daddr @app_dom6_oaf_5101 drop"));
+        assert!(nft.contains("ip6 saddr @app_dom6_oaf_5101 drop"));
+
+        // 4. Active flow eviction fingerprint tracks BOTH block and limit app_policies (including rate_mbps changes)
+        let (fp_lim5, lim_ips, lim_has) =
+            collect_active_block_targets(Some(&dir), &cfg2, &oaf, dt, &mac_addrs);
+        assert!(lim_has);
+        assert!(lim_ips.is_empty());
+        let mut cfg2_rate10 = cfg2.clone();
+        cfg2_rate10.app_policies[0].rate_mbps = 10;
+        let (fp_lim10, _, _) =
+            collect_active_block_targets(Some(&dir), &cfg2_rate10, &oaf, dt, &mac_addrs);
+        assert_ne!(fp_lim5, fp_lim10);
+
+        // 5. Batch delete_app_policies removes multiple IDs atomically
+        let wx_id = cfg2
+            .app_policies
+            .iter()
+            .find(|p| p.app_id == "oaf:5101")
+            .unwrap()
+            .id
+            .clone();
+        let del_body = format!(
+            r#"{{"action":"delete_app_policies","ids":["{orig_dy_id}","{wx_id}"]}}"#
+        );
+        let r_del = handle_ikuai_post(&mk_req(&del_body), Some(&dir), &board, "req-b3");
+        assert_eq!(r_del.status, 200);
+        let cfg3 = load_config(Some(&dir));
+        assert_eq!(cfg3.app_policies.len(), 1);
+        assert_eq!(cfg3.app_policies[0].app_id, "oaf:5021");
 
         let _ = fs::remove_dir_all(&dir);
     }

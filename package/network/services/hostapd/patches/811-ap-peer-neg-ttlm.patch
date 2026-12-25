@@ -1,8 +1,10 @@
 Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed state
 
+diff --git a/hostapd/ctrl_iface.c b/hostapd/ctrl_iface.c
+index bc1e10f..45a75a1 100644
 --- a/hostapd/ctrl_iface.c
 +++ b/hostapd/ctrl_iface.c
-@@ -4103,6 +4103,10 @@
+@@ -4103,6 +4103,10 @@ static int hostapd_ctrl_iface_receive_process(struct hostapd_data *hapd,
  	if (os_strcmp(buf, "PING") == 0) {
  		os_memcpy(reply, "PONG\n", 5);
  		reply_len = 5;
@@ -13,7 +15,7 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
  	} else if (os_strncmp(buf, "RELOG", 5) == 0) {
  		if (wpa_debug_reopen_file() < 0)
  			reply_len = -1;
-@@ -6319,6 +6323,17 @@
+@@ -6319,6 +6323,17 @@ static void hostapd_ctrl_iface_send(struct hostapd_data *hapd, int level,
  			level, buf, len);
  	}
  
@@ -31,9 +33,46 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
  	if (type != WPA_MSG_ONLY_GLOBAL) {
  		hostapd_ctrl_iface_send_internal(
  			hapd->ctrl_sock, &hapd->ctrl_dst,
+diff --git a/src/ap/ap_drv_ops.c b/src/ap/ap_drv_ops.c
+index 27fd395..b338814 100644
+--- a/src/ap/ap_drv_ops.c
++++ b/src/ap/ap_drv_ops.c
+@@ -1076,8 +1076,9 @@ static bool hostapd_is_action_frame_link_agnostic(u8 category, u8 sub_category)
+ 		default:
+ 			return false;
+ 		}
+-	/* TODO: Handle EHT/EPCS related action frames once the support is
+-	 * added. */
++	/* TODO: Handle EPCS related action frames once the support is added. */
++	case WLAN_ACTION_PROTECTED_EHT:
++		return sub_category <= WLAN_PROT_EHT_T2L_MAPPING_TEARDOWN;
+ 	default:
+ 		return false;
+ 	}
+@@ -1128,10 +1129,15 @@ static int hapd_drv_send_action(struct hostapd_data *hapd, unsigned int freq,
+ 		if (ap_sta_is_mld(hapd, sta)) {
+ 			own_addr = hapd->mld->mld_addr;
+ 			bssid = own_addr;
+-		}
+-
+-		if (!hostapd_is_action_frame_link_agnostic(data[0], data[1]))
++			if (len >= 2 &&
++			    hostapd_is_action_frame_link_agnostic(data[0],
++								  data[1]))
++				freq = 0;
++			else
++				link_id = hapd->mld_link_id;
++		} else {
+ 			link_id = hapd->mld_link_id;
++		}
+ #endif /* CONFIG_IEEE80211BE */
+ 	}
+ 
+diff --git a/src/ap/ieee802_11.c b/src/ap/ieee802_11.c
+index c2473ed..8f24d9b 100644
 --- a/src/ap/ieee802_11.c
 +++ b/src/ap/ieee802_11.c
-@@ -6553,15 +6553,24 @@
+@@ -6553,7 +6553,10 @@ static int handle_action(struct hostapd_data *hapd,
  	struct sta_info *sta;
  	u8 *action __maybe_unused;
  
@@ -45,8 +84,7 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
  		hostapd_logger(hapd, mgmt->sa, HOSTAPD_MODULE_IEEE80211,
  			       HOSTAPD_LEVEL_DEBUG,
  			       "handle_action - too short payload (len=%lu)",
- 			       (unsigned long) len);
- 		return 0;
+@@ -6562,6 +6565,12 @@ static int handle_action(struct hostapd_data *hapd,
  	}
  
  	action = (u8 *) &mgmt->u.action.u;
@@ -59,7 +97,7 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
  	wpa_printf(MSG_DEBUG, "RX_ACTION category %u action %u sa " MACSTR
  		   " da " MACSTR " len %d freq %u",
  		   mgmt->u.action.category, *action,
-@@ -7380,6 +7389,12 @@
+@@ -7382,6 +7391,12 @@ static void handle_action_cb(struct hostapd_data *hapd,
  #endif /* CONFIG_HS20 */
  
  #ifdef CONFIG_IEEE80211BE
@@ -72,9 +110,11 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
  	/* Frame header (24B) + Category (1B) + Action code (1B) +
  	 * Dialog token (1B) + Count (1B) + Status list (count * 3B)
  	 */
+diff --git a/src/ap/ieee802_11.h b/src/ap/ieee802_11.h
+index 930be67..5ff393e 100644
 --- a/src/ap/ieee802_11.h
 +++ b/src/ap/ieee802_11.h
-@@ -316,6 +316,12 @@
+@@ -316,6 +316,12 @@ int ieee80211_ml_process_link(struct hostapd_data *hapd,
  void ieee80211_ml_build_assoc_resp(struct hostapd_data *hapd,
  				   struct mld_link_info *link);
  
@@ -87,6 +127,8 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
  void ieee802_11_rx_protected_eht_action(struct hostapd_data *hapd,
  					const struct ieee80211_mgmt *mgmt,
  					size_t len);
+diff --git a/src/ap/ieee802_11_eht.c b/src/ap/ieee802_11_eht.c
+index 6d61f61..df2b138 100644
 --- a/src/ap/ieee802_11_eht.c
 +++ b/src/ap/ieee802_11_eht.c
 @@ -8,6 +8,7 @@
@@ -97,7 +139,7 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
  #include "common/ocv.h"
  #include "common/wpa_ctrl.h"
  #include "crypto/crypto.h"
-@@ -529,8 +530,10 @@
+@@ -529,8 +530,10 @@ u8 * hostapd_eid_eht_basic_ml_common(struct hostapd_data *hapd,
  	mld_cap &= ~EHT_ML_MLD_CAPA_MAX_NUM_SIM_LINKS_MASK;
  	mld_cap |= active_links & EHT_ML_MLD_CAPA_MAX_NUM_SIM_LINKS_MASK;
  
@@ -110,7 +152,7 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
  
  	mld_cap |= EHT_ML_MLD_CAPA_LINK_RECONF_OP_SUPPORT;
  
-@@ -2746,6 +2749,346 @@
+@@ -2746,6 +2749,342 @@ out:
  }
  
  
@@ -159,17 +201,12 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
 +static int ttlm_send(struct hostapd_data *hapd, struct sta_info *sta,
 +		     const u8 *body, size_t len)
 +{
-+	struct hostapd_data *high = hostapd_mld_get_link_bss(hapd, sta->ttlm.link);
-+	int ret;
++	int ret = hostapd_drv_send_action(hapd, 0, 0, sta->addr, body, len);
 +
-+	if (high)
-+		hapd = high;
-+	ret = hostapd_drv_send_action(hapd, hapd->iface->freq, 0, sta->addr,
-+				      body, len);
 +	wpa_printf(MSG_INFO, "TTLM: TX action=%u len=%lu to=" MACSTR
-+		   " link=%u freq=%d ret=%d",
++		   " target=%u ret=%d",
 +		   len > 1 ? body[1] : 255, (unsigned long) len,
-+		   MAC2STR(sta->addr), sta->ttlm.link, hapd->iface->freq, ret);
++		   MAC2STR(sta->addr), sta->ttlm.link, ret);
 +	return ret;
 +}
 +
@@ -231,12 +268,13 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
 +{
 +	struct hostapd_data *hapd = eloop_ctx;
 +	struct sta_info *sta = timeout_ctx;
++	bool active = sta->ttlm.state == TTLM_ACTIVE;
 +
 +	if (sta->ttlm.state == TTLM_PENDING)
 +		sta->ttlm.error = "timeout";
-+	else if (sta->ttlm.state == TTLM_ACTIVE)
++	else if (active)
 +		sta->ttlm.error = "controller_lost";
-+	ttlm_reset(hapd, sta, sta->ttlm.state == TTLM_ACTIVE, true);
++	ttlm_reset(hapd, sta, active, !active);
 +}
 +
 +
@@ -288,7 +326,7 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
 +
 +		if (len) {
 +			deny[2] = data[0];
-+			hostapd_drv_send_action(hapd, hapd->iface->freq, 0, addr,
++			hostapd_drv_send_action(hapd, 0, 0, addr,
 +						deny, sizeof(deny));
 +		}
 +		return;
@@ -457,7 +495,7 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
  void ieee802_11_rx_protected_eht_action(struct hostapd_data *hapd,
  					const struct ieee80211_mgmt *mgmt,
  					size_t len)
-@@ -2760,6 +3103,12 @@
+@@ -2760,6 +3099,12 @@ void ieee802_11_rx_protected_eht_action(struct hostapd_data *hapd,
  	action = *payload++;
  
  	switch (action) {
@@ -470,9 +508,11 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
  	case WLAN_PROT_EHT_LINK_RECONFIG_REQUEST:
  		if (hostapd_handle_link_reconf_req(hapd, (const u8 *) mgmt,
  						   len))
+diff --git a/src/ap/sta_info.c b/src/ap/sta_info.c
+index e0e98a9..0c8fb57 100644
 --- a/src/ap/sta_info.c
 +++ b/src/ap/sta_info.c
-@@ -563,6 +563,7 @@
+@@ -563,6 +563,7 @@ void ap_free_sta(struct hostapd_data *hapd, struct sta_info *sta)
  	os_free(sta->ifname_wds);
  
  #ifdef CONFIG_IEEE80211BE
@@ -480,7 +520,7 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
  	ap_sta_free_sta_profile(&sta->mld_info);
  	ml_deinit_link_reconf_req(&sta->reconf_req);
  #endif /* CONFIG_IEEE80211BE */
-@@ -1685,6 +1686,10 @@
+@@ -1685,6 +1686,10 @@ bool ap_sta_set_authorized_flag(struct hostapd_data *hapd, struct sta_info *sta,
  	if (!!authorized == !!(sta->flags & WLAN_STA_AUTHORIZED))
  		return false;
  
@@ -491,9 +531,11 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
  	if (authorized) {
  		int mld_assoc_link_id = -1;
  
+diff --git a/src/ap/sta_info.h b/src/ap/sta_info.h
+index f808bb7..56e353f 100644
 --- a/src/ap/sta_info.h
 +++ b/src/ap/sta_info.h
-@@ -317,6 +317,15 @@
+@@ -317,6 +317,15 @@ struct sta_info {
  
  #ifdef CONFIG_IEEE80211BE
  	struct mld_info mld_info;
@@ -509,9 +551,11 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
  	u8 mld_assoc_link_id;
  	struct link_reconf_req_list *reconf_req;
  #endif /* CONFIG_IEEE80211BE */
+diff --git a/src/drivers/driver.h b/src/drivers/driver.h
+index 6cbb78e..360f89f 100644
 --- a/src/drivers/driver.h
 +++ b/src/drivers/driver.h
-@@ -5202,6 +5202,9 @@
+@@ -5202,6 +5202,9 @@ struct wpa_driver_ops {
  			     const u8 **ext_capab, const u8 **ext_capab_mask,
  			     unsigned int *ext_capab_len);
  
@@ -521,9 +565,11 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
  	/**
  	 * get_mld_capab - Get MLD capabilities for the specified interface
  	 * @priv: Private driver interface data
+diff --git a/src/drivers/driver_nl80211.c b/src/drivers/driver_nl80211.c
+index 930d3f6..9829fee 100644
 --- a/src/drivers/driver_nl80211.c
 +++ b/src/drivers/driver_nl80211.c
-@@ -2887,6 +2887,13 @@
+@@ -2887,6 +2887,13 @@ static int nl80211_action_subscribe_ap(struct i802_bss *bss)
  		ret = -1;
  #endif /* CONFIG_FST */
  #ifdef CONFIG_IEEE80211BE
@@ -537,7 +583,20 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
  	/* Protected EHT - Link Reconfiguration Request */
  	if (nl80211_register_action_frame(bss, (u8 *) "\x25\x0b", 2) < 0)
  		ret = -1;
-@@ -8102,7 +8109,7 @@
+@@ -4581,7 +4588,11 @@ static int wpa_driver_nl80211_send_mlme(struct i802_bss *bss, const u8 *data,
+ 			   "nl80211: send_mlme - Use assoc_freq=%u for IBSS",
+ 			   freq);
+ 	}
+-	if (freq == 0) {
++	if (freq == 0 && !(is_ap_interface(drv->nlmode) &&
++			   link_id == NL80211_DRV_LINK_ID_NA &&
++			   bss->valid_links &&
++			   WLAN_FC_GET_TYPE(fc) == WLAN_FC_TYPE_MGMT &&
++			   WLAN_FC_GET_STYPE(fc) == WLAN_FC_STYPE_ACTION)) {
+ 		wpa_printf(MSG_DEBUG, "nl80211: send_mlme - Use bss->freq=%u",
+ 			   link->freq);
+ 		freq = link->freq;
+@@ -8102,7 +8113,7 @@ static void get_sta_tid_stats(struct hostap_sta_driver_data *data,
  }
  
  
@@ -546,7 +605,7 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
  {
  	struct nlattr *tb[NL80211_ATTR_MAX + 1];
  	struct genlmsghdr *gnlh = nlmsg_data(nlmsg_hdr(msg));
-@@ -8150,6 +8157,23 @@
+@@ -8150,6 +8161,23 @@ static int get_sta_handler(struct nl_msg *msg, void *arg)
  	nla_parse(tb, NL80211_ATTR_MAX, genlmsg_attrdata(gnlh, 0),
  		  genlmsg_attrlen(gnlh, 0), NULL);
  
@@ -570,12 +629,10 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
  	/*
  	 * TODO: validate the interface and mac address!
  	 * Otherwise, there's a race condition as soon as
-@@ -8377,6 +8401,68 @@
- 
- 	return NL_SKIP;
+@@ -8379,6 +8407,68 @@ static int get_sta_handler(struct nl_msg *msg, void *arg)
  }
-+
-+
+ 
+ 
 +static int get_sta_handler(struct nl_msg *msg, void *arg)
 +{
 +	return get_sta_info(msg, arg, -1);
@@ -636,10 +693,24 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
 +	return send_and_recv_cmd(bss->drv, msg);
 +}
 +#endif /* CONFIG_IEEE80211BE */
- 
- 
++
++
  int nl80211_get_link_signal(struct wpa_driver_nl80211_data *drv,
-@@ -15236,6 +15322,10 @@
+ 			    const u8 *bssid,
+ 			    struct hostap_sta_driver_data *data)
+@@ -9478,7 +9568,10 @@ static int wpa_driver_nl80211_send_action(struct i802_bss *bss,
+ 	    bss->flink->beacon_set)
+ 		offchanok = 0;
+ 
+-	if (!freq && is_sta_interface(drv->nlmode))
++	if (!freq && (is_sta_interface(drv->nlmode) ||
++		      (is_ap_interface(drv->nlmode) &&
++		       link_id == NL80211_DRV_LINK_ID_NA &&
++		       bss->valid_links)))
+ 		offchanok = 0;
+ 
+ 	wpa_printf(MSG_DEBUG,
+@@ -15236,6 +15329,10 @@ const struct wpa_driver_ops wpa_driver_nl80211_ops = {
  #endif /* CONFIG_MBO */
  	.configure_data_frame_filters = nl80211_configure_data_frame_filters,
  	.get_ext_capab = nl80211_get_ext_capab,

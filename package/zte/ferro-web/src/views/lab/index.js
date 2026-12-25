@@ -25,8 +25,6 @@ const ANOM = 'PPU丢包,ZCAM错,WOE回退,TCP乱序,光功率漂移,WAN丢包,ML
 const ATONE = 'ddwwddwdwi';
 const TMAP = { d: 'danger', w: 'warn', i: 'info' };
 const NO_ZX = new Set(['f7715tv3', 'g7615v2']);
-const ABS = 'position:absolute;pointer-events:none;';
-const BAR = 'position:absolute;top:0;bottom:0;transform:translateX(-50%);';
 
 const arr = (x) => (Array.isArray(x) ? x : []);
 const cat = (...a) => a.filter(Boolean).join('·') || '--';
@@ -69,13 +67,13 @@ const S = (c, ...k) => h('span', c ? { class: c } : null, ...k);
 const dot = (t = 'muted') => h('span', { class: `status-dot${/^(ok|warn|danger|info)$/.test(t) ? ` is-${t}` : ''}`, 'aria-hidden': 'true' });
 const B = (l, fn, c = '', ex = null) => h('button', { type: 'button', class: `btn btn-sm${c ? ` ${c}` : ''}`, onClick: fn, ...ex }, l);
 const navB = (ctx, r, l) => B(l, go(ctx, r), 'btn-ghost');
-const cHead = (t, b, r = null) => DS('spread', 'width:100%', D('row', h('h3', null, t), b), r);
+const cHead = (t, b, r = null) => D('spread', D('row', h('h3', null, t), b), r);
 const fold = (t, open, ...body) => h('details', { class: 'details-card', ...(open ? { open: true } : {}) }, h('summary', null, S(null, t)), D('details-body', ...body));
 const subtabs = (items, act, onPick) =>
   h('div', { class: 'subtabs', role: 'tablist' }, ...items.map(([id, l]) => h('button', { type: 'button', role: 'tab', class: `subtab ${act === id ? 'active' : ''}`, onClick: () => onPick(id) }, l)));
 const actAlert = (tone, t, body, cta, fn) =>
-  D(`alert alert-${tone}`, D('spread', h('strong', { class: 'alert-title', style: 'margin-bottom:0' }, t), cta ? B(cta, fn) : null), body ? DS('alert-body', 'margin-top:4px', body) : null);
-const pbar = (pct, col = 'var(--blue)') => { const w = Math.max(0, Math.min(100, num(pct) ?? 0)); return DS('pbar', 'height:7px', h('i', { style: `width:${w ? Math.max(2, w) : 0}%;background:${col}` })); };
+  D(`alert alert-${tone}`, D('spread', h('strong', { class: 'alert-title lab-alert-ttl' }, t), cta ? B(cta, fn) : null), body ? D('alert-body lab-alert-body', body) : null);
+const pbar = (pct, col = 'var(--blue)') => { const w = Math.max(0, Math.min(100, num(pct) ?? 0)); return D('pbar lab-pbar-lg', h('i', { style: { width: `${w ? Math.max(2, w) : 0}%`, background: col } })); };
 const pill = (l, v, t = null) => D('res-pill', t ? D('row', dot(t), S(null, l)) : S(null, l), h('strong', { class: 'mono' }, v));
 const kv = (ps) => h('dl', { class: 'kv-list' }, ...ps.flatMap(([k, v]) => [h('dt', null, k), h('dd', { class: 'mono' }, v)]));
 const frameCpu = (f) => num(f?.cpu_total_pct, f?.cpu_pct, f?.cpu_util_pct);
@@ -263,9 +261,9 @@ function buildHwDiag(ctx, st, act) {
   const tCol = (t, title, tag, val, cap, pct, pTxt, col, cells) =>
     D('rf-band-col',
       D('rf-band-head', D('row', dot(t), h('strong', null, title)), S('hint mono', tag)),
-      D('spread', DS('mono stat-value', 'margin-top:0', val, cap ? S('hint', ` ${cap}`) : null), h('strong', { class: 'mono', style: `color:${col}` }, pTxt)),
+      D('spread', D('mono stat-value lab-stat-zero', val, cap ? S('hint', ` ${cap}`) : null), h('strong', { class: 'mono', style: { color: col } }, pTxt)),
       pbar(pct ?? 0, col),
-      D('grid-3', ...cells.map(([l, v]) => pill(l, v)))
+      D('lab-sub-metrics', ...cells.map(([l, v]) => pill(l, v)))
     );
 
   const npuT = npuErr > 0 ? 'danger' : hwZero || ofl.ready === false || zRdy === false ? 'warn' : hwR.tone;
@@ -290,8 +288,8 @@ function buildHwDiag(ctx, st, act) {
 
   const bRow = (l, b, col) =>
     D('rf-band-col',
-      D('spread', D('row', dot(b.st === 'degraded' ? 'danger' : b.st === 'healthy' ? 'ok' : 'muted'), h('strong', null, l)), h('span', { class: 'hint', style: `color:${b.st === 'degraded' ? 'var(--red)' : 'var(--muted)'}` }, b.st === 'degraded' ? '未广播' : b.st === 'disabled' ? '停用' : b.woe === true ? 'WOE开' : b.woe === false ? 'WOE关' : b.st === 'healthy' ? '在线' : '--')),
-      D('spread', S('mono hint', b.summary), DS(null, 'text-align:right', h('strong', { class: 'mono', style: `font-size:16px;color:${col}` }, fp(b.pkts)), D('hint mono', b.batches !== null ? `${fi(b.batches)}批` : '--')))
+      D('spread', D('row', dot(b.st === 'degraded' ? 'danger' : b.st === 'healthy' ? 'ok' : 'muted'), h('strong', null, l)), h('span', { class: `hint${b.st === 'degraded' ? ' t-danger' : ''}` }, b.st === 'degraded' ? '未广播' : b.st === 'disabled' ? '停用' : b.woe === true ? 'WOE开' : b.woe === false ? 'WOE关' : b.st === 'healthy' ? '在线' : '--')),
+      D('spread', S('mono hint', b.summary), D('lab-band-right', h('strong', { class: 'mono lab-band-val', style: { color: col } }, fp(b.pkts)), D('hint mono', b.batches !== null ? `${fi(b.batches)}批` : '--')))
     );
   const woeCard = renderCard(
     cHead('无线与 WOE', rb(deg.length ? 'danger' : woeOn ? 'ok' : 'muted', deg.length ? '异常' : woeOn ? 'WOE激活' : woeOn === false ? '关闭' : '--'), navB(ctx, 'wireless/radios', 'Wi-Fi →')),
@@ -473,12 +471,12 @@ function buildChart({ title, unit, frames, axis, series, minB = null, maxB = nul
     }
   }
 
-  const svg = svgEl('svg', { viewBox: `0 0 ${W} 100`, preserveAspectRatio: 'none', style: 'width:100%;height:100px;display:block' }, ...kids);
-  const guide = DS(null, `${ABS}${BAR}width:1.5px;background:var(--blue);opacity:.75;display:${n ? 'block' : 'none'}`);
-  const fLine = fIdx >= 0 && fIdx < n ? DS(null, `${ABS}top:0;bottom:0;border-left:1.5px dashed var(--amber-dot);left:${xp(fIdx).toFixed(3)}%`) : null;
-  const dots = ex.map((s) => ({ el: h('span', { style: `${ABS}width:8px;height:8px;border-radius:50%;background:${s.color};border:1.5px solid var(--paper);transform:translate(-50%,-50%);display:none` }), vals: s.vals, fmt: s.fmt }));
-  const empty = !has ? DS('hint', `${ABS}inset:0;display:flex;align-items:center;justify-content:center`, '无样本') : null;
-  const inner = DS(null, 'position:relative;height:100px;touch-action:none', svg, fLine, guide, ...dots.map((d) => d.el), empty);
+  const svg = svgEl('svg', { viewBox: `0 0 ${W} 100`, preserveAspectRatio: 'none', class: 'bb-chart-svg' }, ...kids);
+  const guide = h('div', { class: 'bb-guide', style: { display: n ? 'block' : 'none' } });
+  const fLine = fIdx >= 0 && fIdx < n ? h('div', { class: 'bb-freeze-line', style: { left: `${xp(fIdx).toFixed(3)}%` } }) : null;
+  const dots = ex.map((s) => ({ el: h('span', { class: 'bb-dot', style: { background: s.color, display: 'none' } }), vals: s.vals, fmt: s.fmt }));
+  const empty = !has ? D('hint bb-empty-overlay', '无样本') : null;
+  const inner = D('bb-chart-stage', svg, fLine, guide, ...dots.map((d) => d.el), empty);
 
   if (n > 1 && onPick) {
     let dn = false;
@@ -494,8 +492,8 @@ function buildChart({ title, unit, frames, axis, series, minB = null, maxB = nul
   const rng = has ? `${yMin.toFixed(unit === 'dBm' ? 1 : 0)}~${yMax.toFixed(unit === 'dBm' ? 1 : 0)}${unit}` : '无样本';
   const el = D('stack soft-panel',
     D('spread', h('strong', null, title), readEl),
-    DS('soft-panel', `cursor:${n > 1 ? 'crosshair' : 'default'};padding:4px 8px;background:var(--paper)`, inner),
-    D('spread', D('row', ...ex.map((s) => h('span', { class: 'hint row', style: 'gap:4px' }, h('i', { style: `width:9px;height:3px;background:${s.color}` }), s.label))), S('mono hint', rng))
+    D(`bb-chart-well${n > 1 ? ' is-scrub' : ''}`, inner),
+    D('spread', D('row', ...ex.map((s) => h('span', { class: 'hint bb-legend-item' }, h('i', { class: 'bb-legend-swatch', style: { background: s.color } }), s.label))), S('mono hint', rng))
   );
 
   return {
@@ -533,14 +531,14 @@ function buildBlackbox(ctx, bb, act) {
 
   const rKb = Math.round((pos(data?.ring_ram_bytes) ?? 131072) / 1024), fKb = Math.round((pos(data?.freeze_ram_bytes) ?? 65536) / 1024), nand = num(data?.nand_writes);
   root.appendChild(
-    DS('card spread hint', 'padding:10px 14px;flex-wrap:wrap',
+    D('card spread hint bb-status-bar',
       D('row',
-        h('span', { class: 'row', style: 'gap:6px' }, dot(src === 'freeze' ? 'warn' : fol && !replay ? 'ok' : 'info'), h('strong', { style: 'color:var(--ink)' }, src === 'freeze' ? `冻结#${fid}` : fol && !replay ? '实时跟随' : '回放')),
+        h('span', { class: 'bb-status-lead' }, dot(src === 'freeze' ? 'warn' : fol && !replay ? 'ok' : 'info'), h('strong', { class: 't-body' }, src === 'freeze' ? `冻结#${fid}` : fol && !replay ? '实时跟随' : '回放')),
         S('mono', `${fi(n)}/${fi(src === 'freeze' ? 512 : pos(data?.ring_capacity) ?? 1024)}帧`),
         S('mono', `缓存${fi(num(data?.buffered_frames) ?? n)}`),
         S('mono', `${rKb}+${fKb}KB`),
         S('mono', `闪存写${nand !== null ? fi(nand) : '--'}`),
-        h('span', { class: 'mono', style: `color:${aIdx.length ? 'var(--amber)' : 'var(--muted)'}` }, `异常${aIdx.length}`)
+        h('span', { class: `mono${aIdx.length ? ' t-warn' : ''}` }, `异常${aIdx.length}`)
       ),
       S('mono', hasFrz ? (frz.sealed ? `封存(${preC + postC}帧)` : `录制(${preC}/${postC})`) : '实时')
     )
@@ -566,16 +564,16 @@ function buildBlackbox(ctx, bb, act) {
   });
   const exMeta = D('row soft-panel hint');
 
-  const slider = h('input', { type: 'range', 'aria-label': '时间轴', style: 'width:100%;height:24px;accent-color:var(--blue);cursor:pointer' });
+  const slider = h('input', { type: 'range', class: 'bb-slider', 'aria-label': '时间轴' });
   slider.min = '0'; slider.max = String(Math.max(0, n - 1)); slider.step = '1'; slider.value = String(sIdx);
 
   const marks = aIdx.map((i) => {
     const f = frames[i], t = anomTone(f.anomaly_flags), col = t === 'danger' ? 'var(--red-dot)' : t === 'warn' ? 'var(--amber-dot)' : 'var(--blue)';
-    return h('button', { type: 'button', title: `#${f.seq}(${fclk(f.ts_sec)})`, 'aria-label': `跳转至异常帧 #${f.seq}`, onClick: () => pickIdx(i, true, true, true), style: `${BAR}left:${(axis.ratio(i) * 100).toFixed(3)}%;width:3px;padding:0;border:0;background:${col};cursor:pointer` });
+    return h('button', { type: 'button', class: 'bb-mark', title: `#${f.seq}(${fclk(f.ts_sec)})`, 'aria-label': `跳转至异常帧 #${f.seq}`, onClick: () => pickIdx(i, true, true, true), style: { left: `${(axis.ratio(i) * 100).toFixed(3)}%`, background: col } });
   });
-  if (fIdx >= 0 && fIdx < n) marks.push(h('span', { title: `冻结#${frz.trigger_seq}`, style: `${BAR}pointer-events:none;left:${(axis.ratio(fIdx) * 100).toFixed(3)}%;width:2px;background:var(--amber)` }));
-  const tCur = h('span', { style: `${ABS}${BAR}left:${(axis.ratio(sIdx) * 100).toFixed(3)}%;width:2px;background:var(--blue)` });
-  const track = DS(null, 'position:relative;height:12px;border-radius:6px;background:var(--paper);border:1px solid var(--line);margin-bottom:4px', ...marks, tCur);
+  if (fIdx >= 0 && fIdx < n) marks.push(h('span', { class: 'bb-mark-frz', title: `冻结#${frz.trigger_seq}`, style: { left: `${(axis.ratio(fIdx) * 100).toFixed(3)}%` } }));
+  const tCur = h('span', { class: 'bb-cursor', style: { left: `${(axis.ratio(sIdx) * 100).toFixed(3)}%` } });
+  const track = D('bb-track', ...marks, tCur);
 
   const mkS = (label, color, get, fmt, dash = false) => ({ label, color, get, fmt, dash, fill: !dash });
   const m4 = ['wan', 'optical', 'zcam'].includes(bbM4) ? bbM4 : frames.some((f) => num(f.wan_rx_kbps, f.wan_tx_kbps) !== null) ? 'wan' : frames.some((f) => num(f.optical_rx_dbm) !== null) ? 'optical' : frames.some((f) => num(f.zcam_used) !== null) ? 'zcam' : 'optical';
@@ -595,7 +593,7 @@ function buildBlackbox(ctx, bb, act) {
 
   const tbody = h('tbody'), tCnt = S('hint');
   let curMode = tMode || 'cursor';
-  const td = (v, m = 1) => h('td', m ? { class: 'mono' } : null, v);
+  const td = (v, m = 1, cls = '') => h('td', (m || cls) ? { class: `${m ? 'mono' : ''}${m && cls ? ' ' : ''}${cls}` } : null, v);
   function drawTbl() {
     clearEl(tbody);
     const list = [];
@@ -605,12 +603,12 @@ function buildBlackbox(ctx, bb, act) {
     if (!list.length) { tbody.appendChild(h('tr', null, h('td', { colspan: '10', class: 'ta-center hint' }, '无匹配帧'))); return; }
     for (const i of list) {
       const f = frames[i], sel = i === sIdx, c = frameCpu(f), an = decAnom(f.anomaly_flags), mm = fMemMb(f);
-      tbody.appendChild(h('tr', { style: `cursor:pointer${sel ? ';background:var(--hl);font-weight:600' : ''}`, onClick: () => pickIdx(i, true, true, true) },
+      tbody.appendChild(h('tr', { class: `bb-row-hit${sel ? ' bb-row-sel' : ''}`, onClick: () => pickIdx(i, true, true, true) },
         h('td', { class: 'mono' }, `#${f.seq ?? i}`, sel ? S('badge badge-info', '当前') : null),
-        td(fclk(f.ts_sec)), td(tierB(f.sampling_tier), 0), td(fPct(c)), td(mm !== null ? `${mm}M` : '--'),
+        td(fclk(f.ts_sec)), td(tierB(f.sampling_tier), 0, 'bb-col-opt'), td(fPct(c)), td(mm !== null ? `${mm}M` : '--'),
         td(f.wan_rx_kbps != null || f.wan_tx_kbps != null ? `↓${fMbps(f.wan_rx_kbps)}/↑${fMbps(f.wan_tx_kbps)}M` : '--'),
         td(f.conntrack_complete === true && f.ct_total != null ? `${fi(f.ct_hw_offload)}/${fi(f.ct_total)}` : '--'),
-        td(f.zcam_used != null ? fi(f.zcam_used) : '--'), td(f.optical_rx_dbm != null ? optMeta(f.optical_rx_dbm).text : '--'),
+        td(f.zcam_used != null ? fi(f.zcam_used) : '--', 1, 'bb-col-opt'), td(f.optical_rx_dbm != null ? optMeta(f.optical_rx_dbm).text : '--'),
         td(an.length ? rb(anomTone(f.anomaly_flags), an.slice(0, 2).map((a) => a.label).join('/')) : rb('muted', '正常'), 0)
       ));
     }
@@ -666,9 +664,9 @@ function buildBlackbox(ctx, bb, act) {
   const jumpA = (d) => { if (aIdx.length) pickIdx(d < 0 ? [...aIdx].reverse().find((i) => i < sIdx) ?? aIdx[aIdx.length - 1] : aIdx.find((i) => i > sIdx) ?? aIdx[0], true, true, true); };
 
   root.appendChild(renderCard(cHead('时间轴回放', tlBadge, headCta), D('stack',
-    DS('spread', 'flex-wrap:wrap;gap:8px', D('row', curB, offB, tSlot, aSlot), D('row', playBtn, ...(aIdx.length ? [B('◀异常', () => jumpA(-1)), B('异常▶', () => jumpA(1))] : []), ...[-10, -1, 1, 10].map((d) => B(`${d > 0 ? '+' : ''}${d}s`, () => pickIdx(sIdx + d, true, true, true))))),
+    D('spread', D('row', curB, offB, tSlot, aSlot), D('bb-transport', playBtn, ...(aIdx.length ? [B('◀异常', () => jumpA(-1)), B('异常▶', () => jumpA(1))] : []), ...[-10, -1, 1, 10].map((d) => B(`${d > 0 ? '+' : ''}${d}s`, () => pickIdx(sIdx + d, true, true, true))))),
     D('soft-panel', track, slider, D('spread hint mono', S(null, `#${f0.seq}·${fclk(f0.ts_sec)}`), S(null, `#${fM.seq}·${fclk(fM.ts_sec)}`), S(null, `#${fL.seq}·${fclk(fL.ts_sec)}`))),
-    D('stat-grid-5', ...ms.map((m) => m.el)),
+    D('stat-grid-5 bb-stat-grid', ...ms.map((m) => m.el)),
     exMeta
   )));
 
@@ -681,8 +679,8 @@ function buildBlackbox(ctx, bb, act) {
   drawModes();
 
   const rawDet = fold(`帧明细与导出（${fi(n)} 帧）`, tOpen,
-    DS('spread', 'flex-wrap:wrap;gap:8px', D('row', modeSlot, tCnt), D('row', expB('json', expSrc, `导出 JSON（${expTag}）`), expB('bin', expSrc, `导出 .f4bb（${expTag}）`), hasFrz && src === 'ring' ? expB('json', 'ring', '导出 17m 环形', 'btn-ghost') : null)),
-    D('table-wrap', h('table', { class: 'data-table' }, h('thead', null, h('tr', null, ...'序号,时间,模式,CPU,内存,WAN,硬/总,ZCAM,光功率,状态'.split(',').map((l) => h('th', null, l)))), tbody))
+    D('spread', D('row', modeSlot, tCnt), D('row', expB('json', expSrc, `导出 JSON（${expTag}）`), expB('bin', expSrc, `导出 .f4bb（${expTag}）`), hasFrz && src === 'ring' ? expB('json', 'ring', '导出 17m 环形', 'btn-ghost') : null)),
+    D('table-wrap', h('table', { class: 'data-table is-scroll-table' }, h('thead', null, h('tr', null, ...'序号,时间,模式,CPU,内存,WAN,硬/总,ZCAM,光功率,状态'.split(',').map((l, idx) => h('th', idx === 2 || idx === 7 ? { class: 'bb-col-opt' } : null, l)))), tbody))
   );
   rawDet.addEventListener('toggle', () => { bb.tOpen = Boolean(rawDet.open); if (bb.tOpen) drawTbl(); });
   root.appendChild(rawDet);

@@ -25,8 +25,12 @@ const OPTS = {
   eponAuth: [['auto', '自动协商'], ['loid', 'LOID 认证'], ['mac', 'MAC 认证']],
 };
 const TICKS = [
-  [-32, '-32', 0, 'none'], [-28, '-28', 14.8, 'translateX(-50%)'], [-24, '-24', 29.6, 'translateX(-50%)'],
-  [-18, '-18 理想', 51.9, 'translateX(-50%)'], [-8, '-8', 88.9, 'translateX(-50%)'], [-5, '-5 dBm', 100, 'translateX(-100%)'],
+  [-32, '-32', 0, 'is-start', false],
+  [-28, '-28', 14.8, 'is-mid', true],
+  [-24, '-24', 29.6, 'is-mid', false],
+  [-18, '-18 理想', 51.9, 'is-mid is-ideal', false],
+  [-8, '-8', 88.9, 'is-mid', true],
+  [-5, '-5 dBm', 100, 'is-end', false],
 ];
 
 const cleanCli = (v) => { const s = String(v ?? '').trim(); return s === '-' || s === '--' ? '' : s; };
@@ -91,19 +95,52 @@ function deriveVendor(sn) {
 
 function renderGauge(rx) {
   const pct = rxPctOf(rx), q = rxQualOf(rx);
-  const col = q.tone === 'ok' ? 'var(--green)' : q.tone === 'danger' ? 'var(--red)' : q.tone === 'warn' ? 'var(--amber)' : 'var(--muted)';
-  return h('div', { class: 'stack', style: { gap: '10px' } },
-    h('div', { class: 'spread', style: { alignItems: 'baseline', gap: '12px' } },
-      h('div', { class: 'row', style: { alignItems: 'baseline', gap: '10px' } },
-        h('span', { class: 'mono', style: { fontSize: '28px', fontWeight: '700', letterSpacing: '-0.02em', lineHeight: '1.1' } }, rx != null && !Number.isNaN(Number(rx)) ? Number(rx).toFixed(2) : '--'),
-        h('span', { class: 'hint' }, 'dBm 接收光功率 (RX)')),
-      h('span', { class: 'row', style: { gap: '6px', fontSize: '13px', fontWeight: '600', color: col } }, q.dot ? h('span', { class: `status-dot ${q.dot}` }) : null, q.text)),
-    h('div', { class: 'pon-meter-wrap', style: { gap: '8px' } },
-      h('div', { class: 'pon-meter-bar' }, pct != null ? h('div', { class: 'pon-meter-pin', style: { left: `${pct.toFixed(1)}%` } }) : null),
-      h('div', { style: { position: 'relative', height: '16px', width: '100%' } },
-        ...TICKS.map(([dbm, lbl, p, tr]) => h('span', {
-          class: 'mono', style: { position: 'absolute', left: `${p}%`, transform: tr, top: '0', fontSize: '11px', color: dbm === -18 ? 'var(--green)' : 'var(--muted)', whiteSpace: 'nowrap' },
+  const valStr = rx != null && !Number.isNaN(Number(rx)) ? Number(rx).toFixed(2) : '--';
+  return h('div', { class: 'pon-gauge-block stack' },
+    h('div', { class: 'spread pon-gauge-head' },
+      h('div', { class: 'row pon-gauge-readout' },
+        h('span', { class: 'mono t-hero' }, valStr),
+        h('span', { class: 't-caption t-muted' }, 'dBm 接收光功率 (RX)')),
+      h('div', { class: 'row' },
+        renderBadge(q.tone, q.text, Boolean(q.dot)),
+        h('span', { class: 'mono t-micro t-muted' }, '安全窗 -24 ~ -8 dBm'))),
+    h('div', { class: 'pon-meter-wrap' },
+      h('div', { class: 'pon-meter-bar' },
+        h('span', { class: 'pon-safe-band', 'aria-hidden': 'true' }),
+        pct != null ? h('div', { class: 'pon-meter-pin', style: { left: `${pct.toFixed(1)}%` } }) : null),
+      h('div', { class: 'pon-ticks' },
+        ...TICKS.map(([, lbl, p, cls, opt]) => h('span', {
+          class: `pon-tick mono t-micro ${cls}${opt ? ' pon-tick-opt' : ''}`,
+          style: { left: `${p}%` },
         }, lbl)))));
+}
+
+function renderDdmMatrix(pon) {
+  const ddm = pon.optical_ddm || {}, laser = tri(pon.tx_laser, '激光开启', '激光关闭', 'ok', 'warn');
+  const rxN = ddm.rx_dbm != null && !Number.isNaN(Number(ddm.rx_dbm)) ? Number(ddm.rx_dbm) : null;
+  const txN = ddm.tx_dbm != null && !Number.isNaN(Number(ddm.tx_dbm)) ? Number(ddm.tx_dbm) : null;
+  const tempN = ddm.temp_c != null && !Number.isNaN(Number(ddm.temp_c)) ? Number(ddm.temp_c) : null;
+  const biasN = ddm.bias_ma != null && !Number.isNaN(Number(ddm.bias_ma)) ? Number(ddm.bias_ma) : null;
+  const voltN = ddm.voltage_v != null && !Number.isNaN(Number(ddm.voltage_v)) ? Number(ddm.voltage_v) : null;
+
+  const rxTone = rxN == null ? '' : (rxN < -28 || rxN > -6) ? 't-danger' : (rxN < -24 || rxN > -8) ? 't-warn' : 't-ok';
+  const txTone = txN == null ? '' : (txN < -1 || txN > 7) ? 't-warn' : 't-ok';
+  const tempTone = tempN == null ? '' : tempN >= 75 ? 't-danger' : tempN >= 65 ? 't-warn' : 't-ok';
+  const voltTone = voltN == null ? '' : (voltN < 3.05 || voltN > 3.55) ? 't-warn' : '';
+  const pct = (v, lo, hi) => (v == null ? 0 : Math.max(4, Math.min(100, ((v - lo) / (hi - lo)) * 100)));
+
+  const ddmCell = (label, val, sub, toneCls, barPct, barTone) => h('div', { class: 'metric-cell ddm-cell' },
+    h('span', { class: 't-micro t-muted' }, label),
+    h('strong', { class: `mono t-sub ${toneCls || ''}`.trim() }, val),
+    barPct != null ? h('div', { class: 'meter-track' }, h('i', { class: barTone || '', style: { width: `${barPct.toFixed(0)}%` } })) : null,
+    h('span', { class: 't-micro t-muted ddm-sub' }, sub));
+
+  return h('div', { class: 'ddm-grid' },
+    ddmCell('接收光功率 RX', rxN != null ? `${rxN.toFixed(2)} dBm` : '--', rxQualOf(rxN).text, rxTone, rxN != null ? rxPctOf(rxN) : null, rxTone === 't-danger' ? 'is-danger' : rxTone === 't-warn' ? 'is-warn' : 'is-ok'),
+    ddmCell('发射光功率 TX', txN != null ? `${txN.toFixed(2)} dBm` : '--', laser.label, txTone, txN != null ? pct(txN, -2, 8) : null, txTone === 't-warn' ? 'is-warn' : 'is-ok'),
+    ddmCell('光模块温度', tempN != null ? `${tempN.toFixed(1)} °C` : '--', tempN != null ? (tempN >= 75 ? '温度偏高' : tempN >= 65 ? '温升注意' : '热设计正常') : '未采集', tempTone, tempN != null ? pct(tempN, 15, 90) : null, tempTone === 't-danger' ? 'is-danger' : tempTone === 't-warn' ? 'is-warn' : 'is-ok'),
+    ddmCell('激光偏置 Bias', biasN != null ? `${biasN.toFixed(1)} mA` : '--', 'BOSA LD 驱动', '', biasN != null ? pct(biasN, 0, 60) : null, 'is-info'),
+    ddmCell('供电电压 Vcc', voltN != null ? `${voltN.toFixed(2)} V` : '--', '标称 3.30 V', voltTone, voltN != null ? pct(voltN, 2.9, 3.6) : null, voltTone === 't-warn' ? 'is-warn' : 'is-ok'));
 }
 
 function openDiagDrawer(ctx, pon, onHero) {
@@ -114,8 +151,8 @@ function openDiagDrawer(ctx, pon, onHero) {
   const unmapped = Array.isArray(l2br.pon_omci_unmapped) ? l2br.pon_omci_unmapped : [];
   const l2Flag = (v) => (v === true ? '开' : v === false ? '关' : '--');
   const olt = [omci.olt_vendor_id || pon.vendor_id || '--', [omci.olt_equipment_id, omci.olt_version].filter(Boolean).join(' / ')].filter(Boolean).join(' · ');
-  const lock = (t, s, st) => h('div', { class: 'soft-panel stack', style: { gap: '6px', padding: '12px' } },
-    h('span', { class: 'hint', style: { fontWeight: '600' } }, t), h('div', null, renderBadge(st.tone, st.label)), h('span', { class: 'hint' }, s));
+  const lock = (t, s, st) => h('div', { class: 'metric-cell' },
+    h('span', { class: 't-caption t-muted' }, t), h('div', null, renderBadge(st.tone, st.label, true)), h('span', { class: 't-micro t-muted' }, s));
 
   const refB = renderButton('重新采集', 'btn-sm btn-primary', async () => {
     refB.disabled = true; refB.textContent = '采集中…';
@@ -134,8 +171,8 @@ function openDiagDrawer(ctx, pon, onHero) {
       lock('SerDes CDR', '时钟数据恢复', tri(pon.cdr_lock ?? sd.cdr_lock ?? omci.cdr_locked, '已锁定', '未锁定')),
       lock('SerDes SYNC', 'PON 帧同步', tri(pon.sync_lock ?? sd.sync_lock ?? omci.sync_locked, '已锁定', '未锁定')),
       lock('光信号 LOS', los === true ? '请检查光纤衰减' : '收光链路正常', tri(los, '无丢失', '信号丢失', 'ok', 'danger', true))),
-    h('div', { class: 'soft-panel stack', style: { gap: '8px' } },
-      h('strong', { style: { fontSize: '13.5px' } }, 'OMCI 会话与 OLT 信息'),
+    h('div', { class: 'soft-panel stack' },
+      h('strong', { class: 'sub-head' }, 'OMCI 会话与 OLT 信息'),
       h('dl', { class: 'kv-list' },
         h('dt', null, 'OLT 厂商'), h('dd', { class: 'mono' }, olt),
         h('dt', null, '状态 / 制式'), h('dd', { class: 'mono' }, `${pon.o_state_label || pon.o_state || '--'} · ${normMode(pon.mode).toUpperCase()}`),
@@ -153,8 +190,8 @@ function openDiagDrawer(ctx, pon, onHero) {
         h('dt', null, 'DDM 读数'), h('dd', { class: 'mono' }, `RX ${ddm.rx_dbm != null ? `${Number(ddm.rx_dbm).toFixed(2)} dBm` : '--'} · TX ${ddm.tx_dbm != null ? `${Number(ddm.tx_dbm).toFixed(2)} dBm` : '--'} · ${ddm.temp_c != null ? `${Number(ddm.temp_c).toFixed(1)} °C` : '--'} · ${ddm.voltage_v != null ? `${Number(ddm.voltage_v).toFixed(2)} V` : '--'} · ${ddm.bias_ma != null ? `${Number(ddm.bias_ma).toFixed(1)} mA` : '--'}`))),
     unmapped.length ? renderAlert('warn', 'NPU L2BR 未映射端口', `以下端口未被 OMCI 映射：${unmapped.join(', ')}`) : null,
     flows.length
-      ? h('div', { class: 'stack', style: { gap: '8px' } },
-          h('strong', { style: { fontSize: '13.5px' } }, `OLT 业务硬件流表 (${flows.length})`),
+      ? h('div', { class: 'stack' },
+          h('strong', { class: 'sub-head' }, `OLT 业务硬件流表 (${flows.length})`),
           renderDataTable([
             { key: 'alloc_id', label: 'Alloc', mono: true }, { key: 'gem_id', label: 'GEM', mono: true },
             { key: 'uni_vid', label: 'UNI', mono: true }, { key: 'ani_vid', label: 'ANI', mono: true },
@@ -221,9 +258,15 @@ export async function renderPonTab(ctx) {
 
   function renderHero(pon, fttr) {
     clearEl(heroHost);
-    const ddm = pon.optical_ddm || {}, omci = pon.omci || {};
-    const st = resolvePonState(pon), auth = resolveAuth(pon), laser = tri(pon.tx_laser, '激光开启', '激光关闭', 'ok', 'warn');
+    const ddm = pon.optical_ddm || {}, omci = pon.omci || {}, dp = pon.datapath || {}, sd = pon.serdes || {};
+    const st = resolvePonState(pon), auth = resolveAuth(pon);
     const vlans = Array.isArray(omci.vlan_ids) ? omci.vlan_ids : [];
+    const flows = Array.isArray(dp.candidates) ? dp.candidates : [];
+    const allocs = new Set(flows.map((f) => f?.alloc_id).filter((x) => x != null && x !== '')).size;
+    const pllOk = (pon.pll_lock ?? sd.pll_lock ?? omci.pll_locked) === true || (pon.pll_lock ?? sd.pll_lock ?? omci.pll_locked) === 1;
+    const cdrOk = (pon.cdr_lock ?? sd.cdr_lock ?? omci.cdr_locked) === true || (pon.cdr_lock ?? sd.cdr_lock ?? omci.cdr_locked) === 1;
+    const syncOk = (pon.sync_lock ?? sd.sync_lock ?? omci.sync_locked) === true || (pon.sync_lock ?? sd.sync_lock ?? omci.sync_locked) === 1;
+    const serdesKnown = (pon.pll_lock ?? sd.pll_lock ?? omci.pll_locked) != null;
     curEn = st.enabled;
 
     if (pon.apply_state === 'failed') heroHost.appendChild(renderAlert('danger', '上次光猫配置应用失败', '请核对认证参数或查看高级诊断事件日志。'));
@@ -258,8 +301,14 @@ export async function renderPonTab(ctx) {
       } else setEn(true);
     });
 
-    const cell = (l, v, s, c = '') => h('div', { class: 'soft-panel stack', style: { gap: '4px', padding: '12px' } },
-      h('span', { class: 'hint' }, l), h('strong', { class: 'mono', style: { fontSize: '15px', color: c || 'var(--ink)' } }, v), h('span', { class: 'hint' }, s));
+    const openDiag = () => openDiagDrawer(ctx, curPon || pon, (f) => { curPon = f; renderHero(f, curFttr); });
+    const statusStrip = h('div', { class: 'pon-status-strip' },
+      renderBadge(st.tone, `${st.label} · ${normMode(pon.mode).toUpperCase()}`, true),
+      renderBadge(auth.tone, `LOID ${auth.label}`),
+      renderBadge(omci.mib_count != null ? 'info' : 'muted', `OMCI MIB ${omci.mib_count ?? '--'} · ${omci.olt_vendor_id || 'OLT --'}`),
+      renderBadge(flows.length ? 'ok' : 'muted', `T-CONT ${allocs || '--'} / GEM ${flows.length}`),
+      renderBadge(serdesKnown ? (pllOk && cdrOk && syncOk ? 'ok' : 'warn') : 'muted', `SerDes ${serdesKnown ? `${pllOk ? 'PLL' : '·'}·${cdrOk ? 'CDR' : '·'}·${syncOk ? 'SYNC' : '·'}` : '--'}`),
+      h('span', { class: 'mono t-micro t-muted' }, `ONU ${pon.onu_id ?? '--'} · EqD ${pon.eqd ?? '--'}`));
 
     const fttrLive = fttr?.olt_live || {};
     const fttrLink = fttr?.capabilities?.supported
@@ -269,22 +318,20 @@ export async function renderPonTab(ctx) {
       : null;
 
     heroHost.appendChild(renderCard(
-      mkHead('光模块与 PON', renderBadge(st.tone, st.label), refB),
-      h('div', { class: 'stack', style: { gap: '16px' } },
+      mkHead('光模块与 PON', renderBadge(st.tone, st.label, true), refB),
+      h('div', { class: 'stack' },
+        statusStrip,
         renderGauge(ddm.rx_dbm),
-        h('div', { class: 'grid-4', style: { gap: '10px' } },
-          cell('制式与注册', `${normMode(pon.mode).toUpperCase()} · ONU ${pon.onu_id ?? '--'}`, `EqD ${pon.eqd ?? '--'} · ${pon.bosa_model || '内置 BOSA'}`),
-          cell('认证与局端', auth.label, `OLT ${omci.olt_vendor_id || '--'} · MIB ${omci.mib_count ?? '--'}`, auth.tone === 'ok' ? 'var(--green)' : auth.tone === 'danger' ? 'var(--red)' : ''),
-          cell('发射光功率 TX', ddm.tx_dbm != null ? `${Number(ddm.tx_dbm).toFixed(2)} dBm` : '--', laser.label),
-          cell('温度 / 供电', ddm.temp_c != null ? `${Number(ddm.temp_c).toFixed(1)} °C` : '--', `${ddm.voltage_v != null ? `${Number(ddm.voltage_v).toFixed(2)} V` : '--'} · ${ddm.bias_ma != null ? `${Number(ddm.bias_ma).toFixed(1)} mA` : '--'}`, ddm.temp_c != null && Number(ddm.temp_c) >= 70 ? 'var(--amber)' : '')),
-        h('div', { class: 'spread', style: { gap: '10px', paddingTop: '10px', borderTop: '1px solid var(--line)' } },
-          h('div', { class: 'row', style: { gap: '6px', flexWrap: 'wrap' } },
+        renderDdmMatrix(pon),
+        h('div', { class: 'spread pon-meta-foot' },
+          h('div', { class: 'row' },
             vlans.length ? [h('span', { class: 'hint' }, '业务 VLAN：'), ...vlans.map((v) => renderBadge('info', `VLAN ${v}`))] : h('span', { class: 'hint' }, '未检测到下发 VLAN'),
-            pon.pon_mac ? h('span', { class: 'mono hint' }, `MAC ${pon.pon_mac}`) : null),
-          renderButton('光路深度诊断 →', 'btn-sm', () => openDiagDrawer(ctx, curPon || pon, (f) => { curPon = f; renderHero(f, curFttr); })))),
-      h('div', { class: 'spread', style: { gap: '10px', flexWrap: 'wrap' } },
-        h('div', { class: 'row', style: { gap: '10px' } }, ponSw,
-          h('div', null, h('div', { style: { fontSize: '13.5px', fontWeight: '600' } }, '内置光猫服务'),
+            pon.pon_mac ? h('span', { class: 'mono hint' }, `MAC ${pon.pon_mac}`) : null,
+            pon.bosa_model ? h('span', { class: 'mono hint' }, pon.bosa_model) : null),
+          renderButton('光路深度诊断 →', 'btn-sm', openDiag))),
+      h('div', { class: 'spread' },
+        h('div', { class: 'row' }, ponSw,
+          h('div', null, h('div', { class: 'switch-title' }, '内置光猫服务'),
             h('div', { class: 'hint' }, dis ? '只读回放已锁定' : st.present ? '控制上行光纤注册与通信' : '未检出 PON 光模块'))),
         fttrLink)));
   }
@@ -305,7 +352,7 @@ export async function renderPonTab(ctx) {
     const loidPass = mkSecret(Boolean(pon.has_loid_password), '≤12 字节，无要求留空', dis);
     const regId = mkSecret(Boolean(pon.has_registration_id), '移动 XG-PON，≤36 字节或 72 位 Hex', dis);
     const snIn = mkIn(cleanCli(pon.serial_number), cleanCli(fac.sn) ? `出厂 SN (${cleanCli(fac.sn)})` : 'ZTEG12345678', dis);
-    const macIn = mkIn(cleanCli(pon.macaddr), facMac ? `出厂 MAC (${facMac})` : 'AA:BB:CC:11:22:33', dis, { style: { flex: '1', minWidth: '0' } });
+    const macIn = mkIn(cleanCli(pon.macaddr), facMac ? `出厂 MAC (${facMac})` : 'AA:BB:CC:11:22:33', dis);
 
     const vendorIn = mkIn(cleanCli(pon.vendor_id), cleanCli(fac.vendor_id) || 'ZTEG', dis);
     const equipIn = mkIn(cleanCli(pon.equipment_id), shortEquip(fac.model) || 'G100S-17N3', dis);
@@ -329,8 +376,8 @@ export async function renderPonTab(ctx) {
     const ouiIn = mkIn(cleanCli(pon.ctc_oui), '111111 (6 位 Hex)', dis);
     const eponAuthSel = mkSel(OPTS.eponAuth, pon.epon_auth_mode || 'auto', dis);
 
-    const eponBox = h('div', { class: 'soft-panel stack', style: { gap: '12px' } },
-      h('div', { class: 'spread' }, h('strong', { style: { fontSize: '13.5px' } }, 'EPON 扩展 OAM'), renderBadge('info', 'EPON 生效')),
+    const eponBox = h('div', { class: 'soft-panel stack' },
+      h('div', { class: 'spread' }, h('strong', { class: 'sub-head' }, 'EPON 扩展 OAM'), renderBadge('info', 'EPON 生效')),
       h('div', { class: 'form-grid' },
         renderField('OAM 运营商规范', oamSel),
         renderField('扩展 OUI', ouiIn, '6 位 Hex（电信 111111）'),
@@ -433,11 +480,11 @@ export async function renderPonTab(ctx) {
         renderField('LOID 认证密码', loidPass.node),
         renderField('Registration ID', regId.node),
         renderField('光猫序列号 (SN)', snIn),
-        renderField('光口克隆 MAC', h('div', { class: 'row', style: { flexWrap: 'nowrap', gap: '8px' } }, macIn,
+        renderField('光口克隆 MAC', h('div', { class: 'input-action-row' }, macIn,
           renderButton('清空用出厂', 'btn-sm', () => {
             macIn.value = '';
             ctx.store.toast('已清空草稿，点击「保存并应用」恢复出厂 MAC', 'info');
-          }, { disabled: dis, style: { height: '38px', flex: 'none' } })), facMac ? `出厂 MAC：${facMac}` : '留空用出厂 MAC')),
+          }, { disabled: dis })), facMac ? `出厂 MAC：${facMac}` : '留空用出厂')),
       h('div', { class: 'spread', style: { gap: '10px', flexWrap: 'wrap' } },
         h('span', null, dis ? '只读回放已锁定写入' : '修改完成后点击右上角「保存并应用」生效'),
         renderButton('补全空白出厂标识', 'btn-sm', fillFactory, { disabled: dis }))),

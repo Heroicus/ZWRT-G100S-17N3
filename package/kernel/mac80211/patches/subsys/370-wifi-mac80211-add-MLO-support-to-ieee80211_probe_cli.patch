@@ -25,10 +25,10 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  
 -	chanctx_conf = rcu_dereference(sdata->vif.bss_conf.chanctx_conf);
 +	if (ieee80211_vif_is_mld(&sdata->vif)) {
-+		if (sta->sta.valid_links)
-+			link_id = ffs(sta->sta.valid_links) - 1;
-+		else
-+			link_id = sta->deflink.link_id;
++		u16 links = (sta->sta.valid_links & sdata->vif.active_links) ?:
++			    sta->sta.valid_links;
++
++		link_id = links ? fls(links) - 1 : sta->deflink.link_id;
 +
 +		link_conf = rcu_dereference(sdata->vif.link_conf[link_id]);
 +		if (unlikely(!link_conf)) {

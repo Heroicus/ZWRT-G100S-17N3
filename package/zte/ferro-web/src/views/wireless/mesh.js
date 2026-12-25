@@ -3,7 +3,7 @@
 
 import {
   h, clearEl, createAutoRefresh, preserveUiState, renderAlert as alrt, renderBadge as bdg,
-  renderCard as crd, renderDataTable as tbl, renderSwitchRow as swRow,
+  renderCard as crd, renderDataTable as tbl, renderStatTile as tile, renderSwitchRow as swRow,
 } from '../../lib/ui-kit.js';
 import { svgEl } from '../../lib/dom.js';
 import { UI_ICONS } from '../../lib/icons.js';
@@ -366,7 +366,7 @@ function nodeDrw(ctx, node, disc, clis, arch, aCfg, ro, reload, isRoot = false, 
   ctx.store.openDrawer(name, cls(
     'stack',
     cls('row', bdg(ctrl || isOn(node) ? 'ok' : 'muted', ctrl || isOn(node) ? '在线' : '离线'), bdg(bh.tone, bh.label), bdg('info', pLbl(node)), disc ? bdg('warn', '待纳管') : null),
-    vMac && !isUpCtrl ? h('div', { class: 'rf-band-col' }, spr(8, h('strong', { style: { fontSize: '13.5px' } }, '房间标签'), h('span', { class: 'hint' }, '节点分组标签')), row(6, ...ROOMS.map((rm) => h('button', { type: 'button', class: `scenario-pill${curRm === rm ? ' active' : ''}`, disabled: roNode || !vMac, onClick: () => { roomIn.value = rm; } }, rm))), row(8, roomIn, saveRmB)) : null,
+    vMac && !isUpCtrl ? h('div', { class: 'rf-band-col' }, spr(8, h('strong', { class: 'sub-head' }, '房间标签'), h('span', { class: 'hint' }, '节点分组标签')), row(6, ...ROOMS.map((rm) => h('button', { type: 'button', class: `scenario-pill${curRm === rm ? ' active' : ''}`, disabled: roNode || !vMac, onClick: () => { roomIn.value = rm; } }, rm))), row(8, roomIn, saveRmB)) : null,
     isUpCtrl ? alrt('info', '上游主控只读', '当前本机处于子节点 (Agent) 模式，无法对上游 Controller 执行纳管、同步或解绑操作。') : null,
     h('dl', { class: 'kv-list', style: { gridTemplateColumns: 'minmax(96px,128px) minmax(0,1fr)' } }, ...kvs.flatMap(([k, v, m]) => [h('dt', null, k), h('dd', m ? { class: 'mono' } : null, v)])),
     acts.length ? h('div', { class: 'row', style: { gap: '8px', paddingTop: '8px', borderTop: '1px solid var(--line)' } }, ...acts) : null
@@ -492,10 +492,10 @@ function buildTopo(ctx, ctrlNode, managed, disc, d, clients) {
 }
 
 function svgTopo(ctx, topo, expSet, onToggle, d, arch, aCfg, ro, reload, cliErr, onPair) {
-  const { root, kids } = topo, BG = 'var(--card,var(--paper))', BD = 'var(--border-strong,var(--line))';
+  const { root, kids } = topo, BG = 'var(--bg-card)', BD = 'var(--border-strong)';
   const mkT = (e) => {
     const rSum = formatNodeRadioLine(e.node);
-    const it = { k: 'r', e, rSum, w: 262, h: rSum ? 116 : 100, ch: e.ch.map(mkT) }, cs = e.clis;
+    const it = { k: 'r', e, rSum, w: 256, h: rSum ? 116 : 100, ch: e.ch.map(mkT) }, cs = e.clis;
     if (cs.length && (isOn(e.node) || e === root)) {
       const exp = expSet.has(e.key);
       for (const c of !exp && cs.length > CLI_MAX ? cs.slice(0, CLI_MAX) : cs) it.ch.push({ k: 'c', c, pe: e, w: 212, h: 46, ch: [] });
@@ -503,7 +503,7 @@ function svgTopo(ctx, topo, expSet, onToggle, d, arch, aCfg, ro, reload, cliErr,
     } else if (e === root && !kids.length && !cs.length) it.ch.push({ k: 'e', w: 212, h: 54, ch: [] });
     return it;
   };
-  const gy = (a, b) => (a.k === 'r' || b.k === 'r' ? 20 : 9);
+  const gy = (a, b) => (a.k === 'r' || b.k === 'r' ? 18 : 8);
   const sumH = (it) => { it.chH = it.ch.reduce((s, c, i) => s + sumH(c) + (i ? gy(it.ch[i - 1], c) : 0), 0); return (it.sh = Math.max(it.h, it.chH)); };
   const tree = mkT(root);
   sumH(tree);
@@ -515,13 +515,13 @@ function svgTopo(ctx, topo, expSet, onToggle, d, arch, aCfg, ro, reload, cliErr,
     items.push(it);
     if (p) edges.push([p, it]);
     let cy = y0 + Math.round((it.sh - it.chH) / 2);
-    it.ch.forEach((c, i) => { if (i) cy += gy(it.ch[i - 1], c); place(c, x + it.w + (c.k === 'r' ? 182 : 130), cy, it); cy += c.sh; });
+    it.ch.forEach((c, i) => { if (i) cy += gy(it.ch[i - 1], c); place(c, x + it.w + (c.k === 'r' ? 136 : 108), cy, it); cy += c.sh; });
   };
-  place(tree, 24, 20, null);
+  place(tree, 20, 18, null);
 
-  const W = Math.max(660, maxR + 24), H = Math.max(148, tree.sh + 40);
+  const W = Math.max(620, maxR + 20), H = Math.max(144, tree.sh + 36);
   const sr = (x, y, w, h, rx, fill, stroke, sw = 1.2, ex) => svgEl('rect', { x, y, width: w, height: h, rx, fill, stroke, 'stroke-width': sw, ...ex });
-  const st = (x, y, s, fill, fs = 11, ex) => svgEl('text', { x, y, fill, 'font-size': fs, ...ex }, s);
+  const st = (x, y, s, fill, fs = 11, ex) => svgEl('text', { x, y, fill, 'font-size': Math.max(11, fs), ...ex }, s);
   const sp = (dp, stroke, sw, dash, op) => svgEl('path', { d: dp, fill: 'none', stroke, 'stroke-width': sw, 'stroke-dasharray': dash || null, 'stroke-opacity': op });
   const sc = (cx, cy, r, fill, op, tip) => svgEl('circle', { cx, cy, r, fill, 'fill-opacity': op }, tip ? svgEl('title', {}, tip) : null);
   const ic = (x, y, sz, rx, bg, bd, fg, dp, s2 = 1, fo) => [
@@ -529,12 +529,13 @@ function svgTopo(ctx, topo, expSet, onToggle, d, arch, aCfg, ro, reload, cliErr,
     svgEl('g', { class: 'mi', stroke: fg, transform: `translate(${x + (sz - 24 * s2) / 2},${y + (sz - 24 * s2) / 2}) scale(${s2})` }, svgEl('path', { d: dp, fill: fo ? fg : 'none', 'fill-opacity': fo || null })),
   ];
   const svg = svgEl('svg', { width: W, height: H, viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': 'Mesh 网络拓扑图', style: `min-width:${W}px;width:${W}px;height:${H}px;margin:0 auto;user-select:none` },
-    svgEl('style', {}, '.mt{cursor:pointer}.mt:hover .mb{stroke-width:2.4}.mc{text-anchor:middle;font-weight:600}.mm{font-family:var(--mono)}.mi{fill:none;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}.b6{font-weight:600}.b7{font-weight:700}'));
+    svgEl('style', {}, '.mt{cursor:pointer}.mt:hover .mb{stroke-width:2.2}.mc{text-anchor:middle;font-weight:600}.mm{font-family:var(--font-mono)}.mi{fill:none;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}.b6{font-weight:600}.b7{font-weight:600}'));
   const hit = (c, sty, fn, ...ch) => { const g = svgEl('g', { class: c, style: sty }, ...ch); if (fn) g.addEventListener('click', fn); svg.appendChild(g); };
   const pill = (mx, my, txt, stroke, fg, fs, hp, mw) => {
-    const [fit, tw] = fitTxt(txt, mw - 14, fs), pw = Math.min(mw, Math.max(44, tw + 16));
-    svg.appendChild(sr(Math.round(mx - pw / 2), Math.round(my - hp / 2), Math.round(pw), hp, hp / 2, BG, stroke, 1.15, { 'stroke-opacity': 0.55 }));
-    svg.appendChild(st(mx, my + fs * 0.34, fit, fg, fs, { class: 'mc' }));
+    const nfs = Math.max(11, fs);
+    const [fit, tw] = fitTxt(txt, mw - 14, nfs), pw = Math.min(mw, Math.max(46, tw + 16));
+    svg.appendChild(sr(Math.round(mx - pw / 2), Math.round(my - hp / 2), Math.round(pw), hp, 6, BG, stroke, 1, { 'stroke-opacity': 0.55 }));
+    svg.appendChild(st(mx, my + nfs * 0.34, fit, fg, nfs, { class: 'mc' }));
   };
 
   for (const [p, c] of edges) {
@@ -543,11 +544,11 @@ function svgTopo(ctx, topo, expSet, onToggle, d, arch, aCfg, ro, reload, cliErr,
     if (c.k === 'r') {
       const { node: n, bh, disc } = c.e, on = isOn(n), warn = disc || n.need_re_pair;
       const col = !on ? 'var(--muted)' : warn ? 'var(--amber-dot)' : bh.color;
-      svg.appendChild(sp(dp, col, on && bh.k === 'fttr' ? 2.6 : 2.1, !on ? '4,4' : warn ? '5,3' : bh.dash, on ? 0.9 : 0.55));
-      pill(mx, my, !on ? '节点离线' : disc ? `待纳管 · ${bh.label}` : n.need_re_pair ? '需重同步' : bh.label, col, on ? 'var(--ink)' : 'var(--muted)', 11, 22, Math.max(88, x2 - x1 - 18));
+      svg.appendChild(sp(dp, col, on && bh.k === 'fttr' ? 2.4 : 2, !on ? '4,4' : warn ? '5,3' : bh.dash, on ? 0.9 : 0.55));
+      pill(mx, my, !on ? '节点离线' : disc ? `待纳管 · ${bh.label}` : n.need_re_pair ? '需重同步' : bh.label, col, on ? 'var(--ink)' : 'var(--muted)', 11, 22, Math.max(84, x2 - x1 - 14));
     } else if (c.k === 'c') {
       svg.appendChild(sp(dp, c.c._l.color, 1.5, '4,3', 0.62));
-      pill(mx, my, c.c._l.label, BD, 'var(--muted)', 10, 18, Math.max(58, x2 - x1 - 14));
+      pill(mx, my, c.c._l.label, BD, 'var(--muted)', 11, 20, Math.max(58, x2 - x1 - 12));
     } else svg.appendChild(sp(dp, 'var(--muted)', 1.3, '3,3', 0.45));
   }
 
@@ -562,50 +563,50 @@ function svgTopo(ctx, topo, expSet, onToggle, d, arch, aCfg, ro, reload, cliErr,
       const [tBg, tBd, tFg] = isNodeCtrl ? ['var(--blue-soft)', 'var(--blue-line)', 'var(--blue)'] : !on ? ['var(--soft)', 'var(--line)', 'var(--muted)'] : disc || bh.k === 'wireless' ? ['var(--amber-soft)', 'var(--amber-border)', 'var(--amber)'] : ['var(--mint)', 'var(--mint-border)', 'var(--green)'];
       const rm = String(n.room || '').trim(), bn = n.name || n.model || n.ip || macOf(n) || (isR ? (localIsAgent ? '本机节点' : '本机主路由') : '子节点');
       const ttl = isNodeCtrl ? `[主路由] ${bn}` : isR ? `[本机节点] ${bn}` : `${!on ? '[离线] ' : ''}${rm ? `[${rm}] ` : ''}${bn}`;
-      const [pTxt, pTw] = fitTxt(isR ? (localIsAgent ? 'Agent' : d.arch_mode === 'prplmesh' ? 'prplMesh' : 'ZMesh') : disc ? '待纳管' : pLbl(n), 80, 10), pw = Math.max(44, pTw + 12);
+      const [pTxt, pTw] = fitTxt(isR ? (localIsAgent ? 'Agent' : d.arch_mode === 'prplmesh' ? 'prplMesh' : 'ZMesh') : disc ? '待纳管' : pLbl(n), 82, 11), pw = Math.max(46, pTw + 12);
       const rootSsid = d.smart_connect === false && d.ssid && d.ssid_5g && d.ssid_5g !== d.ssid ? `${d.ssid} / ${d.ssid_5g}` : d.ssid;
-      const [mdl] = fitTxt(n.model && n.model !== bn ? n.model : n.vendor || (isR && rootSsid ? `SSID ${rootSsid}` : ''), 176 - pw, 10.5);
+      const [mdl] = fitTxt(n.model && n.model !== bn ? n.model : n.vendor || (isR && rootSsid ? `SSID ${rootSsid}` : ''), 170 - pw, 11);
       const wN = clis.filter((x) => x._l.wifi).length, cN = Math.max(clis.length, cliOf(n) ?? 0);
       const foot = isR ? [kids.length ? `节点 ${kids.length}` : '', clis.length ? `无线 ${wN} · 有线 ${clis.length - wN}` : kids.length ? `终端 ${cN} 台` : (localIsAgent ? '本机节点在线' : '主路由在线')].filter(Boolean).join(' · ')
         : disc ? (localIsAgent ? '待纳管 · Agent 只读' : '待纳管 · 点击纳管') : n.need_re_pair ? '需重同步 Wi-Fi' : !on ? '节点离线' : `关联终端: ${cN} 台${n.port_count > 0 ? ` · ${n.ports_up ?? 0}/${n.port_count} 口` : ''}`;
-      const tx = it.x + 56, dc = !on ? 'var(--muted)' : warn ? 'var(--amber-dot)' : 'var(--green-dot)';
+      const tx = it.x + 54, dc = !on ? 'var(--muted)' : warn ? 'var(--amber-dot)' : 'var(--green-dot)';
       hit('mt', on ? '' : 'opacity:.72', () => nodeDrw(ctx, n, disc, clis, arch, aCfg, ro, reload, isR, localIsAgent, d.controller_ip || '', d, allNodes),
-        sr(it.x, it.y, it.w, it.h, 12, BG, acc, isR ? 2.2 : 1.8, { class: 'mb', 'stroke-dasharray': !on ? '5,4' : disc ? '5,3' : null }),
-        ...ic(it.x + 11, it.cy - 18, 36, 10, tBg, tBd, tFg, UI_ICONS.router, 1, 0.14),
-        on ? sc(it.x + it.w - 14, it.y + 15, 7.5, dc, 0.18) : null,
-        sc(it.x + it.w - 14, it.y + 15, 4.2, dc, null, on ? '在线' : '离线'),
-        st(tx, it.y + 24, fitTxt(ttl, 178, 13)[0], on ? 'var(--ink)' : 'var(--muted)', 13, { class: 'b7' }),
-        sr(tx, it.y + 32, pw, 17, 8.5, tBg, tBd, 0.9),
-        st(tx + pw / 2, it.y + 44, pTxt, tFg, 10, { class: 'mc' }),
-        mdl ? st(tx + pw + 6, it.y + 44, mdl, 'var(--muted)', 10.5) : null,
-        st(tx, it.y + 65, fitTxt(n.ip || macOf(n) || '--', 186, 10.8)[0], 'var(--muted)', 10.8, { class: 'mm' }),
-        st(tx, it.y + 85, fitTxt(foot, 190, 11)[0], tFg, 11, { class: 'b6' }),
-        it.rSum ? st(tx, it.y + 103, fitTxt(it.rSum, 192, 10)[0], 'var(--muted)', 10, { class: 'mm' }) : null
+        sr(it.x, it.y, it.w, it.h, 10, BG, acc, isR ? 2 : 1.5, { class: 'mb', 'stroke-dasharray': !on ? '5,4' : disc ? '5,3' : null }),
+        ...ic(it.x + 10, it.cy - 17, 34, 8, tBg, tBd, tFg, UI_ICONS.router, 0.9, 0.14),
+        on ? sc(it.x + it.w - 13, it.y + 15, 7, dc, 0.18) : null,
+        sc(it.x + it.w - 13, it.y + 15, 4, dc, null, on ? '在线' : '离线'),
+        st(tx, it.y + 23, fitTxt(ttl, 174, 13)[0], on ? 'var(--ink)' : 'var(--muted)', 13, { class: 'b7' }),
+        sr(tx, it.y + 31, pw, 18, 4, tBg, tBd, 0.9),
+        st(tx + pw / 2, it.y + 44, pTxt, tFg, 11, { class: 'mc' }),
+        mdl ? st(tx + pw + 6, it.y + 44, mdl, 'var(--muted)', 11) : null,
+        st(tx, it.y + 65, fitTxt(n.ip || macOf(n) || '--', 184, 11)[0], 'var(--muted)', 11, { class: 'mm' }),
+        st(tx, it.y + 84, fitTxt(foot, 188, 11)[0], tFg, 11, { class: 'b6' }),
+        it.rSum ? st(tx, it.y + 103, fitTxt(it.rSum, 190, 11)[0], 'var(--muted)', 11, { class: 'mm' }) : null
       );
     } else if (it.k === 'c') {
       const c = it.c, lm = c._l, nm = cliNm(c), sub = c.blocked ? `已禁网 · ${c.ip || c.mac || ''}` : c.ip || c.mac || '--';
       hit('mt', null, () => (ctx.store?.navigate ? ctx.store.navigate('clients/list') : nodeDrw(ctx, it.pe.node, it.pe.disc, it.pe.clis, arch, aCfg, ro, reload, it.pe === root, localIsAgent, d.controller_ip || '', d, allNodes)),
         svgEl('title', {}, `${nm} (${c.ip || c.mac || '--'}) · ${lm.label}`),
-        sr(it.x, it.y, it.w, it.h, 9, BG, c.blocked ? 'var(--red-dot)' : BD, 1.15, { class: 'mb' }),
-        ...ic(it.x + 8, it.cy - 13, 26, 7, 'var(--soft)', 'var(--line)', lm.wifi ? 'var(--blue)' : 'var(--green)', lm.wifi ? UI_ICONS.wifi : UI_ICONS.devices, 0.72),
-        st(it.x + 41, it.y + 19, fitTxt(nm, 148, 11.8)[0], 'var(--ink)', 11.8, { class: 'b6' }),
-        st(it.x + 41, it.y + 35, fitTxt(sub, 152, 10)[0], c.blocked ? 'var(--red)' : 'var(--muted)', 10, { class: 'mm' }),
+        sr(it.x, it.y, it.w, it.h, 8, BG, c.blocked ? 'var(--red-dot)' : BD, 1.1, { class: 'mb' }),
+        ...ic(it.x + 8, it.cy - 13, 26, 6, 'var(--soft)', 'var(--line)', lm.wifi ? 'var(--blue)' : 'var(--green)', lm.wifi ? UI_ICONS.wifi : UI_ICONS.devices, 0.72),
+        st(it.x + 41, it.y + 19, fitTxt(nm, 148, 12)[0], 'var(--ink)', 12, { class: 'b6' }),
+        st(it.x + 41, it.y + 35, fitTxt(sub, 152, 11)[0], c.blocked ? 'var(--red)' : 'var(--muted)', 11, { class: 'mm' }),
         sc(it.x + it.w - 11, it.cy, 3.2, c.blocked ? 'var(--red-dot)' : 'var(--green-dot)')
       );
     } else {
       const isM = it.k === 'm', exp = it.exp;
       hit(!isM && ro ? '' : 'mt', null, isM ? () => onToggle(it.pe.key) : !ro ? onPair : null,
-        sr(it.x, it.y, it.w, it.h, 9, isM && !exp ? 'var(--blue-soft)' : isM ? 'var(--soft)' : BG, isM && !exp ? 'var(--blue)' : BD, 1.2, { class: 'mb', 'stroke-opacity': isM && !exp ? 0.45 : 0.85, 'stroke-dasharray': isM && exp ? null : '4,3' }),
+        sr(it.x, it.y, it.w, it.h, 8, isM && !exp ? 'var(--blue-soft)' : isM ? 'var(--soft)' : BG, isM && !exp ? 'var(--blue)' : BD, 1.1, { class: 'mb', 'stroke-opacity': isM && !exp ? 0.45 : 0.85, 'stroke-dasharray': isM && exp ? null : '4,3' }),
         ...(isM
           ? [st(cx, it.cy + 4, fitTxt(exp ? `收起终端（仅显示前 ${CLI_MAX} 台）` : `+ 还有 ${it.more} 台终端（点击查看全部）`, it.w - 14, 11)[0], exp ? 'var(--muted)' : 'var(--blue)', 11, { class: 'mc' })]
-          : [st(cx, it.y + 23, '暂无子节点与在线终端', 'var(--ink-2)', 12, { class: 'mc' }), st(cx, it.y + 41, ro ? '回放模式只读' : '点击开启配对 / 扫描 →', 'var(--blue)', 10.5, { 'text-anchor': 'middle' })])
+          : [st(cx, it.y + 23, '暂无子节点与在线终端', 'var(--ink-2)', 12, { class: 'mc' }), st(cx, it.y + 41, ro ? '回放模式只读' : '点击开启配对 / 扫描 →', 'var(--blue)', 11, { 'text-anchor': 'middle' })])
       );
     }
   }
 
-  const leg = (col, l, ds) => h('span', { class: 'row hint', style: { gap: '5px' } }, h('i', { style: { width: '13px', borderTop: `2px ${ds ? 'dashed' : 'solid'} ${col}` } }), l);
+  const leg = (col, l, ds) => h('span', { class: 'row hint', style: { gap: '5px' } }, h('i', { class: 'mesh-legend-line', style: { borderTopColor: col, borderTopStyle: ds ? 'dashed' : 'solid' } }), l);
   return cls('stack',
-    h('div', { style: { width: '100%', overflowX: 'auto', borderRadius: '12px', border: '1px solid var(--line)', background: 'var(--soft)', padding: '4px 0' } }, svg),
+    h('div', { class: 'topo-scroll-pane mesh-topo-box' }, svg),
     spr(8, row(12, leg('var(--blue)', '主路由/Wi-Fi'), leg('var(--green-dot)', '有线/FTTR'), leg('var(--amber-dot)', '无线/待纳管', 1)),
       cliErr ? h('span', { class: 'hint' }, `终端暂不可用（${cliErr}）`) : !kids.length ? h('span', { class: 'hint' }, '暂无子路由，网线直连或点击配对即可扩展。') : null)
   );
@@ -636,7 +637,8 @@ function nodeTbl(ctx, topo, arch, aCfg, ro, reload, localIsAgent = false, ctrlIp
 export async function renderMeshTab(ctx) {
   const wrap = cls('stack'), host = cls('stack');
   wrap.appendChild(host);
-  let pairTick = null, pollTick = null, topoView = 'graph', formDirty = false, loadSeq = 0;
+  const mobileDefault = typeof window !== 'undefined' && window.innerWidth > 0 && window.innerWidth <= 768;
+  let pairTick = null, pollTick = null, topoView = mobileDefault ? 'list' : 'graph', formDirty = false, loadSeq = 0;
   const expCli = new Set();
   const clearTimers = () => { if (pairTick) clearInterval(pairTick); if (pollTick) clearTimeout(pollTick); pairTick = pollTick = null; };
   wrap._cleanup = clearTimers;
@@ -694,6 +696,17 @@ export async function renderMeshTab(ctx) {
     }
 
     const topo = buildTopo(ctx, ctrlNode, managed, disc, d, clients);
+    const fttrCnt = managed.filter((n) => bhOf(n, false).k === 'fttr').length;
+    const wiredCnt = managed.filter((n) => bhOf(n, false).k === 'wired').length;
+    const wlCnt = managed.filter((n) => bhOf(n, false).k === 'wireless').length;
+    const bhSummary = [fttrCnt ? `光纤 ${fttrCnt}` : '', wiredCnt ? `有线 ${wiredCnt}` : '', wlCnt ? `无线 ${wlCnt}` : ''].filter(Boolean).join(' · ') || '单机运行';
+    const totalCli = [topo.root, ...topo.kids].reduce((acc, e) => acc + Math.max(e.clis.length, cliOf(e.node) ?? 0), 0);
+    host.appendChild(h('div', { class: 'stat-grid' },
+      tile('Mesh 节点', `${onN}/${Math.max(1, totN)}`, disc.length ? `待纳管 ${disc.length} 台` : localIsAgent ? '本机 Agent' : '主控运行中', run ? 'ok' : 'neutral'),
+      tile('回程构成', String(managed.length), bhSummary, fttrCnt || wiredCnt ? 'info' : wlCnt ? 'warn' : 'neutral'),
+      tile('拓扑终端', String(totalCli), cliErr ? '终端采集异常' : '全网实时关联', 'info'),
+      tile('组网引擎', isPrpl ? 'prplMesh' : 'ZMesh', run ? '守护进程运行中' : d.enabled ? '待启动' : '已待机', run ? 'ok' : d.enabled ? 'warn' : 'neutral')
+    ));
     const topoSlot = cls('stack');
     const openPair = () => pairDlg(ctx, { running: run, pairRem: rem, arch }, ro, load);
     const pLbl = (s) => (s > 0 ? `配对扫描中 (${s}s)` : '开启配对 / 扫描');
@@ -797,7 +810,7 @@ export async function renderMeshTab(ctx) {
     const uPasI = pwIn(d.has_ubus_pass ? '已存，留空不改' : 'OpenWrt / QWRT 纳管密码', ro);
     const clrU = chk(false, ro || !d.has_ubus_pass);
 
-    const b2Title = h('strong', { style: { fontSize: '13.5px' } });
+    const b2Title = h('strong', { class: 'sub-head' });
     const b2Bdg = bdg('info', '双频合一');
     const bandBox = (t, b, sEl, eEl, pEl) => h('div', { class: 'rf-band-col' },
       h('div', { class: 'rf-band-head' }, t, b),
@@ -806,7 +819,7 @@ export async function renderMeshTab(ctx) {
       fld('Wi-Fi 密码', pEl, keepHint)
     );
     const box2g = bandBox(b2Title, b2Bdg, ssidI, encS, passI);
-    const box5g = bandBox(h('strong', { style: { fontSize: '13.5px' } }, '5 GHz 同步网络'), bdg('info', '5 GHz'), ssid5I, enc5S, pass5I);
+    const box5g = bandBox(h('strong', { class: 'sub-head' }, '5 GHz 同步网络'), bdg('info', '5 GHz'), ssid5I, enc5S, pass5I);
     const wifiGrid = cls('rf-dual-grid', box2g, box5g);
     const syncSc = () => {
       const on = scC.checked;

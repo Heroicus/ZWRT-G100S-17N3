@@ -16,7 +16,10 @@ export function h(tag, attrs, ...children) {
       if (k === 'class' || k === 'className') {
         el.className = String(v);
       } else if (k === 'style' && typeof v === 'object') {
-        Object.assign(el.style, v);
+        for (const [sk, sv] of Object.entries(v)) {
+          if (sk.startsWith('--') && typeof el.style.setProperty === 'function') el.style.setProperty(sk, String(sv));
+          else el.style[sk] = sv;
+        }
       } else if (k.startsWith('on') && typeof v === 'function') {
         el.addEventListener(k.slice(2).toLowerCase(), v);
       } else if (k === 'dataset' && typeof v === 'object') {

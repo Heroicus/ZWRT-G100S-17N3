@@ -185,7 +185,7 @@ export async function renderSetupWizardView(ctx) {
   const tabs = STEPS.map(([id, title, hint, icon]) => {
     const tick = renderForgeCheckSvg();
     const tab = h('button', { type: 'button', role: 'tab', dataset: { step: id }, onClick: () => { st.step = id; paint(); } },
-      h('span', { class: 'step-orb' }, renderUiIconSvg(icon, 18)), dv(null, h('strong', null, `${id}. ${title}`), sub(hint)), tick);
+      h('span', { class: 'step-orb' }, renderUiIconSvg(icon, 16)), dv('wizard-step-copy', h('strong', null, `${id}. ${title}`), dv('section-sub wizard-step-hint', hint)), tick);
     steps.appendChild(tab);
     return { id, tab, tick };
   });

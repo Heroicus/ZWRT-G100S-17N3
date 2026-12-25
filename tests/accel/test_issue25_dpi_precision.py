@@ -128,13 +128,25 @@ def match_bare_sig(db: dict, proto: int, sport: int, dport: int) -> list[dict]:
 
 
 def match_domain(db: dict, host: str) -> dict | None:
+    """Mirror kernel `nf_sqm_domain_match_pass_locked`: exact -> longest suffix -> wildcard."""
     h = host.lower().strip(".")
+    exact_map: dict[str, dict] = {}
+    wildcards: list[dict] = []
     for d in db["domains"]:
         pat = d["pattern"]
         if pat.startswith("*") and pat.endswith("*"):
-            if pat[1:-1] in h:
-                return d
-        elif h == pat or h.endswith("." + pat):
+            wildcards.append(d)
+        else:
+            exact_map[pat] = d
+    cur = h
+    while cur:
+        if cur in exact_map:
+            return exact_map[cur]
+        if "." not in cur:
+            break
+        cur = cur.split(".", 1)[1]
+    for d in wildcards:
+        if d["pattern"][1:-1] in h:
             return d
     return None
 
@@ -158,9 +170,147 @@ class Issue25DpiPrecisionTests(unittest.TestCase):
         cls._tmp.cleanup()
 
     def test_01_compiled_db_valid_and_healthy_catalog(self):
-        self.assertGreaterEqual(len(self.db["apps"]), 100)
-        self.assertGreaterEqual(len(self.db["domains"]), 250)
-        self.assertGreaterEqual(len(self.db["sigs"]), 20)
+        self.assertGreaterEqual(len(self.db["apps"]), 110)
+        self.assertGreaterEqual(len(self.db["domains"]), 700)
+        # Keep NF_SQM_MAX_DOMAINS = 1536 safety margin (>=300 free slots for custom_oaf.cfg)
+        self.assertLess(len(self.db["domains"]), 1200)
+        self.assertGreaterEqual(len(self.db["sigs"]), 19)
+
+    def test_07_zero_shared_cdn_leaks_and_zero_mac_ephemeral_udp_false_positives(self):
+        # Shared multi-tenant CDNs MUST NOT attribute traffic to a single app (Taobao/QQ/JD/etc.)
+        shared_cdns = [
+            "alicdn.com",
+            "g.alicdn.com",
+            "gtimg.cn",
+            "mat1.gtimg.cn",
+            "qlogo.cn",
+            "p.qlogo.cn",
+            "qpic.cn",
+            "shp.qpic.cn",
+            "myqcloud.com",
+            "cos.ap-shanghai.myqcloud.com",
+            "jdcloud.com",
+            "s3.jdcloud.com",
+            "snssdk.com",
+            "is.snssdk.com",
+            "byteimg.com",
+            "p3-sign.byteimg.com",
+            "zjcdn.com",
+        ]
+        for host in shared_cdns:
+            m = match_domain(self.db, host)
+            self.assertIsNone(m, f"shared CDN {host} MUST NOT match a single app, got {m}")
+
+        # macOS / iOS / Linux ephemeral UDP ports 50000-50100 MUST NEVER falsely hit 语音开黑通话
+        for dp in [50000, 50001, 50025, 50050, 50099, 50100]:
+            hits = match_bare_sig(self.db, PROTO_UDP, 54321, dp)
+            self.assertEqual(
+                hits,
+                [],
+                f"ephemeral UDP port {dp} MUST NOT match rtc_voice_udp, got {hits}",
+            )
+
+        # Narrow verified VoIP/FaceTime UDP ports remain preserved
+        ft_hits = match_bare_sig(self.db, PROTO_UDP, 54321, 16385)
+        self.assertTrue(any(self.db["apps"][h["app_id"]][1] == "Apple通话" for h in ft_hits))
+        voip_hits = match_bare_sig(self.db, PROTO_UDP, 54321, 16285)
+        self.assertTrue(any(self.db["apps"][h["app_id"]][1] == "即时音视频通话" for h in voip_hits))
+
+    def test_08_zero_domain_collisions_and_compile_time_collision_gate(self):
+        seen: dict[str, int] = {}
+        for d in self.db["domains"]:
+            pat = d["pattern"]
+            self.assertNotIn(pat, seen, f"duplicate domain pattern {pat} in compiled oaf.db")
+            seen[pat] = d["app_id"]
+
+        with tempfile.TemporaryDirectory(prefix="oaf-collide-") as td:
+            src = Path(td) / "bad.src"
+            out = Path(td) / "bad.db"
+            src.write_text(
+                "#class 社交通讯 @q2\n"
+                "5101 微信:[;;;dup.example.com;;]\n"
+                "5102 QQ:[;;;dup.example.com;;]\n",
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                [sys.executable, "-B", str(COMPILER), "-i", str(src), "-o", str(out)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0, "compiler MUST fail on cross-app domain collision")
+            self.assertIn("collision", res.stderr.lower())
+
+    def test_09_enriched_exclusive_domains_and_new_apps_match_accurately(self):
+        expected = {
+            # Enriched exclusive subdomains beating shared parents cleanly
+            "thirdwx.qlogo.cn": (5101, "微信"),
+            "mp.weixin.qq.com": (5101, "微信"),
+            "finder.video.qq.com": (5101, "微信"),
+            "weixin.com": (5101, "微信"),
+            "q.qlogo.cn": (5102, "QQ"),
+            "thirdqq.qlogo.cn": (5102, "QQ"),
+            "qzonestyle.gtimg.cn": (5102, "QQ"),
+            "vip.qq.com": (5102, "QQ"),
+            "aweme.snssdk.com": (5201, "抖音"),
+            "douyinliving.com": (5201, "抖音"),
+            "www.tiktok.com": (5201, "抖音"),
+            "kuaishouzt.com": (5202, "快手"),
+            "biligame.com": (5203, "哔哩哔哩"),
+            "wetv.vip": (5204, "腾讯视频"),
+            "stream.qqmusic.qq.com": (5212, "QQ音乐"),
+            "rednote.com": (5103, "小红书"),
+            "tmall.hk": (5501, "淘宝天猫"),
+            "2.taobao.com": (5518, "闲鱼"),
+            "jdl.com": (5502, "京东"),
+            "pddcdn.com": (5503, "拼多多"),
+            "maoyan.com": (5504, "美团"),
+            "eleme.cn": (5505, "饿了么"),
+            "alipayplus.com": (5506, "支付宝"),
+            "mdap.alipay.com": (5506, "支付宝"),
+            "bytelark.com": (5401, "飞书"),
+            "dingpan.com": (5402, "钉钉"),
+            "deepseek.ai": (5413, "DeepSeek"),
+            "coze.cn": (5414, "豆包"),
+            "riotcdn.net": (5001, "英雄联盟手游"),
+            "smoba.qq.com": (5002, "王者荣耀"),
+            "proximabeta.com": (5003, "和平精英"),
+            "playdeltaforce.com": (5004, "三角洲行动"),
+            "hk4e-sdk.mihoyo.com": (5014, "原神"),
+            "hkrpg-sdk.mihoyo.com": (5015, "崩坏星穹铁道"),
+            "nap-sdk.mihoyo.com": (5016, "绝区零"),
+            "kurogame.com": (5017, "鸣潮"),
+            "vg.qq.com": (5018, "无畏契约"),
+            "steam-chat.com": (5021, "Steam游戏"),
+            # Newly added high-frequency apps
+            "qishui.douyin.com": (5217, "汽水音乐"),
+            "luna.music.douyin.com": (5217, "汽水音乐"),
+            "kimi.moonshot.cn": (5417, "Kimi"),
+            "kimi.ai": (5417, "Kimi"),
+            "yuanbao.tencent.com": (5418, "腾讯元宝"),
+            "hunyuan.tencent.com": (5418, "腾讯元宝"),
+            "tongyi.aliyun.com": (5419, "通义千问"),
+            "qwen.ai": (5419, "通义千问"),
+            "dewu.com": (5521, "得物"),
+            "poizon.com": (5521, "得物"),
+            "zhipin.com": (5522, "BOSS直聘"),
+            "coolapk.com": (5523, "酷安"),
+            "dongchedi.com": (5524, "懂车帝"),
+            "tieba.baidu.com": (5525, "百度贴吧"),
+            "www.baidu.com": (5509, "百度"),
+            # Curated upstream v2fly/domain-list-community exclusive additions
+            "idouyinvod.com": (5201, "抖音"),
+            "bili2233.cn": (5203, "哔哩哔哩"),
+            "ykimg.alicdn.com": (5206, "优酷视频"),
+            "tv.apple.com": (5218, "Apple TV+"),
+            "vzuu.com": (5510, "知乎"),
+            "hicloud.com": (5519, "华为服务"),
+            "kanimg.com": (5704, "迅雷下载"),
+        }
+        for host, (exp_id, exp_name) in expected.items():
+            m = match_domain(self.db, host)
+            self.assertIsNotNone(m, f"expected domain match for {host}")
+            self.assertEqual(m["app_id"], exp_id, f"{host} mapped to wrong app_id {m}")
+            self.assertEqual(self.db["apps"][m["app_id"]][1], exp_name)
 
     def test_02_xiaomi_aqara_viomi_esp_iot_udp_never_hits_valorant_or_any_game(self):
         # Issue #25 primary trigger: Xiaomi/Aqara/Viomi/ESP IoT heartbeat & cloud UDP 8053/8000/54321

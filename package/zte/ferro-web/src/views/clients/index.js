@@ -25,7 +25,8 @@ import {
 } from '../../lib/ui-kit.js';
 import { svgEl } from '../../lib/dom.js';
 import { accessLabel, clientAccess, hasSignal, isMlo, isWifi, isWired, offlineHint } from '../../lib/client-access.js';
-import { renderDeviceIconSvg as devIcon, renderTopoNodeSvg } from '../../lib/icons.js';
+import { renderAppIconSvg, renderDeviceIconSvg as devIcon, renderTopoNodeSvg } from '../../lib/icons.js';
+import { createAppMultiPicker } from '../../lib/app-picker.js';
 
 const RATE_PRESETS = [2, 5, 10, 20, 50, 100];
 const CONN_PRESETS = [100, 200, 500, 1000];
@@ -47,7 +48,7 @@ const el = (t, c, ...ch) => h(t, c ? { class: c } : null, ...ch);
 const B = (t, c, fn, d) => btn(t, c, fn, d ? { disabled: true } : undefined);
 const mkIn = (v, d, ph = '', o) => { const e = h('input', { class: 'input mono', placeholder: ph, disabled: d, ...o, value: String(v ?? '') }); e.value = String(v ?? ''); return e; };
 const mkChk = (c, d, fn) => h('input', { type: 'checkbox', checked: c, disabled: d, ...(fn ? { onChange: fn } : {}) });
-const rOps = (...ch) => h('div', { class: 'row', style: { gap: '6px', justifyContent: 'flex-end' } }, ...ch);
+const rOps = (...ch) => h('div', { class: 'row cli-ops-row' }, ...ch);
 const head = (t, b, c) => el('div', 'spread', el('div', 'row', el('h3', 0, t), b), c || null);
 const dot = (t) => el('span', `status-dot${t ? ` is-${t}` : ''}`);
 const two = (a, b) => el('div', 0, el('div', 'switch-title', a), b ? el('div', 'mono hint', b) : null);
@@ -104,19 +105,30 @@ const idMeta = (c) => {
   return parts.join(' · ');
 };
 const cliDot = (c) => dot(c.blocked ? 'danger' : c.online === false ? '' : 'ok');
-const isMg = (c) => Boolean(c.blocked || isLim(c) || c.conn_limit_rule || c.schedule_count > 0);
+const isMg = (c) => Boolean(c.blocked || isLim(c) || c.conn_limit_rule || c.schedule_count > 0 || c.app_policy_count > 0);
 const isVipGrp = (g) => Boolean(g && (g.id === 'ferro_vip' || String(g.name || '').trim().toUpperCase() === 'VIP'));
 const isVip = (c) => arr(c?.member_groups).some(isVipGrp);
+const isBand5g = (c) => isWifi(c) && !isMlo(c) && /5\s*g/i.test(`${c.band || ''} ${c.interface || ''} ${c.connection || ''}`);
+const isBand2g = (c) => isWifi(c) && !isMlo(c) && /(?:2\.?4|2\s*g)/i.test(`${c.band || ''} ${c.interface || ''} ${c.connection || ''}`);
 const sigQual = (dbm) => { const n = Number(dbm); return n >= -55 ? ['ok', '极佳'] : n >= -66 ? ['ok', '良好'] : n >= -76 ? ['warn', '一般'] : ['danger', '偏弱']; };
 const renderLiveRate = (c) => {
   const rx = +c.rx_bit_s || 0, tx = +c.tx_bit_s || 0;
   if (c.online !== false && (rx > 0 || tx > 0)) {
-    return h('div', { class: 'mono', style: { fontWeight: '600', color: 'var(--ink)' } },
-      h('span', { style: { color: 'var(--chart-down)' } }, '↓'), fmtBitRate(rx),
+    return h('div', { class: 'mono cli-live-rate' },
+      h('span', { class: 'cli-rate-dn' }, '↓'), fmtBitRate(rx),
       ' / ',
-      h('span', { style: { color: 'var(--chart-up)' } }, '↑'), fmtBitRate(tx));
+      h('span', { class: 'cli-rate-up' }, '↑'), fmtBitRate(tx));
   }
-  return h('div', { class: 'mono', style: { color: 'var(--muted)' } }, fmtLive(c));
+  return h('div', { class: 'mono t-muted' }, fmtLive(c));
+};
+const renderAccessChip = (c) => {
+  if (c.online === false) return bdg('muted', '已离线');
+  if (isMlo(c)) {
+    return h('span', { class: 'badge badge-info cli-mlo-chip' },
+      h('span', { class: 'cli-mlo-dots', 'aria-hidden': 'true' }, h('i', { class: 'is-2g' }), h('i', { class: 'is-5g' })),
+      accLbl(c));
+  }
+  return bdg(accTone(c), accLbl(c));
 };
 function readClientQuery(ctx, subRoute) {
   const fromQs = (raw) => {
@@ -151,7 +163,7 @@ function renderClientSparkline(hist, c) {
   const rxArr = arr(hist?.rx).length ? hist.rx : [c.online === false ? 0 : Math.max(0, +c.rx_bit_s || 0)];
   const txArr = arr(hist?.tx).length ? hist.tx : [c.online === false ? 0 : Math.max(0, +c.tx_bit_s || 0)];
   const n = Math.max(rxArr.length, txArr.length);
-  const W = 240, H = 52, P = 4;
+  const W = 280, H = 64, P = 6;
   const peak = Math.max(1000, ...rxArr, ...txArr);
   const ptStr = (vals) => {
     const m = vals.length;
@@ -168,27 +180,73 @@ function renderClientSparkline(hist, c) {
   const svg = svgEl('svg', {
     viewBox: `0 0 ${W} ${H}`,
     preserveAspectRatio: 'none',
-    style: 'width:100%;height:52px;display:block;overflow:visible',
+    class: 'cli-scope-svg',
     'aria-hidden': 'true',
   },
-    svgEl('line', { x1: 0, y1: H - P, x2: W, y2: H - P, stroke: 'var(--line)', 'stroke-width': 1 }),
-    svgEl('line', { x1: 0, y1: +(H / 2).toFixed(1), x2: W, y2: +(H / 2).toFixed(1), stroke: 'var(--line)', 'stroke-width': 1, 'stroke-dasharray': '3 3' }),
-    svgEl('polygon', { points: `0,${H} ${rxPts} ${W},${H}`, fill: 'var(--chart-down)', 'fill-opacity': '0.12' }),
+    svgEl('line', { x1: 0, y1: P, x2: W, y2: P, stroke: 'var(--border-hairline)', 'stroke-width': 1, 'stroke-dasharray': '2 3' }),
+    svgEl('line', { x1: 0, y1: +(H / 2).toFixed(1), x2: W, y2: +(H / 2).toFixed(1), stroke: 'var(--border-hairline)', 'stroke-width': 1, 'stroke-dasharray': '3 3' }),
+    svgEl('line', { x1: 0, y1: H - P, x2: W, y2: H - P, stroke: 'var(--border)', 'stroke-width': 1 }),
+    svgEl('polygon', { points: `0,${H - P} ${rxPts} ${W},${H - P}`, fill: 'var(--chart-down)', 'fill-opacity': '0.14' }),
     svgEl('polyline', { points: txPts, fill: 'none', stroke: 'var(--chart-up)', 'stroke-width': 1.6, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }),
     svgEl('polyline', { points: rxPts, fill: 'none', stroke: 'var(--chart-down)', 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }),
-    lastTx > 0 ? svgEl('circle', { cx: W - 1.5, cy: lastTxY, r: 2.4, fill: 'var(--chart-up)' }) : null,
-    lastRx > 0 ? svgEl('circle', { cx: W - 1.5, cy: lastRxY, r: 2.8, fill: 'var(--chart-down)' }) : null
+    lastTx > 0 ? svgEl('circle', { cx: W - 2, cy: lastTxY, r: 2.5, fill: 'var(--chart-up)' }) : null,
+    lastRx > 0 ? svgEl('circle', { cx: W - 2, cy: lastRxY, r: 3, fill: 'var(--chart-down)' }) : null
   );
-  return h('div', { class: 'stack', style: { gap: '6px', padding: '10px 12px', borderRadius: '10px', background: 'var(--paper)', border: '1px solid var(--line)' } },
+  return h('div', { class: 'cli-scope-card' },
     el('div', 'spread',
-      h('span', { class: 'hint', style: { fontSize: '11.5px', fontWeight: '600' } }, `实时吞吐趋势 (${n}/24)`),
-      h('div', { class: 'row mono', style: { gap: '10px', fontSize: '11.5px' } },
-        h('span', { style: { color: 'var(--chart-down)', fontWeight: '600' } }, `↓ ${fmtBitRate(lastRx)}`),
-        h('span', { style: { color: 'var(--chart-up)', fontWeight: '600' } }, `↑ ${fmtBitRate(lastTx)}`),
-        peak > 1000 ? h('span', { class: 'hint' }, `峰值 ${fmtBitRate(peak)}`) : null
+      h('span', { class: 't-micro t-muted' }, `实时吞吐示波 (${n}/24)`),
+      h('div', { class: 'row mono t-micro cli-scope-legend' },
+        h('span', { class: 'cli-rate-dn' }, `↓ ${fmtBitRate(lastRx)}`),
+        h('span', { class: 'cli-rate-up' }, `↑ ${fmtBitRate(lastTx)}`),
+        peak > 1000 ? h('span', { class: 't-muted' }, `峰值 ${fmtBitRate(peak)}`) : null
       )
     ),
     svg
+  );
+}
+function renderMloLinkCard(ctx, c) {
+  if (c.online === false || !isWifi(c)) return null;
+  const ov = ctx.store?.getState?.()?.overview || {};
+  const mlo = ov?.wifi7_live?.mlo || {};
+  const ll = ov?.lowlat_live || {};
+  const mloClient = isMlo(c);
+  const rv = c.rx_rate_mbps != null && c.rx_rate_mbps !== '' ? +c.rx_rate_mbps : NaN;
+  const tv = c.tx_rate_mbps != null && c.tx_rate_mbps !== '' ? +c.tx_rate_mbps : NaN;
+  const phyTxt = Number.isFinite(rv) && rv > 0 && Number.isFinite(tv) && tv > 0
+    ? `↓${Math.round(rv)}M / ↑${Math.round(tv)}M`
+    : Number.isFinite(rv) && rv > 0 ? `↓${Math.round(rv)}M`
+    : Number.isFinite(tv) && tv > 0 ? `↑${Math.round(tv)}M` : '--';
+  const rfParts = [
+    hasSignal(c) ? `RSSI ${c.signal_dbm} dBm` : '',
+    c.noise_dbm != null && Number.isFinite(+c.noise_dbm) ? `底噪 ${c.noise_dbm} dBm` : '',
+    c.snr != null && Number.isFinite(+c.snr) ? `SNR ${c.snr} dB` : '',
+  ].filter(Boolean);
+  const linksUp = mlo.links != null ? +mlo.links : (mlo.active ? 2 : 2);
+  const ttlmEnabled = ll?.smart_5g_ttlm !== false && mlo?.smart_5g_ttlm !== false;
+  return h('div', { class: 'cli-mlo-card' },
+    el('div', 'spread',
+      h('span', { class: 't-micro t-muted' }, mloClient ? 'Wi-Fi 7 MLO 双链路遥测' : '无线射频链路遥测'),
+      el('div', 'row',
+        mloClient ? bdg(ttlmEnabled ? 'ok' : 'muted', ttlmEnabled ? 'Smart 5G TTLM' : 'TTLM 待机', ttlmEnabled) : null,
+        hasSignal(c) ? bdg(...sigQual(c.signal_dbm)) : null
+      )
+    ),
+    mloClient ? h('div', { class: 'cli-mlo-links' },
+      h('div', { class: 'cli-link-pill is-2g' },
+        dot(linksUp >= 2 ? 'ok' : 'warn'),
+        h('span', { class: 'mono t-caption' }, '2.4 GHz'),
+        h('span', { class: 't-micro t-muted' }, linksUp >= 2 ? '覆盖辅链' : '待同步')
+      ),
+      h('div', { class: 'cli-link-pill is-5g' },
+        dot(linksUp >= 1 ? 'info' : 'warn'),
+        h('span', { class: 'mono t-caption' }, '5 GHz'),
+        h('span', { class: 't-micro t-muted' }, linksUp >= 1 ? '高速主链' : '待同步')
+      )
+    ) : null,
+    el('div', 'spread',
+      h('span', { class: 'mono t-caption t-muted' }, rfParts.join(' · ') || '已关联无线链路'),
+      h('span', { class: 'mono t-caption' }, `PHY ${phyTxt}`)
+    )
   );
 }
 function renderOffloadBar(c) {
@@ -197,15 +255,15 @@ function renderOffloadBar(c) {
   const norm = Math.max(0, tot - hw);
   const hwPct = tot > 0 ? Math.round((hw / tot) * 100) : 0;
   const normPct = tot > 0 ? 100 - hwPct : 0;
-  return h('div', { class: 'stack', style: { gap: '5px', padding: '9px 12px', borderRadius: '10px', background: 'var(--paper)', border: '1px solid var(--line)' } },
+  return h('div', { class: 'cli-scope-card' },
     el('div', 'spread',
-      h('span', { class: 'hint', style: { fontSize: '11.5px', fontWeight: '600' } }, '连接卸载分布'),
-      h('span', { class: 'mono', style: { fontSize: '11.5px', color: tot > 0 ? 'var(--ink-2)' : 'var(--muted)' } },
+      h('span', { class: 't-micro t-muted' }, '连接卸载分布'),
+      h('span', { class: `mono t-micro ${tot > 0 ? '' : 't-muted'}`.trim() },
         tot > 0 ? `硬件卸载 ${hw} (${hwPct}%) · 普通 ${norm}` : '暂无活跃连接')
     ),
-    h('div', { class: 'res-segbar', style: { height: '7px' } },
-      hwPct > 0 ? h('i', { style: { width: `${hwPct}%`, background: 'var(--green-dot)' }, title: `硬件卸载 ${hw}` }) : null,
-      normPct > 0 ? h('i', { style: { width: `${normPct}%`, background: 'var(--blue)', opacity: '0.45' }, title: `普通连接 ${norm}` }) : null
+    h('div', { class: 'res-segbar cli-offload-bar' },
+      hwPct > 0 ? h('i', { class: 'is-hw', style: { width: `${hwPct}%` }, title: `硬件卸载 ${hw}` }) : null,
+      normPct > 0 ? h('i', { class: 'is-sw', style: { width: `${normPct}%` }, title: `普通连接 ${norm}` }) : null
     )
   );
 }
@@ -272,9 +330,10 @@ function normGroups(r) {
   return { groups, notes };
 }
 
-function mergeClients(raws, lims, notes, groups, conns, scheds) {
+function mergeClients(raws, lims, notes, groups, conns, scheds, appPolicies = []) {
   const lMap = new Map(lims.map((e) => [e.mac, e]));
   const cMac = new Map(), cIp = new Map(), gMac = new Map(), sMac = new Map(), allSc = [];
+  const aMac = new Map(), allAp = [];
   for (const cl of arr(conns)) {
     if (cl.enabled === false) continue;
     if (cl.mac) cMac.set(nMac(cl.mac), cl);
@@ -289,6 +348,13 @@ function mergeClients(raws, lims, notes, groups, conns, scheds) {
     if (okMac(sc.target_mac)) hit.add(nMac(sc.target_mac));
     for (const m of hit) (sMac.get(m) || sMac.set(m, []).get(m)).push(sc);
   }
+  for (const ap of arr(appPolicies)) {
+    if (!ap?.target_mac || ap.target_mac === 'all') { allAp.push(ap); continue; }
+    if (okMac(ap.target_mac)) {
+      const m = nMac(ap.target_mac);
+      (aMac.get(m) || aMac.set(m, []).get(m)).push(ap);
+    }
+  }
 
   return arr(raws).map((raw) => {
     const mac = nMac(raw?.mac), lim = lMap.get(mac);
@@ -297,6 +363,7 @@ function mergeClients(raws, lims, notes, groups, conns, scheds) {
     const host = raw?.hostname && raw.hostname !== '*' ? String(raw.hostname).trim() : '';
     const cleanHost = dhcpHost || (nick && host === nick ? '' : host);
     const mine = sMac.get(mac) || [];
+    const mineAp = aMac.get(mac) || [];
     return {
       ...raw, mac, display_name: nick || host || '未命名设备', nickname: nick, dhcp_hostname: dhcpHost, raw_hostname: cleanHost,
       ...ratePair(lim || raw),
@@ -307,6 +374,9 @@ function mergeClients(raws, lims, notes, groups, conns, scheds) {
       member_groups: gMac.get(mac) || [],
       schedules: [...mine, ...allSc],
       schedule_count: mine.filter((x) => x.enabled !== false).length,
+      app_policies: mineAp,
+      global_app_policies: allAp,
+      app_policy_count: mineAp.filter((x) => x.enabled !== false).length,
     };
   });
 }
@@ -612,6 +682,128 @@ function openScheduleModal(ctx, clients, groups, ex, onDone, preset) {
   );
 }
 
+const appPolAct = (p) => (p.action === 'block' ? bdg('danger', '阻断') : p.action === 'limit' ? bdg('warn', `限速 ${p.rate_mbps || 0} Mbps`) : bdg('info', `指定 ${String(p.wan_iface || 'WAN').toUpperCase()}`));
+
+function extractWans(mw) {
+  const seen = new Set(), out = [];
+  for (const l of arr(mw?.lines)) {
+    const id = String(l.logical_wan_id || l.name || '').trim(), low = id.toLowerCase();
+    if (!id || seen.has(low) || low === 'wan6' || low === 'wan_bridge' || low.endsWith('_6')) continue;
+    seen.add(low);
+    out.push({ id, label: `${id.toUpperCase()}${l.proto ? ` · ${String(l.proto).toUpperCase()}` : ''}${l.link_up ? '（在线）' : '（未连）'}` });
+  }
+  return out;
+}
+
+function buildPickerApps(builtinApps, customApps) {
+  return [
+    ...arr(builtinApps).map((a) => ({ id: String(a.id), name: String(a.name || a.id), category: String(a.category || '内置应用') })),
+    ...arr(customApps).filter((a) => a.enabled !== false).map((a) => ({ id: String(a.id), name: String(a.name || a.id), category: String(a.category || '自定义'), isCustom: true })),
+  ];
+}
+
+function openClientAppsModal(ctx, s, c, onDone) {
+  const rep = isRep(ctx), errH = el('div');
+  const apps = buildPickerApps(s.builtinApps, s.customApps);
+  if (!apps.length) {
+    ctx.store.openModal('暂无可用应用特征',
+      alrt('warn', '未载入内置或已启用的自定义应用特征', '请先前往「应用管控」确认内置特征库或新增自定义协议。'),
+      mActs(ctx, B('前往应用管控 →', 'btn-primary', () => { ctx.store.closeModal(); ctx.store.closeDrawer(); ctx.store.navigate('traffic/apps'); })));
+    return;
+  }
+  const existingMap = new Map(arr(c.app_policies).map((p) => [String(p.app_id), p]));
+  const actSel = selEl([['block', '阻断'], ['limit', '限速'], ['route_wan', '指定 WAN 出口']], 'block', { disabled: rep });
+  const rateIn = mkIn(10, rep, '1 ~ 10000', { type: 'number', min: 1, max: 10000 });
+  const rateFld = fld('限速上限 (Mbps)', rateIn, '范围 1 ~ 10000 Mbps');
+  const wanSel = selEl([['', '加载可用 WAN 出口…']], '', { disabled: true });
+  const wanHint = el('div');
+  const wanFld = el('div', 'stack', fld('指定 WAN 出口', wanSel), wanHint);
+  const enChk = mkChk(true, rep);
+  let go = null;
+
+  const syncGo = (ids) => {
+    if (!go) return;
+    const n = Array.isArray(ids) ? ids.length : 0;
+    go.textContent = `批量生效 (${n} 个应用)`;
+    go.disabled = rep || n === 0;
+  };
+  const picker = createAppMultiPicker({ apps, existingMap, disabled: rep, onChange: syncGo });
+
+  const syncVis = () => {
+    rateFld.style.display = actSel.value === 'limit' ? 'flex' : 'none';
+    wanFld.style.display = actSel.value === 'route_wan' ? 'flex' : 'none';
+  };
+  actSel.addEventListener('change', syncVis);
+  syncVis();
+
+  ctx.api.get('/api/wan/multiwan').then((mw) => {
+    const lines = extractWans(mw);
+    clearEl(wanSel);
+    clearEl(wanHint);
+    if (lines.length) {
+      for (const w of lines) wanSel.appendChild(h('option', { value: w.id }, w.label));
+      wanSel.value = lines[0].id;
+      wanSel.disabled = rep;
+    } else {
+      wanSel.appendChild(h('option', { value: '' }, '暂无可用 WAN 出口'));
+      wanSel.value = '';
+      wanSel.disabled = true;
+      wanHint.appendChild(alrt('warn', '暂无可用 WAN 出口', '请先在「多线与分流」配置可用线路'));
+    }
+  }).catch(() => {
+    clearEl(wanSel);
+    wanSel.appendChild(h('option', { value: '' }, '暂无可用 WAN 出口'));
+    wanSel.value = '';
+    wanSel.disabled = true;
+  });
+
+  go = B('批量生效 (0 个应用)', 'btn-primary', async () => {
+    clearEl(errH);
+    const appIds = picker.getSelected();
+    if (!appIds.length) return setAlrt(errH, 'warn', '请至少选择一个应用');
+    const pa = actSel.value;
+    let rate = 0;
+    if (pa === 'limit') {
+      rate = Math.round(+rateIn.value || 0);
+      if (!(rate >= 1 && rate <= 10000)) return setAlrt(errH, 'warn', '限速需在 1 ~ 10000 Mbps');
+    }
+    if (pa === 'route_wan' && !wanSel.value) return setAlrt(errH, 'warn', '请选择有效 WAN 出口');
+    go.disabled = true;
+    try {
+      const r = await ctx.api.post('/api/traffic/ikuai', {
+        action: 'save_app_policies',
+        target_mac: lMac(c.mac),
+        app_ids: appIds,
+        policy_action: pa,
+        rate_mbps: rate,
+        wan_iface: pa === 'route_wan' ? wanSel.value : '',
+        enabled: enChk.checked,
+      });
+      const n = r?.saved_count || appIds.length;
+      const warn = r?.applied === false || r?.kernel_dpi_synced === false;
+      ctx.store.toast(warn ? `已保存 ${n} 个应用策略（内核同步待确认）` : `已对「${c.display_name}」生效 ${n} 个应用策略`, warn ? 'warn' : 'ok');
+      ctx.store.closeModal();
+      if (onDone) await onDone();
+    } catch (err) {
+      setAlrt(errH, 'danger', '下发失败', errTxt(err));
+      syncGo(picker.getSelected());
+    }
+  }, true);
+
+  ctx.store.openModal(
+    `${c.display_name} · 多选添加应用管控`,
+    el('div', 'stack',
+      errH,
+      picker.el,
+      fld('管控动作', actSel),
+      rateFld,
+      wanFld,
+      swRow('立即生效', '内核 SNI/QUIC 识别与 nftables 同步下发', enChk)
+    ),
+    mActs(ctx, go)
+  );
+}
+
 function openClientDrawer(ctx, s, mac, initTab, onRef, onClose) {
   const tMac = nMac(mac);
   let tab = initTab || 'info', closed = false, cf = 'all';
@@ -637,11 +829,12 @@ function openClientDrawer(ctx, s, mac, initTab, onRef, onClose) {
         ),
         el('div', 'row', c.blocked ? bdg('danger', '已拉黑') : bdg(c.online === false ? 'muted' : 'ok', c.online === false ? '离线' : '在线'), limBdg(c))
       ),
-      el('div', 'grid-3',
-        el('div', 'res-pill', el('span', 0, '接入'), el('strong', 0, accLbl(c)), hint ? el('div', 'mono hint', hint) : null),
-        el('div', 'res-pill', el('span', 0, '实时流量'), el('strong', 'mono', fmtLive(c)), hasSignal(c) ? el('div', 'row', renderSignalBars(c.signal_dbm), bdg(...sigQual(c.signal_dbm))) : null),
-        el('div', 'res-pill', el('span', 0, '连接 / 加速'), el('strong', 'mono', `${c.active_conns || 0} / ${c.hw_offload_conns || 0}`), c.conn_limit_rule ? el('div', 'mono hint', `上限 ${c.conn_limit_rule.max_conns}`) : null)
+      el('div', 'cli-drw-kpis',
+        el('div', 'metric-cell', el('span', 't-micro t-muted', '接入'), el('strong', 't-sub', accLbl(c)), hint ? el('div', 'mono t-micro t-muted', hint) : null),
+        el('div', 'metric-cell', el('span', 't-micro t-muted', '实时流量'), el('strong', 'mono t-sub', fmtLive(c)), hasSignal(c) ? el('div', 'row', renderSignalBars(c.signal_dbm)) : null),
+        el('div', 'metric-cell', el('span', 't-micro t-muted', '连接 / 加速'), el('strong', 'mono t-sub', `${c.active_conns || 0} / ${c.hw_offload_conns || 0}`), c.conn_limit_rule ? el('div', 'mono t-micro t-muted', `上限 ${c.conn_limit_rule.max_conns}`) : null)
       ),
+      renderMloLinkCard(ctx, c),
       renderClientSparkline(s.rateHist?.get(c.mac), c),
       renderOffloadBar(c)
     ));
@@ -649,7 +842,7 @@ function openClientDrawer(ctx, s, mac, initTab, onRef, onClose) {
 
   const paintT = () => {
     clearEl(tHost);
-    tHost.appendChild(tabs([['info', '概览与备注'], ['limit', '限速与连接'], ['conns', '活跃连接'], ['control', '断网与时段']].map(([id, label]) => ({ id, label })), tab, (id) => { tab = id; note(); paintT(); paintP(); }));
+    tHost.appendChild(tabs([['info', '概览与备注'], ['limit', '限速与连接'], ['conns', '活跃连接'], ['control', '应用与时段管控']].map(([id, label]) => ({ id, label })), tab, (id) => { tab = id; note(); paintT(); paintP(); }));
   };
 
   const setConns = (p) => { conns = { ...conns, ...p }; if (!closed && tab === 'conns') paintP(); };
@@ -694,7 +887,7 @@ function openClientDrawer(ctx, s, mac, initTab, onRef, onClose) {
         ...(c.online !== false && c.port_label ? [['端口 / 链路', c.port_label, 1]] : []),
         ...(c.band ? [[c.online === false ? '上次频段' : '频段', c.band, 1]] : []),
         ...(c.via_mesh && c.mesh_node ? [['所属 Mesh 节点', c.mesh_node, 1]] : []),
-        ['无线信号', c.online === false ? '已离线' : hasSignal(c) ? `${c.signal_dbm} dBm${c.snr != null ? ` · SNR ${c.snr} dB` : ''}` : isWifi(c) ? '已关联' : isWired(c) ? '有线直连' : '--', 0],
+        ['无线信号', c.online === false ? '已离线' : hasSignal(c) ? `${c.signal_dbm} dBm${c.noise_dbm != null ? ` · 底噪 ${c.noise_dbm} dBm` : ''}${c.snr != null ? ` · SNR ${c.snr} dB` : ''}` : isWifi(c) ? '已关联' : isWired(c) ? '有线直连' : '--', 0],
         ['硬件槽位', c.hw_slot_index != null ? `#${c.hw_slot_index}` : isLim(c) ? '待同步' : '未占用', 1],
         ['租约剩余', c.lease_expiry > 0 ? fmtDuration(Math.max(0, c.lease_expiry - Math.floor(Date.now() / 1000))) : '--', 1],
       ];
@@ -755,8 +948,35 @@ function openClientDrawer(ctx, s, mac, initTab, onRef, onClose) {
     }
 
     const blk = Boolean(c.blocked);
+    const appNameMap = new Map(buildPickerApps(s.builtinApps, s.customApps).map((a) => [a.id, a.name]));
+    const devApps = arr(c.app_policies);
+    const globApps = arr(c.global_app_policies);
     const blkBtn = confirmBtn(blk ? '解除拉黑' : '拉黑该设备', blk ? '确认恢复?' : '确认断网?', () => dAct(() => cliAct(ctx, c.mac, { action: blk ? 'unblock' : 'block' }), blk ? '已解除拉黑' : '已加入黑名单', '操作失败', null, blk ? 'ok' : 'warn'), repFn, `btn ${blk ? 'btn-primary' : 'btn-danger'}`);
     bHost.appendChild(el('div', 'stack',
+      el('div', 'stack',
+        el('div', 'spread', el('strong', 0, `应用管控 (${devApps.length})`), B('+ 多选添加应用', 'btn-sm btn-primary', () => openClientAppsModal(ctx, s, c, refAll), rep)),
+        tbl([
+          col('app', '应用', (r) => {
+            const nm = r.app_name || appNameMap.get(String(r.app_id)) || String(r.app_id || '--');
+            return el('div', 'row app-tbl-cell', renderAppIconSvg(nm, 0, 22), two(nm, String(r.app_id || '')));
+          }),
+          col('act', '动作', appPolAct),
+          col('en', '启用', (r) => {
+            const nm = r.app_name || appNameMap.get(String(r.app_id)) || String(r.app_id || '');
+            return swCol(r.enabled !== false, rep, (chk) => postIkuai(ctx, {
+              action: 'save_app_policy', id: r.id, app_id: r.app_id, app_name: nm,
+              target_mac: lMac(c.mac), policy_action: r.action || 'block',
+              rate_mbps: +r.rate_mbps || 0, wan_iface: r.wan_iface || '', enabled: chk,
+            }, chk ? '应用策略已启用' : '应用策略已暂停', refAll), null);
+          }),
+          col('ops', '操作', (r) => B('删除', 'btn-sm btn-danger', () => postIkuai(ctx, { action: 'delete_app_policy', id: r.id }, '已删除应用策略', refAll), rep), { align: 'right' }),
+        ], devApps, '暂无专属应用规则，点击「+ 多选添加应用」批量管控'),
+        globApps.length
+          ? el('div', 'spread soft-panel',
+            el('span', 't-caption t-muted', `另有 ${globApps.length} 条全网应用策略同时作用于本终端`),
+            B('L7 策略 →', 'btn-sm btn-ghost', () => { ctx.store.closeDrawer(); ctx.store.navigate('traffic/apps'); }))
+          : null
+      ),
       alrt(blk ? 'danger' : 'ok', blk ? '当前已拉黑（禁止上网）' : '当前正常上网', blk ? '点击解除拉黑恢复上网' : '二次确认，勿拉黑本机'),
       rOps(blkBtn),
       el('div', 'stack',
@@ -780,6 +1000,7 @@ export async function renderView(ctx, subRoute) {
     raw: [], counts: {}, clients: [], lastByMac: new Map(), rateHist: new Map(),
     limits: [], limitsUsed: 0, limitsMax: 32, limitsOff: 0, limitsProg: 0,
     groups: [], notes: new Map(), connLimits: [], schedules: [], policies: [],
+    appPolicies: [], builtinApps: [], customApps: [],
     kmodReady: false, nftActive: false, ikuaiReady: false, loadErr: '', seq: 0,
   };
   let drawer = null, paint, applySearch = null, pendingPaint = false;
@@ -811,7 +1032,7 @@ export async function renderView(ctx, subRoute) {
   };
 
   const rebuild = (sample = false) => {
-    s.clients = mergeClients(s.raw, s.limits, s.notes, s.groups, s.connLimits, s.schedules);
+    s.clients = mergeClients(s.raw, s.limits, s.notes, s.groups, s.connLimits, s.schedules, s.appPolicies);
     for (const c of s.clients) s.lastByMac.set(c.mac, c);
     if (sample) recordRates(s.clients);
   };
@@ -839,6 +1060,7 @@ export async function renderView(ctx, subRoute) {
     s.ikuaiReady = Boolean(ik);
     if (ik) {
       s.connLimits = arr(ik.conn_limits); s.schedules = arr(ik.schedules);
+      s.appPolicies = arr(ik.app_policies); s.builtinApps = arr(ik.builtin_apps); s.customApps = arr(ik.custom_apps);
       s.kmodReady = Boolean(ik.connlimit_kmod_ready); s.nftActive = Boolean(ik.nft_active);
     }
     if (pol) s.policies = arr(pol.policies);
@@ -963,6 +1185,13 @@ export async function renderView(ctx, subRoute) {
         ));
       } else {
         pHost.appendChild(crd(
+          head('单机应用管控总览', bdg(s.appPolicies.length ? 'info' : 'muted', `${s.appPolicies.filter((x) => x.enabled !== false).length}/${s.appPolicies.length} 条启用`),
+            B('前往 L7 应用管控 →', 'btn-sm btn-ghost', () => ctx.store.navigate('traffic/apps'))),
+          el('div', 't-caption t-muted', s.appPolicies.length
+            ? `已配置 ${s.appPolicies.length} 条应用策略（可在终端详情「应用与时段管控」按设备多选添加，或在「应用管控」统一编辑）。`
+            : '暂无 L7 应用管控策略，可在终端详情「应用与时段管控」多选添加。')
+        ));
+        pHost.appendChild(crd(
           head('已拉黑终端', bdg(bl.length ? 'danger' : 'muted', `${bl.length} 台`), null),
           tbl([
             col('name', '终端', (r) => two(r.name, `${r.ip} · ${r.mac}`)),
@@ -988,14 +1217,14 @@ export async function renderView(ctx, subRoute) {
     };
   } else {
     let flt = 'all', sort = 'smart', kw = readClientQuery(ctx, subRoute);
-    const fHost = el('div'), tHost = el('div');
-    const sIn = h('input', { class: 'input filter-input', type: 'search', placeholder: '搜索名称、IP、MAC…', value: kw, onInput: (ev) => { kw = ev.target.value; paintTbl(); } });
+    const fHost = el('div', 'cli-filter-strip'), tHost = el('div');
+    const sIn = h('input', { class: 'input filter-input cli-search', type: 'search', placeholder: '搜索名称、IP、MAC…', value: kw, onInput: (ev) => { kw = ev.target.value; paintTbl(); } });
     sIn.value = kw;
-    const sortSel = selEl([['smart', '在线与速率'], ['conns', '连接数'], ['name', '名称'], ['ip', 'IP'], ['signal', '信号']], sort, { style: { width: '124px', height: '34px' }, onChange: (ev) => { sort = ev.target.value; paintTbl(); } });
+    const sortSel = selEl([['smart', '在线与速率'], ['conns', '连接数'], ['name', '名称'], ['ip', 'IP'], ['signal', '信号']], sort, { class: 'select cli-sort-sel', onChange: (ev) => { sort = ev.target.value; paintTbl(); } });
     const refBtn = B('刷新', 'btn-sm', async () => { refBtn.disabled = true; try { await reload(); } finally { refBtn.disabled = false; } });
     createAutoRefresh({ root: wrap, ctx, event: 'clients.delta', onData: () => {}, intervalMs: 5000, onTick: reload, shouldPause: isArmed });
 
-    [eHost, stHost, crd(el('div', 'spread', fHost, el('div', 'row', sIn, sortSel, refBtn)), tHost)].forEach((x) => wrap.appendChild(x));
+    [eHost, stHost, crd(el('div', 'cli-toolbar', fHost, el('div', 'cli-toolbar-tools', sIn, sortSel, refBtn)), tHost)].forEach((x) => wrap.appendChild(x));
     const openIns = (c, tab = 'info') => { drawer = openClientDrawer(ctx, s, c.mac, tab, reload, () => { drawer = null; }); };
     const toggleVip = (r, vipBtn) => {
       const vg = s.groups.find(isVipGrp);
@@ -1045,7 +1274,11 @@ export async function renderView(ctx, subRoute) {
 
       const list = s.clients.filter((c) => {
         if (flt === 'wifi' && !isWifi(c)) return false;
+        if (flt === 'mlo' && !isMlo(c)) return false;
+        if (flt === '5g' && !isBand5g(c)) return false;
+        if (flt === '2g' && !isBand2g(c)) return false;
         if (flt === 'wired' && !isWired(c)) return false;
+        if (flt === 'vip' && !isVip(c)) return false;
         if (flt === 'managed' && !isMg(c)) return false;
         return !q || `${c.display_name} ${c.raw_hostname} ${c.vendor || ''} ${c.device_model || ''} ${c.os_hint || ''} ${c.ip || ''} ${c.mac} ${c.wifi_standard || ''} ${c.access || ''} ${accLbl(c)} ${c.port_label || ''} ${c.interface || ''} ${c.model || ''} ${c.member_groups.map((g) => g.name).join(' ')}`.toLowerCase().includes(q);
       }).sort(cmp);
@@ -1056,41 +1289,38 @@ export async function renderView(ctx, subRoute) {
           const im = idMeta(r);
           const vip = isVip(r);
           const otherGrp = r.member_groups.find((g) => !isVipGrp(g));
-          return h('div', { class: 'row', style: { cursor: 'pointer' }, onClick: () => openIns(r, 'info') },
+          return h('div', { class: 'row cli-host-cell', onClick: () => openIns(r, 'info') },
             cliIco(r),
             two(el('div', 'row', cliDot(r), el('span', 0, r.display_name), vip ? bdg('warn', 'VIP') : null, r.static_bound ? bdg('info', '静态') : null, otherGrp ? bdg('muted', otherGrp.name) : null), [r.ip || '--', r.mac, im].filter(Boolean).join(' · '))
           );
         }),
         col('access', '接入与信号', (r) => {
           const sub = accessHint(r);
-          return el('div', 'stack', el('div', 'row', bdg(accTone(r), accLbl(r)), hasSignal(r) ? renderSignalBars(r.signal_dbm) : null), sub ? el('div', 'mono hint', sub) : null);
+          return el('div', 'cli-cell-stack', el('div', 'row', renderAccessChip(r), hasSignal(r) ? renderSignalBars(r.signal_dbm) : null), sub ? el('div', 'mono hint', sub) : null);
         }),
-        col('rate', '实时速率 / 连接', (r) => h('div', { style: { cursor: 'pointer' }, onClick: () => openIns(r, 'conns') }, renderLiveRate(r), el('div', 'mono hint', `${r.active_conns || 0} 连接 · ${r.hw_offload_conns || 0} 加速`))),
+        col('rate', '实时速率 / 连接', (r) => h('div', { class: 'cli-click-cell', onClick: () => openIns(r, 'conns') }, renderLiveRate(r), el('div', 'mono hint', `${r.active_conns || 0} 连接 · ${r.hw_offload_conns || 0} 加速`))),
         col('status', '管控状态', (r) => {
           const ps = [];
           if (r.blocked) ps.push(bdg('danger', '已拉黑'));
           else { const lb = limBdg(r); if (lb) ps.push(lb); }
           if (r.conn_limit_rule) ps.push(bdg('info', `连接 ≤${r.conn_limit_rule.max_conns}`));
+          if (r.app_policy_count > 0) ps.push(bdg('info', `应用 ${r.app_policy_count}`));
           if (r.schedule_count > 0) ps.push(bdg('muted', `定时 ${r.schedule_count}`));
-          return h('div', { style: { cursor: 'pointer' }, onClick: () => openIns(r, r.blocked || r.schedule_count > 0 ? 'control' : isLim(r) || r.conn_limit_rule ? 'limit' : 'info') }, ps.length ? el('div', 'row', ...ps) : el('span', 'hint', r.online === false ? '离线' : '正常'));
+          return h('div', { class: 'cli-click-cell', onClick: () => openIns(r, r.blocked || r.schedule_count > 0 || r.app_policy_count > 0 ? 'control' : isLim(r) || r.conn_limit_rule ? 'limit' : 'info') }, ps.length ? el('div', 'row', ...ps) : el('span', 'hint', r.online === false ? '离线' : '正常'));
         }),
         col('ops', '操作', (r) => {
           const vip = isVip(r), lim = isLim(r), blk = Boolean(r.blocked);
           const vipBtn = h('button', {
             type: 'button',
-            class: `btn btn-sm${vip ? '' : ' btn-ghost'}`,
+            class: `btn btn-sm cli-op-btn${vip ? ' is-vip' : ' btn-ghost'}`,
             disabled: rep,
             title: vip ? '取消 VIP 分组标记' : '设为 VIP 优先分组',
-            style: vip
-              ? { padding: '0 8px', background: 'var(--amber-soft)', borderColor: 'var(--amber-border)', color: 'var(--amber)', fontWeight: '620' }
-              : { padding: '0 8px', color: 'var(--muted)' },
             onClick: (ev) => { ev.stopPropagation(); toggleVip(r, vipBtn); },
           }, 'VIP');
           const limBtn = h('button', {
             type: 'button',
-            class: 'btn btn-sm btn-ghost',
+            class: `btn btn-sm btn-ghost cli-op-btn${lim ? ' is-lim' : ''}`,
             title: lim ? '调整或解除硬件限速' : '快捷设置单机硬件限速',
-            style: { padding: '0 8px', color: lim ? 'var(--amber)' : 'var(--muted)', fontWeight: lim ? '620' : '' },
             onClick: (ev) => { ev.stopPropagation(); openIns(r, 'limit'); },
           }, '限速');
           const blkBtn = confirmBtn(
@@ -1098,12 +1328,10 @@ export async function renderView(ctx, subRoute) {
             blk ? '确认解封?' : '确认拉黑?',
             () => runAct(ctx, () => cliAct(ctx, r.mac, { action: blk ? 'unblock' : 'block' }), blk ? '已解除拉黑' : '已加入黑名单', reload),
             repFn,
-            `btn btn-sm ${blk ? 'btn-primary' : 'btn-ghost'}`,
+            `btn btn-sm cli-op-btn ${blk ? 'btn-primary' : 'btn-ghost is-blk'}`,
             flushPendingPaint
           );
-          blkBtn.style.padding = '0 8px';
-          if (!blk) blkBtn.style.color = 'var(--red)';
-          return rOps(vipBtn, limBtn, blkBtn, B('管理', 'btn-sm', () => openIns(r, 'info')));
+          return rOps(vipBtn, limBtn, blkBtn, B('管理', 'btn-sm cli-op-btn', () => openIns(r, 'info')));
         }, { align: 'right' }),
       ], list, q ? '未找到匹配终端' : '暂无终端'));
     };
@@ -1128,11 +1356,22 @@ export async function renderView(ctx, subRoute) {
         ['有线接入', String(wdOn), wdAll > wdOn ? `含离线共 ${wdAll} 台` : '2.5G / 千兆', 'neutral'],
         ['硬件限速槽位', `${s.limitsUsed}/${s.limitsMax}`, s.limitsUsed ? `硬表 ${s.limitsProg} · 离线 ${s.limitsOff}` : 'ZX279133 令牌桶', s.limitsUsed >= 28 ? 'warn' : 'neutral'],
       ]);
+      const mloAll = all.filter(isMlo).length;
+      const b5All = all.filter(isBand5g).length;
+      const b2All = all.filter(isBand2g).length;
+      const vipAll = all.filter(isVip).length;
       clearEl(fHost);
-      fHost.appendChild(tabs([
-        { id: 'all', label: `全部 (${all.length})` }, { id: 'wifi', label: `Wi-Fi (${wfAll})` },
-        { id: 'wired', label: `有线 (${wdAll})` }, { id: 'managed', label: `限速/拉黑 (${mg})` },
-      ], flt, (id) => { flt = id; paint(); }));
+      const tabItems = [
+        { id: 'all', label: `全部 (${all.length})` },
+        { id: 'wifi', label: `Wi-Fi (${wfAll})` },
+        ...(mloAll > 0 || flt === 'mlo' ? [{ id: 'mlo', label: `MLO (${mloAll})` }] : []),
+        ...(b5All > 0 || flt === '5g' ? [{ id: '5g', label: `5G (${b5All})` }] : []),
+        ...(b2All > 0 || flt === '2g' ? [{ id: '2g', label: `2.4G (${b2All})` }] : []),
+        { id: 'wired', label: `有线 (${wdAll})` },
+        ...(vipAll > 0 || flt === 'vip' ? [{ id: 'vip', label: `VIP (${vipAll})` }] : []),
+        { id: 'managed', label: `限速/拉黑 (${mg})` },
+      ];
+      fHost.appendChild(tabs(tabItems, flt, (id) => { flt = id; paint(); }));
       paintTbl();
     };
   }
@@ -1147,6 +1386,9 @@ export async function renderView(ctx, subRoute) {
         s.ikuaiReady = true;
         s.connLimits = arr(ik.conn_limits);
         s.schedules = arr(ik.schedules);
+        s.appPolicies = arr(ik.app_policies);
+        if (Array.isArray(ik.builtin_apps)) s.builtinApps = ik.builtin_apps;
+        if (Array.isArray(ik.custom_apps)) s.customApps = ik.custom_apps;
         s.kmodReady = Boolean(ik.connlimit_kmod_ready);
         s.nftActive = Boolean(ik.nft_active);
         rebuild();
