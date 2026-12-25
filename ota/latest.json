@@ -1,38 +1,38 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-25T00:35:37Z",
+  "generated_at": "2026-12-25T11:39:06Z",
   "channels": {
     "stable": {
-      "version": "5.0.10",
-      "published_at": "2026-12-25T00:35:37Z",
-      "notes": "FerroOS v5.0.10：落地 IEEE 802.11be 原生 AP-MLD 单终端 Negotiated TTLM 与通用「智能信号稳定锁 5G」自适应引擎（mac80211 r14 / mt76 r27 / hostapd r15 / zte-core 5.0.10-r1）。零厂商硬编码，支持所有双链 Wi-Fi 7 MLO 手机与电脑：5G 信号强且稳（≥-60 dBm 连续 25s、峰谷 ≤6 dB）时零断连切为纯 5G 承载全量流量，穿墙衰减（<-70 dBm，10 dB 迟滞）或丢包掉速时毫秒级自动放回 2.4G 兜底，不支持的终端静默退避绝不骚扰，并内置 2 秒租约自恢复与 UCI 开关。",
+      "version": "6.0.0",
+      "published_at": "2026-12-25T11:39:06Z",
+      "notes": "FerroOS Ultimate v6.0.0：全栈纯 Rust 控制平面与事务化升级（Wave 1/2/3 + tx-watchdog + Issue #51）、合入 OpenWrt 25.12 55 项安全补丁（dnsmasq r7 / hostapd r18 / procd r2 / ustream-ssl r2 / ca-certificates 20261130 / odhcpd r4 / iwinfo / nat46）、ZX279133 PON T-CONT #530 与 CCI #561 调频及 FTTR r24、GN28L95 rev 0xa1 10G-EPON 原子软复位校准修复、Issue #50 0x5300 SQM 标记与 Tailscale netfilter_mode、PR #40 SMB 密码校验与加固 Socat 端口转发、ZMesh PR #543（r22/r13）以及 Flagship 6.0 前端界面。",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n3-256m": {
-          "filename": "FerroOS-G100-17N3-5.0.10-256M-ota-bridge.bin",
-          "size": 32000321,
-          "sha256": "8ed9c0a1bd14432e6ba86154e9d654bc399fbcbe80ddc8a7640b6e1a2eac4001",
+          "filename": "FerroOS-G100-17N3-6.0.0-256M-ota-bridge.bin",
+          "size": 32543041,
+          "sha256": "8cc253d68adaed5152c1ea3f0acd0b41786f08d3da700b5baf7bc7d17f560dbd",
           "compat_version": "1.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.10/FerroOS-G100-17N3-5.0.10-256M-ota-bridge.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.0.0/FerroOS-G100-17N3-6.0.0-256M-ota-bridge.bin"
         },
         "zte,g100p-17n6": {
-          "filename": "FerroOS-G100-17N6-5.0.10.bin",
-          "size": 32000625,
-          "sha256": "c061532038906e2bf90786635a30b1f47894846b6e923b5a0cd58d0a35f9ad91",
+          "filename": "FerroOS-G100-17N6-6.0.0.bin",
+          "size": 32543345,
+          "sha256": "fa1190554101c2b2b819a9e87d9a7cff47ec2defd756837b78966b02bf191779",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.10/FerroOS-G100-17N6-5.0.10.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.0.0/FerroOS-G100-17N6-6.0.0.bin"
         },
         "zte,g100s-17n3": {
-          "filename": "FerroOS-G100-17N3-5.0.10.bin",
-          "size": 32000667,
-          "sha256": "6427d0b146d2dbe9556a9d0b5c11b5059fb764678090fe832d9ab9fdd7a592e4",
+          "filename": "FerroOS-G100-17N3-6.0.0.bin",
+          "size": 32543387,
+          "sha256": "6fa98090dc2115ce09dd625de6bae83181d39755dfff2c19830ee10379174a56",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v5.0.10/FerroOS-G100-17N3-5.0.10.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.0.0/FerroOS-G100-17N3-6.0.0.bin"
         }
       },
-      "build_id": "317d7c130ef12d999fa10ed980df13d5f561f4c9",
-      "release_sequence": 510,
-      "expires_at": 1813710937
+      "build_id": "a4786b7dc8b3e76c1c15e71ea2fa27048fcd7f9b",
+      "release_sequence": 600,
+      "expires_at": 1813750746
     },
     "beta": null
   }
