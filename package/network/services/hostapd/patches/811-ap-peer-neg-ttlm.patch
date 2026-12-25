@@ -33,7 +33,7 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
  			hapd->ctrl_sock, &hapd->ctrl_dst,
 --- a/src/ap/ieee802_11.c
 +++ b/src/ap/ieee802_11.c
-@@ -6553,7 +6553,10 @@
+@@ -6553,13 +6553,22 @@
  	struct sta_info *sta;
  	u8 *action __maybe_unused;
  
@@ -45,6 +45,32 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
  		hostapd_logger(hapd, mgmt->sa, HOSTAPD_MODULE_IEEE80211,
  			       HOSTAPD_LEVEL_DEBUG,
  			       "handle_action - too short payload (len=%lu)",
+ 			       (unsigned long) len);
+ 		return 0;
+ 	}
+ 
+ 	action = (u8 *) &mgmt->u.action.u;
++	if (mgmt->u.action.category == WLAN_ACTION_PROTECTED_EHT)
++		wpa_printf(MSG_INFO, "TTLM: RX_RAW action=%u sa=" MACSTR
++			   " da=" MACSTR " fc=0x%04x len=%lu freq=%u",
++			   *action, MAC2STR(mgmt->sa), MAC2STR(mgmt->da),
++			   le_to_host16(mgmt->frame_control),
++			   (unsigned long) len, freq);
+ 	wpa_printf(MSG_DEBUG, "RX_ACTION category %u action %u sa " MACSTR
+@@ -7382,4 +7389,13 @@
+ #ifdef CONFIG_IEEE80211BE
++	if (len >= IEEE80211_HDRLEN + 2 &&
++	    mgmt->u.action.category == WLAN_ACTION_PROTECTED_EHT &&
++	    *(const u8 *) &mgmt->u.action.u <= WLAN_PROT_EHT_T2L_MAPPING_TEARDOWN) {
++		wpa_printf(MSG_INFO, "TTLM: TX_STATUS action=%u da=" MACSTR
++			   " sa=" MACSTR " ok=%d",
++			   *(const u8 *) &mgmt->u.action.u,
++			   MAC2STR(mgmt->da), MAC2STR(mgmt->sa), ok);
++		return;
++	}
+ 	/* Frame header (24B) + Category (1B) + Action code (1B) +
+ 	 * Dialog token (1B) + Count (1B) + Status list (count * 3B)
+ 	 */
 --- a/src/ap/ieee802_11.h
 +++ b/src/ap/ieee802_11.h
 @@ -316,6 +316,9 @@
@@ -80,7 +106,7 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
  
  	mld_cap |= EHT_ML_MLD_CAPA_LINK_RECONF_OP_SUPPORT;
  
-@@ -2746,6 +2749,281 @@
+@@ -2746,6 +2749,304 @@
  }
  
  
@@ -130,11 +156,17 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
 +		     const u8 *body, size_t len)
 +{
 +	struct hostapd_data *high = hostapd_mld_get_link_bss(hapd, sta->ttlm.link);
++	int ret;
 +
 +	if (high)
 +		hapd = high;
-+	return hostapd_drv_send_action(hapd, hapd->iface->freq, 0, sta->addr,
-+				       body, len);
++	ret = hostapd_drv_send_action(hapd, hapd->iface->freq, 0, sta->addr,
++				      body, len);
++	wpa_printf(MSG_INFO, "TTLM: TX action=%u len=%lu to=" MACSTR
++		   " link=%u freq=%d ret=%d",
++		   len > 1 ? body[1] : 255, (unsigned long) len,
++		   MAC2STR(sta->addr), sta->ttlm.link, hapd->iface->freq, ret);
++	return ret;
 +}
 +
 +
@@ -145,6 +177,9 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
 +			     WLAN_PROT_EHT_T2L_MAPPING_TEARDOWN };
 +	int ret = 0;
 +
++	wpa_printf(MSG_INFO, "TTLM: RESET sta=" MACSTR " state=%u err=%s notify=%d block=%d",
++		   MAC2STR(sta->addr), sta->ttlm.state,
++		   sta->ttlm.error ? sta->ttlm.error : "none", notify, block);
 +	eloop_cancel_timeout(ttlm_timeout, hapd, sta);
 +	if (notify)
 +		ret = ttlm_send(hapd, sta, frame, sizeof(frame));
@@ -233,23 +268,37 @@ Subject: [PATCH] AP: initiate protected single-peer TTLM and expose confirmed st
 +			ttlm_reset(assoc, sta, false, true);
 +		return;
 +	}
-+	if (len < 3 || sta->ttlm.state != TTLM_PENDING || data[0] != sta->ttlm.token)
++	if (len < 2 || sta->ttlm.state != TTLM_PENDING || data[0] != sta->ttlm.token) {
++		wpa_printf(MSG_INFO, "TTLM: RX_IGNORE action=%u sta=" MACSTR
++			   " state=%u tok=%u/%u len=%lu",
++			   action, MAC2STR(sta->addr), sta->ttlm.state,
++			   len ? data[0] : 0, sta->ttlm.token, (unsigned long) len);
 +		return;
++	}
 +	eloop_cancel_timeout(ttlm_timeout, assoc, sta);
-+	sta->ttlm.status = WPA_GET_LE16(data + 1);
++	sta->ttlm.status = len >= 3 ? WPA_GET_LE16(data + 1) : data[1];
++	wpa_printf(MSG_INFO, "TTLM: RX_RESP sta=" MACSTR " tok=%u status=%u",
++		   MAC2STR(sta->addr), data[0], sta->ttlm.status);
 +	if (sta->ttlm.status) {
 +		sta->ttlm.state = TTLM_BLOCKED;
 +		return;
 +	}
-+	if (ttlm_high(assoc, sta) != sta->ttlm.link ||
-+	    assoc->driver->set_sta_ttlm(assoc->drv_priv, addr, BIT(sta->ttlm.link))) {
-+		sta->ttlm.error = "driver_failed";
-+		/* A lost WM ACK is ambiguous. Restore both ends, never report active. */
-+		sta->ttlm.state = TTLM_RESTORE;
-+		ttlm_reset(assoc, sta, true, true);
-+		return;
++	{
++		int drv_ret = ttlm_high(assoc, sta) != sta->ttlm.link ? -2 :
++			assoc->driver->set_sta_ttlm(assoc->drv_priv, addr, BIT(sta->ttlm.link));
++		wpa_printf(MSG_INFO, "TTLM: DRIVER_SET sta=" MACSTR " link=%u mask=0x%x ret=%d",
++			   MAC2STR(sta->addr), sta->ttlm.link, BIT(sta->ttlm.link), drv_ret);
++		if (drv_ret) {
++			sta->ttlm.error = "driver_failed";
++			/* A lost WM ACK is ambiguous. Restore both ends, never report active. */
++			sta->ttlm.state = TTLM_RESTORE;
++			ttlm_reset(assoc, sta, true, true);
++			return;
++		}
 +	}
 +	sta->ttlm.state = TTLM_ACTIVE;
++	wpa_printf(MSG_INFO, "TTLM: ACTIVE sta=" MACSTR " link=%u",
++		   MAC2STR(sta->addr), sta->ttlm.link);
 +	if (sta->ttlm.automatic && eloop_register_timeout(2, 0, ttlm_timeout, assoc, sta))
 +		ttlm_reset(assoc, sta, true, true);
 +}

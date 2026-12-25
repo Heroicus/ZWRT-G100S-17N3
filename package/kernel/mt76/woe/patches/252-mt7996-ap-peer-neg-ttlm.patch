@@ -29,21 +29,7 @@ Subject: [PATCH] wifi: mt7990: apply negotiated AP peer maps through WM PEER_MLD
  	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_VHT_IBSS);
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -1092,6 +1092,13 @@
- 	u8 fc_type, fc_stype;
- 	u32 val;
- 
-+	if (ieee80211_is_action(fc) && skb->len >= IEEE80211_MIN_ACTION_SIZE + 1 &&
-+	    mgmt->u.action.category == WLAN_CATEGORY_PROTECTED_EHT &&
-+	    mgmt->u.action.u.ttlm_req.action_code <= WLAN_PROTECTED_EHT_ACTION_TTLM_TEARDOWN) {
-+		txwi[0] &= ~cpu_to_le32(MT_TXD0_Q_IDX);
-+		txwi[0] |= cpu_to_le32(FIELD_PREP(MT_TXD0_Q_IDX, MT_LMAC_ALTX0));
-+	}
-+
- 	if (ieee80211_is_action(fc) &&
- 	    skb->len >= IEEE80211_MIN_ACTION_SIZE + 1 &&
- 	    mgmt->u.action.category == WLAN_CATEGORY_BACK &&
-@@ -1374,6 +1381,7 @@
+@@ -1374,6 +1374,7 @@
  	struct mt7996_sta_link *def, *sec;
  	bool def_ok, sec_ok, def_ps, sec_ps;
  	u8 high_id;
@@ -62,7 +48,7 @@ Subject: [PATCH] wifi: mt7990: apply negotiated AP peer maps through WM PEER_MLD
  	def_ps = test_bit(MT_WCID_FLAG_PS, &def->wcid.flags);
  	sec_ps = test_bit(MT_WCID_FLAG_PS, &sec->wcid.flags);
  	if (def_ps != sec_ps)
-@@ -1416,6 +1428,7 @@
+@@ -1416,6 +1421,7 @@
  	struct mt7996_sta *msta = (void *)sta->drv_priv;
  	u8 def = READ_ONCE(msta->deflink_id), sec = READ_ONCE(msta->seclink_id);
  	struct mt7996_sta_link *target, *other;
