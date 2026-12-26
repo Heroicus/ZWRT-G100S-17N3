@@ -1,0 +1,36 @@
+Subject: block: skip missing optional extroot fstab overrides
+
+--- a/block.c
++++ b/block.c
+@@ -434,6 +434,17 @@
+ 	return pkg;
+ }
+ 
++/* Extroot overrides are optional; report all errors except an absent path. */
++static struct uci_package *config_try_extroot(struct uci_context *ctx, char *path)
++{
++	struct stat st;
++
++	if (lstat(path, &st) < 0 && errno == ENOENT)
++		return NULL;
++
++	return config_try_load(ctx, path);
++}
++
+ static int config_load(char *cfg)
+ {
+ 	struct uci_context *ctx = uci_alloc_context();
+@@ -445,11 +456,11 @@
+ 
+ 	if (cfg) {
+ 		snprintf(path, sizeof(path), "%s/upper/etc/config/fstab", cfg);
+-		pkg = config_try_load(ctx, path);
++		pkg = config_try_extroot(ctx, path);
+ 
+ 		if (!pkg) {
+ 			snprintf(path, sizeof(path), "%s/etc/config/fstab", cfg);
+-			pkg = config_try_load(ctx, path);
++			pkg = config_try_extroot(ctx, path);
+ 		}
+ 	}
+ 

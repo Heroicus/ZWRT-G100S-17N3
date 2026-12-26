@@ -71,6 +71,18 @@ class Contract(unittest.TestCase):
                 with self.subTest(data=raw), self.assertRaises(ValueError):
                     VERIFY['source_public_key'](pub)
 
+    def test_signed_revision_must_match_rom_and_fwtool(self):
+        check = VERIFY['check_release_revision']
+        build = 'cafe' * 10
+        rev = 'r0-cafecafec'
+        good = f"DISTRIB_REVISION='{rev}'\n".encode()
+        stale = b"DISTRIB_REVISION='r0-012345678'\n"
+        check({'etc/openwrt_release': good}.__getitem__, rev, build)
+        for data, firmware in ((b'', rev), (stale, rev), (good + stale, rev),
+                               (good, 'r0-012345678'), (stale, 'r0-012345678')):
+            with self.subTest(data=data, firmware=firmware), self.assertRaises(ValueError):
+                check({'etc/openwrt_release': data}.__getitem__, firmware, build)
+
     def test_ota_build_and_sequence(self):
         etc = ROOT / 'target/linux/zte/zx279133/base-files/etc'
         self.assertEqual((etc / 'zwrt_version').read_text().strip(), VERIFY['VERSION'])

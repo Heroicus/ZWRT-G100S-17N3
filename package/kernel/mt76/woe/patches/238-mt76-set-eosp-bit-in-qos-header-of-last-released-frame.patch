@@ -20,7 +20,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 
 --- a/tx.c
 +++ b/tx.c
-@@ -594,16 +594,23 @@
+@@ -505,16 +505,23 @@
  
  static void
  mt76_queue_ps_skb(struct mt76_phy *phy, struct ieee80211_sta *sta,
@@ -46,7 +46,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  	mt76_skb_set_moredata(skb, !last);
  	__mt76_tx_queue_skb(phy, MT_TXQ_PSD, skb, wcid, sta, NULL);
  }
-@@ -636,14 +643,15 @@
+@@ -547,14 +554,15 @@
  
  			nframes--;
  			if (last_skb)

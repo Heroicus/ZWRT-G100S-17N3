@@ -16,7 +16,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -3021,6 +3021,7 @@
+@@ -2958,6 +2958,7 @@
  		rcu_assign_pointer(mvif->link[i], NULL);
  		kfree_rcu(mlink, rcu_head);
  	}
@@ -24,7 +24,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
  	rcu_read_unlock();
  }
  
-@@ -3059,6 +3060,8 @@
+@@ -2996,6 +2997,8 @@
  
  	mt7996_for_each_phy(dev, phy)
  		phy->omac_mask = 0;

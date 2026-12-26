@@ -17,7 +17,7 @@ Keep aggregate counts only; never copy raw bitmap or tail bytes.
  struct mt7996_dev {
 --- a/mt7996/mcu.c
 +++ b/mt7996/mcu.c
-@@ -931,6 +931,26 @@
+@@ -932,6 +932,26 @@
  				atomic_inc(&d->tail4);
  				break;
  			}
@@ -44,7 +44,7 @@ Keep aggregate counts only; never copy raw bitmap or tail bytes.
  			atomic_inc(len < sizeof(*tlv) ? &d->bad_hdr : &d->bad_span);
  			atomic_inc(&dev->woe_ps_bad);
  			if (bm)
-@@ -991,6 +1011,12 @@
+@@ -992,6 +1012,12 @@
  		case UNI_PS_MULTI_CLIENT_INFO_BITMAP:
  			if (pos == start) {
  				bm = len;

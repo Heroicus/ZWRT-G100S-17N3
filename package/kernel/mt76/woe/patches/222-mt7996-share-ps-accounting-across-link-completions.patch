@@ -98,7 +98,7 @@ queues, token ownership and operating WCIDs distinct.
  		phy = mt76_dev_phy(dev, wcid->phy_idx);
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
-@@ -1645,6 +1645,36 @@
+@@ -1649,6 +1649,36 @@
  		return;
  
  	ieee80211_set_active_links_async(vif, active_links);
@@ -135,7 +135,7 @@ queues, token ownership and operating WCIDs distinct.
  }
  
  static int
-@@ -2766,7 +2796,7 @@
+@@ -2770,7 +2800,7 @@
  	.vif_cfg_changed = mt7996_vif_cfg_changed,
  	.link_info_changed = mt7996_link_info_changed,
  	.sta_state = mt7996_sta_state,

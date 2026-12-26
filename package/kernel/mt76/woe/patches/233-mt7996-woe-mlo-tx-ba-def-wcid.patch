@@ -7,7 +7,7 @@ testing bit 0 and invoking mt7996_zte_woe_check_tx_ba().
 
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -1624,10 +1624,12 @@
+@@ -1628,10 +1628,12 @@
  	link = container_of(wcid, struct mt7996_sta_link, wcid);
  	if (hw) {
 +		struct mt76_wcid *def_wcid = READ_ONCE(wcid->def_wcid) ?: wcid;

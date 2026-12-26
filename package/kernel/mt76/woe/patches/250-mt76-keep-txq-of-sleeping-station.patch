@@ -11,7 +11,7 @@ or when mt76_txq_send_burst() returns an error.
 
 --- a/tx.c
 +++ b/tx.c
-@@ -760,6 +760,13 @@
+@@ -663,6 +663,13 @@
  	spin_unlock(&q->lock);
  
  	return n_frames;
@@ -25,7 +25,7 @@ or when mt76_txq_send_burst() returns an error.
  }
  
  static int
-@@ -821,18 +828,27 @@
+@@ -707,18 +714,27 @@
  		q = phy->q_tx[qid];
  
  		if (mt76_wcid_ps_throttled(dev, wcid)) {

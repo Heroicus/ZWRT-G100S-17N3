@@ -544,7 +544,7 @@ class ReleaseTests(unittest.TestCase):
         packages["kernel"] = "7.3.10~" + "a" * 32 + "-r31"
         packages["kmod-zte-zx279201"] = "7.3.10-r31"
         for name, ver in (
-            ("kmod-mt7996e", "7.3.10.2026.03.19~39c960c3-r29"),
+            ("kmod-mt7996e", "7.3.10.2026.03.19~39c960c3-r33"),
             ("kmod-zte-npu", "7.3.10-r31"),
             ("kmod-zte-npu-pon", "7.3.10-r31"),
             ("kmod-nf-flow", "7.3.10-r31"),

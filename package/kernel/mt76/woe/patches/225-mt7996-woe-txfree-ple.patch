@@ -33,7 +33,7 @@ geometry and serialize the existing queue query.
  	atomic_t woe_ps_wake;
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
-@@ -1285,6 +1285,9 @@
+@@ -1289,6 +1289,9 @@
  		atomic_set(&msta_link->free_stat[i], 0);
  	atomic_set(&msta_link->free_no_try, 0);
  	atomic_set(&msta_link->free_ps, 0);

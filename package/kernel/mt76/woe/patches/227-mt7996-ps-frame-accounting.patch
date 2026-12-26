@@ -33,7 +33,7 @@ lengths, not frame content. Do not skip a parseable second TLV.
  	u8 zte_mru_request;
 --- a/mt7996/mcu.c
 +++ b/mt7996/mcu.c
-@@ -872,13 +872,45 @@
+@@ -873,13 +873,45 @@
  static void
  mt7996_mcu_rx_ps_sync(struct mt7996_dev *dev, struct sk_buff *skb)
  {
@@ -85,7 +85,7 @@ lengths, not frame content. Do not skip a parseable second TLV.
  	left = skb->len - sizeof(*event);
  
  	rcu_read_lock();
-@@ -888,7 +920,22 @@
+@@ -889,7 +921,22 @@
  		unsigned int i, count;
  
  		if (len < sizeof(*tlv) || len > left) {
@@ -108,7 +108,7 @@ lengths, not frame content. Do not skip a parseable second TLV.
  			break;
  		}
  
-@@ -898,6 +945,10 @@
+@@ -899,6 +946,10 @@
  
  			/* TWT agreement notification, not per-period sleep. */
  			if (len < sizeof(*info)) {
@@ -119,7 +119,7 @@ lengths, not frame content. Do not skip a parseable second TLV.
  				atomic_inc(&dev->woe_ps_bad);
  				break;
  			}
-@@ -910,11 +961,19 @@
+@@ -911,11 +962,19 @@
  			const struct mt7996_mcu_ps_multi_client_info *info = (const void *)tlv;
  
  			if (len < sizeof(*info)) {
@@ -139,7 +139,7 @@ lengths, not frame content. Do not skip a parseable second TLV.
  				atomic_inc(&dev->woe_ps_bad);
  				break;
  			}
-@@ -930,6 +989,14 @@
+@@ -931,6 +990,14 @@
  			break;
  		}
  		case UNI_PS_MULTI_CLIENT_INFO_BITMAP:
@@ -154,7 +154,7 @@ lengths, not frame content. Do not skip a parseable second TLV.
  			atomic_inc(&dev->woe_ps_uni[2]);
  			count = min_t(unsigned int, (len - sizeof(*tlv)) * 8,
  				      ARRAY_SIZE(dev->mt76.wcid));
-@@ -944,6 +1011,9 @@
+@@ -945,6 +1012,9 @@
  		left -= len;
  	}
  	rcu_read_unlock();

@@ -1,0 +1,59 @@
+Subject: mt7996: keep unrelated legacy TX status out of the MLO data rate
+
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -2032,6 +2032,20 @@
+ 	}
+ }
+ 
++static bool
++mt7996_mlo_data_skb(struct sk_buff *skb)
++{
++	struct ieee80211_hdr *hdr;
++
++	if (!skb || skb->protocol == cpu_to_be16(ETH_P_PAE))
++		return false;
++	if (IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_HW_80211_ENCAP)
++		return true;
++
++	hdr = (void *)skb->data;
++	return ieee80211_is_data_present(hdr->frame_control);
++}
++
+ /* Only successfully acknowledged MPDU reports with a matching host skb.
+  * TX_FREE does not establish delivery; exclude management and EAPOL.
+  */
+@@ -2041,13 +2055,8 @@
+ {
+ 	struct ieee80211_sta *sta = wcid_to_sta(wcid);
+ 	struct mt7996_sta_link *link;
+-	struct ieee80211_hdr *hdr;
+-
+-	if (!sta || !sta->mlo || skb->protocol == cpu_to_be16(ETH_P_PAE))
+-		return;
+-	hdr = (void *)skb->data;
+-	if (!(IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) &&
+-	    !ieee80211_is_data_present(hdr->frame_control))
++
++	if (!sta || !sta->mlo || !mt7996_mlo_data_skb(skb))
+ 		return;
+ 
+ 	link = container_of(wcid, struct mt7996_sta_link, wcid);
+@@ -2209,6 +2218,17 @@
+ 		rate.bw = RATE_INFO_BW_20;
+ 		stats->tx_bw[0]++;
+ 		break;
++	}
++	/* A basic-rate response, QoS Null or unmatched status is not a
++	 * unicast data sample. Keep the raw histograms above, but require
++	 * a confirmed data MPDU for legacy rates on MT7993 MLO links.
++	 */
++	if (is_mt7990(mdev) && wcid->link_valid && rate.legacy) {
++		struct ieee80211_sta *peer = wcid_to_sta(wcid);
++
++		if (peer && peer->mlo &&
++		    ((txs & MT_TXS0_ACK_ERROR_MASK) || !mt7996_mlo_data_skb(skb)))
++			goto out;
+ 	}
+ 	wcid->rate = rate;
+ 	if (skb && !(txs & MT_TXS0_ACK_ERROR_MASK))

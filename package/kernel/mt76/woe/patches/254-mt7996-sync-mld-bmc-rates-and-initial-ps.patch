@@ -1,0 +1,169 @@
+Subject: [PATCH] wifi: mt7996: synchronize MLD BMC rates and initial link PS
+
+The firmware BMC TLV snapshots the indices when BSS_INFO is sent.
+Resolve the AP link's rate set first and handle live rate-only changes
+without replacing the station. Do not select an as-yet unheard partner
+merely because its newly allocated WCID has no PS bit. Keep setup
+identity visible in the per-link diagnostics. A zero-attempt queue
+timeout is not a rate sample; preserve real attempted CCK reports.
+
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -799,6 +799,8 @@
+ 			    struct ieee80211_bss_conf *link_conf,
+ 			    struct mt76_vif_link *mlink,
+ 			    struct mt7996_sta_link *msta_link, int enable);
++int mt7996_mcu_update_bss_bmc(struct mt7996_phy *phy,
++			       struct mt76_vif_link *mlink);
+ int mt7996_mcu_update_bss_rfch(struct mt7996_phy *phy,
+ 			       struct mt7996_vif_link *link);
+ int mt7996_mcu_add_sta(struct mt7996_dev *dev,
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -1655,6 +1655,23 @@
+ 	mt7996_mcu_bss_mbssid_tlv(skb, link_conf, enable);
+ 
+ out:
++	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
++				     MCU_WMWA_UNI_CMD(BSS_INFO_UPDATE), true);
++}
++
++int mt7996_mcu_update_bss_bmc(struct mt7996_phy *phy,
++			       struct mt76_vif_link *mlink)
++{
++	struct mt7996_dev *dev = phy->dev;
++	struct sk_buff *skb;
++
++	skb = __mt7996_mcu_alloc_bss_req(&dev->mt76, mlink,
++					 MT7996_BSS_UPDATE_MAX_SIZE);
++	if (IS_ERR(skb))
++		return PTR_ERR(skb);
++
++	mt7996_mcu_bss_bmc_tlv(skb, mlink, phy);
++
+ 	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
+ 				     MCU_WMWA_UNI_CMD(BSS_INFO_UPDATE), true);
+ }
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -1063,6 +1063,7 @@
+ 	struct mt7996_vif_link *link;
+ 	struct mt7996_phy *phy;
+ 	struct mt76_phy *mphy;
++	bool mld_ap;
+ 
+ 	if (vif->type == NL80211_IFTYPE_AP &&
+ 	    ((changed & BSS_CHANGED_BSSID) ||
+@@ -1080,6 +1081,24 @@
+ 		goto out;
+ 
+ 	phy = mphy->priv;
++
++	/* The BSS update consumes the cached indices immediately. An
++	 * unspecified multicast rate follows the current basic rates,
++	 * not the basic rate from a previous link configuration.
++	 */
++	mld_ap = is_mt7990(&dev->mt76) && vif->type == NL80211_IFTYPE_AP &&
++		 ieee80211_vif_is_mld(vif) && mphy->chandef.chan;
++	if (mld_ap && (changed & (BSS_CHANGED_BASIC_RATES |
++				  BSS_CHANGED_MCAST_RATE |
++				  BSS_CHANGED_BEACON_ENABLED))) {
++		enum nl80211_band band = mphy->chandef.chan->band;
++
++		if (info->basic_rates)
++			link->mt76.basic_rates_idx =
++				mt7996_get_rates_table(phy, info, false, false);
++		link->mt76.mcast_rates_idx = info->mcast_rate[band] > 0 ?
++			mt7996_get_rates_table(phy, info, false, true) : 0;
++	}
+ 
+ 	/* station mode uses BSSID to map the wlan entry to a peer,
+ 	 * and then peer references bss_info_rfch to set bandwidth cap.
+@@ -1091,6 +1110,13 @@
+ 		mt7996_mcu_add_sta(dev, info, NULL, link, NULL,
+ 				   CONN_STATE_PORT_SECURE,
+ 				   !!(changed & BSS_CHANGED_BSSID));
++	} else if (mld_ap && info->enable_beacon && !link->mt76.offchannel &&
++		   (changed & (BSS_CHANGED_BASIC_RATES | BSS_CHANGED_MCAST_RATE))) {
++		/* Rate-only change: do not re-create the BMC station. */
++		if (mt7996_mcu_update_bss_bmc(phy, &link->mt76))
++			dev_warn_ratelimited(dev->mt76.dev,
++					     "failed to update link %u BMC rate\n",
++					     info->link_id);
+ 	}
+ 
+ 	if (changed & BSS_CHANGED_HT || changed & BSS_CHANGED_ERP_CTS_PROT)
+@@ -1106,11 +1132,11 @@
+ 		}
+ 	}
+ 
+-	if (changed & BSS_CHANGED_MCAST_RATE)
++	if (!mld_ap && (changed & BSS_CHANGED_MCAST_RATE))
+ 		link->mt76.mcast_rates_idx =
+ 			mt7996_get_rates_table(phy, info, false, true);
+ 
+-	if (changed & BSS_CHANGED_BASIC_RATES)
++	if (!mld_ap && (changed & BSS_CHANGED_BASIC_RATES))
+ 		link->mt76.basic_rates_idx =
+ 			mt7996_get_rates_table(phy, info, false, false);
+ 
+@@ -1325,7 +1351,18 @@
+ 	msta_link->woe_retry = false;
+ 	msta_link->woe_pm_fallback = false;
+ 	msta_link->woe_rx_ps = false;
+-	clear_bit(MT_WCID_FLAG_PS, &msta_link->wcid.flags);
++	/* The association proves only the setup link is awake. Keep a new
++	 * partner out of the awake mask until its own PS_SYNC or PM=0 RX.
++	 * Publish this before the WCID becomes visible to RX and TX.
++	 */
++	if (is_mt7990(&dev->mt76) && sta->mlo &&
++	    link_conf->vif->type == NL80211_IFTYPE_AP &&
++	    ieee80211_vif_is_mld(link_conf->vif) &&
++	    msta->woe_setup_id == msta->deflink_id &&
++	    link_id != msta->woe_setup_id)
++		set_bit(MT_WCID_FLAG_PS, &msta_link->wcid.flags);
++	else
++		clear_bit(MT_WCID_FLAG_PS, &msta_link->wcid.flags);
+ 	msta_link->rx_pm_at = 0;
+ 	msta_link->rx_pm = 0;
+ 	msta_link->woe_vport = 0;
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -2103,6 +2103,16 @@
+ 		ieee80211_refresh_tx_agg_session_timer(sta, tid);
+ 	}
+ 
++	/* A queue timeout before the first MPDU attempt has no air rate.
++	 * Its zero rate word decodes as CCK 1 Mb/s on band 0. Do not let
++	 * it replace a real sample. PPDU uses a different DW5 layout.
++	 */
++	if (is_mt7990(mdev) && wcid->link_valid &&
++	    !FIELD_GET(MT_TXS0_TXS_FORMAT, txs) &&
++	    (txs & MT_TXS0_QUEUE_TIMEOUT) &&
++	    !le32_get_bits(txs_data[5], MT_TXS5_F0_TX_COUNT))
++		goto out;
++
+ 	txrate = FIELD_GET(MT_TXS0_TX_RATE, txs);
+ 
+ 	rate.mcs = FIELD_GET(MT_TX_RATE_IDX, txrate);
+--- a/mt7996/debugfs.c
++++ b/mt7996/debugfs.c
+@@ -1006,7 +1006,7 @@
+ 			   "link_valid=%u link_id=%u mld5_ptk_ready=%u woe_vport=%u "
+ 			   "ps_sync_sleep=%u ps_sync_wake=%u ps_active=%u "
+ 			   "mlo_fl=%u host_cross=%u host_fl_cross=%u hw_cross_band=%u "
+-			   "data_txs=%u data_6m=%u data_eht=%u\n",
++			   "data_txs=%u data_6m=%u data_eht=%u setup_id=%u\n",
+ 			   sta->addr, wcid->idx, wcid->phy_idx,
+ 			   (long long)atomic64_read(&link->woe_free),
+ 			   (long long)atomic64_read(&link->host_free),
+@@ -1026,7 +1026,8 @@
+ 			   atomic_read(&link->mlo_fl), atomic_read(&link->host_cross),
+ 			   atomic_read(&link->host_fl_cross), atomic_read(&link->hw_cross_band),
+ 			   atomic_read(&link->data_txs), atomic_read(&link->data_6m),
+-			   atomic_read(&link->data_eht));
++			   atomic_read(&link->data_eht),
++			   READ_ONCE(link->sta->woe_setup_id));
+ 	}
+ 	rcu_read_unlock();
+ 

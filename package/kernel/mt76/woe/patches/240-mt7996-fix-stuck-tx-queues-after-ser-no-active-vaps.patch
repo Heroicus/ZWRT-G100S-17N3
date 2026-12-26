@@ -17,7 +17,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -3091,6 +3091,8 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+@@ -3028,6 +3028,8 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
  
  	mutex_unlock(&dev->mt76.mutex);
  

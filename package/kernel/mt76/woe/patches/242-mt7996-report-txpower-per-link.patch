@@ -5,7 +5,7 @@ link has no channel context. Keep the original non-MLD fallback.
 
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
-@@ -913,25 +913,37 @@
+@@ -917,25 +917,37 @@
  mt7996_get_txpower(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
  		   unsigned int link_id, int *dbm)
  {

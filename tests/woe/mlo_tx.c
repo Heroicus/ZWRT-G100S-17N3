@@ -100,7 +100,8 @@ static unsigned long cmpxchg(unsigned long *p, unsigned long old, unsigned long 
 #define ieee80211_is_first_frag(sc) (!((sc)&15))
 #define ieee80211_is_action(f) ((f)==0xd0)
 #define ieee80211_is_beacon(f) ((f)==0x80)
-#define ieee80211_is_nullfunc(f) ((f)==0x48)
+#define ieee80211_is_nullfunc(f) (((f)&0xfc)==0x48)
+#define ieee80211_is_qos_nullfunc(f) (((f)&0xfc)==0xc8)
 #define ieee80211_is_back_req(f) ((f)==0x84)
 #define ieee80211_is_robust_mgmt_frame(s) false
 #define ieee80211_get_hdrlen_from_skb(s) 26
@@ -152,7 +153,7 @@ struct mt7996_sta_link {
 };
 struct mt7996_sta {
     struct mt7996_sta_link deflink,*link[3]; u8 deflink_id,seclink_id,woe_setup_id;
-    u16 ttlm_mask,woe_setup_wcid; u32 woe_link_gen; struct mt7996_vif *vif;
+    u16 woe_setup_wcid; u32 woe_link_gen; struct mt7996_vif *vif;
 };
 struct mt76_phy { struct mt76_vif_link *roc_link; };
 struct mt76_vif_link {
@@ -174,7 +175,7 @@ struct mt76_dev {
     struct driver { unsigned txwi_size; } *drv;
 };
 struct mt7996_dev { struct mt76_dev mt76; };
-struct mt76_txwi_cache { struct sk_buff *skb; u16 ps_owner; u32 ps_enqueued; };
+struct mt76_txwi_cache { struct sk_buff *skb; };
 struct list_head { int unused; };
 
 static struct mt7996_dev chip;
@@ -303,7 +304,8 @@ static void submit(int target, bool apply, bool fl)
     struct mt76_connac_fw_txp *p=(void *)&desc.dw[8];
     assert(!mt7996_tx_prepare_skb(&chip.mt76,desc.dw,MT_TXQ_BE,&owner.deflink.wcid,&sta,&tx));
     assert(!tx.skb && outstanding && p->token==42 && p->rept_wds_wcid==target);
-    assert(p->bss_idx==chip.mt76.wcid[target]->phy_idx && desc.cache.ps_owner==5);
+    assert(p->bss_idx==chip.mt76.wcid[target]->phy_idx);
+    assert(chip.mt76.wcid[target]->def_wcid==&owner.deflink.wcid && txcb.wcid==target);
     assert(!!(p->flags & MT_CT_INFO_APPLY_TXD)==apply);
     assert(!!(desc.dw[5] & MT_TXD5_FL)==fl);
     if (apply) {
@@ -313,7 +315,12 @@ static void submit(int target, bool apply, bool fl)
         assert(FIELD_GET(MT_TXD1_TID,desc.dw[1])==packet.priority);
         assert(!!(desc.dw[5]&MT_TXD5_TX_STATUS_HOST)==(pid>=MT_PACKET_ID_FIRST));
     }
-    if (fl && packet.protocol!=cpu_to_be16(ETH_P_PAE)) {
+    bool encap = packet.cb.flags & IEEE80211_TX_CTL_HW_80211_ENCAP;
+    if (apply && encap)
+        assert(!(desc.dw[3] & MT_TXD3_SW_POWER_MGMT));
+    if (fl && !encap && ieee80211_is_qos_nullfunc(((struct ieee80211_hdr *)packet.data)->frame_control)) {
+        assert(desc.dw[6]&MT_TXD6_DIS_MAT);
+    } else if (fl && packet.protocol!=cpu_to_be16(ETH_P_PAE)) {
         assert(!(desc.dw[6]&MT_TXD6_DIS_MAT));
         assert(desc.dw[3]&MT_TXD3_PROTECT_FRAME);
         assert(!(desc.dw[1]&MT_TXD1_FIXED_RATE));
@@ -335,8 +342,54 @@ static void release(u16 pair, u16 token, u32 status)
 static void check(int target, bool apply, bool fl)
 { submit(target,apply,fl); release(target,42,BIT(24)); }
 
+static void update_rate(struct mt76_wcid *wcid, struct sk_buff *skb,
+                        struct rate_info rate, u32 txs)
+{
+    struct mt76_dev *mdev=&chip.mt76;
+    (void)mdev;
+    /* TXS UPDATE */
+out:
+    return;
+}
+
+static void check_mlo_data_rate(void)
+{
+    struct rate_info eht={.flags=RATE_INFO_FLAGS_EHT_MCS,.mcs=9,.nss=2};
+    struct rate_info cck={.legacy=10}, ofdm={.legacy=60};
+    for (int setup=0; setup<2; ++setup) {
+        init(setup);
+        struct mt76_wcid *wcid=&lo->wcid;
+        frame(true,0,0);
+        update_rate(wcid,&packet,eht,0);
+        frame(false,0,0);
+        ((struct ieee80211_hdr *)packet.data)->frame_control=0xc8; /* QoS Null */
+        update_rate(wcid,&packet,cck,0);
+        ((struct ieee80211_hdr *)packet.data)->frame_control=0xd0; /* action */
+        update_rate(wcid,&packet,ofdm,0);
+        frame(false,0,0);
+        packet.protocol=cpu_to_be16(ETH_P_PAE);
+        update_rate(wcid,&packet,cck,0);
+        update_rate(wcid,NULL,cck,0);
+        frame(false,0,0);
+        update_rate(wcid,&packet,cck,MT_TXS0_ACK_ERROR_MASK);
+        assert(wcid->rate.flags==RATE_INFO_FLAGS_EHT_MCS && wcid->rate.mcs==9);
+        assert(lo->data_txs==1 && lo->data_eht==1);
+        /* A confirmed CCK data frame must remain visible, including 1 Mbps. */
+        update_rate(wcid,&packet,cck,0);
+        assert(wcid->rate.legacy==10 && lo->data_txs==2);
+        frame(true,0,0);
+        update_rate(wcid,&packet,ofdm,0);
+        assert(wcid->rate.legacy==60 && lo->data_6m==1);
+        sta.mlo=false;
+        update_rate(wcid,NULL,cck,0);
+        assert(wcid->rate.legacy==10);
+        sta.mlo=true;
+    }
+}
+
 int main(void)
 {
+    check_mlo_data_rate();
     init(1);
     for (int action=0;action<=3;action++) {
         frame(false,1,7);
@@ -382,7 +435,7 @@ int main(void)
     assert(hi->mlo_fl==33);
     frame(false,0,3); check(6,true,false); /* explicit link */
     frame(false,15,3); ((struct ieee80211_hdr *)packet.data)->frame_control=0xc8;
-    check(5,true,false); /* QoS Null */
+    check(5,true,true); /* QoS Null: translated and link-specific */
     frame(false,15,0); packet.protocol=cpu_to_be16(ETH_P_PAE); check(5,true,true);
     frame(true,0,0); packet.data[0]=1; check(5,false,false);
     frame(true,0,0); packet.cb.control.flags|=IEEE80211_TX_CTRL_PS_RESPONSE; check(5,false,false);
@@ -390,9 +443,10 @@ int main(void)
     frame(true,0,0); packet.cb.control.hw_key=NULL; check(5,false,false);
     lo->wcid.flags=0; frame(true,0,7); check(5,true,true); /* both awake */
     hi->wcid.flags=BIT(MT_WCID_FLAG_PS); frame(true,0,7); check(6,true,true);
-    owner.ttlm_mask=BIT(1); /* WM mapped all TIDs to 5G; never pin to awake 2G. */
+    /* A link removed from the active mask must not get FL on a stale wake. */
+    vif.active_links=BIT(1);
     frame(true,0,7); check(5,false,false);
-    owner.ttlm_mask=0;
+    vif.active_links=3;
     lo->wcid.flags=BIT(MT_WCID_FLAG_PS); frame(true,0,7); check(5,false,false); /* TIM */
     hi->wcid.flags=0;
 #define EXCLUDE(field,value) do { __typeof__(field) orig=(field); (field)=(value); \
@@ -489,7 +543,7 @@ int main(void)
         assert(lo->data_txs==1 && !lo->data_eht && lo->data_6m==1);
         frame(false,0,3); check(l,true,false);
         frame(false,15,3); ((struct ieee80211_hdr *)packet.data)->frame_control=0xc8;
-        check(5,true,false);
+        check(5,true,true);
         frame(false,15,0); packet.protocol=cpu_to_be16(ETH_P_PAE); check(5,true,true);
         frame(true,0,0); packet.data[0]=1; check(h,false,false);
         frame(true,0,0); packet.cb.control.flags|=IEEE80211_TX_CTRL_PS_RESPONSE; check(h,false,false);

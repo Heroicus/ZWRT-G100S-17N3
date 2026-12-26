@@ -385,7 +385,7 @@ Subject: [PATCH] net: mdio: add ZX279133 MDIO bus controller with OF PHY enumera
 +	.driver = {
 +		.name = "zx279133-mdio",
 +		.of_match_table = zx279133_mdio_of_match,
-+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
++		.probe_type = PROBE_FORCE_SYNCHRONOUS,
 +		.suppress_bind_attrs = true,
 +	},
 +};

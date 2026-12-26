@@ -78,12 +78,12 @@ class SignedRelease(unittest.TestCase):
         self.assertEqual(res.returncode == 0, success, res.stderr or res.stdout)
         return res
 
-    def stage(self):
+    def stage(self, version="3.3.1"):
         for board in OTA["LAYOUTS"]:
             source = self.tmp / "raw"
             source.write_bytes(image(board))
             signed = self.release / (OTA["ASSET_STEMS"][board] + ".bin")
-            self.cli(SIGN, "image", source, signed, "--version", "3.3.1", *self.build, *self.args)
+            self.cli(SIGN, "image", source, signed, "--version", version, *self.build, *self.args)
             desc = OTA["verify_image"](signed, self.pub.read_bytes())
             self.assertEqual(desc["board"], board)
             self.assertEqual(desc["build_id"], BUILD)
@@ -92,9 +92,13 @@ class SignedRelease(unittest.TestCase):
 
     def test_final_release_binds_all_files_and_source_id(self):
         verifier = runpy.run_path(str(SIGN.with_name("verify-dual-images.py")))
-        self.stage()
+        # The production verifier pins the active wire version and sequence.
+        # Historical compatibility fixtures below deliberately stay on 3.3.1.
+        version = verifier["WIRE_VERSION"]
+        self.build = ["--build-id", BUILD, "--sequence", str(verifier["SEQUENCE"])]
+        self.stage(version)
         latest = self.tmp / "latest.json"
-        self.cli(GEN, "--signed", "--release-dir", self.release, "--tag", "v3.3.1",
+        self.cli(GEN, "--signed", "--release-dir", self.release, "--tag", "v" + version,
                  "--public", self.pub, "--output", latest, "--expires-at", int(time.time()) + 3600,
                  *self.build)
         self.cli(SIGN, "sign", latest, str(latest) + ".sig", *self.args)

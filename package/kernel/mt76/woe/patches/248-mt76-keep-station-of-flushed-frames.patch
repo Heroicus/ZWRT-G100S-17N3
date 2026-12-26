@@ -10,7 +10,7 @@ Drop the index only if dev->wcid[cb->wcid] no longer points at this wcid.
 
 --- a/tx.c
 +++ b/tx.c
-@@ -333,7 +333,13 @@
+@@ -296,7 +296,13 @@
  		 * and stop waiting for TXS callback.
  		 */
  		idr_remove(&wcid->pktid, cb->pktid);

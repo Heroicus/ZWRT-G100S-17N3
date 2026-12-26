@@ -133,6 +133,13 @@ def check_ota_payload(read, public, expected_build=None):
     return build
 
 
+def check_release_revision(read, revision, build):
+    expected = "r0-" + build[:9]
+    values = re.findall(rb"^DISTRIB_REVISION=(.*)$", read("etc/openwrt_release"), re.M)
+    require(values == [f"'{expected}'".encode()], "ROM revision does not match build ID")
+    require(revision == expected, "fwtool revision does not match build ID")
+
+
 def check_signed_channel(path, directory, key, build):
     sig = path.with_name(path.name + ".sig")
     require(0 < path.stat().st_size <= 262144 and 0 < sig.stat().st_size <= 4096, "Bad OTA input length")
@@ -521,7 +528,7 @@ def manifest(path):
                           ("kmod-fs-ksmbd", 31),
                           ("kmod-fs-cifs", 31), ("kmod-fs-netfs", 31),
                           ("kmod-fs-ntfs3", 31),
-                          ("kmod-mt7996e", 29), ("kmod-cfg80211", 14), ("kmod-mac80211", 14),
+                          ("kmod-mt7996e", 33), ("kmod-cfg80211", 14), ("kmod-mac80211", 14),
                           ("wpad-openssl", 17),
                           ("hostapd-common", 17), ("wifi-scripts", 8),
                           ("usteer", 5), ("zte-core", 1), ("ferro-web", 1), ("zte-miniolt", 6),
@@ -1038,6 +1045,7 @@ def check_board(directory, board, public=None, expected_build=None, signed=False
     revision, key, read, system_kernel = sysupgrade(sysfile, board)
     build = check_ota_payload(read, public, expected_build)
     if signed:
+        check_release_revision(read, revision, build)
         desc = ota_signing()["verify_image"](sysfile, public)
         require((desc["board"], desc["version"], desc["build_id"], desc["release_sequence"]) ==
                 (board.replace("_", ","), WIRE_VERSION, build, SEQUENCE), "Descriptor does not match ROM")
