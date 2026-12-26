@@ -1,0 +1,39 @@
+{
+  "schema": "zwrt-ota-manifest/v1",
+  "generated_at": "2026-12-26T07:31:41Z",
+  "channels": {
+    "stable": {
+      "version": "6.0.3",
+      "published_at": "2026-12-26T07:31:41Z",
+      "notes": "FerroOS 6.0.3：改善 Wi-Fi 7 多链路连接、地址分配与启动稳定性，修正版本信息。",
+      "min_version": "1.0.0",
+      "boards": {
+        "zte,g100p-17n3-256m": {
+          "filename": "FerroOS-G100-17N3-6.0.3-256M-ota-bridge.bin",
+          "size": 32502081,
+          "sha256": "8e6952ef0717f6db677753b53201804e3914cbd0a892aed2df242cec9fff3338",
+          "compat_version": "1.0",
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.0.3/FerroOS-G100-17N3-6.0.3-256M-ota-bridge.bin"
+        },
+        "zte,g100p-17n6": {
+          "filename": "FerroOS-G100-17N6-6.0.3.bin",
+          "size": 32502385,
+          "sha256": "61660c0eac2a7106c0f6e4713caa753bf678866bfa98ed2eda7f904737f2079e",
+          "compat_version": "2.0",
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.0.3/FerroOS-G100-17N6-6.0.3.bin"
+        },
+        "zte,g100s-17n3": {
+          "filename": "FerroOS-G100-17N3-6.0.3.bin",
+          "size": 32502427,
+          "sha256": "33e600170cb0b5582764bd7267291f4945fed93cbd199e0824519626f2beaf1e",
+          "compat_version": "2.0",
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.0.3/FerroOS-G100-17N3-6.0.3.bin"
+        }
+      },
+      "build_id": "23848f4d45f66ef3177e1a790784698702fc234c",
+      "release_sequence": 603,
+      "expires_at": 1813822301
+    },
+    "beta": null
+  }
+}
