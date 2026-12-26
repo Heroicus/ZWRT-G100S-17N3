@@ -786,7 +786,7 @@ pub fn render_managed_nft_ruleset(
         out.push_str("        ip6 daddr @china_ip6 return\n");
     }
     if cfg.force_overseas_ipv4 {
-        out.push_str("        meta nfproto ipv6 reject with icmpx type admin-prohibited comment \"lan-overseas-force-ipv4\"\n");
+        out.push_str("        meta nfproto ipv6 return\n");
     }
     out.push_str(&format!(
         "        meta mark set meta mark & 0xffffff00 | {fwmark_hex} counter\n"
@@ -805,9 +805,6 @@ pub fn render_managed_nft_ruleset(
         cfg.mss
     ));
     out.push_str("        iifname != \"br-lan\" return\n");
-    if cfg.block_dot {
-        out.push_str("        meta l4proto { tcp, udp } th dport 853 counter reject with icmpx type admin-prohibited\n");
-    }
     out.push_str("        ip daddr @reserved_v4 return\n");
     out.push_str("        ip6 daddr @reserved_v6 return\n");
     for rl in &remote_lines {
@@ -817,6 +814,9 @@ pub fn render_managed_nft_ruleset(
     if !is_global {
         out.push_str("        ip daddr @china_ip return\n");
         out.push_str("        ip6 daddr @china_ip6 return\n");
+    }
+    if cfg.block_dot {
+        out.push_str("        meta l4proto { tcp, udp } th dport 853 counter reject with icmpx type admin-prohibited\n");
     }
     if cfg.force_overseas_ipv4 {
         out.push_str("        meta nfproto ipv6 reject with icmpx type admin-prohibited comment \"lan-overseas-force-ipv4\"\n");
@@ -875,6 +875,13 @@ pub fn render_custom_nft_ruleset(
         } else if trimmed == "}" {
             current_chain = None;
             injected_for_chain = false;
+        }
+
+        if current_chain.as_deref() == Some("output")
+            && trimmed.starts_with("meta nfproto ipv6 reject")
+        {
+            out.push("        meta nfproto ipv6 return".to_string());
+            continue;
         }
 
         out.push(raw.to_string());

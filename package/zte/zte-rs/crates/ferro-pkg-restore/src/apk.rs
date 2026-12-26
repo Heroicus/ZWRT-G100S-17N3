@@ -17,6 +17,7 @@ pub const APK_REPOS_FILE_REL_PATH: &str = "etc/apk/repositories";
 pub const APK_KEYS_REL_PATH: &str = "etc/apk/keys";
 pub const ROM_APK_KEYS_REL_PATH: &str = "rom/etc/apk/keys";
 pub const G100S_KMODS_FEED_REL_PATH: &str = "etc/apk/repositories.d/g100s-kmods.list";
+pub const G100S_KMODS_PARKED_REL_PATH: &str = "etc/apk/repositories.d/.g100s-kmods.list.parked";
 
 /// Parsed view of `/lib/apk/db/installed`: installed package names (`P:`),
 /// virtual provides (`p:` -> all installed provider package names), declared dependencies (`D:`),
@@ -436,6 +437,76 @@ pub fn is_local_kmods_disabled(sysroot: &Path) -> bool {
 /// Returns `true` if `pkg` belongs to the G100S/G100P kernel-matched kmods feed.
 pub fn is_kmod_feed_pkg(pkg: &str) -> bool {
     pkg.starts_with("kmod-") || matches!(pkg, "ddnsto" | "prplmesh-helper" | "prplmesh")
+}
+
+/// RAII guard (used strictly while holding `FERRO_APK_LOCK_PATH`) that temporarily parks
+/// `g100s-kmods.list` when none of the pending packages need the kmods feed, avoiding
+/// `apk update` `rc=3` against an unpublished versioned kmods index.
+pub struct ScopedKmodsFeedPark {
+    active_path: std::path::PathBuf,
+    parked_path: std::path::PathBuf,
+    parked: bool,
+}
+
+impl ScopedKmodsFeedPark {
+    pub fn maybe_park(sysroot: &Path, pending_pkgs: &[String]) -> Self {
+        let active_path = resolve_sysroot(sysroot, G100S_KMODS_FEED_REL_PATH);
+        let parked_path = resolve_sysroot(sysroot, G100S_KMODS_PARKED_REL_PATH);
+
+        // Crash-recovery self-heal if a prior run died mid-transaction.
+        if parked_path.exists() && !active_path.exists() {
+            let _ = fs::rename(&parked_path, &active_path);
+        }
+
+        let needs_kmods = pending_pkgs.iter().any(|p| is_kmod_feed_pkg(p));
+        let mut parked = false;
+        if !needs_kmods
+            && fs::symlink_metadata(&active_path)
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false)
+            && fs::rename(&active_path, &parked_path).is_ok()
+        {
+            parked = true;
+        }
+        Self {
+            active_path,
+            parked_path,
+            parked,
+        }
+    }
+}
+
+impl Drop for ScopedKmodsFeedPark {
+    fn drop(&mut self) {
+        if self.parked && self.parked_path.exists() && !self.active_path.exists() {
+            let _ = fs::rename(&self.parked_path, &self.active_path);
+        }
+    }
+}
+
+/// Remove cached `/tmp/cache/apk/APKINDEX.*.tar.gz` (and `/var/cache/apk/APKINDEX.*.tar.gz`)
+/// index archives after package restore converges, reclaiming `~980 KB` of `tmpfs` RAM.
+pub fn cleanup_apk_index_cache(sysroot: &Path) -> usize {
+    let mut removed = 0usize;
+    for rel in ["tmp/cache/apk", "var/cache/apk"] {
+        let dir = resolve_sysroot(sysroot, rel);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.starts_with("APKINDEX.")
+                && name.ends_with(".tar.gz")
+                && fs::remove_file(&path).is_ok()
+            {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 /// Returns `true` if `pkg` is a large proxy core requiring 24 MiB overlay headroom.

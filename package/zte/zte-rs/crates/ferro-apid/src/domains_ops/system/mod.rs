@@ -18,4 +18,5 @@ pub use general::{
 pub use ota::{
     handle_system_ota_flash, handle_system_ota_upload, handle_system_ota_upload_clear,
 };
+pub(crate) use services::invalidate_system_services_cache;
 pub use services::{handle_system_service_action, handle_system_services_get};

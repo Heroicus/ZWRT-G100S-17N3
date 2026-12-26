@@ -23,19 +23,35 @@ DHCPSCRIPT="/usr/lib/dnsmasq/dhcp-script.sh"
 DHCPSCRIPT_DEPENDS="/usr/share/libubox/jshn.sh /usr/bin/jshn /bin/ubus /usr/bin/env"
 
 DNSMASQ_DHCP_VER=4
+DNSMASQ_FEATURES_CACHE="/var/run/dnsmasq/features.cache"
+
+dnsmasq_load_features() {
+	[ -n "$dnsmasq_features" ] && return 0
+
+	if [ -s "$DNSMASQ_FEATURES_CACHE" ]; then
+		IFS= read -r dnsmasq_features < "$DNSMASQ_FEATURES_CACHE"
+	fi
+	if [ -z "$dnsmasq_features" ]; then
+		dnsmasq_features="$("$PROG" --version 2>/dev/null | sed -n 's/^Compile time options:/ /p;q') "
+		if [ -d /var/run/dnsmasq ] && [ -n "${dnsmasq_features// /}" ]; then
+			printf '%s\n' "$dnsmasq_features" > "${DNSMASQ_FEATURES_CACHE}.$$" 2>/dev/null &&
+				mv -f "${DNSMASQ_FEATURES_CACHE}.$$" "$DNSMASQ_FEATURES_CACHE" 2>/dev/null ||
+				rm -f "${DNSMASQ_FEATURES_CACHE}.$$" 2>/dev/null
+		fi
+	fi
+
+	[ "${dnsmasq_features#* DHCP }" = "$dnsmasq_features" ] || dnsmasq_has_dhcp=1
+	[ "${dnsmasq_features#* DHCPv6 }" = "$dnsmasq_features" ] || dnsmasq_has_dhcp6=1
+	[ "${dnsmasq_features#* DNSSEC }" = "$dnsmasq_features" ] || dnsmasq_has_dnssec=1
+	[ "${dnsmasq_features#* TFTP }" = "$dnsmasq_features" ] || dnsmasq_has_tftp=1
+	[ "${dnsmasq_features#* ipset }" = "$dnsmasq_features" ] || dnsmasq_has_ipset=1
+	[ "${dnsmasq_features#* nftset }" = "$dnsmasq_features" ] || dnsmasq_has_nftset=1
+}
 
 dnsmasq_ignore_opt() {
 	local opt="$1"
 
-	if [ -z "$dnsmasq_features" ]; then
-		dnsmasq_features="$(dnsmasq --version | grep -m1 'Compile time options:' | cut -d: -f2) "
-		[ "${dnsmasq_features#* DHCP }" = "$dnsmasq_features" ] || dnsmasq_has_dhcp=1
-		[ "${dnsmasq_features#* DHCPv6 }" = "$dnsmasq_features" ] || dnsmasq_has_dhcp6=1
-		[ "${dnsmasq_features#* DNSSEC }" = "$dnsmasq_features" ] || dnsmasq_has_dnssec=1
-		[ "${dnsmasq_features#* TFTP }" = "$dnsmasq_features" ] || dnsmasq_has_tftp=1
-		[ "${dnsmasq_features#* ipset }" = "$dnsmasq_features" ] || dnsmasq_has_ipset=1
-		[ "${dnsmasq_features#* nftset }" = "$dnsmasq_features" ] || dnsmasq_has_nftset=1
-	fi
+	dnsmasq_load_features
 
 	case "$opt" in
 		dhcp-duid|\
@@ -134,6 +150,16 @@ has_handler() {
 
 	for file in /etc/hotplug.d/dhcp/* /etc/hotplug.d/tftp/* /etc/hotplug.d/neigh/*; do
 		[ -f "$file" ] && return 0
+	done
+
+	return 1
+}
+
+has_neigh_handler() {
+	local file
+
+	for file in /etc/hotplug.d/neigh/*; do
+		[ -f "$file" ] && [ -s "$file" ] && return 0
 	done
 
 	return 1
@@ -943,7 +969,13 @@ dnsmasq_start()
 		xappend "--conf-file=${dnsmasqconffile}"
 	}
 
-	$PROG --version | grep -osqE "^Compile time options:.* DHCPv6( |$)" && DHCPv6CAPABLE=1 || DHCPv6CAPABLE=0
+	dnsmasq_load_features
+	if [ ! -s "$DNSMASQ_FEATURES_CACHE" ] && [ -n "${dnsmasq_features// /}" ]; then
+		printf '%s\n' "$dnsmasq_features" > "${DNSMASQ_FEATURES_CACHE}.$$" 2>/dev/null &&
+			mv -f "${DNSMASQ_FEATURES_CACHE}.$$" "$DNSMASQ_FEATURES_CACHE" 2>/dev/null ||
+			rm -f "${DNSMASQ_FEATURES_CACHE}.$$" 2>/dev/null
+	fi
+	[ -n "$dnsmasq_has_dhcp6" ] && DHCPv6CAPABLE=1 || DHCPv6CAPABLE=0
 
 
 	if [ -x /usr/sbin/odhcpd ] && [ -x /etc/init.d/odhcpd ] ; then
@@ -1015,7 +1047,6 @@ dnsmasq_start()
 	append_bool "$cfg" allservers "--all-servers"
 	append_bool "$cfg" noping "--no-ping"
 	append_bool "$cfg" rapidcommit "--dhcp-rapid-commit"
-	append_bool "$cfg" scriptarp "--script-arp"
 
 	# deprecate or remove filter-X in favor of filter-rr?
 	append_bool "$cfg" filter_aaaa "--filter-AAAA"
@@ -1094,9 +1125,15 @@ dnsmasq_start()
 		ADD_LOCAL_FQDN="$ADD_LOCAL_HOSTNAME"
 	fi
 
+	local scriptarp
+	config_get_bool scriptarp "$cfg" scriptarp 0
 	config_get user_dhcpscript $cfg dhcpscript
 	if has_handler || [ -n "$user_dhcpscript" ]; then
 		xappend "--dhcp-script=$DHCPSCRIPT"
+		if [ "$scriptarp" -gt 0 ] || has_neigh_handler; then
+			xappend "--script-arp"
+		fi
+	elif [ "$scriptarp" -gt 0 ]; then
 		xappend "--script-arp"
 	fi
 
@@ -1253,8 +1290,18 @@ dnsmasq_start()
 		fi
 	done
 
-	mv -f "$CONFIGFILE_TMP" "$CONFIGFILE"
-	mv -f "$HOSTFILE_TMP" "$HOSTFILE"
+	if [ -f "$CONFIGFILE" ] && cmp -s "$CONFIGFILE_TMP" "$CONFIGFILE"; then
+		rm -f "$CONFIGFILE_TMP"
+	else
+		mv -f "$CONFIGFILE_TMP" "$CONFIGFILE"
+		: > /var/run/dnsmasq/.restarting
+	fi
+	if [ -f "$HOSTFILE" ] && cmp -s "$HOSTFILE_TMP" "$HOSTFILE"; then
+		rm -f "$HOSTFILE_TMP"
+	else
+		mv -f "$HOSTFILE_TMP" "$HOSTFILE"
+	fi
+	rm -f /var/run/dnsmasq/dnsmasq."${cfg}".pid
 
 	[ "$localuse" -gt 0 ] && {
 		rm -f /tmp/resolv.conf
@@ -1271,7 +1318,7 @@ dnsmasq_start()
 	config_list_foreach "$cfg" addnmount append_extramount
 
 	procd_open_instance $cfg
-	procd_set_param command $PROG -C $CONFIGFILE -k -x /var/run/dnsmasq/dnsmasq."${cfg}".pid
+	procd_set_param command $PROG -C $CONFIGFILE -k --pid-file=
 	procd_set_param file $CONFIGFILE
 	[ -n "$user_dhcpscript" ] && procd_set_param env USER_DHCPSCRIPT="$user_dhcpscript"
 	procd_set_param respawn
@@ -1297,6 +1344,7 @@ dnsmasq_start()
 
 	config_get_bool dns_redirect "$cfg" dns_redirect 0
 	config_get dns_port "$cfg" port 53
+	nftables_clear
 	if [ "$dns_redirect" = 1 ]; then
 		nft add table inet dnsmasq
 		nft add chain inet dnsmasq prerouting "{ type nat hook prerouting priority -95; policy accept; }"
@@ -1396,9 +1444,13 @@ start_service() {
 }
 
 reload_service() {
-	nftables_clear
+	rm -f /var/run/dnsmasq/.restarting
 	rc_procd start_service "$@"
-	procd_send_signal dnsmasq "$@"
+	if [ -e /var/run/dnsmasq/.restarting ]; then
+		rm -f /var/run/dnsmasq/.restarting
+	else
+		procd_send_signal dnsmasq "$@"
+	fi
 }
 
 stop_service() {

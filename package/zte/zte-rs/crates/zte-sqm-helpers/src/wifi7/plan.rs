@@ -278,7 +278,7 @@ impl Wifi7Context {
         // to legal non-DFS fixed channels instead of hard-refusing.
         let low_ht = upgrade_low_htmode
             .as_deref()
-            .unwrap_or_else(|| low.get_option("htmode").unwrap_or("EHT40"));
+            .unwrap_or_else(|| low.get_option("htmode").unwrap_or("EHT20"));
         let low_cc = low.get_option("country").unwrap_or("CN");
         let low_raw_ch = low.get_option("channel").unwrap_or("");
         let (low_resolved, low_needs_pin) =
@@ -1020,6 +1020,20 @@ impl Wifi7Context {
         base_doc
             .sections
             .retain(|s| s.name.as_deref() != Some(SECTION));
+        for sec in &mut base_doc.sections {
+            if sec.stype == "wifi-device" && sec.id() == low_dev {
+                match sec.get_option("htmode") {
+                    None | Some("") => set_section_option(sec, "htmode", "EHT20"),
+                    Some(ht) if ht.eq_ignore_ascii_case("EHT40") => {
+                        set_section_option(sec, "htmode", "EHT20");
+                    }
+                    Some(ht) if ht.eq_ignore_ascii_case("HE40") => {
+                        set_section_option(sec, "htmode", "HE20");
+                    }
+                    _ => {}
+                }
+            }
+        }
         let mut used_names: HashSet<String> = base_doc
             .sections
             .iter()
@@ -1087,7 +1101,7 @@ pub(super) fn resolve_lowlat_copy_opts(
     let resolved_dtim = parse_dtim(chosen_sec)
         .or_else(|| parse_dtim(other_sec))
         .map(|n| n.to_string())
-        .unwrap_or_else(|| "1".to_string());
+        .unwrap_or_else(|| "2".to_string());
     out.push(("dtim_period".to_string(), resolved_dtim));
 
     let parse_uapsd = |sec: &UciOrderedSection| -> Option<(String, String)> {
@@ -1216,7 +1230,7 @@ fn validate_split_eligible(doc: &UciDoc, sec: &UciOrderedSection) -> Result<(Str
         if !radio.is_enabled() { return Err(format!("受管 MLO 绑定的射频 {id} 已禁用，无法安全拆分")); }
         if radio.get_option("type") != Some("mac80211") { return Err(format!("受管 MLO 绑定的射频 {id} 类型异常，无法安全拆分")); }
         let band = match radio.get_option("band") { Some(b @ ("2g" | "5g")) => b, _ => return Err("受管 MLO 未同时绑定有效的 2.4G 和 5G 射频".to_string()) };
-        let _ = resolve_safe_mlo_channel(band, radio.get_option("htmode").unwrap_or(if band == "2g" { "EHT40" } else { "EHT160" }), radio.get_option("country").unwrap_or("CN"), radio.get_option("channel").unwrap_or(""));
+        let _ = resolve_safe_mlo_channel(band, radio.get_option("htmode").unwrap_or(if band == "2g" { "EHT20" } else { "EHT160" }), radio.get_option("country").unwrap_or("CN"), radio.get_option("channel").unwrap_or(""));
         if band == "2g" { low_dev = Some(id.to_string()); } else { high_dev = Some(id.to_string()); }
     }
     let (Some(low), Some(high)) = (low_dev, high_dev) else { return Err("受管 MLO 未同时绑定有效的 2.4G 和 5G 射频".to_string()) };

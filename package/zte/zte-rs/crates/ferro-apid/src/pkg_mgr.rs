@@ -16,7 +16,6 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::thread;
 
 use ferro_common::atomic_io::write_atomic_str;
 use ferro_common::flock::FileLock;
@@ -134,16 +133,29 @@ fn spawn_pkg_restore_manual() -> Result<(), String> {
             Ok(())
         });
     }
-    let mut child = cmd
+    let child = cmd
         .spawn()
         .map_err(|e| format!("启动 {FERRO_PKG_RESTORE_BIN} 失败: {e}"))?;
-    let _ = thread::Builder::new()
-        .name("ferro-pkg-restore-reap".to_string())
-        .stack_size(128 * 1024)
-        .spawn(move || {
-            let _ = child.wait();
-        });
+    crate::infra::sys::reap_child(child);
     Ok(())
+}
+
+/// Remove transient `/tmp/cache/apk/APKINDEX.*.tar.gz` index archives after APK
+/// `update` / `install` / `remove` / `upload` operations to reclaim ~980 KiB of tmpfs RAM.
+fn cleanup_apk_tmp_index_cache(sysroot: Option<&Path>) {
+    let cache_dir = resolve_path(sysroot, "/tmp/cache/apk");
+    let Ok(entries) = fs::read_dir(&cache_dir) else {
+        return;
+    };
+    for ent in entries.flatten() {
+        let fname = ent.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        if name.starts_with("APKINDEX.") && name.ends_with(".tar.gz") {
+            let _ = fs::remove_file(ent.path());
+        }
+    }
 }
 
 fn is_failed_restore_item(status: PkgItemStatus) -> bool {
@@ -522,6 +534,54 @@ pub const CURATED_CATALOG: &[CuratedPkg] = &[
         install_pkgs: &["adguardhome"],
         tags: "去广告 拦截 dns 隐私",
     },
+    CuratedPkg {
+        name: "mosdns",
+        zh_name: "MosDNS 分流解析",
+        zh_desc: "基于规则的高并发 DNS 国内外分流与防污染转发引擎",
+        category: "proxy_sec",
+        install_pkgs: &["mosdns"],
+        tags: "dns 分流 防污染 mosdns 解析",
+    },
+    CuratedPkg {
+        name: "lucky",
+        zh_name: "Lucky 端口转发与反代",
+        zh_desc: "集成动态域名、反向代理、自动证书签发与端口转发的一体化网关工具",
+        category: "mesh_remote",
+        install_pkgs: &["lucky"],
+        tags: "反向代理 端口转发 ddns 证书 公网 lucky",
+    },
+    CuratedPkg {
+        name: "openlist",
+        zh_name: "OpenList 网盘挂载",
+        zh_desc: "多网盘统一挂载、WebDAV 共享与局域网影音直连服务",
+        category: "storage_dl",
+        install_pkgs: &["openlist"],
+        tags: "网盘 挂载 webdav 影音 alist openlist",
+    },
+    CuratedPkg {
+        name: "dockerd",
+        zh_name: "Docker 容器运行时",
+        zh_desc: "标准 OCI 容器引擎守护服务，支持运行轻量级自建服务容器",
+        category: "net_tools",
+        install_pkgs: &["dockerd"],
+        tags: "docker 容器 虚拟化 镜像",
+    },
+    CuratedPkg {
+        name: "netdata",
+        zh_name: "Netdata 实时遥测",
+        zh_desc: "高精度秒级系统资源、网络栈与硬件指标可视化监控面板",
+        category: "net_tools",
+        install_pkgs: &["netdata"],
+        tags: "监控 遥测 性能 图表 netdata",
+    },
+    CuratedPkg {
+        name: "udpxy",
+        zh_name: "udpxy 组播转单播",
+        zh_desc: "将运营商组播 IPTV 节目流转为 HTTP 单播流，供内网终端流畅播放",
+        category: "net_tools",
+        install_pkgs: &["udpxy"],
+        tags: "iptv 组播 单播 电视 直播 udpxy",
+    },
 ];
 
 pub fn pkg_zh_meta(name: &str, raw_desc: &str) -> (String, String, &'static str) {
@@ -563,6 +623,7 @@ pub fn pkg_zh_meta(name: &str, raw_desc: &str) -> (String, String, &'static str)
         "jq" => Some(("JSON 命令行解析器", "脚本与接口调试常用的 JSON 处理工具", "net_tools")),
         "curl" => Some(("cURL 网络请求工具", "命令行 HTTP/HTTPS 下载与接口测试工具", "net_tools")),
         "bash" => Some(("Bash 增强终端壳", "功能完整的命令行 Shell 环境", "net_tools")),
+        "alist" => Some(("AList / OpenList 网盘挂载", "多网盘统一挂载与 WebDAV 局域网共享服务", "storage_dl")),
         "libstdcpp6" => Some(("C++ 标准运行库", "prplMesh 等 C++ 插件必需的系统运行库（官方签名源）", "system_core")),
         _ => None,
     };
@@ -875,6 +936,14 @@ pub fn split_apk_name_version(pkg_ver: &str) -> (&str, &str) {
 
 /// Parse `apk search -v <query>` lines (`pkg-1.2.3-r1 - Short description`).
 pub fn parse_apk_search_output(raw: &str, installed_set: &HashSet<String>) -> Vec<ApkSearchHit> {
+    parse_apk_search_output_limit(raw, installed_set, 120)
+}
+
+fn parse_apk_search_output_limit(
+    raw: &str,
+    installed_set: &HashSet<String>,
+    max_hits: usize,
+) -> Vec<ApkSearchHit> {
     let mut hits = Vec::new();
     for line in raw.lines() {
         let t = line.trim();
@@ -898,11 +967,76 @@ pub fn parse_apk_search_output(raw: &str, installed_set: &HashSet<String>) -> Ve
             version: version.to_string(),
             description: desc.to_string(),
         });
-        if hits.len() >= 120 {
+        if hits.len() >= max_hits {
             break;
         }
     }
     hits
+}
+
+fn read_non_custom_apk_repos(sysroot: Option<&Path>) -> Vec<String> {
+    let mut repos = Vec::new();
+    let main_file = resolve_path(sysroot, "/etc/apk/repositories");
+    if main_file.is_file() {
+        if let Ok(txt) = fs::read_to_string(&main_file) {
+            for l in txt.lines() {
+                let t = l.trim();
+                if !t.is_empty() && !t.starts_with('#') {
+                    repos.push(t.to_string());
+                }
+            }
+        }
+    }
+    let dir = resolve_path(sysroot, "/etc/apk/repositories.d");
+    if dir.is_dir() {
+        if let Ok(rd) = fs::read_dir(&dir) {
+            let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            files.sort();
+            for f in files {
+                if f.file_name().and_then(|n| n.to_str()) == Some("customfeeds.list") {
+                    continue;
+                }
+                if let Ok(txt) = fs::read_to_string(&f) {
+                    for l in txt.lines() {
+                        let t = l.trim();
+                        if !t.is_empty() && !t.starts_with('#') {
+                            repos.push(t.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    repos
+}
+
+fn is_valid_repo_url(url: &str) -> bool {
+    let has_scheme = url.starts_with("https://")
+        || url.starts_with("http://")
+        || url.starts_with("file://");
+    has_scheme
+        && url.len() <= 256
+        && !url.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(
+                    c,
+                    ';' | '|' | '&' | '$' | '`' | '<' | '>' | '\\' | '"' | '\''
+                )
+        })
+}
+
+fn is_valid_uploaded_apk_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".apk")
+        && name.len() >= 5
+        && name.len() <= 128
+        && !name.starts_with('-')
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
 }
 
 fn read_apk_repos(sysroot: Option<&Path>) -> Vec<String> {
@@ -1260,6 +1394,7 @@ pub fn handle_system_packages_post(
             } else {
                 (0, "OK: offline sysroot apk index updated".to_string(), false)
             };
+            cleanup_apk_tmp_index_cache(sysroot);
             let mut w = JsonWriter::with_capacity(output.len() + 256);
             w.begin_obj();
             w.kv_bool("ok", exit_code == 0);
@@ -1495,6 +1630,7 @@ pub fn handle_system_packages_post(
                     (0, format!("OK: offline sysroot installed {pkg_joined}"), false)
                 }
             };
+            cleanup_apk_tmp_index_cache(sysroot);
 
             if exit_code == 0
                 && sysroot.is_none()
@@ -1589,6 +1725,7 @@ pub fn handle_system_packages_post(
                     (0, format!("OK: offline sysroot removed {pkg}"), false)
                 }
             };
+            cleanup_apk_tmp_index_cache(sysroot);
 
             if exit_code == 0 {
                 clear_app_enabled_on_remove(sysroot, &pkg);
@@ -1656,13 +1793,409 @@ pub fn handle_system_packages_post(
             w.end_obj();
             HttpResponse::json(200, w.into_string())
         }
+        "list_available" => {
+            let query = extract_json_string(&body, "query")
+                .or_else(|| extract_json_string(&body, "keyword"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if !query.is_empty() && !is_valid_search_query(&query) {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "请输入有效的中文或英文搜索关键词（1–96 字符）",
+                    request_id,
+                );
+            }
+            let max_hits = crate::http::extract_json_u64(&body, "limit")
+                .unwrap_or(300)
+                .clamp(1, 500) as usize;
+
+            let installed_raw =
+                fs::read_to_string(resolve_path(sysroot, "/lib/apk/db/installed"))
+                    .unwrap_or_default();
+            let installed_pkgs = parse_apk_installed_db(&installed_raw);
+            let installed_set = build_installed_set(&installed_pkgs);
+
+            let q_lower = query.to_lowercase();
+            let mut hits: Vec<ApkSearchHit> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+
+            for c in CURATED_CATALOG {
+                let hay = format!("{} {} {} {}", c.name, c.zh_name, c.zh_desc, c.tags).to_lowercase();
+                if (q_lower.is_empty() || hay.contains(&q_lower))
+                    && seen.insert(c.name.to_string())
+                    && hits.len() < max_hits
+                {
+                    hits.push(ApkSearchHit {
+                        name: c.name.to_string(),
+                        version: "软件源".to_string(),
+                        description: c.zh_desc.to_string(),
+                        installed: c.install_pkgs.iter().all(|p| installed_set.contains(*p)),
+                    });
+                }
+            }
+
+            let (exit_code, output, applied_live) = if let Some(root) = sysroot {
+                let mock = fs::read_to_string(root.join("tmp/apk-search.txt")).unwrap_or_default();
+                let filtered: Vec<&str> = if q_lower.is_empty() {
+                    mock.lines().collect()
+                } else {
+                    mock.lines()
+                        .filter(|l| l.to_ascii_lowercase().contains(&q_lower))
+                        .collect()
+                };
+                (0, filtered.join("\n"), false)
+            } else if query.is_empty() {
+                match run_apk_command(&["search", "-v"]) {
+                    Ok((c, out)) => (c, out, true),
+                    Err(_) => (0, String::new(), false),
+                }
+            } else if is_valid_pkg_name(&query) {
+                match run_apk_command(&["search", "-v", &query]) {
+                    Ok((c, out)) => (c, out, true),
+                    Err(_) => (0, String::new(), false),
+                }
+            } else {
+                (0, String::new(), false)
+            };
+
+            for h in parse_apk_search_output_limit(&output, &installed_set, max_hits) {
+                if let Some(existing) = hits.iter_mut().find(|x| x.name == h.name) {
+                    if !h.version.is_empty() {
+                        existing.version = h.version;
+                    }
+                    if !h.description.is_empty() {
+                        existing.description = h.description;
+                    }
+                } else if seen.insert(h.name.clone()) && hits.len() < max_hits {
+                    hits.push(h);
+                }
+            }
+
+            for p in &installed_pkgs {
+                if hits.len() >= max_hits {
+                    break;
+                }
+                let (zn, zd, _) = pkg_zh_meta(&p.name, &p.description);
+                let hay = format!("{} {} {} {}", p.name, zn, zd, p.description).to_lowercase();
+                if (q_lower.is_empty() || hay.contains(&q_lower)) && seen.insert(p.name.clone()) {
+                    hits.push(ApkSearchHit {
+                        name: p.name.clone(),
+                        version: p.version.clone(),
+                        description: p.description.clone(),
+                        installed: true,
+                    });
+                }
+            }
+
+            let mut w = JsonWriter::with_capacity(hits.len() * 160 + 512);
+            w.begin_obj();
+            w.kv_bool("ok", true);
+            w.kv_str("board_id", &board.board_id);
+            w.kv_str("compatible", &board.compatible);
+            w.kv_str("action", "list_available");
+            w.kv_str("query", &query);
+            w.kv_u64("count", hits.len() as u64);
+            w.kv_i64("exit_code", exit_code as i64);
+            w.kv_bool("applied_live", applied_live);
+            w.key_arr("results");
+            for h in &hits {
+                let (zh_name, zh_desc, category) = pkg_zh_meta(&h.name, &h.description);
+                let install_pkgs: &[&str] = CURATED_CATALOG
+                    .iter()
+                    .find(|c| c.name == h.name)
+                    .map(|c| c.install_pkgs)
+                    .unwrap_or(&[]);
+                w.begin_obj();
+                w.kv_str("name", &h.name);
+                w.kv_str("version", &h.version);
+                w.kv_str("description", &h.description);
+                w.kv_str("zh_name", &zh_name);
+                w.kv_str("zh_desc", &zh_desc);
+                w.kv_str("category", category);
+                w.kv_bool("installed", h.installed);
+                if !install_pkgs.is_empty() {
+                    w.key_arr("install_pkgs");
+                    for ip in install_pkgs {
+                        w.val_str(ip);
+                    }
+                    w.end_arr();
+                }
+                w.end_obj();
+            }
+            w.end_arr();
+            w.end_obj();
+            HttpResponse::json(200, w.into_string())
+        }
+        "save_repos" => {
+            let parsed = match ferro_json::parse(&body) {
+                Ok(v) => v,
+                Err(_) => {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "invalid JSON body",
+                        request_id,
+                    );
+                }
+            };
+            let Some(arr) = parsed
+                .as_obj()
+                .and_then(|o| o.iter().find(|(k, _)| k == "repositories"))
+                .and_then(|(_, v)| match v {
+                    JsonValue::Array(items) => Some(items),
+                    _ => None,
+                })
+            else {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "repositories array is required",
+                    request_id,
+                );
+            };
+            if arr.len() > 16 {
+                return HttpResponse::error_json(
+                    400,
+                    "VALIDATION_ERROR",
+                    "软件源地址数量不能超过 16 条",
+                    request_id,
+                );
+            }
+            let mut clean_repos: Vec<String> = Vec::new();
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "repositories entries must be URL strings",
+                        request_id,
+                    );
+                };
+                let t = s.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    continue;
+                }
+                if !is_valid_repo_url(t) {
+                    return HttpResponse::error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        &format!("无效的软件源地址: {t}"),
+                        request_id,
+                    );
+                }
+                if !clean_repos.iter().any(|x| x == t) {
+                    clean_repos.push(t.to_string());
+                }
+            }
+
+            let _apk_flock = match acquire_apk_file_lock(sysroot) {
+                Ok(g) => g,
+                Err(e) => return HttpResponse::error_json(500, "APK_LOCK_ERROR", &e, request_id),
+            };
+            let base_repos = read_non_custom_apk_repos(sysroot);
+            let base_set: HashSet<&str> = base_repos.iter().map(|s| s.as_str()).collect();
+            let custom_only: Vec<&str> = clean_repos
+                .iter()
+                .map(|s| s.as_str())
+                .filter(|u| !base_set.contains(u))
+                .collect();
+
+            let repo_dir = resolve_path(sysroot, "/etc/apk/repositories.d");
+            if let Err(e) = fs::create_dir_all(&repo_dir) {
+                return HttpResponse::error_json(
+                    500,
+                    "IO_ERROR",
+                    &format!("无法创建软件源目录 {}: {e}", repo_dir.display()),
+                    request_id,
+                );
+            }
+            let custom_path = repo_dir.join("customfeeds.list");
+            if custom_only.is_empty() {
+                let _ = fs::remove_file(&custom_path);
+            } else {
+                let mut content = String::from("# FerroOS user custom APK repositories\n");
+                for u in &custom_only {
+                    content.push_str(u);
+                    content.push('\n');
+                }
+                if let Err(e) = write_atomic_str(&custom_path, &content, 0o644) {
+                    return HttpResponse::error_json(
+                        500,
+                        "IO_ERROR",
+                        &format!("写入自定义软件源失败: {e}"),
+                        request_id,
+                    );
+                }
+            }
+
+            let all_repos = read_apk_repos(sysroot);
+            let mut w = JsonWriter::with_capacity(512);
+            w.begin_obj();
+            w.kv_bool("ok", true);
+            w.kv_str("board_id", &board.board_id);
+            w.kv_str("compatible", &board.compatible);
+            w.kv_str("action", "save_repos");
+            w.kv_u64("custom_count", custom_only.len() as u64);
+            w.key_arr("repositories");
+            for r in &all_repos {
+                w.val_str(r);
+            }
+            w.end_arr();
+            w.kv_str("message", "自定义软件源已保存");
+            w.end_obj();
+            HttpResponse::json(200, w.into_string())
+        }
         _ => HttpResponse::error_json(
             400,
             "VALIDATION_ERROR",
-            "action must be update, search, install, remove, retry_restore, or dismiss_restore",
+            "action must be update, search, list_available, save_repos, install, remove, retry_restore, or dismiss_restore",
             request_id,
         ),
     }
+}
+
+/// `POST /api/system/packages/upload?filename=<name>.apk` — upload & install a local `.apk` archive.
+pub fn handle_system_packages_upload(
+    req: &HttpRequest,
+    sysroot: Option<&Path>,
+    board: &BoardCapabilities,
+    request_id: &str,
+) -> HttpResponse {
+    let raw_name = req
+        .query_param_decoded("filename")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let base_name = raw_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if !is_valid_uploaded_apk_filename(&base_name) {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "文件名无效，仅支持字母、数字、点、下划线、加号与连字符组成的 .apk 软件包",
+            request_id,
+        );
+    }
+    if req.body.is_empty() {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "上传的 .apk 软件包内容为空",
+            request_id,
+        );
+    }
+    if req.body.len() > crate::http::MAX_PKG_UPLOAD_BYTES {
+        return HttpResponse::error_json(
+            413,
+            "VALIDATION_ERROR",
+            "上传的 .apk 软件包超过 64 MiB 安全上限",
+            request_id,
+        );
+    }
+
+    let _guard = APK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _apk_flock = match acquire_apk_file_lock(sysroot) {
+        Ok(g) => g,
+        Err(e) => return HttpResponse::error_json(500, "APK_LOCK_ERROR", &e, request_id),
+    };
+
+    if sysroot.is_none() {
+        let need_overlay = MIN_OVERLAY_FREE_BYTES_APK.saturating_add((req.body.len() as u64) / 2);
+        let avail_opt = crate::live_hw::fs_avail_bytes(Path::new("/overlay"))
+            .or_else(|| crate::live_hw::fs_avail_bytes(Path::new("/")));
+        if let Some(avail) = avail_opt {
+            if avail < need_overlay {
+                return HttpResponse::error_json(
+                    507,
+                    "INSUFFICIENT_SPACE",
+                    &format!(
+                        "闪存可用空间不足 {} MiB（当前剩余 {} MiB），已中止本地安装",
+                        need_overlay / (1024 * 1024),
+                        avail / (1024 * 1024)
+                    ),
+                    request_id,
+                );
+            }
+        }
+    }
+
+    let stage_dir = resolve_path(sysroot, "/tmp/ferro-apk-upload");
+    if let Err(e) = fs::create_dir_all(&stage_dir) {
+        return HttpResponse::error_json(
+            500,
+            "IO_ERROR",
+            &format!("无法创建临时上传目录: {e}"),
+            request_id,
+        );
+    }
+    let stage_path = stage_dir.join(&base_name);
+    let _ = fs::remove_file(&stage_path);
+    if let Err(e) = fs::write(&stage_path, &req.body) {
+        let _ = fs::remove_file(&stage_path);
+        return HttpResponse::error_json(
+            500,
+            "IO_ERROR",
+            &format!("写入临时软件包失败: {e}"),
+            request_id,
+        );
+    }
+
+    let stage_str = stage_path.to_string_lossy().into_owned();
+    let (exit_code, output, applied_live) = if sysroot.is_none() {
+        let res = run_apk_command(&["add", "--allow-untrusted", "--", &stage_str]);
+        let _ = fs::remove_file(&stage_path);
+        match res {
+            Ok((c, out)) => (c, out, true),
+            Err(e) => return HttpResponse::error_json(500, "APK_ERROR", &e, request_id),
+        }
+    } else {
+        let sz = req.body.len();
+        let _ = fs::remove_file(&stage_path);
+        (
+            0,
+            format!("OK: offline sysroot installed uploaded archive {base_name} ({sz} bytes)"),
+            false,
+        )
+    };
+    cleanup_apk_tmp_index_cache(sysroot);
+
+    if exit_code == 0 && sysroot.is_none() {
+        let lower = base_name.to_ascii_lowercase();
+        for watched in ["sing-box", "xray-core", "xray", "mihomo", "frpc", "lucky"] {
+            if lower.starts_with(watched) {
+                crate::app_store::write_reconcile_trigger(None, watched);
+                break;
+            }
+        }
+    }
+
+    let mut w = JsonWriter::with_capacity(output.len() + 256);
+    w.begin_obj();
+    w.kv_bool("ok", exit_code == 0);
+    w.kv_str("board_id", &board.board_id);
+    w.kv_str("compatible", &board.compatible);
+    w.kv_str("action", "upload_install");
+    w.kv_str("filename", &base_name);
+    w.kv_u64("size_bytes", req.body.len() as u64);
+    w.kv_i64("exit_code", exit_code as i64);
+    w.kv_bool("applied_live", applied_live);
+    w.kv_str("output", &output);
+    w.kv_str(
+        "message",
+        if exit_code == 0 {
+            "本地 .apk 软件包安装完成"
+        } else {
+            "本地 .apk 软件包安装失败"
+        },
+    );
+    w.end_obj();
+    HttpResponse::json(200, w.into_string())
 }
 
 #[cfg(test)]
@@ -2273,6 +2806,80 @@ P:miniupnpd-nftables\nV:2.3.7-r1\np:miniupnpd=2.3.7-r1 cmd:miniupnpd\nF:etc/init
         let rc = String::from_utf8_lossy(&r_clean.body);
         assert!(rc.contains(r#""has_warnings":false"#), "{rc}");
         assert!(rc.contains(r#""health":"Healthy""#), "{rc}");
+
+        // 8. POST list_available, save_repos, and /api/system/packages/upload
+        let list_res = handle_system_packages_post(
+            &make_req(r#"{"action":"list_available"}"#),
+            Some(&dir),
+            &board,
+            "r-list",
+        );
+        assert_eq!(list_res.status, 200);
+        let list_s = String::from_utf8_lossy(&list_res.body);
+        assert!(list_s.contains(r#""action":"list_available""#), "{list_s}");
+        assert!(list_s.contains(r#""name":"mosdns""#), "{list_s}");
+
+        let save_repos_res = handle_system_packages_post(
+            &make_req(
+                r#"{"action":"save_repos","repositories":["https://downloads.openwrt.org/releases/25.12/packages/aarch64_cortex-a53/packages/packages.adb"]}"#,
+            ),
+            Some(&dir),
+            &board,
+            "r-repos",
+        );
+        assert_eq!(save_repos_res.status, 200);
+        let sr_s = String::from_utf8_lossy(&save_repos_res.body);
+        assert!(sr_s.contains(r#""action":"save_repos""#), "{sr_s}");
+        assert!(dir.join("etc/apk/repositories.d/customfeeds.list").exists());
+
+        let bad_repo_res = handle_system_packages_post(
+            &make_req(r#"{"action":"save_repos","repositories":["ftp://bad.example.com/repo"]}"#),
+            Some(&dir),
+            &board,
+            "r-bad-repo",
+        );
+        assert_eq!(bad_repo_res.status, 400);
+
+        let upload_req = HttpRequest {
+            method: "POST".to_string(),
+            target: "/api/system/packages/upload?filename=mosdns-5.3.3-r1.apk&size=16".to_string(),
+            path: "/api/system/packages/upload".to_string(),
+            query: "filename=mosdns-5.3.3-r1.apk&size=16".to_string(),
+            headers: BTreeMap::new(),
+            body: b"FAKE_APK_PAYLOAD".to_vec(),
+        };
+        let up_res = handle_system_packages_upload(&upload_req, Some(&dir), &board, "r-upload");
+        assert_eq!(up_res.status, 200);
+        let up_s = String::from_utf8_lossy(&up_res.body);
+        assert!(up_s.contains(r#""action":"upload_install""#), "{up_s}");
+        assert!(!dir.join("tmp/ferro-apk-upload/mosdns-5.3.3-r1.apk").exists());
+
+        let bad_up_req = HttpRequest {
+            query: "filename=../../evil.sh".to_string(),
+            ..upload_req
+        };
+        assert_eq!(
+            handle_system_packages_upload(&bad_up_req, Some(&dir), &board, "r-bad-up").status,
+            400
+        );
+
+        // 9. APK update / install / remove / upload cleans `/tmp/cache/apk/APKINDEX.*.tar.gz`
+        let apk_cache = dir.join("tmp/cache/apk");
+        fs::create_dir_all(&apk_cache).unwrap();
+        fs::write(apk_cache.join("APKINDEX.a1b2c3d4.tar.gz"), b"index-bytes").unwrap();
+        fs::write(apk_cache.join("keep-other.dat"), b"keep").unwrap();
+        assert_eq!(
+            handle_system_packages_post(
+                &make_req(r#"{"action":"update"}"#),
+                Some(&dir),
+                &board,
+                "r-upd-clean",
+            )
+            .status,
+            200
+        );
+        assert!(!apk_cache.join("APKINDEX.a1b2c3d4.tar.gz").exists());
+        assert!(apk_cache.join("keep-other.dat").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

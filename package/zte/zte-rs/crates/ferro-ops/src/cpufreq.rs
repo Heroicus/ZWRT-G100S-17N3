@@ -134,30 +134,7 @@ pub fn load_cpufreq_config(root: &Path) -> Result<CpufreqConfig, String> {
     Ok(cfg)
 }
 
-fn verify_freq_readback(
-    root: &Path,
-    sysfs: &dyn CpufreqSysfs,
-    policy: &Path,
-    freq_path: &Path,
-    expected: u64,
-) -> Result<(), String> {
-    let raw = sysfs
-        .read_to_string(freq_path)
-        .map_err(|e| format!("failed reading {}: {e}", freq_path.display()))?;
-    let actual: u64 = raw
-        .trim()
-        .parse()
-        .map_err(|_| format!("non-numeric readback '{}' from {}", raw.trim(), freq_path.display()))?;
-    if actual == expected {
-        return Ok(());
-    }
-    let is_policy0 = policy.file_name().and_then(|s| s.to_str()) == Some("policy0");
-    if !is_policy0 || actual >= expected {
-        return Err(format!(
-            "frequency readback mismatch on {}: expected {expected}, got {actual}",
-            freq_path.display()
-        ));
-    }
+fn matches_thermal_ceiling(root: &Path, sysfs: &dyn CpufreqSysfs, actual: u64) -> bool {
     for cdev in sysfs.list_cooling_devices(root).unwrap_or_default() {
         let Ok(ctype) = sysfs.read_to_string(&cdev.join("type")) else {
             continue;
@@ -176,9 +153,52 @@ fn verify_freq_readback(
         };
         if let Ok(state) = cur_st.trim().parse::<u32>() {
             if thermal_state_ceiling_khz(state) == Some(actual) {
-                return Ok(());
+                return true;
             }
         }
+    }
+    false
+}
+
+fn verify_freq_readback(
+    root: &Path,
+    sysfs: &dyn CpufreqSysfs,
+    policy: &Path,
+    freq_path: &Path,
+    expected: u64,
+) -> Result<(), String> {
+    let is_policy0 = policy.file_name().and_then(|s| s.to_str()) == Some("policy0");
+    let mut actual = 0u64;
+
+    // Bounded 10 x 5ms retry waiting for Linux kernel `system_wq` asynchronous
+    // `policy->update` work (`store_scaling_min_freq`) to commit (`L08`).
+    for attempt in 0..=10 {
+        let raw = sysfs
+            .read_to_string(freq_path)
+            .map_err(|e| format!("failed reading {}: {e}", freq_path.display()))?;
+        actual = raw.trim().parse().map_err(|_| {
+            format!(
+                "non-numeric readback '{}' from {}",
+                raw.trim(),
+                freq_path.display()
+            )
+        })?;
+        if actual == expected {
+            return Ok(());
+        }
+        if is_policy0 && actual < expected && matches_thermal_ceiling(root, sysfs, actual) {
+            return Ok(());
+        }
+        if attempt < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    if !is_policy0 || actual >= expected {
+        return Err(format!(
+            "frequency readback mismatch on {}: expected {expected}, got {actual}",
+            freq_path.display()
+        ));
     }
     Err(format!(
         "frequency readback mismatch on {}: expected {expected}, got {actual} (no matching thermal ceiling)",
@@ -530,6 +550,64 @@ mod tests {
             "schedutil"
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tolerates_async_system_wq_scaling_min_freq_readback_lag() {
+        use std::cell::Cell;
+
+        struct DelayedMinFreqSysfs {
+            pending_min: Cell<Option<u64>>,
+            stale_reads_left: Cell<u32>,
+        }
+        impl CpufreqSysfs for DelayedMinFreqSysfs {
+            fn list_policies(&self, root: &Path) -> io::Result<Vec<PathBuf>> {
+                RealCpufreqSysfs.list_policies(root)
+            }
+            fn read_to_string(&self, path: &Path) -> io::Result<String> {
+                if path.file_name().and_then(|s| s.to_str()) == Some("scaling_min_freq") {
+                    if let Some(target) = self.pending_min.get() {
+                        let rem = self.stale_reads_left.get();
+                        if rem > 0 {
+                            self.stale_reads_left.set(rem - 1);
+                            return Ok("500000\n".to_string());
+                        }
+                        let _ = fs::write(path, format!("{target}\n"));
+                        self.pending_min.set(None);
+                    }
+                }
+                RealCpufreqSysfs.read_to_string(path)
+            }
+            fn write_line(&self, path: &Path, val: &str) -> io::Result<()> {
+                if path.file_name().and_then(|s| s.to_str()) == Some("scaling_min_freq") {
+                    if let Ok(req) = val.trim().parse::<u64>() {
+                        self.pending_min.set(Some(req));
+                        return Ok(());
+                    }
+                }
+                RealCpufreqSysfs.write_line(path, val)
+            }
+            fn list_cooling_devices(&self, root: &Path) -> io::Result<Vec<PathBuf>> {
+                RealCpufreqSysfs.list_cooling_devices(root)
+            }
+        }
+
+        let root = temp_root("async-min");
+        setup_policy0(&root, 500_000, 1_200_000, "performance", 0);
+        fs::create_dir_all(root.join("etc/config")).unwrap();
+        fs::write(
+            root.join("etc/config/cpufreq"),
+            "config cpufreq\n\toption governor 'performance'\n\toption minfreq '900000'\n\toption maxfreq '1200000'\n",
+        )
+        .unwrap();
+
+        let delayed = DelayedMinFreqSysfs {
+            pending_min: Cell::new(None),
+            stale_reads_left: Cell::new(3),
+        };
+        apply_cpufreq(&root, &delayed).expect("bounded 10x5ms retry must absorb system_wq lag");
+        assert_eq!(delayed.stale_reads_left.get(), 0);
         let _ = fs::remove_dir_all(&root);
     }
 }

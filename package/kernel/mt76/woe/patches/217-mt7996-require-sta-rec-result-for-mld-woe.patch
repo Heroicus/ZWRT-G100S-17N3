@@ -23,7 +23,7 @@ the driver return code for normal software forwarding.
  	struct mt7996_vif_link *link;
  	int idx = key->keyidx;
  	u8 *wcid_keyidx;
-+	bool mld_ptk = sta && ieee80211_vif_is_mld(vif) &&
++	bool mld_ptk = sta && vif->type == NL80211_IFTYPE_AP &&
 +		       (key->flags & IEEE80211_KEY_FLAG_PAIRWISE);
 +	bool confirmed = false;
  	bool is_bigtk;
@@ -37,7 +37,7 @@ the driver return code for normal software forwarding.
 +				 &msta_link->wcid, cmd, mld_ptk ? &confirmed : NULL);
  
  	/* hw_key_idx is set before the MCU call, even if it fails. */
--	if (sta && ieee80211_vif_is_mld(vif) &&
+-	if (sta && vif->type == NL80211_IFTYPE_AP &&
 -	    (key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
 -		msta_link->woe_ptk_ready = !err && cmd == SET_KEY &&
 +	if (mld_ptk)

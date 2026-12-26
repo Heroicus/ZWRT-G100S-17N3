@@ -18,7 +18,7 @@ function writePref(key, val) {
 }
 
 const ROOT_ATTR_KEYS = ['theme', 'density', 'viewMode', 'modal', 'drawer', 'cmdkOpen', 'mobileNavOpen'];
-const THEME_COLORS = { dark: '#090B0E', light: '#F4F5F7' };
+const THEME_COLORS = { dark: '#05070E', light: '#EAF0FA' };
 
 function isDesktopViewport() {
   return typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth > 820;
@@ -52,7 +52,7 @@ export function createStore(initial = {}) {
     replayFrame: null,
     blackboxFrames: [],
     route: { domain: 'overview', subRoute: 'overview', hash: '#overview' },
-    theme: readPref('ferro_theme', 'light') === 'dark' ? 'dark' : 'light',
+    theme: readPref('ferro_theme', 'dark') === 'light' ? 'light' : 'dark',
     density: readPref('ferro_density', 'standard') === 'compact' ? 'compact' : 'standard',
     sidebarCollapsed: readPref('ferro_sidebar', '0') === '1',
     mobileNavOpen: false,

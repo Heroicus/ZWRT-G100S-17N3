@@ -173,6 +173,7 @@ preinit_config_board() {
 
 preinit_ip() {
 	[ "$pi_preinit_no_failsafe" = "y" ] && return
+	[ "$pi_preinit_no_failsafe_netmsg" = "y" ] && [ "$pi_preinit_net_messages" != "y" ] && [ "$FAILSAFE" != "true" ] && return
 
 	# if the preinit interface isn't specified and ifname is set in
 	# preinit.arch use that interface
@@ -224,5 +225,10 @@ pi_indicate_preinit() {
 	set_state preinit
 }
 
+preinit_failsafe_ip() {
+	[ -z "$pi_ifname" ] && preinit_ip
+}
+
 boot_hook_add preinit_main preinit_ip
 boot_hook_add preinit_main pi_indicate_preinit
+boot_hook_add failsafe preinit_failsafe_ip

@@ -7,44 +7,23 @@ live, uploaded keys and reuse the existing opt-in gate. Deauthorization
 or a link change invalidates the pending recheck. Never queue a raw STA
 pointer or retain a key across callbacks.
 
---- a/mt7996/mt7996.h
-+++ b/mt7996/mt7996.h
-@@ -279,6 +279,8 @@
- 	struct mt7996_sta_link __rcu *link[IEEE80211_MLD_MAX_NUM_LINKS];
- 	u8 deflink_id;
- 	u8 seclink_id;
-+	bool woe_rekey_allowed;
-+	u32 woe_link_gen;
- 
- 	struct mt7996_vif *vif;
- };
-@@ -304,6 +306,7 @@
- 
- 	u8 mld_group_idx;
- 	u8 mld_remap_idx;
-+	u32 woe_link_gen;
- };
- 
- /* crash-dump */
-@@ -431,6 +434,7 @@
- 	unsigned long woe_poll_last;
- 	atomic_t woe_poll_runs;
- 	atomic_t woe_poll_deferred;
-+	struct wiphy_work woe_rekey_work;
- 	u64 zte_mru_bss;
- 	u8 zte_mru_request;
- 	u8 zte_mru_ack;
-@@ -898,6 +902,7 @@
- void mt7996_mac_reset_work(struct work_struct *work);
- void mt7996_mac_dump_work(struct work_struct *work);
- void mt7996_mac_sta_rc_work(struct work_struct *work);
-+void mt7996_woe_rekey_work(struct wiphy *wiphy, struct wiphy_work *work);
- void mt7996_mac_update_stats(struct mt7996_phy *phy);
- void mt7996_mac_twt_teardown_flow(struct mt7996_dev *dev,
- 				  struct mt7996_vif_link *link,
+diff --git a/mt7996/init.c b/mt7996/init.c
+index 8e8d38a..6086ee5 100644
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -1745,6 +1745,7 @@ int mt7996_register_device(struct mt7996_dev *dev)
+ 	dev->phy.mt76 = &dev->mt76.phy;
+ 	dev->mt76.phy.priv = &dev->phy;
+ 	INIT_WORK(&dev->rc_work, mt7996_mac_sta_rc_work);
++	wiphy_work_init(&dev->woe_rekey_work, mt7996_woe_rekey_work);
+ 	INIT_DELAYED_WORK(&dev->mphy.mac_work, mt7996_mac_work);
+ 	INIT_LIST_HEAD(&dev->sta_rc_list);
+ 	INIT_LIST_HEAD(&dev->twt_list);
+diff --git a/mt7996/main.c b/mt7996/main.c
+index 3f0c330..8ceb0c5 100644
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
-@@ -90,6 +90,9 @@
+@@ -90,6 +90,9 @@ static void mt7996_stop_phy(struct mt7996_phy *phy)
  
  static void mt7996_stop(struct ieee80211_hw *hw, bool suspend)
  {
@@ -54,27 +33,27 @@ pointer or retain a key across callbacks.
  }
  
  static inline int get_free_idx(u64 mask, u8 start, u8 end)
-@@ -267,6 +270,7 @@
- 	if (sta && ieee80211_vif_is_mld(vif) && !sta->mlo &&
+@@ -267,6 +270,7 @@ mt7996_set_hw_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 	if (sta && vif->type == NL80211_IFTYPE_AP && !sta->mlo &&
  	    (key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
  		msta_link->woe_ptk_ready = !err && cmd == SET_KEY &&
 +			!(key->flags & IEEE80211_KEY_FLAG_NO_AUTO_TX) &&
  			(key->cipher == WLAN_CIPHER_SUITE_CCMP ||
  			 key->cipher == WLAN_CIPHER_SUITE_CCMP_256 ||
  			 key->cipher == WLAN_CIPHER_SUITE_GCMP ||
-@@ -426,8 +430,10 @@
+@@ -424,8 +428,10 @@ void mt7996_vif_link_remove(struct mt76_phy *mphy, struct ieee80211_vif *vif,
+ 
+ 	if (vif->type == NL80211_IFTYPE_AP && !mlink->offchannel) {
  		mt7996_zte_mru_bss(phy, mlink->idx, false);
- 		if (!ieee80211_vif_is_mld(vif))
- 			mt7996_zte_woe_vif_remove(dev, vif, mlink->band_idx);
--		else if (mlink->band_idx == 1)
-+		else if (mlink->band_idx == 1) {
+-		if (mlink->band_idx <= 1)
++		if (mlink->band_idx <= 1) {
 +			mvif->woe_link_gen++;
  			mt7996_zte_mld5_unpin(vif, link_conf->addr, mlink->idx);
 +		}
+ 		if (!ieee80211_vif_is_mld(vif))
+ 			mt7996_zte_woe_vif_remove(dev, vif, mlink->band_idx);
  	}
- 
- 	if (!mlink->wcid->offchannel)
-@@ -636,11 +642,57 @@
+@@ -636,11 +642,57 @@ out:
  	return ret;
  }
  
@@ -93,7 +72,7 @@ pointer or retain a key across callbacks.
 +	struct mt7996_sta *msta;
 +
 +	if (!sta || sta->mlo || vif->type != NL80211_IFTYPE_AP ||
-+	    !ieee80211_vif_is_mld(vif) || key->keyidx || key->link_id >= 0 ||
++	    key->keyidx || key->link_id >= 0 ||
 +	    !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE) ||
 +	    (key->flags & IEEE80211_KEY_FLAG_NO_AUTO_TX))
 +		return;
@@ -132,7 +111,7 @@ pointer or retain a key across callbacks.
  	unsigned int link_id;
  	unsigned long links;
  	int err = 0;
-@@ -651,6 +703,10 @@
+@@ -651,6 +703,10 @@ static int mt7996_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
  	    (key->flags & IEEE80211_KEY_FLAG_PAIRWISE)) {
  		struct mt7996_sta *msta = (void *)sta->drv_priv;
  
@@ -143,7 +122,7 @@ pointer or retain a key across callbacks.
  		msta->deflink.woe_ptk_ready = false;
  		if (msta->deflink.woe_vport) {
  			mt7996_zte_woe_sta_update(dev, vif, sta, false);
-@@ -709,6 +765,18 @@
+@@ -709,6 +765,18 @@ static int mt7996_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
  	}
  	mutex_unlock(&dev->mt76.mutex);
  
@@ -162,15 +141,15 @@ pointer or retain a key across callbacks.
  	return err;
  }
  
-@@ -1323,6 +1391,7 @@
+@@ -1323,6 +1391,7 @@ mt7996_mac_sta_change_links(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
  	struct mt7996_sta *msta = (void *)sta->drv_priv;
  	int ret;
  
 +	msta->woe_rekey_allowed = false;
- 	if (ieee80211_vif_is_mld(vif) && msta->deflink.woe_vport) {
+ 	if (msta->deflink.woe_vport) {
  		msta->deflink.woe_ptk_ready = false;
  		mt7996_zte_woe_sta_update(dev, vif, sta, false);
-@@ -1478,6 +1547,10 @@
+@@ -1478,6 +1547,10 @@ mt7996_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
  	enum mt76_sta_event ev;
  	int err;
  
@@ -181,14 +160,14 @@ pointer or retain a key across callbacks.
  	if (old_state == IEEE80211_STA_NOTEXIST &&
  	    new_state == IEEE80211_STA_NONE)
  		return mt7996_mac_sta_add(dev, vif, sta);
-@@ -1516,8 +1589,14 @@
+@@ -1516,8 +1589,14 @@ mt7996_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
  	 * an AP MLD must also pass the opt-in per-link gate in zte_woe.c.
  	 */
  	if (!err && ev == MT76_STA_EVENT_AUTHORIZE &&
 -	    vif->type == NL80211_IFTYPE_AP && !sta->mlo)
 +	    vif->type == NL80211_IFTYPE_AP && !sta->mlo) {
  		mt7996_zte_woe_sta_update(dev, vif, sta, true);
-+		if (ieee80211_vif_is_mld(vif) && msta->deflink.woe_vport &&
++		if (msta->deflink.woe_vport &&
 +		    msta->deflink.woe_ptk_ready && !msta->deflink.wcid.hw_key_idx) {
 +			msta->woe_link_gen = msta->vif->woe_link_gen;
 +			msta->woe_rekey_allowed = true;
@@ -197,13 +176,40 @@ pointer or retain a key across callbacks.
  	return err;
  }
  
---- a/mt7996/init.c
-+++ b/mt7996/init.c
-@@ -1745,6 +1745,7 @@
- 	dev->phy.mt76 = &dev->mt76.phy;
- 	dev->mt76.phy.priv = &dev->phy;
- 	INIT_WORK(&dev->rc_work, mt7996_mac_sta_rc_work);
-+	wiphy_work_init(&dev->woe_rekey_work, mt7996_woe_rekey_work);
- 	INIT_DELAYED_WORK(&dev->mphy.mac_work, mt7996_mac_work);
- 	INIT_LIST_HEAD(&dev->sta_rc_list);
- 	INIT_LIST_HEAD(&dev->twt_list);
+diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+index e733d36..a007ae7 100644
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -279,6 +279,8 @@ struct mt7996_sta {
+ 	struct mt7996_sta_link __rcu *link[IEEE80211_MLD_MAX_NUM_LINKS];
+ 	u8 deflink_id;
+ 	u8 seclink_id;
++	bool woe_rekey_allowed;
++	u32 woe_link_gen;
+ 
+ 	struct mt7996_vif *vif;
+ };
+@@ -304,6 +306,7 @@ struct mt7996_vif {
+ 
+ 	u8 mld_group_idx;
+ 	u8 mld_remap_idx;
++	u32 woe_link_gen;
+ };
+ 
+ /* crash-dump */
+@@ -431,6 +434,7 @@ struct mt7996_dev {
+ 	unsigned long woe_poll_last;
+ 	atomic_t woe_poll_runs;
+ 	atomic_t woe_poll_deferred;
++	struct wiphy_work woe_rekey_work;
+ 	u64 zte_mru_bss;
+ 	u8 zte_mru_request;
+ 	u8 zte_mru_ack;
+@@ -898,6 +902,7 @@ void mt7996_mac_work(struct work_struct *work);
+ void mt7996_mac_reset_work(struct work_struct *work);
+ void mt7996_mac_dump_work(struct work_struct *work);
+ void mt7996_mac_sta_rc_work(struct work_struct *work);
++void mt7996_woe_rekey_work(struct wiphy *wiphy, struct wiphy_work *work);
+ void mt7996_mac_update_stats(struct mt7996_phy *phy);
+ void mt7996_mac_twt_teardown_flow(struct mt7996_dev *dev,
+ 				  struct mt7996_vif_link *link,

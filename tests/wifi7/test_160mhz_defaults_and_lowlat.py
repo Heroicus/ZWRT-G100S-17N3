@@ -302,17 +302,16 @@ class Wifi160DefaultsAndLowlatTests(unittest.TestCase):
             self.assertEqual(out.get("ferroos.migration.schema_version"), "14", board)
 
             for radio in ("radio0", "radio1"):
-                for key, expected in mu_edca_for(radio, MU_EDCA_V213).items():
-                    self.assertEqual(out.get(key), expected, f"{board}: {key}")
+                for key in mu_edca_for(radio, MU_EDCA_V213):
+                    self.assertNotIn(key, out, f"{board}: {key}")
                 self.assertIn("he_twt_responder=0", out.get(f"wireless.{radio}.hostapd_options", "").split())
-                self.assert_mu_edca_monotonic_and_legal(out, radio, board)
 
-            self.assertEqual(out.get("wireless.radio1.tx_burst"), "0", board)
-            self.assertEqual(out.get("wireless.radio1.vht_txop_ps"), "0", board)
+            self.assertNotIn("wireless.radio1.tx_burst", out, board)
+            self.assertNotIn("wireless.radio1.vht_txop_ps", out, board)
             self.assertNotIn("wireless.radio0.tx_burst", out)
             self.assertNotIn("wireless.radio0.vht_txop_ps", out)
 
-            self.assertEqual(out.get("wireless.default_radio1.dtim_period"), "1", board)
+            self.assertNotIn("wireless.default_radio1.dtim_period", out, board)
             self.assertEqual(out.get("wireless.default_radio1.uapsd"), "1", board)
             self.assertNotIn("wireless.default_radio0.dtim_period", out)
             self.assertNotIn("wireless.default_radio0.uapsd", out)
@@ -332,6 +331,7 @@ class Wifi160DefaultsAndLowlatTests(unittest.TestCase):
             }
         )
         out_17n6 = self.run_migrate(kv_17n6, board="g100p-17n6")
+        self.assertEqual(out_17n6.get("wireless.radio0.htmode"), "HE20")
         for idx in (0, 1):
             self.assertEqual(out_17n6.get(f"wireless.default_radio{idx}.ssid"), "ZWRT")
             self.assertEqual(out_17n6.get(f"wireless.default_radio{idx}.encryption"), "none")
@@ -424,17 +424,17 @@ class Wifi160DefaultsAndLowlatTests(unittest.TestCase):
         out = run_once()
         self.assertEqual(out.get("ferroos.migration.schema_version"), "14")
         for radio in ("radio0", "radio1"):
-            for key, expected in mu_edca_for(radio, MU_EDCA_V213).items():
-                self.assertEqual(out.get(key), expected, key)
-            self.assert_mu_edca_monotonic_and_legal(out, radio, "v212-upgrade")
+            for key in mu_edca_for(radio, MU_EDCA_V213):
+                self.assertNotIn(key, out, key)
         self.assertEqual(out.get("wireless.radio1.hostapd_options"), "foo=1 he_twt_responder=0")
         self.assertEqual(out.get("wireless.radio0.hostapd_options"), "he_twt_responder=0")
-        self.assertEqual(out.get("wireless.radio1.tx_burst"), "0")
-        self.assertEqual(out.get("wireless.radio1.vht_txop_ps"), "0")
-        self.assertEqual(out.get("wireless.guest_5g.dtim_period"), "1")
+        self.assertNotIn("wireless.radio1.tx_burst", out)
+        self.assertNotIn("wireless.radio1.vht_txop_ps", out)
+        self.assertNotIn("wireless.guest_5g.dtim_period", out)
+        self.assertEqual(out.get("wireless.default_radio1.dtim_period"), "2")
         self.assertEqual(out.get("wireless.guest_5g.uapsd"), "1")
         self.assertEqual(out.get("wireless.default_radio1.uapsd"), "1")
-        # zte_wifi7_mlo is never mutated directly by ferro-migrate
+        # zte_wifi7_mlo credentials/ownership remain preserved across runs
         for state in (out, run_once()):
             self.assertEqual(
                 {k: v for k, v in state.items() if k.startswith("wireless.zte_wifi7_mlo")},
@@ -466,25 +466,33 @@ class Wifi160DefaultsAndLowlatTests(unittest.TestCase):
         self.assertEqual(out_v150.get("wireless.default_radio1.key"), "secret1234")
         self.assertEqual(out_v150.get("wireless.radio1.channel"), "149")
         for radio in ("radio0", "radio1"):
-            for key, expected in mu_edca_for(radio, MU_EDCA_V213).items():
-                self.assertEqual(out_v150.get(key), expected, f"v150-upgrade {key}")
+            for key in mu_edca_for(radio, MU_EDCA_V213):
+                self.assertNotIn(key, out_v150, f"v150-upgrade {key}")
             self.assertEqual(out_v150.get(f"wireless.{radio}.hostapd_options"), "he_twt_responder=0")
-        self.assertEqual(out_v150.get("wireless.radio1.tx_burst"), "0")
-        self.assertEqual(out_v150.get("wireless.radio1.vht_txop_ps"), "0")
-        self.assertEqual(out_v150.get("wireless.default_radio1.dtim_period"), "1")
+        self.assertNotIn("wireless.radio1.tx_burst", out_v150)
+        self.assertNotIn("wireless.radio1.vht_txop_ps", out_v150)
+        self.assertNotIn("wireless.default_radio1.dtim_period", out_v150)
         self.assertEqual(out_v150.get("wireless.default_radio1.uapsd"), "1")
         self.assertNotIn("wireless.default_radio0.dtim_period", out_v150)
         self.assertNotIn("wireless.default_radio0.uapsd", out_v150)
 
-        # 3. Materialized full v2.0/v2.1 legacy MU-EDCA profile smoothly upgrades to v2.1.3
+        # 3. Materialized full v2.0/v2.1/v2.1.3 legacy MU-EDCA profile is cleanly stripped on v6.0.2 upgrade
         kv_v20 = self.factory_wireless()
         kv_v20.update(mu_edca_for("radio0", MU_EDCA_V20))
-        kv_v20.update(mu_edca_for("radio1", MU_EDCA_V20))
+        kv_v20.update(mu_edca_for("radio1", MU_EDCA_V213))
+        kv_v20["wireless.radio1.tx_burst"] = "0"
+        kv_v20["wireless.radio1.vht_txop_ps"] = "0"
+        kv_v20["wireless.radio0.htmode"] = "EHT40"
+        kv_v20["wireless.default_radio1.dtim_period"] = "1"
         kv_v20["system.@system[0].g100s_wifi_mesh_init"] = "1"
         out_v20 = self.run_migrate(kv_v20)
         for radio in ("radio0", "radio1"):
-            for key, expected in mu_edca_for(radio, MU_EDCA_V213).items():
-                self.assertEqual(out_v20.get(key), expected, f"v20-upgrade {key}")
+            for key in mu_edca_for(radio, MU_EDCA_V213):
+                self.assertNotIn(key, out_v20, f"v20-upgrade {key}")
+        self.assertNotIn("wireless.radio1.tx_burst", out_v20)
+        self.assertNotIn("wireless.radio1.vht_txop_ps", out_v20)
+        self.assertEqual(out_v20.get("wireless.radio0.htmode"), "EHT20")
+        self.assertEqual(out_v20.get("wireless.default_radio1.dtim_period"), "2")
 
     def test_sysupgrade_preserves_every_explicit_user_override(self):
         kv = self.factory_wireless()
@@ -528,12 +536,13 @@ class Wifi160DefaultsAndLowlatTests(unittest.TestCase):
         self.assertEqual(out["wireless.default_radio1.dtim_period"], "3")
         self.assertEqual(out["wireless.default_radio1.uapsd"], "1")
         self.assertNotIn("wireless.radio1.background_radar", out)
+        # User modified 3 fields on top of MU_EDCA_V212, so it no longer matches a stock preset and is preserved
         self.assertEqual(out["wireless.radio1.he_mu_edca_ac_vi_timer"], "4")
         self.assertEqual(out["wireless.radio1.he_mu_edca_ac_be_ecwmin"], "5")
-        for key, expected in mu_edca_for("radio0", MU_EDCA_V213).items():
+        for key in mu_edca_for("radio0", MU_EDCA_V213):
             if key == "wireless.radio0.he_mu_edca_ac_be_ecwmax":
                 continue
-            self.assertEqual(out.get(key), expected, key)
+            self.assertNotIn(key, out, key)
 
         kv_manual = self.factory_wireless()
         kv_manual.update(
@@ -550,8 +559,8 @@ class Wifi160DefaultsAndLowlatTests(unittest.TestCase):
         self.assertEqual(out_manual["wireless.radio1.he_mu_edca_ac_vo_timer"], "4")
         self.assertEqual(out_manual["wireless.radio1.he_mu_edca_ac_vi_timer"], "4")
         self.assertEqual(out_manual["wireless.radio1.he_mu_edca_ac_be_timer"], "8")
-        self.assertEqual(out_manual["wireless.radio1.he_mu_edca_ac_vo_aifsn"], "2")
-        self.assertEqual(out_manual["wireless.radio1.he_mu_edca_ac_bk_timer"], "8")
+        self.assertNotIn("wireless.radio1.he_mu_edca_ac_vo_aifsn", out_manual)
+        self.assertNotIn("wireless.radio1.he_mu_edca_ac_bk_timer", out_manual)
 
         kv_alias = self.factory_wireless()
         kv_alias.update(
@@ -566,7 +575,7 @@ class Wifi160DefaultsAndLowlatTests(unittest.TestCase):
         self.assertNotIn("wireless.radio1.tx_burst", out_alias)
         self.assertEqual(out_alias.get("wireless.default_radio1.uapsd_advertisement_enabled"), "1")
         self.assertNotIn("wireless.default_radio1.uapsd", out_alias)
-        self.assertEqual(out_alias.get("wireless.default_radio1.dtim_period"), "1")
+        self.assertNotIn("wireless.default_radio1.dtim_period", out_alias)
 
     def test_dynamic_radio_discovery_handles_non_radio1_names_hwmode_channel_and_6g(self):
         kv = {
@@ -603,19 +612,18 @@ class Wifi160DefaultsAndLowlatTests(unittest.TestCase):
         out = self.run_migrate(kv)
 
         for radio in ("wifi24", "wifi5a", "wifi5b"):
-            for key, expected in mu_edca_for(radio, MU_EDCA_V213).items():
-                self.assertEqual(out.get(key), expected, key)
+            for key in mu_edca_for(radio, MU_EDCA_V213):
+                self.assertNotIn(key, out, key)
             self.assertEqual(out.get(f"wireless.{radio}.hostapd_options"), "he_twt_responder=0")
-            self.assert_mu_edca_monotonic_and_legal(out, radio, "dynamic")
 
         for radio5 in ("wifi5a", "wifi5b"):
-            self.assertEqual(out.get(f"wireless.{radio5}.tx_burst"), "0")
-            self.assertEqual(out.get(f"wireless.{radio5}.vht_txop_ps"), "0")
+            self.assertNotIn(f"wireless.{radio5}.tx_burst", out)
+            self.assertNotIn(f"wireless.{radio5}.vht_txop_ps", out)
         self.assertNotIn("wireless.wifi24.tx_burst", out)
         self.assertNotIn("wireless.wifi24.vht_txop_ps", out)
 
         for ap5 in ("ap5a", "@wifi-iface[3]"):
-            self.assertEqual(out.get(f"wireless.{ap5}.dtim_period"), "1", ap5)
+            self.assertNotIn(f"wireless.{ap5}.dtim_period", out, ap5)
             self.assertEqual(out.get(f"wireless.{ap5}.uapsd"), "1", ap5)
         for untouched_if in ("ap24", "sta5a", "ap6g"):
             self.assertNotIn(f"wireless.{untouched_if}.dtim_period", out)
@@ -631,15 +639,12 @@ class Wifi160DefaultsAndLowlatTests(unittest.TestCase):
         run_once, _, _, cfg_dir = self.make_migrate_env(self.factory_wireless())
         first = run_once()
         self.assertEqual(first.get("ferroos.migration.schema_version"), "14")
-        self.assertEqual(first.get("wireless.default_radio1.dtim_period"), "1")
+        self.assertNotIn("wireless.default_radio1.dtim_period", first)
         self.assertEqual(first.get("wireless.radio1.hostapd_options"), "he_twt_responder=0")
 
         # User later deletes/edits lowlat options and reverts htmode & uapsd=0
         mutated = {k: v for k, v in first.items() if k.startswith("wireless.")}
-        mutated.pop("wireless.default_radio1.dtim_period")
-        mutated.pop("wireless.radio1.he_mu_edca_ac_be_timer")
-        mutated.pop("wireless.radio1.hostapd_options")
-        mutated.pop("wireless.radio1.tx_burst")
+        mutated.pop("wireless.radio1.hostapd_options", None)
         mutated["wireless.default_radio1.uapsd"] = "0"
         mutated["wireless.radio1.vht_txop_ps"] = "1"
         mutated["wireless.radio1.htmode"] = "EHT80"
@@ -699,7 +704,8 @@ class Wifi160DefaultsAndLowlatTests(unittest.TestCase):
         # Clearing staged file and retrying completes S13->S14 cleanly without manual schema reset
         (root_staged / "tmp/.uci/wireless").unlink()
         out_retry = run_staged()
-        self.assertEqual(out_retry.get("wireless.default_radio1.dtim_period"), "1")
+        self.assertEqual(out_retry.get("wireless.default_radio1.uapsd"), "1")
+        self.assertNotIn("wireless.default_radio1.dtim_period", out_retry)
         self.assertEqual(out_retry.get("ferroos.migration.schema_version"), "14")
 
         # 2b. PHY-less board advances schema cleanly with zero boot loop
@@ -708,22 +714,22 @@ class Wifi160DefaultsAndLowlatTests(unittest.TestCase):
         self.assertEqual(out_nophy.get("ferroos.migration.schema_version"), "14")
         self.assertFalse((cfg_nophy / "wireless").exists())
 
-        # 3. default_radio1 in sta mode skips AP-only dtim_period/uapsd, still tunes radio1 lowlat options
+        # 3. default_radio1 in sta mode skips AP-only dtim_period/uapsd, still tunes radio1 he_twt_responder=0
         kv_sta = {**base, "system.@system[0].g100s_wifi_mesh_init": "1", "wireless.default_radio1.mode": "sta"}
         out_sta = self.run_migrate(kv_sta)
-        self.assertEqual(out_sta.get("wireless.radio1.he_mu_edca_ac_vo_aifsn"), "2")
+        self.assertNotIn("wireless.radio1.he_mu_edca_ac_vo_aifsn", out_sta)
         self.assertEqual(out_sta.get("wireless.radio1.hostapd_options"), "he_twt_responder=0")
-        self.assertEqual(out_sta.get("wireless.radio1.tx_burst"), "0")
-        self.assertEqual(out_sta.get("wireless.radio1.vht_txop_ps"), "0")
+        self.assertNotIn("wireless.radio1.tx_burst", out_sta)
+        self.assertNotIn("wireless.radio1.vht_txop_ps", out_sta)
         self.assertNotIn("wireless.default_radio1.dtim_period", out_sta)
         self.assertNotIn("wireless.default_radio1.uapsd", out_sta)
 
-        # 4. Custom MLO AP skips AP-only dtim_period/uapsd while tuning radio1.tx_burst
+        # 4. Custom MLO AP skips AP-only dtim_period/uapsd while never writing destructive tx_burst=0
         out_mlo = self.run_migrate({**base, "wireless.default_radio1.mlo": "1"})
         self.assertEqual(out_mlo.get("wireless.default_radio1.mlo"), "1")
         self.assertNotIn("wireless.default_radio1.dtim_period", out_mlo)
         self.assertNotIn("wireless.default_radio1.uapsd", out_mlo)
-        self.assertEqual(out_mlo.get("wireless.radio1.tx_burst"), "0")
+        self.assertNotIn("wireless.radio1.tx_burst", out_mlo)
 
     def test_lowlat_pins_mt76_tx_threads_to_cpu1_and_skips_cleanly(self):
         subprocess.run(["sh", "-n", str(LOWLAT_INIT)], check=True)
@@ -877,10 +883,10 @@ class Wifi160DefaultsAndLowlatTests(unittest.TestCase):
         self.assertNotIn("wireless.default_radio1.uapsd", out_peer)
         self.assertEqual(out_peer.get("wireless.default_radio0.dtim_period"), "3")
         self.assertEqual(out_peer.get("wireless.default_radio0.uapsd"), "0")
-        self.assertEqual(out_peer.get("wireless.guest_5g.dtim_period"), "1")
+        self.assertNotIn("wireless.guest_5g.dtim_period", out_peer)
         self.assertEqual(out_peer.get("wireless.guest_5g.uapsd"), "1")
 
-        # 2b. 2.4 GHz peer with uapsd_advertisement_enabled=off only -> 5 GHz skips uapsd=1, fills dtim_period=1
+        # 2b. 2.4 GHz peer with uapsd_advertisement_enabled=off only -> 5 GHz skips uapsd=1
         kv_peer_u = self.factory_wireless()
         kv_peer_u.update(
             {
@@ -891,7 +897,7 @@ class Wifi160DefaultsAndLowlatTests(unittest.TestCase):
             }
         )
         out_peer_u = self.run_migrate(kv_peer_u)
-        self.assertEqual(out_peer_u.get("wireless.default_radio1.dtim_period"), "1")
+        self.assertNotIn("wireless.default_radio1.dtim_period", out_peer_u)
         self.assertNotIn("wireless.default_radio1.uapsd", out_peer_u)
 
     def test_lowlat_stop_reload_serialization_and_stopped_marker(self):

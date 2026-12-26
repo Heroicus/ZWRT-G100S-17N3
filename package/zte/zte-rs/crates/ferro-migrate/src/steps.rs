@@ -517,10 +517,10 @@ fn configure_ttyd_default_if_uncustomized(env: &Env) {
 }
 
 /// S07 — `idle_services_and_mem_slim`:
-/// Unified conntrack sysctl (32768/16384), idle service disablement, base mem-slim,
+/// Unified conntrack sysctl (16384/8192), idle service disablement, base mem-slim,
 /// optional plugins on-demand defaults, UPnP default STUN, and untouched mwan3 disable.
 pub fn step_s07_idle_services_and_mem_slim(env: &Env) -> Result<(), String> {
-    // 1. Unified /etc/sysctl.d/96-g100-conntrack.conf (32768/16384; preserves user overrides)
+    // 1. Unified /etc/sysctl.d/96-g100-conntrack.conf (16384/8192; preserves user overrides)
     if env.path("/etc/sysctl.d").is_dir() {
         let ct_path = env.path("/etc/sysctl.d/96-g100-conntrack.conf");
         let is_symlink = fs::symlink_metadata(&ct_path)
@@ -537,14 +537,14 @@ pub fn step_s07_idle_services_and_mem_slim(env: &Env) -> Result<(), String> {
             };
             if should_write {
                 let desired = "# Managed by FerroOS ferro-migrate (unified with 95-g100s-opt.conf)\n\
-                               net.netfilter.nf_conntrack_buckets=16384\n\
-                               net.netfilter.nf_conntrack_max=32768\n";
+                               net.netfilter.nf_conntrack_buckets=8192\n\
+                               net.netfilter.nf_conntrack_max=16384\n";
                 if fs::read_to_string(&ct_path).ok().as_deref() != Some(desired) {
                     atomic_io::write_atomic_str(&ct_path, desired, 0o644)
                         .map_err(|e| format!("S07 write 96-g100-conntrack.conf failed: {e}"))?;
                 }
                 if env.is_live {
-                    let _ = fs::write("/proc/sys/net/netfilter/nf_conntrack_max", "32768\n");
+                    let _ = fs::write("/proc/sys/net/netfilter/nf_conntrack_max", "16384\n");
                 }
             }
         }

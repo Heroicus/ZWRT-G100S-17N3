@@ -1254,6 +1254,7 @@ pub(crate) fn schedule_live_network_reload(live: bool) {
     }
     let _ = thread::Builder::new()
         .name("ferro-net-reload".to_string())
+        .stack_size(64 * 1024)
         .spawn(|| {
             thread::sleep(Duration::from_millis(500));
             let _ = Command::new("/etc/init.d/network")

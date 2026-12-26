@@ -11,13 +11,69 @@ use zte_sys::uci::UciPackage;
 
 pub const ZTE_SEDDR_TELEMETRY_MAGIC: u32 = 0x5a53_514d; // "ZSQM"
 pub const ZTE_SEDDR_TELEMETRY_VERSION: u32 = 1;
+pub const ZTE_NPU_QOS_TELEM_F_HW_READY: u32 = 1 << 0;
+pub const ZTE_NPU_QOS_TELEM_F_RED_VALID: u32 = 1 << 1;
 pub const MAX_PORTS: usize = 8;
 pub const MAX_REFLECTORS: usize = 8;
 /// Hardware NPU QoS shaper hard ceiling (10 Gbps = 10,000,000 kbps).
 pub const NPU_QOS_MAX_RATE_KBPS: u32 = 10_000_000;
 pub const DEFAULT_REFLECTORS: &str = "223.5.5.5 119.29.29.29 114.114.114.114";
 
-/// Exact kernel ABI layout of `struct zte_seddr_sqm_telemetry` (104 bytes).
+/// Exact kernel ABI layout of `struct zte_npu_qos_telemetry` (96 bytes, ioctl `0x0d` on `/dev/zx279133-ctl`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ZteNpuQosTelemetry {
+    pub version: u32,
+    pub flags: u32,
+    pub mono_ns: u64,
+    pub ul_tx_bytes: u64,
+    pub dl_tx_bytes: u64,
+    pub usch_red_qlen_max: u32,
+    pub ssch_red_qlen_max: u32,
+    pub usch_red_qlen_sum: u32,
+    pub ssch_red_qlen_sum: u32,
+    pub plcr_active_buckets: u32,
+    pub plcr_max_buckets: u32,
+    pub rx_sqm_port_hints: u64,
+    pub usch_q_blocks: [u16; 8],
+    pub ssch_q_blocks: [u16; 8],
+}
+
+const _: [(); 96] = [(); std::mem::size_of::<ZteNpuQosTelemetry>()];
+
+impl ZteNpuQosTelemetry {
+    /// Validate kernel `ZTE_NPU_CTL_IOC_GET_QOS_TELEMETRY` reply matching `sqm-npu-autorate.c:510`
+    /// and normalize into [`ZteSeddrSqmTelemetry`].
+    pub fn into_telemetry_snapshot(self, expected_version: u32) -> Option<ZteSeddrSqmTelemetry> {
+        if self.version != expected_version
+            || (self.flags & ZTE_NPU_QOS_TELEM_F_HW_READY) == 0
+            || self.mono_ns == 0
+        {
+            return None;
+        }
+        let red_valid = (self.flags & ZTE_NPU_QOS_TELEM_F_RED_VALID) != 0;
+        Some(ZteSeddrSqmTelemetry {
+            magic: ZTE_SEDDR_TELEMETRY_MAGIC,
+            version: ZTE_SEDDR_TELEMETRY_VERSION,
+            seq: 0,
+            flags: self.flags,
+            mono_ns: self.mono_ns,
+            ul_tx_bytes: self.ul_tx_bytes,
+            dl_tx_bytes: self.dl_tx_bytes,
+            usch_red_qlen_max: if red_valid { self.usch_red_qlen_max } else { 0 },
+            ssch_red_qlen_max: if red_valid { self.ssch_red_qlen_max } else { 0 },
+            usch_red_qlen_sum: if red_valid { self.usch_red_qlen_sum } else { 0 },
+            ssch_red_qlen_sum: if red_valid { self.ssch_red_qlen_sum } else { 0 },
+            plcr_active_buckets: self.plcr_active_buckets,
+            plcr_max_buckets: self.plcr_max_buckets,
+            rx_sqm_port_hints: self.rx_sqm_port_hints,
+            usch_q_blocks: self.usch_q_blocks,
+            ssch_q_blocks: self.ssch_q_blocks,
+        })
+    }
+}
+
+/// Normalized hardware QoS telemetry snapshot (`104` bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ZteSeddrSqmTelemetry {
@@ -732,6 +788,14 @@ impl AutorateController {
                 dl_qlen = snap.ssch_red_qlen_max;
                 (dt, snap.ul_tx_bytes, snap.dl_tx_bytes)
             } else if self.have_seddr {
+                // Re-baseline cleanly onto sysfs counters without cross-source subtraction
+                // (matching C `autorate_sample_counters`).
+                self.have_seddr = false;
+                self.prev_seddr_ns = 0;
+                let (u, d) = read_fallback();
+                self.prev_ul_b = u;
+                self.prev_dl_b = d;
+                self.prev_ns = now_ns;
                 return None;
             } else {
                 let dt = if now_ns > self.prev_ns {
@@ -972,36 +1036,50 @@ impl AutorateController {
                 let mut ul_busy = cfg.base_up > 0 && (ul_load_pct >= 55 || ul_qlen >= 4);
                 let mut dl_busy = cfg.base_down > 0 && (dl_load_pct >= 55 || dl_qlen >= 4);
                 if !ul_busy && !dl_busy {
-                    if cfg.base_up > 0 && ul_load_pct >= dl_load_pct {
-                        ul_busy = true;
-                    }
-                    if cfg.base_down > 0 && dl_load_pct >= ul_load_pct {
-                        dl_busy = true;
+                    if ul_qlen > 0 || dl_qlen > 0 {
+                        if cfg.base_up > 0 && ul_qlen >= dl_qlen {
+                            ul_busy = true;
+                        }
+                        if cfg.base_down > 0 && dl_qlen >= ul_qlen {
+                            dl_busy = true;
+                        }
+                    } else {
+                        if cfg.base_up > 0 && ul_load_pct >= 50 && ul_load_pct >= dl_load_pct {
+                            ul_busy = true;
+                        }
+                        if cfg.base_down > 0 && dl_load_pct >= 50 && dl_load_pct >= ul_load_pct {
+                            dl_busy = true;
+                        }
                     }
                 }
 
-                zone = if alarm_from_loss {
-                    "alarm_loss"
-                } else if ul_busy && !dl_busy {
-                    "alarm_ul"
-                } else if !ul_busy && dl_busy {
-                    "alarm_dl"
+                if !ul_busy && !dl_busy {
+                    zone = "hold";
+                    self.alarm_score = 0;
                 } else {
-                    "alarm"
-                };
+                    zone = if alarm_from_loss {
+                        "alarm_loss"
+                    } else if ul_busy && !dl_busy {
+                        "alarm_ul"
+                    } else if !ul_busy && dl_busy {
+                        "alarm_dl"
+                    } else {
+                        "alarm"
+                    };
 
-                if ul_busy {
-                    let next_up = (((self.cur_up as u64) * 85) / 100) as u32;
-                    let next_up = next_up.max(cfg.min_up);
-                    self.apply_ul_rate(cfg, act, wan_ifs, next_up);
+                    if ul_busy {
+                        let next_up = (((self.cur_up as u64) * 85) / 100) as u32;
+                        let next_up = next_up.max(cfg.min_up);
+                        self.apply_ul_rate(cfg, act, wan_ifs, next_up);
+                    }
+                    if dl_busy {
+                        let next_down = (((self.cur_down as u64) * 85) / 100) as u32;
+                        let next_down = next_down.max(cfg.min_down);
+                        self.apply_dl_rate(cfg, act, lan_ifs, next_down);
+                    }
+                    self.last_cut_ns = now_ns;
+                    self.alarm_score = 0;
                 }
-                if dl_busy {
-                    let next_down = (((self.cur_down as u64) * 85) / 100) as u32;
-                    let next_down = next_down.max(cfg.min_down);
-                    self.apply_dl_rate(cfg, act, lan_ifs, next_down);
-                }
-                self.last_cut_ns = now_ns;
-                self.alarm_score = 0;
             }
         } else if rtt_us > 0 && delta_us <= dec_us {
             let rtt_clean = delta_us <= inc_us;

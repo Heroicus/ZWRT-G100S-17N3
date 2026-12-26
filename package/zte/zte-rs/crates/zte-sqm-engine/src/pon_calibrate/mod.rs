@@ -23,7 +23,8 @@ pub use i2c::{
     BOSA_I2C_ADDR_A2, UX3326S_I2C_ADDR,
 };
 pub use sources::{
-    find_mtd_dev, find_pon_i2c_bus, ZTE_FTTR_CTRL_PATH, ZTE_PON_CALIB_LOCK, ZTE_PON_CALIB_STATE,
+    find_mtd_dev, find_pon_i2c_bus, ZTE_FTTR_CTRL_PATH, ZTE_PON_CALIB_CACHE_DIR,
+    ZTE_PON_CALIB_LOCK, ZTE_PON_CALIB_STATE,
 };
 
 use crate::common::{ensure_netdev_up, has_mock_root, resolve_sys_path, sleep_us};
@@ -437,7 +438,10 @@ pub fn main_pon_calibrate(args: &[String]) -> i32 {
         eprintln!("zte-pon-calibrate: optical I2C bus not found");
         return 1;
     };
-    let mnt_set = CalibMountSet::mount_all(None);
+    let mut mnt_set = CalibMountSet::open_lazy(None);
+    if mnt_set.mounts.is_empty() {
+        mnt_set.mount_next_group(None);
+    }
     let zero_apd = [0u8; 4];
     let zero_a2 = [0u8; 10];
 
@@ -451,26 +455,52 @@ pub fn main_pon_calibrate(args: &[String]) -> i32 {
         return 1;
     }
 
-    // 1. Scan OEM BOB_CHIP_SELECT and *_MCU_MODE across mounted partitions
-    let mut cfg = CalibCfgMap::default();
-    if !n6 {
-        scan_oem_bob_config(&mnt_set.mounts, &mut cfg);
-    }
+    // Lazily evaluate `/tmp/.zte-pon-calib-cache/` first (0 JFFS2 mounts!), only mounting
+    // subsequent MTD groups (`GN25L95_datas` -> `parameter tags` -> `usercfg`) on cache miss.
+    let (cfg, eeprom_chip, tgt) = loop {
+        let mut cfg = CalibCfgMap::default();
+        if !n6 {
+            scan_oem_bob_config(&mnt_set.mounts, &mut cfg);
+        }
 
-    // 2. EEPROM self-load mode (`*_MCU_MODE == 0` -> skip host LUT writes)
-    let eeprom_chip = match (
-        cfg.chip_sel,
-        cfg.gn97_mcu,
-        cfg.ux61_mcu,
-        cfg.ux60_mcu,
-        cfg.gn95_mcu,
-    ) {
-        (3, 0, _, _, _) => Some("GN28L97"),
-        (2, _, 0, _, _) => Some("UX3361"),
-        (0, _, _, 0, _) => Some("UX3360"),
-        (1, _, _, _, 0) => Some("GN28L95"),
-        _ => None,
+        let eeprom_chip = match (
+            cfg.chip_sel,
+            cfg.gn97_mcu,
+            cfg.ux61_mcu,
+            cfg.ux60_mcu,
+            cfg.gn95_mcu,
+        ) {
+            (3, 0, _, _, _) => Some("GN28L97"),
+            (2, _, 0, _, _) => Some("UX3361"),
+            (0, _, _, 0, _) => Some("UX3360"),
+            (1, _, _, _, 0) => Some("GN28L95"),
+            _ => None,
+        };
+        if eeprom_chip.is_some() {
+            break (cfg, eeprom_chip, None);
+        }
+
+        let mut cand = match cfg.chip_sel {
+            2 => find_ux_ini_in_mounts(&mnt_set.mounts, true),
+            0 => find_ux_ini_in_mounts(&mnt_set.mounts, false),
+            3 => find_gn_ascii_in_mounts(&mnt_set.mounts, true),
+            1 => find_gn_ascii_in_mounts(&mnt_set.mounts, false),
+            _ => None,
+        };
+        if n6 {
+            cand = find_bin_in_mounts(&mnt_set.mounts, pon_mode, true);
+        } else if cand.is_none() {
+            cand = find_ux_ini_in_mounts(&mnt_set.mounts, true)
+                .or_else(|| find_ux_ini_in_mounts(&mnt_set.mounts, false))
+                .or_else(|| find_gn_ascii_in_mounts(&mnt_set.mounts, true))
+                .or_else(|| find_gn_ascii_in_mounts(&mnt_set.mounts, false))
+                .or_else(|| find_bin_in_mounts(&mnt_set.mounts, pon_mode, false));
+        }
+        if cand.is_some() || !mnt_set.mount_next_group(None) {
+            break (cfg, None, cand);
+        }
     };
+
     if let Some(chip) = eeprom_chip {
         let mut a2_60 = [0u8; 10];
         if let Ok(mut dev) = LinuxI2cDev::open(bus) {
@@ -502,24 +532,6 @@ pub fn main_pon_calibrate(args: &[String]) -> i32 {
             true,
         );
         return 0;
-    }
-
-    // 3. Two-pass source routing: exact BOB_CHIP_SELECT first, then auto-detect
-    let mut tgt = match cfg.chip_sel {
-        2 => find_ux_ini_in_mounts(&mnt_set.mounts, true),
-        0 => find_ux_ini_in_mounts(&mnt_set.mounts, false),
-        3 => find_gn_ascii_in_mounts(&mnt_set.mounts, true),
-        1 => find_gn_ascii_in_mounts(&mnt_set.mounts, false),
-        _ => None,
-    };
-    if n6 {
-        tgt = find_bin_in_mounts(&mnt_set.mounts, pon_mode, true);
-    } else if tgt.is_none() {
-        tgt = find_ux_ini_in_mounts(&mnt_set.mounts, true)
-            .or_else(|| find_ux_ini_in_mounts(&mnt_set.mounts, false))
-            .or_else(|| find_gn_ascii_in_mounts(&mnt_set.mounts, true))
-            .or_else(|| find_gn_ascii_in_mounts(&mnt_set.mounts, false))
-            .or_else(|| find_bin_in_mounts(&mnt_set.mounts, pon_mode, false));
     }
 
     let Some(tgt) = tgt else {

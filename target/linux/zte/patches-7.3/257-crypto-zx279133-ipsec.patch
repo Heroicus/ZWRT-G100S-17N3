@@ -58,7 +58,7 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +obj-$(CONFIG_CRYPTO_DEV_ZX279133_IPSEC) += zx279133-ipsec.o
 --- /dev/null
 +++ b/drivers/crypto/zte/zx279133-ipsec.c
-@@ -0,0 +1,9282 @@
+@@ -0,0 +1,9283 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 / ZX279132 BTTL SEC adaptive multi-queue crypto & TRNG driver
@@ -7370,19 +7370,16 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +		  (u32)ZX_PD1_BASE * ZX_CTX_STATIC_SIZE, 0, 16);
 +
 +	if (READ_ONCE(waiter.rem) > 0) {
-+		/* Capture pre-reset queue registers BEFORE pulsing reset */
-+		dev_info(priv->dev,
-+			 "SEC queue probe [%uQ PD%u] skipped (QI_ISR=0x%08x JS_ISR=0x%08x Q%u=%u/%u:%u/%u FIFO_ST=0x%08x/0x%08x)\n",
-+			 priv->hw_queues, q,
-+			 readl(priv->bttl_base + ZX_BTTL_QI_BSQISR),
-+			 readl(priv->bttl_base + ZX_BTTL_JS_BSJISR),
-+			 q,
-+			 readl(priv->ctrl_base + ZX_CTRL_INFLIGHT_ENC(q)),
-+			 readl(priv->ctrl_base + ZX_CTRL_INFLIGHT_DEC(q)),
-+			 readl(priv->ctrl_base + ZX_CTRL_DONE_ENC(q)),
-+			 readl(priv->ctrl_base + ZX_CTRL_DONE_DEC(q)),
-+			 readl(priv->ctrl_base + ZX_CTRL_FIFO_INT_ST0),
-+			 readl(priv->ctrl_base + ZX_CTRL_FIFO_INT_ST1));
++		u32 qi_isr = readl(priv->bttl_base + ZX_BTTL_QI_BSQISR);
++		u32 inf_e = readl(priv->ctrl_base + ZX_CTRL_INFLIGHT_ENC(q));
++		u32 don_e = readl(priv->ctrl_base + ZX_CTRL_DONE_ENC(q));
++
++		if (!test_irq_delivery && priv->hw_queues == 2U && q == 1U &&
++		    inf_e == 1U && don_e == 0U && qi_isr == 0U)
++			priv->sec_mux_pd0 = true;
++		else
++			dev_info(priv->dev, "SEC queue probe [%uQ PD%u] skipped (QI_ISR=0x%08x Q%u=%u:%u)\n",
++				 priv->hw_queues, q, qi_isr, q, inf_e, don_e);
 +		zx_ipsec_hw_stop(priv);
 +		zx_ipsec_sync_irqs(priv);
 +		tasklet_disable(&priv->done_tasklet);
@@ -7407,19 +7404,20 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +
 +/*
 + * 3-Tier Adaptive Userspace Queue Selection (/dev/zx279133-sec):
-+ *   Tier 1: 2Q (CPU_NUM=2, QCFG=0x14, depth=1016) -> dedicated PD1.
-+ *   Tier 2: 4Q (CPU_NUM=4, default QCFG, depth=504) -> scan PD1, PD2, PD3.
-+ *   Tier 3: 1Q-Mux (CPU_NUM=1, default QCFG, depth=1020+1020) -> shared PD0.
++ *   Tier 1: 2Q (PD1) -> Tier 2: 4Q (PD1..PD3) -> Tier 3: 1Q-Mux (shared PD0).
 + */
 +static void zx_sec_autoselect_queue(struct zx279133_ipsec_dev *priv,
 +				    const u8 enc_key[16], const u8 dec_key[16],
 +				    const u8 iv16[16], const u8 pt16[16],
 +				    const u8 exp_ct16[16], u8 *buf)
 +{
-+	bool force_mux = READ_ONCE(force_mux_pd0);
++	struct device_node *secmon =
++		of_find_compatible_node(NULL, NULL, "zte,zx279133-secmon");
++	bool force_mux = READ_ONCE(force_mux_pd0) || secmon;
 +	bool selected = false;
 +	unsigned int q;
 +
++	of_node_put(secmon);
 +	/* Tier 1: 2Q (PD0 + PD1) */
 +	if (!force_mux && priv->q_irqs[1] > 0) {
 +		zx_ipsec_set_queue_mode(priv, 2U, 1U);
@@ -7430,6 +7428,8 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +		    zx_sec_queue_probe(priv, enc_key, iv16, pt16, exp_ct16,
 +				       false))
 +			selected = true;
++		else if (priv->sec_mux_pd0)
++			force_mux = true;
 +	}
 +
 +	/* Tier 2: 4Q (PD0 + first responsive queue among PD1..PD3) */
@@ -9335,6 +9335,7 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +	.driver	= {
 +		.name		= ZX_DRV_NAME,
 +		.of_match_table	= zx279133_ipsec_of_match,
++		.probe_type	= PROBE_PREFER_ASYNCHRONOUS,
 +	},
 +};
 +module_platform_driver(zx279133_ipsec_driver);

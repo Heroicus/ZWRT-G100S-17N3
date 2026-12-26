@@ -296,15 +296,18 @@ fn suite1_fresh_g100s_17n3() {
     // Wi-Fi fresh ZWRT + EHT160 + lowlat + uapsd=1 + mt7996e zte_mru=1
     let wifi = root.uci("wireless");
     assert_eq!(wifi.get("radio0", "country"), Some("CN"));
+    assert_eq!(wifi.get("radio0", "htmode"), Some("EHT20"));
     assert_eq!(wifi.get("radio1", "country"), Some("CN"));
     assert_eq!(wifi.get("radio1", "htmode"), Some("EHT160"));
     assert_eq!(wifi.get("default_radio0", "ssid"), Some("ZWRT"));
     assert_eq!(wifi.get("default_radio1", "ssid"), Some("ZWRT"));
     assert_eq!(wifi.get("default_radio1", "disabled"), Some("0"));
-    assert_eq!(wifi.get("default_radio1", "dtim_period"), Some("1"));
+    assert_eq!(wifi.get("default_radio1", "dtim_period"), None);
     assert_eq!(wifi.get("default_radio1", "uapsd"), Some("1"));
-    assert_eq!(wifi.get("radio1", "tx_burst"), Some("0"));
-    assert_eq!(wifi.get("radio1", "vht_txop_ps"), Some("0"));
+    assert_eq!(wifi.get("radio1", "tx_burst"), None);
+    assert_eq!(wifi.get("radio1", "vht_txop_ps"), None);
+    assert_eq!(wifi.get("radio1", "he_mu_edca_ac_be_ecwmin"), None);
+    assert_eq!(sys.get("@system[0]", "g100s_wifi_clean_v602"), Some("1"));
     assert!(wifi
         .get_list("radio1", "hostapd_options")
         .contains(&"he_twt_responder=0"));
@@ -1192,4 +1195,131 @@ fn redteam_regressions_failed_restore_legacy_disabled_phy_defer_prerelease_kmods
     let updated = r_pre.read("/etc/apk/repositories.d/g100s-kmods.list");
     assert!(updated.contains("/kmods/v6.0.0/packages.adb"));
     assert!(!updated.contains("v6.0.0-rc1"));
+}
+
+#[test]
+fn v602_wifi_cleanup_scrubs_legacy_s13_params_preserves_custom_and_syncs_mlo_backup() {
+    let root = TestRoot::new("v602-wifi-clean");
+    root.setup_board("zte,g100s-17n3", MTD_UNIFIED_20, 524_288, 102_400, "6.0.2");
+    root.write(
+        "/etc/config/ferroos",
+        "config migration 'migration'\n\toption schema_version '14'\n\toption last_firmware '6.0.1'\n",
+    );
+    root.write(
+        "/etc/config/system",
+        "config system\n\toption hostname 'FerroOS'\n\toption g100s_wifi_lowlat_v213 '1'\n\toption g100s_wifi_uapsd_v507 '1'\n",
+    );
+    root.mkdir("/sys/class/ieee80211/phy0");
+
+    let legacy_s13_mu = "\
+\toption he_mu_edca_ac_vo_aifsn '2'\n\
+\toption he_mu_edca_ac_vo_ecwmin '3'\n\
+\toption he_mu_edca_ac_vo_ecwmax '4'\n\
+\toption he_mu_edca_ac_vo_timer '2'\n\
+\toption he_mu_edca_ac_vi_aifsn '3'\n\
+\toption he_mu_edca_ac_vi_ecwmin '4'\n\
+\toption he_mu_edca_ac_vi_ecwmax '5'\n\
+\toption he_mu_edca_ac_vi_timer '2'\n\
+\toption he_mu_edca_ac_be_aifsn '3'\n\
+\toption he_mu_edca_ac_be_ecwmin '4'\n\
+\toption he_mu_edca_ac_be_ecwmax '7'\n\
+\toption he_mu_edca_ac_be_timer '2'\n\
+\toption he_mu_edca_ac_bk_aifsn '15'\n\
+\toption he_mu_edca_ac_bk_ecwmin '6'\n\
+\toption he_mu_edca_ac_bk_ecwmax '9'\n\
+\toption he_mu_edca_ac_bk_timer '8'\n";
+
+    // radio0: legacy S13 MU_EDCA + EHT40 -> MU_EDCA deleted & EHT40 normalized to EHT20.
+    // radio1: user-customized MU_EDCA (be_timer='16') + tx_burst='0' + vht_txop_ps='0' ->
+    //         tx_burst/vht_txop_ps deleted, custom MU_EDCA & EHT160/channel/country preserved!
+    // zte_wifi7_mlo: dtim_period='1' -> '2', SSID 'Q.' & key/MLO preserved!
+    let live_wireless = format!(
+        "config wifi-device 'radio0'\n\
+         \toption type 'mac80211'\n\
+         \toption band '2g'\n\
+         \toption channel '6'\n\
+         \toption htmode 'EHT40'\n\
+         \toption country 'CN'\n\
+         {legacy_s13_mu}\n\
+         config wifi-device 'radio1'\n\
+         \toption type 'mac80211'\n\
+         \toption band '5g'\n\
+         \toption channel '36'\n\
+         \toption htmode 'EHT160'\n\
+         \toption country 'CN'\n\
+         \toption tx_burst '0'\n\
+         \toption vht_txop_ps '0'\n\
+         {}\n\
+         config wifi-iface 'zte_wifi7_mlo'\n\
+         \toption zte_owner 'zte-wifi7-v2'\n\
+         \toption ifname 'zte-mld0'\n\
+         \tlist device 'radio0'\n\
+         \tlist device 'radio1'\n\
+         \toption mode 'ap'\n\
+         \toption network 'lan'\n\
+         \toption mlo '1'\n\
+         \toption ssid 'Q.'\n\
+         \toption encryption 'sae-compat'\n\
+         \toption key 'MySecretPass88'\n\
+         \toption dtim_period '1'\n\
+         \toption uapsd '1'\n",
+        legacy_s13_mu.replace("he_mu_edca_ac_be_timer '2'", "he_mu_edca_ac_be_timer '16'")
+    );
+    root.write("/etc/config/wireless", &live_wireless);
+
+    // Also populate /etc/config/.zte-wifi7-original with HE40 + tx_burst='0' + dtim_period='1'
+    let orig_backup = format!(
+        "config wifi-device 'radio0'\n\toption type 'mac80211'\n\toption band '2g'\n\toption channel '6'\n\toption htmode 'HE40'\n{legacy_s13_mu}\n\
+         config wifi-device 'radio1'\n\toption type 'mac80211'\n\toption band '5g'\n\toption channel '36'\n\toption htmode 'EHT160'\n\toption tx_burst '0'\n\toption vht_txop_ps '0'\n{legacy_s13_mu}\n\
+         config wifi-iface 'default_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption ssid 'Q.'\n\toption dtim_period '1'\n\n\
+         config wifi-iface 'default_radio1'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption ssid 'Q.'\n\toption dtim_period '1'\n"
+    );
+    root.write("/etc/config/.zte-wifi7-original/original", &orig_backup);
+    root.write(
+        "/etc/config/.zte-wifi7-original/aps",
+        "config wifi-iface 'default_radio0'\n\toption device 'radio0'\n\toption dtim_period '1'\n\n\
+         config wifi-iface 'default_radio1'\n\toption device 'radio1'\n\toption dtim_period '1'\n",
+    );
+    root.write("/etc/config/.zte-wifi7-original/enabled", "oldhash\n");
+    root.write("/etc/config/.zte-wifi7-original/owner", "oldowner\n");
+    root.write("/etc/config/.zte-wifi7-original/manifest", "old  original\n");
+
+    let rep1 = run_phase(root.path(), Phase::Main).unwrap();
+    assert_eq!(rep1.end_schema, CURRENT_SCHEMA);
+    assert_eq!(
+        root.uci("system").get("@system[0]", "g100s_wifi_clean_v602"),
+        Some("1")
+    );
+
+    let w = root.uci("wireless");
+    assert_eq!(w.get("radio0", "htmode"), Some("EHT20"));
+    assert_eq!(w.get("radio0", "channel"), Some("6"));
+    assert_eq!(w.get("radio0", "country"), Some("CN"));
+    assert_eq!(w.get("radio0", "he_mu_edca_ac_vo_aifsn"), None);
+    assert_eq!(w.get("radio0", "he_mu_edca_ac_be_timer"), None);
+
+    assert_eq!(w.get("radio1", "htmode"), Some("EHT160"));
+    assert_eq!(w.get("radio1", "tx_burst"), None);
+    assert_eq!(w.get("radio1", "vht_txop_ps"), None);
+    // Custom MU_EDCA on radio1 strictly preserved!
+    assert_eq!(w.get("radio1", "he_mu_edca_ac_be_timer"), Some("16"));
+
+    assert_eq!(w.get("zte_wifi7_mlo", "ssid"), Some("Q."));
+    assert_eq!(w.get("zte_wifi7_mlo", "key"), Some("MySecretPass88"));
+    assert_eq!(w.get("zte_wifi7_mlo", "mlo"), Some("1"));
+    assert_eq!(w.get("zte_wifi7_mlo", "dtim_period"), Some("2"));
+
+    // Backup snapshot also cleaned (HE40 -> HE20, tx_burst=0 & legacy MU_EDCA deleted, dtim_period=1 -> 2)
+    let cleaned_orig = root.read("/etc/config/.zte-wifi7-original/original");
+    assert!(cleaned_orig.contains("option htmode 'HE20'"), "{cleaned_orig}");
+    assert!(!cleaned_orig.contains("tx_burst"), "{cleaned_orig}");
+    assert!(!cleaned_orig.contains("he_mu_edca_"), "{cleaned_orig}");
+    assert!(cleaned_orig.contains("option dtim_period '2'"), "{cleaned_orig}");
+
+    // Second pass is a strict no-op (even if user subsequently sets dtim_period='1' manually)
+    let mut w_manual = root.uci("wireless");
+    w_manual.set("zte_wifi7_mlo", "dtim_period", "1");
+    w_manual.save_if_dirty().unwrap();
+    run_phase(root.path(), Phase::Main).unwrap();
+    assert_eq!(root.uci("wireless").get("zte_wifi7_mlo", "dtim_period"), Some("1"));
 }

@@ -106,8 +106,7 @@ pub fn evaluate_heal(
                 enable_idm_ordered: true,
                 reason: format!("TCPOFOQueue spike detected: {}", ev.summary),
             },
-            command_hint: "cpupin apply && echo 1 > /sys/module/zx279133_np/parameters/idm_rx_ordered"
-                .to_string(),
+            command_hint: "/usr/sbin/zte-lowlat apply".to_string(),
             auto_safe: true,
         });
     }
@@ -126,8 +125,8 @@ pub fn evaluate_heal(
         let prio = if ev.severity == Severity::Critical { 9 } else { 7 };
 
         let cmd_hint = match &suspect_ip {
-            Some(ip) => format!("zwrt-fw quarantine {ip} --ttl 300"),
-            None => "zwrt-fw status --top-flooders".to_string(),
+            Some(ip) => format!("nft list ruleset | grep -F {ip}"),
+            None => "/usr/sbin/sqm-npu-ctl status".to_string(),
         };
         push_unique(HealRecommendation {
             priority: prio,
@@ -151,7 +150,7 @@ pub fn evaluate_heal(
                 reason: "Clamp NPU 8-queue SQM burst ceiling to relieve PPU/ZCAM pressure"
                     .to_string(),
             },
-            command_hint: "sqm-npu-ctl set-profile strict --q0-cap 20".to_string(),
+            command_hint: "/usr/sbin/sqm-npu-ctl reload".to_string(),
             auto_safe: true,
         });
     }
@@ -206,7 +205,7 @@ pub fn evaluate_heal(
             action: HealAction::RecoverWoePath {
                 reason: format!("Wi-Fi offload/MLO instability: {}", ev.summary),
             },
-            command_hint: "zwrt-wifid tune-aql && zwrt-wifid apply".to_string(),
+            command_hint: "/usr/sbin/zte-lowlat apply && /sbin/wifi reload".to_string(),
             auto_safe: true,
         });
         push_unique(HealRecommendation {
@@ -217,7 +216,7 @@ pub fn evaluate_heal(
                 enable_idm_ordered: true,
                 reason: "Re-pin Wi-Fi/NPU IRQs to prevent MLO/WOE starvation".to_string(),
             },
-            command_hint: "cpupin apply".to_string(),
+            command_hint: "/usr/sbin/zte-lowlat status".to_string(),
             auto_safe: true,
         });
     }
@@ -236,7 +235,7 @@ pub fn evaluate_heal(
                 target_high_mb: 48,
                 reason: format!("Sandbox memory pressure detected: {}", ev.summary),
             },
-            command_hint: "zwrt-sandbox limits apps-optional --memory-high 48M".to_string(),
+            command_hint: "echo 50331648 > /sys/fs/cgroup/apps-optional/memory.high".to_string(),
             auto_safe: true,
         });
     }

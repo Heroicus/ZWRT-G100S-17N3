@@ -12,11 +12,16 @@
 grep -Eq '"state"[[:space:]]*:[[:space:]]*"waiting_ntp"' /etc/backup/pkg-restore-state.json 2>/dev/null || exit 0
 
 (
-	err="$(/usr/sbin/ferro-pkg-restore run --reason ntp </dev/null 2>&1 >/dev/null)"
+	err_file="/tmp/.ferro-pkg-restore.ntp.$$"
+	out="$(/usr/sbin/ferro-pkg-restore run --reason ntp </dev/null 2>"$err_file")"
 	rc=$?
-	if [ -n "$err" ]; then
-		printf '%s\n' "$err" | logger -t ferro-pkg-restore -p daemon.warn
+	if [ -n "$out" ]; then
+		printf '%s\n' "$out" | logger -t ferro-pkg-restore -p daemon.info
 	fi
+	if [ -s "$err_file" ]; then
+		logger -t ferro-pkg-restore -p daemon.warn <"$err_file"
+	fi
+	rm -f "$err_file"
 	if [ "$rc" -ne 0 ]; then
 		logger -t ferro-pkg-restore -p daemon.warn "hotplug ntp(${ACTION:-stratum}) failed (rc=$rc)"
 	fi

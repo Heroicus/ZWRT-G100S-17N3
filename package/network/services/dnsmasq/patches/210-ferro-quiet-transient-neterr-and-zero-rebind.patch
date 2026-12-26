@@ -1,0 +1,66 @@
+Subject: [PATCH] dnsmasq: suppress transient pre-WAN socket errors and 0.0.0.0 rebind false alarms
+
+1. Suppress transient pre-dial ENETUNREACH/EHOSTUNREACH/EADDRNOTAVAIL and
+   non-blocking EAGAIN/EWOULDBLOCK syslog LOG_ERR floods in random_sock()
+   and send_from() while WAN PPPoE/DHCPv6 or XFRM state is converging.
+2. When rebind protection blocks an upstream 0.0.0.0 / :: blackhole sinkhole
+   record, discard it silently (EDE_BLOCKED) without emitting a false-positive
+   "possible DNS-rebind attack detected" warning; demote genuine RFC1918/local
+   rebind blocks from LOG_WARNING to LOG_INFO.
+---
+--- a/src/forward.c
++++ b/src/forward.c
+@@ -99,7 +99,9 @@
+     {
+ #ifdef HAVE_LINUX_NETWORK
+       /* If interface is still in DAD, EINVAL results - ignore that. */
+-      if (errno != EINVAL)
++      if (errno != EINVAL && errno != EAGAIN && errno != EWOULDBLOCK &&
++	  errno != ENETUNREACH && errno != EHOSTUNREACH &&
++	  errno != EADDRNOTAVAIL)
+ 	my_syslog(LOG_ERR, _("failed to send packet: %s"), strerror(errno));
+ #endif
+       return 0;
+@@ -852,9 +854,13 @@
+ 	  
+ 	  if (rc == 1)
+ 	    {
+-	      my_syslog(LOG_WARNING, _("possible DNS-rebind attack detected: %s"), daemon->namebuff);
++	      my_syslog(LOG_INFO, _("possible DNS-rebind attack detected: %s"), daemon->namebuff);
+ 	      ede = EDE_BLOCKED;
+ 	    }
++	  else if (rc == 3)
++	    {
++	      ede = EDE_BLOCKED;
++	    }
+ 
+ 	  if (rc == 2)
+ 	    {
+@@ -2849,7 +2855,10 @@
+ 	}
+ 
+       /* don't log errors due to running out of available ports, we handle those. */
+-      if (connecterr || !sockaddr_isnull(&s->source_addr) || errno != EADDRINUSE)
++      if ((connecterr || !sockaddr_isnull(&s->source_addr) || errno != EADDRINUSE) &&
++	  errno != ENETUNREACH && errno != EHOSTUNREACH &&
++	  errno != EADDRNOTAVAIL && errno != EAGAIN &&
++	  errno != EWOULDBLOCK)
+ 	{
+ 	  char *mess;
+ 
+--- a/src/rfc1035.c
++++ b/src/rfc1035.c
+@@ -1062,11 +1062,11 @@ int extract_addresses(struct dns_header *header, size_t qlen, char *name, time_t
+ 		    {
+ 		      if ((flags & F_IPV4) &&
+ 			  private_net(addr.addr4, !option_bool(OPT_LOCAL_REBIND)))
+-			return 1;
++			return (addr.addr4.s_addr == 0) ? 3 : 1;
+ 		      
+ 		      if ((flags & F_IPV6) &&
+ 			  private_net6(&addr.addr6, !option_bool(OPT_LOCAL_REBIND)))
+-			return 1;
++			return IN6_IS_ADDR_UNSPECIFIED(&addr.addr6) ? 3 : 1;
+ 		    }
+ 
+ 		  if (flags & (F_IPV4 | F_IPV6))

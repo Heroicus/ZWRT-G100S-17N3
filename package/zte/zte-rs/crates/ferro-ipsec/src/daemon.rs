@@ -28,7 +28,8 @@ use crate::dataplane::{
 };
 use crate::lock::{acquire_ipsec_and_proxy_locks, acquire_ipsec_lock};
 use crate::swanctl::{
-    active_swanctl_confs, align_all_swanctl_confs, discover_profile_endpoints, SwanctlConn,
+    active_swanctl_confs, align_all_swanctl_confs, discover_profile_endpoints,
+    sync_runtime_strongswan_conf, SwanctlConn,
 };
 use crate::sys::{
     is_live_root, resolve_root, Clock, CmdRunner, NoopNpuCtl, NpuCtl, OfflineSysrootRunner,
@@ -483,6 +484,9 @@ impl WatchOps for LiveWatchOps<'_> {
     fn probe(&mut self) -> ReconcileProbe {
         let enabled = resolve_root(self.root, "/etc/ipsec-gw/enabled").exists();
         if !enabled {
+            if self.has_charon() {
+                let _ = self.runner.run("/etc/init.d/swanctl", &["stop"], 8_000);
+            }
             return ReconcileProbe {
                 enabled: false,
                 ipv6_only: false,
@@ -562,6 +566,8 @@ impl WatchOps for LiveWatchOps<'_> {
             &self.remotes_v6,
             self.runner,
         )?;
+        let _ = sync_runtime_strongswan_conf(self.root);
+        let _ = crate::dns::ensure_dhcp_dns_converged(self.root, &cfg, self.runner);
         Ok(())
     }
 
@@ -578,6 +584,7 @@ impl WatchOps for LiveWatchOps<'_> {
         let wan_v6 = discover_wan_global_v6(&wan_devs, self.runner);
         let live_v6s = discover_all_live_global_v6(self.runner);
         let _ = align_all_swanctl_confs(self.root, wan_v6, &live_v6s);
+        let _ = sync_runtime_strongswan_conf(self.root);
 
         if !self.has_charon() {
             let _ = self.runner.run("/etc/init.d/swanctl", &["start"], 10_000);
@@ -695,9 +702,24 @@ pub fn cmd_event(root: &Path, action: &str, iface: &str) -> Result<String, Strin
     cmd_boot_reconcile(root)
 }
 
+pub fn stop_orphan_swanctl_if_disabled(root: &Path, runner: &dyn CmdRunner) -> bool {
+    if resolve_root(root, "/etc/ipsec-gw/enabled").exists() {
+        return false;
+    }
+    let ops = LiveWatchOps::new(root, runner, &NoopNpuCtl);
+    if ops.has_charon() {
+        let _ = runner.run("/etc/init.d/swanctl", &["stop"], 8_000);
+        return true;
+    }
+    false
+}
+
 /// One-shot locked boot reconcile (`ferro-ipsec boot`).
 pub fn cmd_boot_reconcile(root: &Path) -> Result<String, String> {
     if !resolve_root(root, "/etc/ipsec-gw/enabled").exists() {
+        if is_live_root(root) {
+            let _ = stop_orphan_swanctl_if_disabled(root, &RealCmdRunner);
+        }
         return Ok("disabled".to_string());
     }
     if is_live_root(root) {
@@ -806,9 +828,12 @@ fn drain_fd(fd: c_int) -> (bool, bool) {
 }
 
 /// Run the procd-managed event-driven `ferro-ipsec watch` daemon.
-/// Exits `0` immediately if `/etc/ipsec-gw/enabled` does not exist.
+/// Exits `0` immediately if `/etc/ipsec-gw/enabled` does not exist (stopping any orphan `swanctl`).
 pub fn run_watch_daemon(root: &Path) -> Result<(), String> {
     if !resolve_root(root, "/etc/ipsec-gw/enabled").exists() {
+        if is_live_root(root) {
+            let _ = stop_orphan_swanctl_if_disabled(root, &RealCmdRunner);
+        }
         return Ok(());
     }
 

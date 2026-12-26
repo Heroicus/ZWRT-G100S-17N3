@@ -17,6 +17,7 @@ use zte_sys::uci::UciPackage;
 
 pub const ZTE_PON_CALIB_LOCK: &str = "/var/lock/zte-pon-calib.lock";
 pub const ZTE_PON_CALIB_STATE: &str = "/var/run/zte-pon-calib.state";
+pub const ZTE_PON_CALIB_CACHE_DIR: &str = "/tmp/.zte-pon-calib-cache";
 pub const ZTE_FTTR_CTRL_PATH: &str = "/sys/devices/platform/soc/19000000.ethernet/zx279201_fttr_ctrl";
 
 /* --- Directory Lock (compatible with zte_is_calib_lock_active) --- */
@@ -122,12 +123,101 @@ pub(crate) struct CalibMount {
     pub(crate) mounted: bool,
 }
 
+const CALIB_PART_GROUPS: &[&[&str]] = &[
+    &["GN25L95_datas", "GN25L95-datas"],
+    &["parameter tags", "parameter_tags", "tagparam"],
+    &["usercfg"],
+];
+
+const MAX_CACHED_CALIB_FILE_BYTES: u64 = 64 * 1024;
+
+fn is_cacheable_calib_filename(fname: &str) -> bool {
+    let lower = fname.to_ascii_lowercase();
+    fname == "BOB_CHIP_SELECT"
+        || fname.ends_with("_MCU_MODE")
+        || lower == "bob.cfg"
+        || lower == "config.txt"
+        || lower.ends_with(".ini")
+        || (lower.starts_with("bob") && lower.ends_with(".bin"))
+        || ((lower.starts_with("gn28l") || lower.starts_with("gn25l")) && lower.ends_with(".bin"))
+        || ((fname.starts_with("A2_") || fname.starts_with("Table_")) && lower.ends_with(".txt"))
+}
+
+fn populate_calib_tmp_cache(root_override: Option<&Path>, mnt_root: &Path, part_idx: &str, part_name: &str) {
+    const SUBDIRS: &[&str] = &[
+        "",
+        "bob",
+        "GN28L95_datas",
+        "GN28L95_datas_backup",
+        "GN28L97_datas",
+        "GN28L97_datas_backup",
+        "UX3361",
+        "UX3360",
+        "GN28L95",
+        "GN28L97",
+    ];
+    let cache_root = resolve_sys_path(root_override, ZTE_PON_CALIB_CACHE_DIR);
+    let mut copied = 0usize;
+    for &sub in SUBDIRS {
+        let src_dir = if sub.is_empty() {
+            mnt_root.to_path_buf()
+        } else {
+            mnt_root.join(sub)
+        };
+        let Ok(entries) = fs::read_dir(&src_dir) else {
+            continue;
+        };
+        for ent in entries.flatten() {
+            let fname_os = ent.file_name();
+            let Some(fname) = fname_os.to_str() else {
+                continue;
+            };
+            if fname.starts_with('.') || !is_cacheable_calib_filename(fname) {
+                continue;
+            }
+            let path = ent.path();
+            let Ok(md) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !md.file_type().is_file() || md.len() == 0 || md.len() > MAX_CACHED_CALIB_FILE_BYTES
+            {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let dst_dir = if sub.is_empty() {
+                cache_root.clone()
+            } else {
+                cache_root.join(sub)
+            };
+            if fs::create_dir_all(&dst_dir).is_ok()
+                && fs::write(dst_dir.join(fname), &bytes).is_ok()
+            {
+                copied += 1;
+            }
+        }
+    }
+    if copied > 0 {
+        let _ = fs::write(
+            cache_root.join(".part_meta"),
+            format!("{part_idx}\n{part_name}\n"),
+        );
+    }
+}
+
 pub(crate) struct CalibMountSet {
     pub(crate) mounts: Vec<CalibMount>,
+    is_mock: bool,
+    next_group_idx: usize,
 }
 
 impl CalibMountSet {
-    pub(crate) fn mount_all(root_override: Option<&Path>) -> Self {
+    /// Initialize with `/tmp/.zte-pon-calib-cache/` (zero JFFS2 mounts!) if populated by
+    /// `S15zte-pon-mac`, mounting real MTD JFFS2 partitions strictly lazily one group at a time
+    /// via [`Self::mount_next_group`] so `mtdblock5` (`usercfg`, 8 MiB) is never mounted when
+    /// calibration data is found in `mtdblock3` (`parameter tags`).
+    pub(crate) fn open_lazy(root_override: Option<&Path>) -> Self {
         let mut mounts = Vec::new();
         if let Ok(mock_dir) = std::env::var("ZTE_CALIB_MOCK_DIR") {
             if !mock_dir.is_empty() {
@@ -150,20 +240,59 @@ impl CalibMountSet {
             }
         }
         if !mounts.is_empty() {
-            return Self { mounts };
+            return Self {
+                mounts,
+                is_mock: true,
+                next_group_idx: CALIB_PART_GROUPS.len(),
+            };
         }
 
-        const GROUPS: &[&[&str]] = &[
-            &["GN25L95_datas", "GN25L95-datas"],
-            &["parameter tags", "parameter_tags", "tagparam"],
-            &["usercfg"],
-        ];
-        for group in GROUPS {
-            if mounts.len() >= 4 {
-                break;
-            }
+        let cache_dir = resolve_sys_path(root_override, ZTE_PON_CALIB_CACHE_DIR);
+        let cache_has_files = fs::read_dir(&cache_dir)
+            .ok()
+            .is_some_and(|mut rd| rd.any(|e| e.is_ok()));
+        if cache_has_files {
+            let meta_raw = fs::read_to_string(cache_dir.join(".part_meta")).unwrap_or_default();
+            let mut lines = meta_raw.lines();
+            let part_idx = lines
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("mtd3")
+                .to_string();
+            let part_name = lines
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("parameter tags")
+                .to_string();
+            mounts.push(CalibMount {
+                dir: cache_dir,
+                part_idx,
+                part_name,
+                mounted: false,
+            });
+        }
+
+        Self {
+            mounts,
+            is_mock: false,
+            next_group_idx: 0,
+        }
+    }
+
+    /// Mount at most ONE next available MTD JFFS2 partition group (`GN25L95_datas` ->
+    /// `parameter tags` -> `usercfg`). Returns `true` if a new partition was mounted.
+    pub(crate) fn mount_next_group(&mut self, root_override: Option<&Path>) -> bool {
+        if self.is_mock {
+            return false;
+        }
+        while self.next_group_idx < CALIB_PART_GROUPS.len() && self.mounts.len() < 4 {
+            let group = CALIB_PART_GROUPS[self.next_group_idx];
+            self.next_group_idx += 1;
+
             let mut matched: Option<(&str, String)> = None;
-            for &name in *group {
+            for &name in group {
                 if let Some((_dev, pidx)) = find_mtd_dev(root_override, name) {
                     matched = Some((name, pidx));
                     break;
@@ -173,21 +302,24 @@ impl CalibMountSet {
                 continue;
             };
             let idx_num = pidx.strip_prefix("mtd").unwrap_or(&pidx);
-            let mnt_dir = PathBuf::from(format!("/tmp/.zte-pon-calib-mnt-{}", mounts.len()));
+            let mnt_dir = PathBuf::from(format!("/tmp/.zte-pon-calib-mnt-{}", self.mounts.len()));
             let blk_dev = format!("/dev/mtdblock{idx_num}");
             let _ = fs::create_dir(&mnt_dir);
             if mount_jffs2_ro(&blk_dev, &mnt_dir.to_string_lossy()).is_ok() {
-                mounts.push(CalibMount {
+                if is_param_mount_name(part_name) {
+                    populate_calib_tmp_cache(root_override, &mnt_dir, &pidx, part_name);
+                }
+                self.mounts.push(CalibMount {
                     dir: mnt_dir,
                     part_idx: pidx,
                     part_name: part_name.to_string(),
                     mounted: true,
                 });
-            } else {
-                let _ = fs::remove_dir(&mnt_dir);
+                return true;
             }
+            let _ = fs::remove_dir(&mnt_dir);
         }
-        Self { mounts }
+        false
     }
 }
 

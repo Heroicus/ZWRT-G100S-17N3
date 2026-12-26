@@ -35,6 +35,7 @@ apply)
 	fi
 	ports=""
 	for p in \
+		/sys/bus/platform/drivers/zx279133-ge/*/net/* \
 		/sys/bus/platform/drivers/zx279133-sg351-ge/*/net/* \
 		/sys/bus/platform/drivers/zx279133-eth/*/net/*; do
 		[ -d "$p" ] || continue

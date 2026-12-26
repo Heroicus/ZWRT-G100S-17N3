@@ -431,6 +431,55 @@ fn group2_dns_broken_while_route_present_bounded_backoff_under_65s() {
     let st = read_restore_status(env.path()).expect("status persisted");
     assert_eq!(st.state, RestoreOverallState::WaitingWan);
     assert_eq!(st.reason.as_deref(), Some("dns_unresolved"));
+
+    // Boot reason encountering `no_default_route` must persist `waiting_wan` and exit IMMEDIATELY (0 sleeps)
+    let env_boot = TempSysroot::new("g2-boot-no-route");
+    env_boot.setup_default_repos();
+    env_boot.write_manifest(&make_manifest(&["iperf3"]));
+    let mut ops_no_route = MockOps::ready();
+    ops_no_route.has_route = false;
+    let res_boot = run_restore(
+        &RunOptions {
+            reason: RunReason::Boot,
+            sysroot: env_boot.path().to_path_buf(),
+        },
+        &ops_no_route,
+    );
+    assert_eq!(res_boot.exit_code, 0);
+    assert!(
+        ops_no_route.recorded_sleeps().is_empty(),
+        "--reason boot + no_default_route must exit with 0 sleeps"
+    );
+    let st_boot = read_restore_status(env_boot.path()).unwrap();
+    assert_eq!(st_boot.state, RestoreOverallState::WaitingWan);
+    assert_eq!(st_boot.reason.as_deref(), Some("no_default_route"));
+
+    // Non-kmod convergence restores `g100s-kmods.list` cleanly and purges `/tmp/cache/apk/APKINDEX.*.tar.gz`
+    let env_cache = TempSysroot::new("g2-cache-purge");
+    env_cache.setup_default_repos();
+    env_cache.write(
+        "etc/apk/repositories.d/g100s-kmods.list",
+        "https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v6.0.2/packages.adb\n",
+    );
+    env_cache.write("tmp/cache/apk/APKINDEX.deadbeef.tar.gz", "cached-index");
+    env_cache.write_manifest(&make_manifest(&["iperf3"]));
+    let ops_ok = MockOps::ready();
+    let res_ok = run_restore(
+        &RunOptions {
+            reason: RunReason::Iface,
+            sysroot: env_cache.path().to_path_buf(),
+        },
+        &ops_ok,
+    );
+    assert_eq!(res_ok.exit_code, 0);
+    assert!(env_cache
+        .path()
+        .join("etc/apk/repositories.d/g100s-kmods.list")
+        .is_file());
+    assert!(!env_cache
+        .path()
+        .join("tmp/cache/apk/APKINDEX.deadbeef.tar.gz")
+        .exists());
 }
 
 #[test]

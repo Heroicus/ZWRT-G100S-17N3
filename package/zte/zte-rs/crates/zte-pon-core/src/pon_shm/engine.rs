@@ -171,7 +171,7 @@ impl ShmEngine {
         if self.next_sample_ms > cap {
             self.next_sample_ms = cap;
         }
-        self.next_sample_ms.min(now_ms.saturating_add(SHM_FAST_INTERVAL_MS))
+        self.next_sample_ms
     }
 
     /// Samples all PON, optical, FTTR, NPU, system, port, VLAN, flow, and L2BR telemetry
@@ -773,18 +773,20 @@ impl ShmEngine {
         }
 
         self.stage.opt_calib_busy = u8::from(is_calib_lock_active());
-        let bus_ov = (ctx.cfg.i2c_bus >= 0).then_some(ctx.cfg.i2c_bus);
-        match read_bosa_ddm_raw(bus_ov) {
-            (Some(a2), Some(bus)) => {
-                push_optical_ddm_sample(&mut self.stage, &a2, bus);
-            }
-            (_, bus_opt) => {
-                if let Some(bus) = bus_opt {
-                    copy_str_to_buf(&mut self.stage.opt_i2c_bus, &bus.to_string());
-                } else if self.stage.opt_i2c_bus[0] == 0 {
-                    copy_str_to_buf(&mut self.stage.opt_i2c_bus, "unavailable");
+        if do_slow || self.stage.opt_valid_ddm == 0 {
+            let bus_ov = (ctx.cfg.i2c_bus >= 0).then_some(ctx.cfg.i2c_bus);
+            match read_bosa_ddm_raw(bus_ov) {
+                (Some(a2), Some(bus)) => {
+                    push_optical_ddm_sample(&mut self.stage, &a2, bus);
                 }
-                self.stage.opt_valid_ddm = 0;
+                (_, bus_opt) => {
+                    if let Some(bus) = bus_opt {
+                        copy_str_to_buf(&mut self.stage.opt_i2c_bus, &bus.to_string());
+                    } else if self.stage.opt_i2c_bus[0] == 0 {
+                        copy_str_to_buf(&mut self.stage.opt_i2c_bus, "unavailable");
+                    }
+                    self.stage.opt_valid_ddm = 0;
+                }
             }
         }
     }

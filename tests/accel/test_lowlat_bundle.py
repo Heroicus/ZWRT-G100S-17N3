@@ -164,16 +164,16 @@ class LowlatBundleTest(unittest.TestCase):
         # FerroOS 3.0 delegates AQL profiles and adaptive hysteresis to pure-Rust zte-lowlat.
         lowlat_rs = LOWLAT_RS.read_text(encoding="utf-8")
         for expected in (
-            "(0, 2000, 5000)",
-            "(1, 2000, 6000)",
-            "(2, 2000, 5000)",
-            "(3, 1500, 3000)",
-            "Self::Gaming => 12000",
+            "(0, 3000, 8000)",
+            "(1, 3000, 8000)",
+            "(2, 4000, 9000)",
+            "(3, 2500, 6000)",
             "(0, 5000, 12000)",
             "(3, 5000, 12000)",
-            "Self::Throughput => 24000",
+            "Self::Gaming | Self::Throughput => 24000",
             "pub const ENTER_HYSTERESIS_SEC: u32 = 2;",
             "pub const EXIT_HYSTERESIS_SEC: u32 = 20;",
+            "pub const MIN_GAME_FLOW_PKTS: u64 = 40;",
             "fn irq_plan_and_aql_sysfs_apply_and_uci_rewrite()",
             "fn adaptive_aql_hysteresis_2s_enter_20s_exit_no_flapping()",
         ):
@@ -232,7 +232,7 @@ class LowlatBundleTest(unittest.TestCase):
             "mt76-tx*",
             "FW4_DEBOUNCE_SEC",
             "POST_FW4_REPIN_SEC",
-            "MLO_DEGRADED_TRIGGER_SEC",
+            "recover_dnsmasq_nice_and_affinity",
             "stopped_guard_blocks_reload_and_fw4_only_never_clears_stopped",
         ):
             self.assertIn(marker, lowlat_rs)

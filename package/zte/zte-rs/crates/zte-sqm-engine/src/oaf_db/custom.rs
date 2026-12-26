@@ -4,10 +4,9 @@
 
 use super::binary::{
     cat_name, lookup_builtin_hw_app, match_cat_alias, parse_target_name,
-    sanitize_app_display_name, split_cat_and_app, target_id_default_cat,
-    target_id_to_nftset_stem, target_id_to_str, valid_ascii_token, valid_domain_bytes, OafError,
-    ZoafDb, BUILTIN_HW_APPS, ZTE_OAF_MAX_DICT_BYTES, ZTE_OAF_MAX_DOMAINS, ZTE_OAF_MAX_SIGS,
-    ZTE_OAF_MAX_SIG_PREDS,
+    sanitize_app_display_name, split_cat_and_app, target_id_default_cat, target_id_to_str,
+    valid_ascii_token, valid_domain_bytes, OafError, ZoafDb, BUILTIN_HW_APPS,
+    ZTE_OAF_MAX_DICT_BYTES, ZTE_OAF_MAX_DOMAINS, ZTE_OAF_MAX_SIGS, ZTE_OAF_MAX_SIG_PREDS,
 };
 use crate::common::{atomic_write_file, resolve_sys_path, secure_zero};
 use std::collections::HashMap;
@@ -313,16 +312,11 @@ impl DnsDomainTable {
     }
 
     fn emit_dnsmasq(&self, out: &mut String) {
-        for dom in &self.order {
-            if let Some(&(tid, _)) = self.entries.get(dom) {
-                if let Some(stem) = target_id_to_nftset_stem(tid) {
-                    let _ = writeln!(
-                        out,
-                        "nftset=/{dom}/4#inet#zte_sqm#{stem}4,6#inet#zte_sqm#{stem}6"
-                    );
-                }
-            }
-        }
+        // Kernel Patch 317 (`nf_flow_sqm_observe`) classifies TLS SNI / HTTP Host / QUIC SNI /
+        // signatures in O(1) `domains_ht` + `ep_cache` on the first packet. Never emit 800+ QoS
+        // `nftset=` rules that block single-threaded `dnsmasq` in synchronous Netlink rbtree writes;
+        // `zte-sqm-ctl` emits `nftset=` strictly for explicit `action == "block"` domains.
+        let _ = (&self.order, &self.entries, out);
     }
 }
 

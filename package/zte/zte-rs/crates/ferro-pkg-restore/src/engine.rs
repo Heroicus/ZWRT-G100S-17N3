@@ -594,6 +594,12 @@ pub fn run_restore(opts: &RunOptions, ops: &dyn SystemOps) -> RunResult {
                     state.reason = Some(reason_tag.to_string());
                     state.updated_at = ops.now_unix_secs();
                     let _ = persist_state_locked(sysroot, &state);
+                    if opts.reason == RunReason::Boot && reason_tag == "no_default_route" {
+                        logs.push(format!(
+                            "readiness gate waiting_wan ({reason_tag}); exiting immediately for WAN ifup hotplug"
+                        ));
+                        break 'backoff;
+                    }
                     logs.push(format!(
                         "readiness gate waiting_wan ({reason_tag}), attempt {}/{max_attempts}",
                         attempt + 1
@@ -659,6 +665,7 @@ pub fn run_restore(opts: &RunOptions, ops: &dyn SystemOps) -> RunResult {
 
             let apk_prog = apk_bin(sysroot);
             let installed_pkg_count = InstalledApkDb::load(sysroot).packages.len();
+            let kmods_park = apk::ScopedKmodsFeedPark::maybe_park(sysroot, &batch_pkgs);
 
             // Step A: `apk update`
             let mut update_transient_abort = false;
@@ -678,6 +685,7 @@ pub fn run_restore(opts: &RunOptions, ops: &dyn SystemOps) -> RunResult {
                             "apk update hit TLS certificate time error; transitioning to waiting_ntp"
                                 .to_string(),
                         );
+                        drop(kmods_park);
                         drop(apk_guard);
                         break 'backoff;
                     }
@@ -694,6 +702,7 @@ pub fn run_restore(opts: &RunOptions, ops: &dyn SystemOps) -> RunResult {
                         logs.push(format!("apk update hit ENOSPC: {detail}"));
                         state.updated_at = ops.now_unix_secs();
                         let _ = persist_state_locked(sysroot, &state);
+                        drop(kmods_park);
                         drop(apk_guard);
                         break 'backoff;
                     }
@@ -822,6 +831,7 @@ pub fn run_restore(opts: &RunOptions, ops: &dyn SystemOps) -> RunResult {
                         if hit_ntp {
                             state.updated_at = ops.now_unix_secs();
                             let _ = persist_state_locked(sysroot, &state);
+                            drop(kmods_park);
                             drop(apk_guard);
                             break 'backoff;
                         }
@@ -845,6 +855,7 @@ pub fn run_restore(opts: &RunOptions, ops: &dyn SystemOps) -> RunResult {
                                 "batched apk add hit TLS certificate time error; transitioning to waiting_ntp"
                                     .to_string(),
                             );
+                            drop(kmods_park);
                             drop(apk_guard);
                             break 'backoff;
                         }
@@ -1095,6 +1106,7 @@ pub fn run_restore(opts: &RunOptions, ops: &dyn SystemOps) -> RunResult {
                         if hit_ntp {
                             state.updated_at = ops.now_unix_secs();
                             let _ = persist_state_locked(sysroot, &state);
+                            drop(kmods_park);
                             drop(apk_guard);
                             break 'backoff;
                         }
@@ -1113,6 +1125,7 @@ pub fn run_restore(opts: &RunOptions, ops: &dyn SystemOps) -> RunResult {
 
             state.updated_at = ops.now_unix_secs();
             let _ = persist_state_locked(sysroot, &state);
+            drop(kmods_park);
             drop(apk_guard);
 
             if pending_pkg_names(&state).is_empty() {
@@ -1134,6 +1147,7 @@ pub fn run_restore(opts: &RunOptions, ops: &dyn SystemOps) -> RunResult {
         state.state = completed_state_for(&state);
         state.reason = Some(opts.reason.as_str().to_string());
         let _ = fs::remove_file(resolve_sysroot(sysroot, LEGACY_FAILED_REL_PATH));
+        let _ = apk::cleanup_apk_index_cache(sysroot);
     } else if let Some((ws, wreason)) = waiting_state {
         state.state = ws;
         state.reason = Some(wreason.to_string());
@@ -1383,10 +1397,16 @@ pub fn run_cli(args: &[String]) -> i32 {
             Ok((reason, sysroot)) => {
                 let res = run_restore(&RunOptions { reason, sysroot }, &RealSystemOps);
                 for line in &res.logs {
-                    if res.skipped_busy {
-                        println!("ferro-pkg-restore: {line}");
+                    let lower = line.to_ascii_lowercase();
+                    let is_err_line = res.exit_code != 0
+                        || lower.contains(" error")
+                        || lower.starts_with("failed ")
+                        || lower.starts_with("aborted ")
+                        || lower.contains("enospc");
+                    if is_err_line {
+                        eprintln!("{line}");
                     } else {
-                        eprintln!("ferro-pkg-restore: {line}");
+                        println!("{line}");
                     }
                 }
                 res.exit_code

@@ -1132,9 +1132,6 @@ define KernelPackage/usb-storage-extras
 	$(LINUX_DIR)/drivers/usb/storage/ums-sddr09.ko \
 	$(LINUX_DIR)/drivers/usb/storage/ums-sddr55.ko \
 	$(LINUX_DIR)/drivers/usb/storage/ums-usbat.ko
-  AUTOLOAD:=$(call AutoProbe,ums-alauda ums-cypress ums-datafab \
-				ums-freecom ums-isd200 ums-jumpshot \
-				ums-karma ums-sddr09 ums-sddr55 ums-usbat)
 endef
 
 define KernelPackage/usb-storage-extras/description

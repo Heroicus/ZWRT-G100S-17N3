@@ -658,8 +658,11 @@ fn manifest_contracts_web_vs_upgrade_split_and_unified_budgets() {
     write_file(&root.join("etc/mihomo/ui/index.html"), b"<html>ui</html>");
     write_file(&root.join("etc/mihomo/cache.db"), b"cache");
     write_file(&root.join("etc/lucky/app.log"), b"log");
+    write_file(&root.join("etc/urandom.seed"), &[0xa5; 512]);
     write_file(&root.join("etc/ferro/old.full.bak"), b"bak");
     write_file(&root.join("etc/ferro/old.legacy.bak"), b"bak");
+    write_file(&root.join("etc/ipsec-gw/ipsec-gw-ctl.pre-r7.bak"), b"bak");
+    write_file(&root.join("etc/ipsec-gw/ipsec_gw.nft.bak-before-google6"), b"bak");
 
     // A) web-config profile excludes raw bins, geo, UI, cache, logs, .bak, ROM mcode, ROM keys
     let web_opts = PackOptions {
@@ -677,8 +680,11 @@ fn manifest_contracts_web_vs_upgrade_split_and_unified_budgets() {
         "/etc/mihomo/ui/index.html",
         "/etc/mihomo/cache.db",
         "/etc/lucky/app.log",
+        "/etc/urandom.seed",
         "/etc/ferro/old.full.bak",
         "/etc/ferro/old.legacy.bak",
+        "/etc/ipsec-gw/ipsec-gw-ctl.pre-r7.bak",
+        "/etc/ipsec-gw/ipsec_gw.nft.bak-before-google6",
         "/etc/firmware/zte/zx279133/mcode_intel.bin",
         "/etc/apk/keys/public-key.pem",
     ] {
@@ -721,6 +727,18 @@ fn manifest_contracts_web_vs_upgrade_split_and_unified_budgets() {
     assert!(up_sum.manifest.entries.iter().any(|e| e.path == "usr/sbin/lucky" && e.kind == "file"));
     assert!(up_sum.manifest.entries.iter().any(|e| e.path == "etc/mihomo/geoip.metadb" && e.kind == "file"));
     assert!(up_sum.manifest.entries.iter().any(|e| e.path == "etc/mihomo/ui/index.html" && e.kind == "file"));
+    assert!(up_sum.manifest.entries.iter().any(|e| e.path == "etc/urandom.seed" && e.kind == "file"));
+    for excluded_bak in [
+        "etc/ferro/old.full.bak",
+        "etc/ferro/old.legacy.bak",
+        "etc/ipsec-gw/ipsec-gw-ctl.pre-r7.bak",
+        "etc/ipsec-gw/ipsec_gw.nft.bak-before-google6",
+    ] {
+        assert!(
+            !up_sum.manifest.entries.iter().any(|e| e.path == excluded_bak),
+            "upgrade profile must exclude legacy backup artifact {excluded_bak}"
+        );
+    }
     assert!(up_sum.manifest.skipped.is_empty());
     let mihomo_rb = up_sum
         .pkg_manifest

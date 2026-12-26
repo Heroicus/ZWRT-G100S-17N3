@@ -3370,9 +3370,10 @@ test('FerroOS 6.0 overview: flowtable_hw_pct 24/24 -> 100% + 活跃连接 104, h
     const shieldFoot = dom.findAll(v1, (n) => n.className === 'ferro6-shield')[0];
     assert.ok(shieldFoot, 'expected .ferro6-shield footer');
     const shieldTxt = dom.collectText(shieldFoot);
-    assert.ok(shieldTxt.includes('FerroOS 6.0.0') && shieldTxt.includes('8 域事务护盾'), `expected 6.0 shield copy: ${shieldTxt}`);
+    assert.ok(shieldTxt.includes('FerroOS 6.0.0') && shieldTxt.includes('配置变更自动回滚保护'), `expected clean 6.0 shield copy: ${shieldTxt}`);
+    assert.equal(shieldTxt.includes('8 域事务护盾') || shieldTxt.includes('Schema v14'), false, `must not leak internal jargon: ${shieldTxt}`);
 
-    const ledgerLink = dom.findAll(shieldFoot, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('事务账本'))[0];
+    const ledgerLink = dom.findAll(shieldFoot, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('配置记录'))[0];
     await ledgerLink.click();
     assert.equal(navTargets[navTargets.length - 1], 'system/ledger');
 
@@ -4377,6 +4378,87 @@ test('FerroOS 6.0.1 Pillar 4C: app-icons-map, createAppMultiPicker, per-device m
     assert.equal(meters[1].style['--fill'], '100.0%', 'dominant 30% queue must scale --fill to 100.0%');
     assert.ok(dom.collectText(qosView).includes('30.0%'), 'exact 30.0% readout must be preserved');
     qosView._cleanup?.();
+  } finally {
+    dom.restore();
+  }
+});
+
+test('FerroOS 6.0.2 Apple 27 Liquid Glass Mandates: 1x8 ports strip, open App Store .apk dropzone + save_repos, System NTP/Syslog & zero banned jargon', async () => {
+  const dom = installMiniDom();
+  try {
+    // 1. Overview 1x8 ports strip + inline health strip + zero black-box/programmer jargon
+    const ovView = await renderOverviewView({
+      store: createStore(),
+      api: {
+        isReplayMode: () => false,
+        get: async () => ({
+          board_id: 'g100s-17n3',
+          home: {
+            pon: { mode: 'xgpon', state: 'O5', rx_dbm: -18.4, tx_dbm: 2.3 },
+            wan: { up: true, rx_bps: 120000000, tx_bps: 25000000, rtt_ms: 9 },
+            npu: { flowtable_hw: 12, flowtable_total: 12, flowtable_hw_pct: 100, ct_total: 32 },
+          },
+        }),
+        post: async () => ({ ok: true }),
+      },
+    }, 'overview');
+    assert.equal(dom.findAll(ovView, (n) => n.className === 'ports-strip-1x8').length, 1, 'expected 1x8 ports backplane');
+    assert.equal(dom.findAll(ovView, (n) => n.className === 'health-inline-strip').length, 1, 'expected inline health strip');
+    const ovTxt = dom.collectText(ovView);
+    assert.equal(ovTxt.includes('延迟健康雷达') || ovTxt.includes('8 域事务护盾') || ovTxt.includes('Schema v14'), false);
+    ovView._cleanup?.();
+
+    // 2. Open App Store: .apk dropzone + custom save_repos + zero <text> monogram icons
+    const storePosts = [];
+    const storeState = createStore();
+    const storeView = await renderAppStoreTab({
+      store: storeState,
+      api: {
+        isReplayMode: () => false,
+        get: async (url) =>
+          url.includes('/api/system/packages')
+            ? { ok: true, compatible: 'aarch64_cortex-a53', catalog: [], packages: [], repositories: ['https://downloads.openwrt.org/releases/25.12/packages/aarch64_cortex-a53/packages/packages.adb'] }
+            : { ok: true, apps: {} },
+        post: async (url, body) => {
+          storePosts.push({ url, body });
+          return { ok: true, results: [{ name: 'mosdns', version: '5.3.3-r1', zh_name: 'MosDNS 分流解析' }], message: '自定义软件源已保存' };
+        },
+      },
+    }, async () => {});
+    assert.ok(dom.findAll(storeView, (n) => String(n.className || '').includes('apk-dropzone')).length >= 1, 'expected .apk-dropzone');
+    assert.equal(dom.findAll(storeView, (n) => n.tagName === 'TEXT').length, 0, 'store vector icons must have 0 <text> monogram fallbacks');
+    const repoBtn = dom.findAll(storeView, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('自定义软件源'))[0];
+    assert.ok(repoBtn, 'expected 自定义软件源 button');
+    await repoBtn.click();
+    assert.equal(storeState.getState().modal.open, true);
+    const saveRepoBtn = dom.findAll(storeState.getState().modal.footer, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('保存软件源'))[0];
+    await saveRepoBtn.click();
+    assert.equal(storePosts.some((p) => p.body?.action === 'save_repos'), true);
+
+    // 3. System General: zero "一键满速优化" button & exposes LAN NTP + Syslog controls
+    const sysView = await renderSystemView({
+      store: createStore(),
+      api: {
+        isReplayMode: () => false,
+        get: async () => ({
+          hostname: 'FerroOS',
+          timezone: 'CST-8',
+          zonename: 'Asia/Shanghai',
+          ntp_enabled: true,
+          ntp_server_enabled: true,
+          ntp_servers: ['ntp.aliyun.com'],
+          log_size_kb: 512,
+          log_ip: '',
+          log_port: 514,
+          log_proto: 'udp',
+        }),
+        post: async () => ({ ok: true, saved: true }),
+      },
+    }, 'general');
+    const sysTxt = dom.collectText(sysView);
+    assert.equal(sysTxt.includes('一键满速优化'), false, 'must remove 一键满速优化');
+    assert.ok(sysTxt.includes('局域网内网 NTP 授时服务') && sysTxt.includes('日志缓冲区与远程 Syslog 转发'));
+    sysView._cleanup?.();
   } finally {
     dom.restore();
   }

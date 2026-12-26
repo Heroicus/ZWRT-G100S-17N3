@@ -16,8 +16,8 @@ mod wireless;
 pub use cache::{
     apply_uci_live, check_init_enabled, invalidate_all_live_caches, invalidate_live_caches_for_pkg,
     is_live_openwrt, run_cmd_capture_timeout, run_cmd_capture_timeout_partial,
-    run_cmd_capture_timeout_with_stdin, TTL_LOWLAT_STATUS_MS, TTL_NPU_STATUS_MS, TTL_PON_HOME_MS,
-    TTL_SQM_STATUS_MS, TTL_WIFI7_STATUS_MS,
+    run_cmd_capture_timeout_with_stdin, shrink_idle_live_caches, TTL_LOWLAT_STATUS_MS,
+    TTL_NPU_STATUS_MS, TTL_PON_HOME_MS, TTL_SQM_STATUS_MS, TTL_WIFI7_STATUS_MS,
 };
 pub use home::{
     enrich_blackbox_raw_o1, fetch_pon_home_json, read_conntrack_total,

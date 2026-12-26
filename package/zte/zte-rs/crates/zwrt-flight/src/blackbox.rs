@@ -782,14 +782,15 @@ pub struct FreezeMetadata {
     pub active: bool,
 }
 
-/// Fixed 512-slot (`64 KiB`) pure-RAM two-phase freeze window.
+/// Lazily-allocated 512-slot (`64 KiB`) pure-RAM two-phase freeze window
+/// (`0` bytes allocated in steady state until [`Self::trigger`] is invoked).
 ///
 /// Pre-trigger slots contain ONLY genuine historical frames copied verbatim from
 /// `BlackboxRing` (zero retroactive fabrication). Post-trigger slots capture
 /// subsequent elevated-cadence frames until sealed or full.
 #[derive(Clone, Debug)]
 pub struct FreezeWindow {
-    slots: Box<[FlightFrame128]>,
+    slots: Option<Box<[FlightFrame128]>>,
     freeze_id: u64,
     reason: String,
     trigger_seq: u64,
@@ -809,7 +810,7 @@ impl Default for FreezeWindow {
 impl FreezeWindow {
     pub fn new() -> Self {
         Self {
-            slots: vec![FlightFrame128::zeroed(); BLACKBOX_FREEZE_CAPACITY].into_boxed_slice(),
+            slots: None,
             freeze_id: 0,
             reason: String::new(),
             trigger_seq: 0,
@@ -822,17 +823,23 @@ impl FreezeWindow {
     }
 
     pub fn ram_bytes(&self) -> usize {
-        self.slots.len() * std::mem::size_of::<FlightFrame128>()
+        self.slots
+            .as_ref()
+            .map_or(0, |s| s.len() * std::mem::size_of::<FlightFrame128>())
     }
 
-    /// Triggers a new freeze window, copying at most `pre_frames` already-recorded
-    /// frames verbatim from `ring` (capped at `BLACKBOX_FREEZE_MAX_PRE = 256`).
+    /// Triggers a new freeze window, lazily allocating the `64 KiB` buffer on first use
+    /// and copying at most `pre_frames` already-recorded frames verbatim from `ring`
+    /// (capped at `BLACKBOX_FREEZE_MAX_PRE = 256`).
     pub fn trigger(
         &mut self,
         reason: &str,
         ring: &BlackboxRing,
         pre_frames: usize,
     ) -> FreezeMetadata {
+        let slots = self.slots.get_or_insert_with(|| {
+            vec![FlightFrame128::zeroed(); BLACKBOX_FREEZE_CAPACITY].into_boxed_slice()
+        });
         self.freeze_id += 1;
         self.reason = reason.chars().take(128).collect();
         let all = ring.chronological();
@@ -840,7 +847,7 @@ impl FreezeWindow {
         let start = all.len().saturating_sub(want);
         for (i, frame) in all[start..].iter().enumerate() {
             // Verbatim copy: valid_mask & crc32 preserved untouched (no fabrication).
-            self.slots[i] = *frame;
+            slots[i] = *frame;
         }
         self.pre_count = want;
         self.post_count = 0;
@@ -856,6 +863,9 @@ impl FreezeWindow {
         if !self.active || self.sealed {
             return false;
         }
+        let Some(ref mut slots) = self.slots else {
+            return false;
+        };
         let idx = self.pre_count + self.post_count;
         if idx >= BLACKBOX_FREEZE_CAPACITY {
             self.active = false;
@@ -864,7 +874,7 @@ impl FreezeWindow {
         }
         frame.sampling_tier = SAMPLING_TIER_POST_FREEZE;
         frame.finalize_crc();
-        self.slots[idx] = frame;
+        slots[idx] = frame;
         self.post_count += 1;
         if self.pre_count + self.post_count >= BLACKBOX_FREEZE_CAPACITY {
             self.active = false;
@@ -883,15 +893,24 @@ impl FreezeWindow {
     }
 
     pub fn pre_trigger_frames(&self) -> &[FlightFrame128] {
-        &self.slots[..self.pre_count]
+        match self.slots {
+            Some(ref s) => &s[..self.pre_count],
+            None => &[],
+        }
     }
 
     pub fn post_trigger_frames(&self) -> &[FlightFrame128] {
-        &self.slots[self.pre_count..self.pre_count + self.post_count]
+        match self.slots {
+            Some(ref s) => &s[self.pre_count..self.pre_count + self.post_count],
+            None => &[],
+        }
     }
 
     pub fn all_frames(&self) -> &[FlightFrame128] {
-        &self.slots[..self.pre_count + self.post_count]
+        match self.slots {
+            Some(ref s) => &s[..self.pre_count + self.post_count],
+            None => &[],
+        }
     }
 
     pub fn metadata(&self) -> FreezeMetadata {
@@ -1126,33 +1145,47 @@ impl UnattendedPaths {
     }
 }
 
-fn read_offload_summary_dual(path: &Path) -> Option<String> {
+fn read_file_reuse_buf(path: &Path, buf: &mut String) -> bool {
+    use std::io::Read;
+    buf.clear();
+    fs::File::open(path)
+        .and_then(|mut f| f.read_to_string(buf))
+        .is_ok()
+}
+
+fn read_offload_summary_dual_into(path: &Path, buf: &mut String) -> bool {
     let s = path.to_string_lossy();
     const SOC_SUFFIX: &str = "sys/devices/platform/soc/19000000.ethernet/offload_summary";
     const LEGACY_SUFFIX: &str = "sys/devices/platform/19000000.ethernet/offload_summary";
     if let Some(prefix) = s.strip_suffix(LEGACY_SUFFIX) {
         let soc_path = PathBuf::from(format!("{prefix}{SOC_SUFFIX}"));
-        if let Ok(text) = fs::read_to_string(&soc_path) {
-            return Some(text);
+        if read_file_reuse_buf(&soc_path, buf) {
+            return true;
         }
-        return fs::read_to_string(path).ok();
+        return read_file_reuse_buf(path, buf);
     }
     if let Some(prefix) = s.strip_suffix(SOC_SUFFIX) {
-        if let Ok(text) = fs::read_to_string(path) {
-            return Some(text);
+        if read_file_reuse_buf(path, buf) {
+            return true;
         }
         let legacy_path = PathBuf::from(format!("{prefix}{LEGACY_SUFFIX}"));
-        return fs::read_to_string(&legacy_path).ok();
+        return read_file_reuse_buf(&legacy_path, buf);
     }
-    fs::read_to_string(path).ok()
+    read_file_reuse_buf(path, buf)
 }
 
-/// Performs one low-cost O(1) unattended tick (never scans `nf_conntrack` and never writes NAND).
+/// Performs one low-cost O(1) unattended tick reusing a thread-local scratch buffer
+/// (zero per-tick heap allocations, never scans `nf_conntrack`, and never writes NAND).
 pub fn sample_unattended_o1(
     paths: &UnattendedPaths,
     config_gen: u32,
     capability_rev: u32,
 ) -> RawBlackboxInput {
+    use std::cell::RefCell;
+    thread_local! {
+        static UNATTENDED_SCRATCH: RefCell<String> = RefCell::new(String::with_capacity(4096));
+    }
+
     let mut raw = RawBlackboxInput {
         ts_sec: realtime_sec(),
         uptime_ms: monotonic_ms(),
@@ -1161,45 +1194,49 @@ pub fn sample_unattended_o1(
         ..RawBlackboxInput::default()
     };
 
-    if let Ok(meminfo) = fs::read_to_string(&paths.proc_meminfo) {
-        for line in meminfo.lines() {
-            if let Some(rest) = line.strip_prefix("MemAvailable:") {
-                if let Some(kb) = rest
-                    .split_ascii_whitespace()
-                    .next()
-                    .and_then(|s| s.parse::<u32>().ok())
-                {
-                    raw.mem_avail_kb = Some(kb);
-                }
-                break;
-            }
-        }
-    }
+    UNATTENDED_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
 
-    if let Some(summary) = read_offload_summary_dual(&paths.offload_summary) {
-        let mut ready = false;
-        let mut zcam_used = None;
-        let mut sync_err = None;
-        for tok in summary.split_ascii_whitespace() {
-            if let Some((k, v)) = tok.split_once('=') {
-                match k {
-                    "ready" => ready = v == "1",
-                    "zcam_used" => zcam_used = v.parse::<u16>().ok(),
-                    "sync_error" | "error" => sync_err = v.parse::<u64>().ok(),
-                    _ => {}
+        if read_file_reuse_buf(&paths.proc_meminfo, &mut buf) {
+            for line in buf.lines() {
+                if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                    if let Some(kb) = rest
+                        .split_ascii_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<u32>().ok())
+                    {
+                        raw.mem_avail_kb = Some(kb);
+                    }
+                    break;
                 }
             }
         }
-        if ready {
-            raw.zcam_used = zcam_used;
-            raw.zcam_sync_err_total = sync_err;
-        }
-    }
 
-    if let Ok(netstat) = fs::read_to_string(&paths.proc_netstat) {
-        let parsed = crate::sampler::parse_proc_netstat(&netstat);
-        raw.tcp_ofo_total = Some(parsed.tcp_ofo_queue);
-    }
+        if read_offload_summary_dual_into(&paths.offload_summary, &mut buf) {
+            let mut ready = false;
+            let mut zcam_used = None;
+            let mut sync_err = None;
+            for tok in buf.split_ascii_whitespace() {
+                if let Some((k, v)) = tok.split_once('=') {
+                    match k {
+                        "ready" => ready = v == "1",
+                        "zcam_used" => zcam_used = v.parse::<u16>().ok(),
+                        "sync_error" | "error" => sync_err = v.parse::<u64>().ok(),
+                        _ => {}
+                    }
+                }
+            }
+            if ready {
+                raw.zcam_used = zcam_used;
+                raw.zcam_sync_err_total = sync_err;
+            }
+        }
+
+        if read_file_reuse_buf(&paths.proc_netstat, &mut buf) {
+            let parsed = crate::sampler::parse_proc_netstat(&buf);
+            raw.tcp_ofo_total = Some(parsed.tcp_ofo_queue);
+        }
+    });
 
     raw
 }

@@ -805,18 +805,13 @@ pub(super) fn spawn_detached_logged(
             Ok(())
         });
     }
-    let mut child = cmd
+    let child = cmd
         .spawn()
         .map_err(|e| format!("failed launching {bin}: {e}"))?;
     let pid = child.id();
     let _ = write_atomic_0600(Path::new(pid_path), &format!("{pid}\n"));
-    // Dedicated lightweight reaper thread prevents exited daemons from becoming `<defunct>` zombies.
-    let _ = thread::Builder::new()
-        .name("ferro-app-reap".to_string())
-        .stack_size(128 * 1024)
-        .spawn(move || {
-            let _ = child.wait();
-        });
+    // Hand off to global ChildReaper (`pidfd_open` + `poll` single queue on Linux; 0 idle threads).
+    crate::infra::sys::reap_child(child);
     Ok(pid)
 }
 

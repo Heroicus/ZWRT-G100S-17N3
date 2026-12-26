@@ -208,15 +208,217 @@ pub(crate) fn setsid_current() {
     }
 }
 
-/// Fire-and-forget spawn with `LD_PRELOAD` stripped. Skips missing absolute paths.
+/// Reap a child process without blocking the caller or racing concurrent `Command::output()`:
+/// - On Linux 7.3 (`#[cfg(target_os = "linux")]`), uses an on-demand global single-queue
+///   `ChildReaper` backed by `SYS_pidfd_open` (434) + `poll()`: `0` threads when idle, at most
+///   `1` lightweight `64 KiB` thread while children are alive, calling `.wait()` only on the
+///   specific exited `Child` (never `waitpid(-1)`), and exiting automatically once empty.
+/// - On non-Linux hosts (e.g. macOS unit tests) or if `pidfd_open` is unavailable, falls back
+///   cleanly to a `64 KiB` stack `child.wait()` thread.
+pub(crate) fn reap_child(mut child: std::process::Child) {
+    if let Ok(Some(_)) = child.try_wait() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if linux_reaper::enqueue(child) {
+            return;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        spawn_fallback_reap_thread(child);
+    }
+}
+
+fn spawn_fallback_reap_thread(mut child: std::process::Child) {
+    let _ = std::thread::Builder::new()
+        .name("reap".into())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
+#[cfg(target_os = "linux")]
+mod linux_reaper {
+    use std::os::raw::{c_int, c_long, c_uint, c_ulong, c_void};
+    use std::process::Child;
+    use std::sync::{Mutex, OnceLock};
+    use zte_sys::libc_ffi::{
+        close, poll, pollfd, read, write, EINTR, O_CLOEXEC, O_NONBLOCK, POLLERR, POLLHUP, POLLIN,
+    };
+
+    // asm-generic/unistd.h & x86_64 unistd_64.h both assign 434 to pidfd_open.
+    const SYS_PIDFD_OPEN: c_long = 434;
+
+    extern "C" {
+        fn syscall(num: c_long, ...) -> c_long;
+        fn pipe2(fds: *mut c_int, flags: c_int) -> c_int;
+    }
+
+    struct ReaperEntry {
+        child: Child,
+        pidfd: c_int,
+    }
+
+    struct ReaperQueue {
+        pending: Vec<ReaperEntry>,
+        worker_running: bool,
+        wake_r: c_int,
+        wake_w: c_int,
+    }
+
+    static REAPER: OnceLock<Option<Mutex<ReaperQueue>>> = OnceLock::new();
+
+    fn reaper_queue() -> Option<&'static Mutex<ReaperQueue>> {
+        REAPER
+            .get_or_init(|| {
+                let mut fds = [-1, -1];
+                if unsafe { pipe2(fds.as_mut_ptr(), O_NONBLOCK | O_CLOEXEC) } != 0 {
+                    return None;
+                }
+                Some(Mutex::new(ReaperQueue {
+                    pending: Vec::new(),
+                    worker_running: false,
+                    wake_r: fds[0],
+                    wake_w: fds[1],
+                }))
+            })
+            .as_ref()
+    }
+
+    fn drain_wake_pipe(fd: c_int) {
+        let mut scratch = [0u8; 64];
+        while unsafe { read(fd, scratch.as_mut_ptr() as *mut c_void, scratch.len()) } > 0 {}
+    }
+
+    fn run_reaper_worker(mtx: &'static Mutex<ReaperQueue>) {
+        let mut active: Vec<ReaperEntry> = Vec::new();
+        let mut pfds: Vec<pollfd> = Vec::new();
+
+        loop {
+            let wake_r = {
+                let mut q = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                drain_wake_pipe(q.wake_r);
+                active.append(&mut q.pending);
+                if active.is_empty() {
+                    active.shrink_to_fit();
+                    q.pending.shrink_to_fit();
+                    q.worker_running = false;
+                    return;
+                }
+                q.wake_r
+            };
+
+            pfds.clear();
+            pfds.push(pollfd {
+                fd: wake_r,
+                events: POLLIN,
+                revents: 0,
+            });
+            for entry in &active {
+                pfds.push(pollfd {
+                    fd: entry.pidfd,
+                    events: POLLIN,
+                    revents: 0,
+                });
+            }
+
+            let rc = unsafe { poll(pfds.as_mut_ptr(), pfds.len() as c_ulong, -1) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if err == EINTR {
+                    continue;
+                }
+            }
+
+            let mut idx = active.len();
+            while idx > 0 {
+                idx -= 1;
+                let rev = pfds[idx + 1].revents;
+                let ready = (rev & (POLLIN | POLLERR | POLLHUP)) != 0;
+                if ready {
+                    let mut entry = active.swap_remove(idx);
+                    let _ = entry.child.wait();
+                    unsafe {
+                        close(entry.pidfd);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn enqueue(mut child: Child) -> bool {
+        let Some(mtx) = reaper_queue() else {
+            super::spawn_fallback_reap_thread(child);
+            return true;
+        };
+        let pid = child.id() as c_int;
+        if pid <= 0 {
+            let _ = child.try_wait();
+            return true;
+        }
+        let pidfd = unsafe { syscall(SYS_PIDFD_OPEN, pid, 0 as c_uint) as c_int };
+        if pidfd < 0 {
+            if let Ok(Some(_)) = child.try_wait() {
+                return true;
+            }
+            super::spawn_fallback_reap_thread(child);
+            return true;
+        }
+
+        let mut q = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        q.pending.push(ReaperEntry { child, pidfd });
+        if !q.worker_running {
+            let spawn_res = std::thread::Builder::new()
+                .name("ferro-reap".into())
+                .stack_size(64 * 1024)
+                .spawn(move || run_reaper_worker(mtx));
+            match spawn_res {
+                Ok(_) => {
+                    q.worker_running = true;
+                }
+                Err(_) => {
+                    if let Some(entry) = q.pending.pop() {
+                        unsafe {
+                            close(entry.pidfd);
+                        }
+                        super::spawn_fallback_reap_thread(entry.child);
+                    }
+                }
+            }
+        } else {
+            let byte = [b'w'];
+            unsafe {
+                let _ = write(q.wake_w, byte.as_ptr() as *const c_void, 1);
+            }
+        }
+        true
+    }
+}
+
+fn reap_detached_child(child: std::process::Child) {
+    reap_child(child);
+}
+
+/// Fire-and-forget spawn with `LD_PRELOAD` stripped and standard streams redirected to `/dev/null`
+/// (prevents background helper stdout/stderr JSON from leaking into `ferro-apid` procd syslog).
+/// Skips missing absolute paths.
 pub(crate) fn spawn_detached(prog: &str, args: &[&str]) {
     if prog.starts_with('/') && !Path::new(prog).exists() {
         return;
     }
-    let _ = Command::new(prog)
+    if let Ok(child) = Command::new(prog)
         .args(args)
         .env_remove("LD_PRELOAD")
-        .spawn();
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        reap_detached_child(child);
+    }
 }
 
 /// Fire-and-forget spawn with `LD_PRELOAD` stripped and stdin/stdout/stderr redirected to null.
@@ -225,13 +427,16 @@ pub(crate) fn spawn_detached_quiet(prog: &str, args: &[&str]) {
     if prog.starts_with('/') && !Path::new(prog).exists() {
         return;
     }
-    let _ = Command::new(prog)
+    if let Ok(child) = Command::new(prog)
         .args(args)
         .env_remove("LD_PRELOAD")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+    {
+        reap_detached_child(child);
+    }
 }
 
 /// Spawn a session-detached (`setsid`) shell command via `sh -c` with `LD_PRELOAD` stripped
@@ -253,9 +458,11 @@ pub(crate) fn spawn_detached_shell_cmd(shell_cmd: &str) -> Result<(), String> {
             });
         }
     }
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("启动后台系统指令失败: {e}"))
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("启动后台系统指令失败: {e}"))?;
+    reap_detached_child(child);
+    Ok(())
 }
 
 fn proc_stat_is_zombie(stat: &str) -> bool {
@@ -520,5 +727,51 @@ mod tests {
         assert!(!is_valid_mac_colon("aa:bb:cc:dd:ee:ff:00"));
         assert!(!is_valid_mac_colon("aa-bb-cc-dd-ee-ff"));
         assert!(!is_valid_mac_colon("gg:bb:cc:dd:ee:ff"));
+    }
+
+    #[test]
+    fn detached_spawners_reap_children_leaving_zero_zombies() {
+        let dir = make_tmp("reap");
+        let p1 = dir.join("p1.pid");
+        let p2 = dir.join("p2.pid");
+        let p3 = dir.join("p3.pid");
+
+        let c1 = format!("echo $$ > '{}'", p1.display());
+        let c2 = format!("echo $$ > '{}'", p2.display());
+        let c3 = format!("echo $$ > '{}'", p3.display());
+
+        spawn_detached("sh", &["-c", &c1]);
+        spawn_detached_quiet("sh", &["-c", &c2]);
+        spawn_detached_shell_cmd(&c3).unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut all_reaped = false;
+        while std::time::Instant::now() < deadline {
+            let pids: Vec<i32> = [&p1, &p2, &p3]
+                .iter()
+                .filter_map(|p| fs::read_to_string(p).ok()?.trim().parse::<i32>().ok())
+                .collect();
+            if pids.len() == 3 {
+                #[cfg(unix)]
+                {
+                    extern "C" {
+                        fn kill(pid: std::os::raw::c_int, sig: std::os::raw::c_int) -> std::os::raw::c_int;
+                    }
+                    // Once waitpid() has reaped every exited child, kill(pid, 0) fails with ESRCH (-1).
+                    if pids.iter().all(|&pid| unsafe { kill(pid, 0) != 0 }) {
+                        all_reaped = true;
+                        break;
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    all_reaped = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(all_reaped, "detached children were not reaped within 3s");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -393,6 +393,24 @@ pub fn reconcile_r5_unshadow_rc_local_and_keep(env: &Env) -> Result<bool, String
         prune_lines.insert("/usr/sbin/ipsec-gw-ctl");
     }
 
+    // 1b. Remove obsolete legacy overlay helpers `ipsec-gw-{dns-check,bootstrap}` absent from `/rom`
+    for obsolete_name in ["ipsec-gw-dns-check", "ipsec-gw-bootstrap"] {
+        let rom_rel = format!("/rom/usr/sbin/{obsolete_name}");
+        if !env.exists(&rom_rel) {
+            for cand in [
+                format!("/overlay/upper/usr/sbin/{obsolete_name}"),
+                format!("/usr/sbin/{obsolete_name}"),
+            ] {
+                let p = env.path(&cand);
+                if fs::symlink_metadata(&p).is_ok() && fs::remove_file(&p).is_ok() {
+                    changed = true;
+                }
+            }
+        }
+    }
+    prune_lines.insert("/usr/sbin/ipsec-gw-dns-check");
+    prune_lines.insert("/usr/sbin/ipsec-gw-bootstrap");
+
     // 2. NPU microcode shadow fix (#1208 P1-9): do NOT copy-up mcode_intel.bin!
     // If /etc/sysupgrade.conf carries a stale entry from 99-zte-npu-fw-persist and the file
     // matches /rom (not customized by user), prune that redundant line.
@@ -567,8 +585,9 @@ fn cron_minute_from_seed(seed: &str) -> u32 {
 }
 
 /// R6 — `ota_crontab_ensure`:
-/// Ensures `/etc/crontabs/root` has the periodic `zte-ota check --background` line
-/// seeded from real factory MAC (not random `eth0`), and **NEVER re-enables user-disabled `cron`**!
+/// Ensures `/etc/crontabs/root` has the `*/6` periodic `zte-ota check --background` line
+/// seeded from real factory MAC (not random `eth0`), cleans stale `timeset/handler` and
+/// `ipsec-gw-dns-check` zombie entries, and **NEVER re-enables user-disabled `cron`**!
 pub fn reconcile_r6_ota_crontab_ensure(env: &Env) -> Result<bool, String> {
     const CRON_CMD: &str = "/usr/sbin/zte-ota check --background";
     let cron_dir = env.path("/etc/crontabs");
@@ -578,9 +597,6 @@ pub fn reconcile_r6_ota_crontab_ensure(env: &Env) -> Result<bool, String> {
     }
     let cron_path = env.path("/etc/crontabs/root");
     let existing = fs::read_to_string(&cron_path).unwrap_or_default();
-    if existing.contains(CRON_CMD) {
-        return Ok(false);
-    }
 
     let seed = env
         .discover_duid_mac()
@@ -589,15 +605,60 @@ pub fn reconcile_r6_ota_crontab_ensure(env: &Env) -> Result<bool, String> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "zwrt".to_string());
     let min = cron_minute_from_seed(&seed);
-    let entry = format!(
-        "{min} * * * * [ \"$(uci -q get zte_ota.main.enabled 2>/dev/null)\" = \"1\" ] && [ -x /usr/sbin/zte-ota ] && {CRON_CMD} >/dev/null 2>&1\n"
-    );
+    let make_ota_line = |minute_tok: &str| {
+        format!(
+            "{minute_tok} */6 * * * [ \"$(uci -q get zte_ota.main.enabled 2>/dev/null)\" = \"1\" ] && [ -x /usr/sbin/zte-ota ] && {CRON_CMD} >/dev/null 2>&1"
+        )
+    };
 
-    let mut next = existing;
-    if !next.is_empty() && !next.ends_with('\n') {
+    let mut dirty = false;
+    let mut has_ota = false;
+    let mut kept_lines: Vec<String> = Vec::new();
+
+    for raw in existing.lines() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let trimmed = line.trim();
+        if !trimmed.starts_with('#')
+            && (trimmed.contains("/usr/libexec/timeset/handler")
+                || trimmed.contains("/usr/sbin/ipsec-gw-dns-check"))
+        {
+            dirty = true;
+            continue;
+        }
+        if !trimmed.starts_with('#') && trimmed.contains(CRON_CMD) {
+            has_ota = true;
+            let mut fields = trimmed.split_ascii_whitespace();
+            let f_min = fields.next().unwrap_or("");
+            let f_hr = fields.next().unwrap_or("");
+            if !f_min.is_empty()
+                && f_min.bytes().all(|b| b.is_ascii_digit())
+                && f_hr == "*"
+                && trimmed.contains("[ \"$(uci -q get zte_ota.main.enabled")
+            {
+                let upgraded = make_ota_line(f_min);
+                if line != upgraded {
+                    kept_lines.push(upgraded);
+                    dirty = true;
+                    continue;
+                }
+            }
+        }
+        kept_lines.push(line.to_string());
+    }
+
+    if !has_ota {
+        kept_lines.push(make_ota_line(&min.to_string()));
+        dirty = true;
+    }
+
+    if !dirty {
+        return Ok(false);
+    }
+
+    let mut next = kept_lines.join("\n");
+    if !next.is_empty() {
         next.push('\n');
     }
-    next.push_str(&entry);
     let mode = atomic_io::file_mode(&cron_path).unwrap_or(0o644) & 0o777;
     atomic_io::write_atomic_str(&cron_path, &next, if mode == 0 { 0o644 } else { mode })
         .map_err(|e| format!("R6 write /etc/crontabs/root failed: {e}"))?;
@@ -935,6 +996,108 @@ pub fn reconcile_r10_lowlat_boot_kick(env: &Env) {
     }
 }
 
+/// R11 — `v602_daemon_and_sysctl_hygiene`:
+/// Idempotently converges existing `v6.0.1` devices upgrading to `v6.0.2`:
+/// - `ubihealthd.@ubihealthd[0].interval='86400'` (eliminates 90.4/s idle SPI interrupts);
+/// - `dhcp.odhcpd.loglevel='3'` (silences 13 normal `LOG_WARNING` RFC9096 PIO notices);
+/// - Managed `/etc/sysctl.d/96-g100-conntrack.conf` aligned to `nf_conntrack_max=16384`
+///   (preserving any user-customized file without FerroOS managed header);
+/// - Disables/stops `swanctl` when `ferro-ipsec` is disabled (reclaims `2.46 MiB` RAM).
+pub fn reconcile_r11_v602_daemon_and_sysctl_hygiene(env: &Env) -> Result<bool, String> {
+    let mut changed = false;
+
+    // 1. ubihealthd interval -> 86400s when unset or stock default ('120')
+    if env.exists("/etc/config/ubihealthd") {
+        let mut ubi = env
+            .load_uci("ubihealthd")
+            .map_err(|e| format!("R11 load ubihealthd failed: {e}"))?;
+        if ubi.resolve_section("@ubihealthd[0]").is_some() {
+            let cur = ubi.get("@ubihealthd[0]", "interval").unwrap_or("").trim();
+            if cur.is_empty() || cur == "120" {
+                ubi.set("@ubihealthd[0]", "interval", "86400");
+                if ubi
+                    .save_if_dirty()
+                    .map_err(|e| format!("R11 commit ubihealthd failed: {e}"))?
+                {
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // 2. odhcpd loglevel -> '3' (LOG_ERR) when still at stock '4' (LOG_WARNING)
+    if env.exists("/etc/config/dhcp") {
+        let mut dhcp = env
+            .load_uci("dhcp")
+            .map_err(|e| format!("R11 load dhcp failed: {e}"))?;
+        let spec = if dhcp.resolve_section("odhcpd").is_some() {
+            Some("odhcpd")
+        } else if dhcp.resolve_section("@odhcpd[0]").is_some() {
+            Some("@odhcpd[0]")
+        } else {
+            None
+        };
+        if let Some(s) = spec {
+            if dhcp.get(s, "loglevel") == Some("4") {
+                dhcp.set(s, "loglevel", "3");
+                if dhcp
+                    .save_if_dirty()
+                    .map_err(|e| format!("R11 commit dhcp failed: {e}"))?
+                {
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // 3. Managed 96-g100-conntrack.conf -> nf_conntrack_max=16384 (never touches user overrides)
+    if env.path("/etc/sysctl.d").is_dir() {
+        let ct_path = env.path("/etc/sysctl.d/96-g100-conntrack.conf");
+        let is_symlink = fs::symlink_metadata(&ct_path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        if !is_symlink {
+            let should_write = match fs::read_to_string(&ct_path) {
+                Err(_) => false,
+                Ok(text) => text.lines().any(|l| {
+                    l == "# Generated by FerroOS from non-CMA RAM"
+                        || l.starts_with("# Managed by FerroOS 4.0.2 mem-slim")
+                        || l.starts_with("# Managed by FerroOS ferro-migrate")
+                }),
+            };
+            if should_write {
+                let desired = "# Managed by FerroOS ferro-migrate (unified with 95-g100s-opt.conf)\n\
+                               net.netfilter.nf_conntrack_buckets=8192\n\
+                               net.netfilter.nf_conntrack_max=16384\n";
+                if fs::read_to_string(&ct_path).ok().as_deref() != Some(desired) {
+                    atomic_io::write_atomic_str(&ct_path, desired, 0o644)
+                        .map_err(|e| format!("R11 write 96-g100-conntrack.conf failed: {e}"))?;
+                    changed = true;
+                    if env.is_live {
+                        let _ = fs::write("/proc/sys/net/netfilter/nf_conntrack_max", "16384\n");
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Stop/disable swanctl when ferro-ipsec is disabled
+    let ipsec_en = env.exists("/etc/ipsec-gw/enabled")
+        || env
+            .load_uci("ipsec_gw")
+            .ok()
+            .and_then(|i| i.get("main", "enabled").map(str::to_string))
+            .as_deref()
+            == Some("1");
+    if !ipsec_en && env.service_is_enabled("swanctl") {
+        if env.service_disable("swanctl", true) {
+            changed = true;
+        }
+    }
+
+    Ok(changed)
+}
+
 #[cfg(test)]
 mod r5_ipsec_unshadow_tests {
     use super::*;
@@ -1005,6 +1168,84 @@ mod r5_ipsec_unshadow_tests {
         assert!(!sysup.contains("/usr/sbin/ipsec-gw-ctl"));
         assert!(!sysup.contains("/usr/sbin/ipsec-gw-update"));
         assert!(sysup.contains("/etc/custom-keep"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v602_r5_r6_r11_clean_legacy_ipsec_cron_ubihealthd_odhcpd_and_conntrack_idempotently() {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "ferro-migrate-v602-hygiene-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("etc/config")).unwrap();
+        fs::create_dir_all(root.join("etc/crontabs")).unwrap();
+        fs::create_dir_all(root.join("etc/sysctl.d")).unwrap();
+
+        write_exec(&root, "/overlay/upper/usr/sbin/ipsec-gw-dns-check", "#!/bin/sh\n");
+        write_exec(&root, "/usr/sbin/ipsec-gw-bootstrap", "#!/bin/sh\n");
+        fs::write(
+            root.join("etc/sysupgrade.conf"),
+            "/usr/sbin/ipsec-gw-dns-check\n/usr/sbin/ipsec-gw-bootstrap\n/etc/ferro\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("etc/crontabs/root"),
+            "00 4 * * * /usr/libexec/timeset/handler reboot\n\
+             5 4 * * * /usr/sbin/ipsec-gw-dns-check >/dev/null 2>&1\n\
+             25 * * * * [ \"$(uci -q get zte_ota.main.enabled 2>/dev/null)\" = \"1\" ] && [ -x /usr/sbin/zte-ota ] && /usr/sbin/zte-ota check --background >/dev/null 2>&1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("etc/config/ubihealthd"),
+            "config ubihealthd\n\toption interval '120'\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("etc/config/dhcp"),
+            "config odhcpd 'odhcpd'\n\toption loglevel '4'\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("etc/sysctl.d/96-g100-conntrack.conf"),
+            "# Managed by FerroOS ferro-migrate (unified with 95-g100s-opt.conf)\n\
+             net.netfilter.nf_conntrack_buckets=16384\n\
+             net.netfilter.nf_conntrack_max=32768\n",
+        )
+        .unwrap();
+
+        let env = Env::new(&root);
+        assert!(reconcile_r5_unshadow_rc_local_and_keep(&env).unwrap());
+        assert!(reconcile_r6_ota_crontab_ensure(&env).unwrap());
+        assert!(reconcile_r11_v602_daemon_and_sysctl_hygiene(&env).unwrap());
+
+        assert!(!root.join("overlay/upper/usr/sbin/ipsec-gw-dns-check").exists());
+        assert!(!root.join("usr/sbin/ipsec-gw-bootstrap").exists());
+        let sysup = fs::read_to_string(root.join("etc/sysupgrade.conf")).unwrap();
+        assert!(!sysup.contains("ipsec-gw-dns-check") && !sysup.contains("ipsec-gw-bootstrap"));
+
+        let cron = fs::read_to_string(root.join("etc/crontabs/root")).unwrap();
+        assert!(!cron.contains("timeset/handler") && !cron.contains("ipsec-gw-dns-check"));
+        assert!(cron.contains("25 */6 * * *"), "OTA schedule must upgrade to */6: {cron}");
+
+        assert_eq!(
+            env.load_uci("ubihealthd").unwrap().get("@ubihealthd[0]", "interval"),
+            Some("86400")
+        );
+        assert_eq!(
+            env.load_uci("dhcp").unwrap().get("odhcpd", "loglevel"),
+            Some("3")
+        );
+        assert!(fs::read_to_string(root.join("etc/sysctl.d/96-g100-conntrack.conf"))
+            .unwrap()
+            .contains("nf_conntrack_max=16384"));
+
+        // Pass 2 must be 100% idempotent (zero mutations)
+        assert!(!reconcile_r5_unshadow_rc_local_and_keep(&env).unwrap());
+        assert!(!reconcile_r6_ota_crontab_ensure(&env).unwrap());
+        assert!(!reconcile_r11_v602_daemon_and_sysctl_hygiene(&env).unwrap());
 
         let _ = fs::remove_dir_all(&root);
     }

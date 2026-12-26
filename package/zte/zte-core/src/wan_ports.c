@@ -162,6 +162,7 @@ static bool is_eligible_wan_port(const char *ifname, bool is_dsa)
 
 	if (strcmp(drv, "zx279133-pon") == 0 ||
 	    strcmp(drv, "zx279133-eth") == 0 ||
+	    strcmp(drv, "zx279133-ge") == 0 ||
 	    strcmp(drv, "zx279133-sg351-ge") == 0)
 		return true;
 

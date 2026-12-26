@@ -28,7 +28,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
 +		u16 links = (sta->sta.valid_links & sdata->vif.active_links) ?:
 +			    sta->sta.valid_links;
 +
-+		link_id = links ? fls(links) - 1 : sta->deflink.link_id;
++		link_id = links ? __ffs(links) : sta->deflink.link_id;
 +
 +		link_conf = rcu_dereference(sdata->vif.link_conf[link_id]);
 +		if (unlikely(!link_conf)) {

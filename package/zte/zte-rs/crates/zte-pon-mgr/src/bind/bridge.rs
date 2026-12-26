@@ -626,7 +626,7 @@ pub fn cmd_bind_bridge(
             let _ = ctx.run_bridge_quiet(&["link", "set", "dev", &m_sub, "learning", "off", "flood", "off"]);
         } else if ctx.sysroot.is_none() {
             // Async netifd bringup watcher (detached, safe positional args, zero lock held)
-            let _ = Command::new("/bin/sh")
+            if let Ok(mut child) = Command::new("/bin/sh")
                 .args([
                     "-c",
                     "t=10; while [ $t -gt 0 ] && [ ! -d \"$1\" ]; do t=$((t-1)); sleep 1; done; \
@@ -642,7 +642,15 @@ pub fn cmd_bind_bridge(
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .spawn();
+                .spawn()
+            {
+                let _ = std::thread::Builder::new()
+                    .name("reap".into())
+                    .stack_size(64 * 1024)
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+            }
         }
     }
 

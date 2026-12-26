@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 4.2 Seamless Roaming View — Real zte_roam / usteer Controls + Wi-Fi 7 MLO 802.11r Guard
+// FerroOS 6.0.2 Seamless Roaming & Band Steering View — Full Flat Dual-Panel Layout & MLO 802.11r Guard
 
 import {
   h,
   clearEl,
+  isUserBusyIn,
   renderAlert,
   renderBadge,
   renderCard,
+  renderStatTile,
   renderSwitchRow,
 } from '../../lib/ui-kit.js';
 
@@ -14,32 +16,35 @@ const PRESETS = [
   {
     id: 'conservative',
     label: '保守稳定',
+    shortLabel: '保守稳定',
     rssi5g: -78,
     rssi2g: -82,
     k: true,
     v: true,
     r: false,
-    desc: '放宽漫游触发门限，仅在信号较弱时温和引导，兼顾老旧终端稳定。',
+    desc: '放宽漫游触发门限，仅在信号较弱时温和引导切换，兼顾远端边缘与老旧终端稳定。',
   },
   {
     id: 'balanced',
     label: '标准均衡 · 推荐',
+    shortLabel: '标准均衡',
     rssi5g: -72,
     rssi2g: -78,
     k: true,
     v: true,
     r: false,
-    desc: '默认推荐，平衡漫游灵敏度与连接稳定，全面兼容 Wi-Fi 7 MLO 终端。',
+    desc: '默认推荐方案，平衡漫游灵敏度与连接稳定，全面兼容 Wi-Fi 7 MLO 双频终端。',
   },
   {
     id: 'aggressive',
     label: '积极切频',
+    shortLabel: '积极切频',
     rssi5g: -66,
     rssi2g: -72,
     k: true,
     v: true,
     r: false,
-    desc: '更早触发跨节点切换与高速频段引导，适合多节点大户型或 FTTR 全光覆盖。',
+    desc: '更早触发跨节点切换与高速 5G 频段引导，适合多节点大户型或全屋光纤组网。',
   },
 ];
 
@@ -56,6 +61,25 @@ export async function renderRoamingTab(ctx) {
   let localDirty = false;
   let busyOps = 0;
   wrap._sseBusy = () => localDirty || busyOps > 0;
+
+  let unsubSse = null;
+  if (typeof ctx?.sse?.onTopic === 'function') {
+    wrap._handlesSse = true;
+    unsubSse = ctx.sse.onTopic('roaming.delta', (payload) => {
+      if (wrap.isConnected === false) { wrap._cleanup?.(); return; }
+      if (isUserBusyIn(wrap, ctx)) return;
+      if (payload && typeof payload === 'object') {
+        ctx.api?.primeCache?.('/api/wireless/roaming', payload, 5000);
+      }
+      loadAndRender();
+    });
+  }
+  wrap._cleanup = () => {
+    if (typeof unsubSse === 'function') {
+      try { unsubSse(); } catch (_) {}
+      unsubSse = null;
+    }
+  };
 
   async function loadAndRender() {
     localDirty = false;
@@ -105,7 +129,6 @@ export async function renderRoamingTab(ctx) {
     const rInit = mloActive ? false : Boolean(data.ieee80211r);
     const roam11rModeInit = String(data.roam_11r_mode || '').trim().toLowerCase();
 
-    // Only surface optional daemon flags when backend actually returns them (no silent-revert controls)
     const hasFdb = Object.prototype.hasOwnProperty.call(data, 'fdb_evict_enabled');
     const hasAutoDis = Object.prototype.hasOwnProperty.call(data, 'auto_disassoc_imminent');
     const hasLocal = Object.prototype.hasOwnProperty.call(data, 'local_mode');
@@ -136,6 +159,7 @@ export async function renderRoamingTab(ctx) {
 
     const presetDesc = h('div', { class: 'hint' });
     const pillNodes = [];
+    const summaryStrip = h('div', { class: 'flat-metrics-4 stat-grid' });
 
     const mkRuler = (initVal) => {
       const fill = h('i', { class: 'roam-ruler-fill' });
@@ -151,12 +175,25 @@ export async function renderRoamingTab(ctx) {
         sync,
         el: h('div', { class: 'roam-ruler' },
           h('div', { class: 'roam-ruler-track' }, fill, pin),
-          h('div', { class: 'roam-ruler-scale mono t-micro t-muted' }, h('span', null, '-90 保守'), h('span', null, '-70 均衡'), h('span', null, '-50 积极'))
+          h('div', { class: 'roam-ruler-scale mono t-micro t-muted' }, h('span', null, '-90 dBm 保守'), h('span', null, '-70 dBm 均衡'), h('span', null, '-50 dBm 积极'))
         ),
       };
     };
     const ruler5g = mkRuler(rssi5gInit);
     const ruler2g = mkRuler(rssi2gInit);
+
+    function syncSummaryTiles(matched) {
+      clearEl(summaryStrip);
+      const isOn = Boolean(enChk.checked);
+      const protos = [kChk.checked ? '802.11k' : null, vChk.checked ? '802.11v' : null, (!mloActive && rChk.checked) ? '802.11r' : null].filter(Boolean);
+      const modeName = matched ? matched.shortLabel : '自定义策略';
+      const c5 = clamp(rssi5gIn.value, -95, -40, rssi5gInit);
+      const c2 = clamp(rssi2gIn.value, -95, -40, rssi2gInit);
+      summaryStrip.appendChild(renderStatTile('漫游引导服务', isOn ? '已启用' : '未启用', `当前档位：${modeName}`, isOn ? 'ok' : 'neutral'));
+      summaryStrip.appendChild(renderStatTile('协同协议组合', protos.length ? protos.join(' / ') : '基础信号引导', mloActive ? 'Wi-Fi 7 MLO 兼容保护已生效' : '支持多节点与双频段无感切换', protos.length ? 'info' : 'neutral'));
+      summaryStrip.appendChild(renderStatTile('5G 切换阈值', `${c5} dBm`, '低于该强度主动引导至更优节点或频段', 'info'));
+      summaryStrip.appendChild(renderStatTile('2.4G 切换阈值', `${c2} dBm`, '远距边缘覆盖门限，防止弱信号粘滞', 'ok'));
+    }
 
     function syncPresetState() {
       const c5 = Number(rssi5gIn.value);
@@ -170,7 +207,8 @@ export async function renderRoamingTab(ctx) {
         if (hit) matched = preset;
       }
       selectedProfile = matched ? matched.id : 'custom';
-      presetDesc.textContent = matched ? matched.desc : '当前为自定义门限参数（点击保存生效，默认保持 MLO 兼容）。';
+      presetDesc.textContent = matched ? matched.desc : '当前为自定义漫游门限与协议组合，点击「保存漫游设置」立即生效。';
+      syncSummaryTiles(matched);
     }
 
     const bindRange = (numIn, rngIn) => {
@@ -214,7 +252,11 @@ export async function renderRoamingTab(ctx) {
     }
 
     const enLabel = h('span', null, enabledInit ? '已开启' : '未开启');
-    enChk.addEventListener('change', () => { localDirty = true; enLabel.textContent = enChk.checked ? '已开启' : '未开启'; });
+    enChk.addEventListener('change', () => {
+      localDirty = true;
+      enLabel.textContent = enChk.checked ? '已开启' : '未开启';
+      syncPresetState();
+    });
     syncPresetState();
 
     const activeProtos = [kInit ? '802.11k' : null, vInit ? '802.11v' : null, rInit ? '802.11r' : null].filter(Boolean);
@@ -276,72 +318,92 @@ export async function renderRoamingTab(ctx) {
         },
       },
       mloActive
-        ? renderAlert('info', '已启用 Wi-Fi 7 MLO 兼容保护', '当前主路由开启了 Wi-Fi 7 MLO 双频融合，802.11r 快速切换已自动锁定关闭；802.11k 与 802.11v (BSS Transition) 正常运行。')
+        ? renderAlert('info', 'Wi-Fi 7 MLO 双频漫游保护已生效', '当前无线网络已开启 Wi-Fi 7 MLO 双频合一，系统自动保持 802.11k 邻居发现与 802.11v 平滑漫游引导，并锁定关闭互斥的 802.11r。')
         : null,
       h(
         'div',
         { class: 'scenario-bar' },
-        h('div', { class: 'spread', style: { flexWrap: 'wrap', gap: '10px', width: '100%' } }, h('strong', { class: 'sub-head' }, '场景策略预设'), pillsWrap),
+        h('div', { class: 'spread', style: { flexWrap: 'wrap', gap: '10px', width: '100%' } }, h('strong', { class: 'sub-head' }, '漫游灵敏度预设'), pillsWrap),
         presetDesc
       ),
       h(
         'div',
-        { class: 'rf-dual-grid' },
+        { class: 'dual-panel-grid rf-dual-grid' },
         h(
           'div',
-          { class: 'rf-band-col' },
-          h('div', { class: 'rf-band-head' }, h('strong', { class: 'sub-head' }, '5 GHz 弱信号切换门限'), renderBadge('info', '主频段优先')),
-          ruler5g.el,
-          h('div', { class: 'field' }, h('label', null, '触发门限 (dBm · 低于该值引导漫游)'), rssi5gIn),
-          h('div', { class: 'field' }, h('label', null, '微调 (-90 保守 ← → -50 积极)'), rssi5gRange)
+          { class: 'stack' },
+          h(
+            'div',
+            { class: 'rf-band-col' },
+            h('div', { class: 'rf-band-head' }, h('strong', { class: 'sub-head' }, '5 GHz 弱信号切换门限'), renderBadge('info', '高速主频段')),
+            ruler5g.el,
+            h('div', { class: 'grid-2', style: { alignItems: 'end' } },
+              h('div', { class: 'field' }, h('label', null, '触发门限 (dBm)'), rssi5gIn),
+              h('div', { class: 'field' }, h('label', null, '滑动微调 (-90 ← → -50)'), rssi5gRange))
+          ),
+          h(
+            'div',
+            { class: 'rf-band-col' },
+            h('div', { class: 'rf-band-head' }, h('strong', { class: 'sub-head' }, '2.4 GHz 弱信号切换门限'), renderBadge('ok', '广覆盖频段')),
+            ruler2g.el,
+            h('div', { class: 'grid-2', style: { alignItems: 'end' } },
+              h('div', { class: 'field' }, h('label', null, '触发门限 (dBm)'), rssi2gIn),
+              h('div', { class: 'field' }, h('label', null, '滑动微调 (-90 ← → -50)'), rssi2gRange))
+          )
         ),
         h(
           'div',
           { class: 'rf-band-col' },
-          h('div', { class: 'rf-band-head' }, h('strong', { class: 'sub-head' }, '2.4 GHz 弱信号切换门限'), renderBadge('ok', '边缘漫游')),
-          ruler2g.el,
-          h('div', { class: 'field' }, h('label', null, '触发门限 (dBm · 低于该值引导漫游)'), rssi2gIn),
-          h('div', { class: 'field' }, h('label', null, '微调 (-90 保守 ← → -50 积极)'), rssi2gRange)
-        )
-      ),
-      h(
-        'details',
-        { class: 'details-card' },
-        h(
-          'summary',
-          null,
-          h('span', { class: 'row', style: { gap: '8px' } }, h('span', null, '高级漫游协议与兼容控制'), mloActive ? renderBadge('info', 'MLO 已开启，802.11r 自动锁定关闭') : null)
-        ),
-        h(
-          'div',
-          { class: 'details-body' },
-          renderSwitchRow('802.11k 邻居报告', '向终端主动下发周边节点与频段列表，减少扫描耗时', kChk),
-          renderSwitchRow('802.11v 漫游引导 (BSS Transition)', '通过标准 bss_transition 建议弱信号终端平滑迁移至信号更佳节点', vChk),
+          h(
+            'div',
+            { class: 'rf-band-head' },
+            h('strong', { class: 'sub-head' }, '漫游协同协议与引导策略'),
+            mloActive ? renderBadge('info', 'MLO 协同已激活') : renderBadge('ok', '全量平铺配置')
+          ),
+          renderSwitchRow('802.11k 邻居信道报告', '向终端主动下发周边可用节点与频段列表，大幅缩短漫游扫描耗时', kChk),
+          renderSwitchRow('802.11v 智能漫游引导', '当终端信号低于左侧门限时，主动建议终端平滑切换至更优节点或频段', vChk),
           renderSwitchRow(
-            h('span', { class: 'row', style: { gap: '8px' } }, h('span', null, '802.11r 快速切换'), mloActive ? renderBadge('warn', 'MLO 已开启，802.11r 自动锁定关闭') : renderBadge('muted', '默认关闭以兼容 MLO')),
-            mloActive ? 'Wi-Fi 7 MLO 协议与 802.11r 快速切换互斥，已自动锁定关闭。' : '缩短跨节点认证耗时；开启后将与 Wi-Fi 7 MLO 冲突（开启 MLO 时会自动关闭）。',
+            h('span', { class: 'row', style: { gap: '8px' } },
+              h('span', null, '802.11r 快速漫游切换'),
+              mloActive ? renderBadge('warn', 'MLO 开启时自动锁定关闭') : renderBadge('muted', '默认关闭以兼容 MLO')),
+            mloActive
+              ? 'Wi-Fi 7 MLO 多链路机制已内置跨频段无损切换，无需开启 802.11r。'
+              : '缩短跨节点重认证时间；开启 MLO 双频合一时将自动关闭以保障兼容性。',
             rChk
           ),
-          fdbChk ? renderSwitchRow('跨节点转发表清理', '终端切换节点后立即清理旧转发表项，避免短暂丢包', fdbChk) : null,
-          autoDisChk ? renderSwitchRow('弱信号自动升级 BTM 强切', '终端长期粘滞极弱信号且忽略建议时触发温和重连', autoDisChk) : null,
-          localChk ? renderSwitchRow('仅本机双频引导 (单路由模式)', '无 Mesh / FTTR 子节点时仅在本机 2.4G 与 5G 间协同', localChk) : null
+          fdbChk ? renderSwitchRow('跨节点转发表即时刷新', '终端漫游至新节点后立即更新二层转发表，避免切换瞬间丢包', fdbChk) : null,
+          autoDisChk ? renderSwitchRow('极弱信号粘滞终端主动重连', '终端长期滞留极弱信号且忽略切换建议时，温和触发重新选优关联', autoDisChk) : null,
+          localChk ? renderSwitchRow('单路由双频协同引导', '无子节点时也在本机 5 GHz 与 2.4 GHz 频段之间智能引导切换', localChk) : null,
+          h(
+            'div',
+            { class: 'soft-panel stack', style: { marginTop: 'auto' } },
+            h('div', { class: 'spread' },
+              h('strong', { class: 't-caption' }, '覆盖与组网联动'),
+              ctx.store?.navigate
+                ? h('button', { type: 'button', class: 'btn btn-sm', onClick: () => ctx.store.navigate('wireless/mesh') }, '查看 Mesh 节点拓扑 →')
+                : null),
+            h('div', { class: 'hint' }, '修改漫游门限不会打断当前活跃的语音通话与视频连接，保存后即时同步至全屋在线无线节点。')
+          )
         )
       ),
       h(
         'div',
         { class: 'spread', style: { flexWrap: 'wrap', gap: '10px' } },
-        h('span', { class: 'hint' }, '协同驱动：zte_roam / usteer · 门限变更不影响正在进行的连接'),
-        h('div', { class: 'row', style: { gap: '8px' } }, h('button', { type: 'button', class: 'btn btn-sm', onClick: loadAndRender }, '放弃修改'), saveBtn)
+        h('span', { class: 'hint' }, isReplay ? '当前处于只读回放模式' : '支持与主网关、有线子路由及 FTTR 从光猫统一漫游协同'),
+        h('div', { class: 'row', style: { gap: '8px' } },
+          h('button', { type: 'button', class: 'btn', disabled: isReplay, onClick: loadAndRender }, '恢复已存配置'),
+          saveBtn)
       )
     );
 
     const head = h(
       'div',
       { class: 'spread', style: { width: '100%', flexWrap: 'wrap', gap: '10px' } },
-      h('div', { class: 'row', style: { gap: '10px' } }, h('h3', null, '无缝漫游与频段引导'), statusBadge),
+      h('div', { class: 'row', style: { gap: '10px' } }, h('h3', null, '无缝漫游与双频引导'), statusBadge),
       h('label', { class: 'row t-body rf-sw-lbl', style: { cursor: isReplay ? 'not-allowed' : 'pointer' } }, enLabel, enChk)
     );
 
+    host.appendChild(summaryStrip);
     host.appendChild(renderCard(head, form));
   }
 

@@ -2,7 +2,7 @@
 # Run BEFORE 20-firewall so NPPT/USCH/UOPC WAN port roles converge before fw4
 # binds flowtable devices on ifup/ifupdate/ifdown.
 case "${INTERFACE:-}" in
-""|loopback|lan|lan[0-9]*|lan_*|zte_iptv*) exit 0 ;;
+""|loopback|lo|lan|lan[0-9]*|lan_*|zx201*|fttr*|mini*|zte_iptv*) exit 0 ;;
 esac
 
 case "${ACTION:-}" in

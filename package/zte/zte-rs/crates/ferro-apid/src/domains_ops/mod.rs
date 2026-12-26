@@ -38,6 +38,7 @@ pub use services::{
     handle_services_routes_get, handle_services_routes_post, handle_services_tools_get,
     handle_services_tools_run, handle_storage_overview, handle_task_cancel, handle_task_get,
 };
+pub(crate) use system::invalidate_system_services_cache;
 pub use system::{
     handle_system_backup_archive, handle_system_backup_restore, handle_system_backup_status,
     handle_system_cron_get, handle_system_cron_post, handle_system_general_get,

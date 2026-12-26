@@ -11,10 +11,9 @@ dump_work goes first, as it queues reset_work.
 
 --- a/mt7996/init.c
 +++ b/mt7996/init.c
-@@ -1811,14 +1811,15 @@
+@@ -1809,13 +1809,14 @@
  void mt7996_unregister_device(struct mt7996_dev *dev)
  {
- 	timer_shutdown_sync(&dev->woe_ps_timer);
 +	/* an MCU timeout or an SER below must not queue them again */
  	if (mt76_zte_woe_active(&dev->mt76)) {
  		dev->recovery.hw_init_done = false;

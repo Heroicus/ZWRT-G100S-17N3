@@ -135,15 +135,18 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	dev_info(dev, "WAN netdev and LAN child devices registered\n");
 --- a/drivers/net/ethernet/zte/zx279133-mac.c
 +++ b/drivers/net/ethernet/zte/zx279133-mac.c
-@@ -45,7 +45,8 @@
+@@ -45,10 +45,11 @@
  	struct zx279133_eth *eth = container_of(config, struct zx279133_eth,
  					       phylink_config);
  
--	if (interface != PHY_INTERFACE_MODE_2500BASEX &&
-+	if (interface != PHY_INTERFACE_MODE_10GBASER &&
-+	    interface != PHY_INTERFACE_MODE_2500BASEX &&
++	if (interface == PHY_INTERFACE_MODE_10GBASER)
++		return NULL;
+ 	if (interface != PHY_INTERFACE_MODE_2500BASEX &&
  	    interface != PHY_INTERFACE_MODE_SGMII)
  		return ERR_PTR(-EOPNOTSUPP);
+-
+ 	return xpcs_to_phylink_pcs(eth->xpcs);
+ }
  
 @@ -377,7 +378,8 @@
  

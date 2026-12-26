@@ -1,0 +1,39 @@
+Subject: [PATCH] mtd: ubi: enable fastmap autoconvert by default and quiet squashfs ovl null-uuid notice
+
+Enable fm_autoconvert by default so existing non-fastmap UBI partitions
+automatically generate a fastmap checkpoint on first attach after OTA
+upgrade without requiring bootloader bootargs changes. Also demote the
+expected overlayfs null-uuid fallback message on read-only SquashFS lower
+layers from pr_warn to pr_debug.
+---
+--- a/drivers/mtd/ubi/build.c
++++ b/drivers/mtd/ubi/build.c
+@@ -75,7 +75,7 @@ static int mtd_devs;
+ static struct mtd_dev_param mtd_dev_param[UBI_MAX_DEVICES];
+ #ifdef CONFIG_MTD_UBI_FASTMAP
+ /* UBI module parameter to enable fastmap automatically on non-fastmap images */
+-static bool fm_autoconvert;
++static bool fm_autoconvert = true;
+ static bool fm_debug;
+ #endif
+ 
+--- a/fs/overlayfs/super.c
++++ b/fs/overlayfs/super.c
+@@ -993,9 +993,14 @@ static int ovl_get_fsid(struct ovl_fs *ofs, const struct path *path)
+ 			warn = true;
+ 		}
+ 		if (warn) {
+-			pr_warn("%s uuid in non-single lower fs '%pd2', falling back to xino=%s,index=off,nfs_export=off.\n",
+-				uuid_is_null(uuid) ? "null" : "conflicting",
+-				path->dentry, ovl_xino_mode(&ofs->config));
++			if (uuid_is_null(uuid) && sb->s_magic == SQUASHFS_MAGIC)
++				pr_debug("null uuid in non-single lower fs '%pd2', falling back to xino=%s,index=off,nfs_export=off.\n",
++					 path->dentry,
++					 ovl_xino_mode(&ofs->config));
++			else
++				pr_warn("%s uuid in non-single lower fs '%pd2', falling back to xino=%s,index=off,nfs_export=off.\n",
++					uuid_is_null(uuid) ? "null" : "conflicting",
++					path->dentry, ovl_xino_mode(&ofs->config));
+ 		}
+ 	}
+ 

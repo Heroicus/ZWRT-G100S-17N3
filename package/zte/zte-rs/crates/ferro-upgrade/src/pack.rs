@@ -980,6 +980,12 @@ fn collect_standard_config_files(sysroot: &Path, skip_unchanged: bool) -> BTreeS
         out.insert(rel);
     }
 
+    // 1b. Local kernel entropy seed (/etc/urandom.seed): preserved across local sysupgrade
+    // (`Upgrade` profile) and stripped for external exports by `is_web_config_excluded`.
+    if resolve_sysroot(sysroot, "etc/urandom.seed").is_file() {
+        out.insert("etc/urandom.seed".to_string());
+    }
+
     // 2. Changed package conffiles (OPKG or APK)
     for rel in collect_changed_conffiles(sysroot) {
         out.insert(rel);

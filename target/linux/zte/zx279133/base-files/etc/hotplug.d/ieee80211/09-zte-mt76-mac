@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Board-agnostic dual-MAC seeding (macaddr_base), initial 2.4G HE40 / 5G HE160
+# Board-agnostic dual-MAC seeding (macaddr_base), initial 2.4G HE20 / 5G HE160
 # promotion, and legacy mtwifi / HIF2-slave UCI cleanup for MediaTek MT7916 /
 # MT7915 PCIe radios on ZTE ZX279133 / ZX279132 platforms.
 # Runs at 09-* before 10-wifi-detect so first-boot wireless bring-up sees
@@ -156,8 +156,8 @@ seed_mt76_radio() {
 		config_get htmode "$sec" htmode
 		config_get chan "$sec" channel
 		if [ "$band" = "2g" ]; then
-			if [ -z "$htmode" ] || [ "$htmode" = "HE20" ]; then
-				uci -q set "wireless.$sec.htmode=HE40" && changed=1
+			if [ -z "$htmode" ]; then
+				uci -q set "wireless.$sec.htmode=HE20" && changed=1
 			fi
 			if [ -z "$chan" ] || [ "$chan" = "auto" ]; then
 				uci -q set "wireless.$sec.channel=6" && changed=1

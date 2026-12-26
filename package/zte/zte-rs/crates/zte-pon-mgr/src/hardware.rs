@@ -527,7 +527,6 @@ pub fn cmd_prepare_start(
     }
 
     let _lock = MgrLock::acquire(ctx)?;
-    ctx.sync_fs();
 
     let ponctl = ctx.ponctl_path();
     if !ctx.is_nonempty_file(FACTORY_CACHE) && SysCtx::is_executable_path(&ponctl) {

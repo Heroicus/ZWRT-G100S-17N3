@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 4.2 Shared WAN Helpers, Validators, SFP Catalog & Wide Dial-Log Drawer
+// FerroOS 6.0.2 Shared WAN Helpers, Validators, SFP Catalog & Wide Dial-Log Drawer
 
 import {
   h, clearEl, copyText, renderAlert, renderBadge, renderButton, renderPasswordToggle,
@@ -216,7 +216,6 @@ export function openDialLogModal(ctx, ifaceName = '') {
   const search = mkIn('', '筛选（pppd / AUTH / PADT / IP）', false, { onInput: draw });
   const allB = h('button', { type: 'button', class: 'subtab active' }, '全部');
   const errB = h('button', { type: 'button', class: 'subtab' }, '仅异常');
-  const refB = renderButton('刷新', 'btn-sm', () => load());
 
   const isErr = (l) => /error|fail|auth_failed|timeout|terminated|padt|refused|no response|lost carrier|denied/i.test(l);
   const isOk = (l) => /local\s+ip|remote\s+ip|authentication succeeded|connected|interface .* is now up|primary dns/i.test(l);
@@ -241,7 +240,7 @@ export function openDialLogModal(ctx, ifaceName = '') {
     const items = filtered();
     badge.textContent = `${items.length}/${all.length} 行`;
     if (!items.length) {
-      host.appendChild(renderAlert('info', all.length ? '无匹配行' : '暂无拨号记录', all.length ? '请清空筛选关键词。' : '近期尚无 pppd / netifd 事件。'));
+      host.appendChild(renderAlert('info', all.length ? '无匹配行' : '暂无拨号记录', all.length ? '请清空筛选关键词。' : '近期尚无拨号连接事件。'));
       return;
     }
     host.appendChild(h('pre', { class: 'code-block dial-log-pre' },
@@ -249,21 +248,21 @@ export function openDialLogModal(ctx, ifaceName = '') {
   }
 
   async function load() {
-    loading = true; err = null; refB.disabled = true; draw();
+    loading = true; err = null; draw();
     try {
       const res = await ctx.api.get(url);
       if (res?.ok === false) throw new Error(res.message || res.error || '无有效日志');
       all = extractDialLines(res);
     } catch (e) { err = e; }
-    finally { loading = false; refB.disabled = false; draw(); }
+    finally { loading = false; draw(); }
   }
 
   const root = h('div', { class: 'stack', style: { gap: '12px' } },
     h('div', { class: 'spread', style: { gap: '8px' } },
       h('div', { class: 'subtabs' }, allB, errB),
-      h('div', { class: 'row', style: { gap: '6px' } }, badge, renderButton('复制', 'btn-sm', () => copyText(ctx, filtered().join('\n'), '日志已复制')), refB)),
+      h('div', { class: 'row', style: { gap: '6px' } }, badge, renderButton('复制', 'btn-sm', () => copyText(ctx, filtered().join('\n'), '日志已复制')))),
     search, host);
 
-  ctx.store.openDrawer(clean ? `拨号日志 · ${clean.toUpperCase()}` : '宽带拨号日志', root, { subtitle: 'pppd / netifd 连接事件（已脱敏）', wide: true });
+  ctx.store.openDrawer(clean ? `拨号日志 · ${clean.toUpperCase()}` : '宽带拨号日志', root, { subtitle: '宽带连接事件记录（已脱敏）', wide: true });
   return load();
 }

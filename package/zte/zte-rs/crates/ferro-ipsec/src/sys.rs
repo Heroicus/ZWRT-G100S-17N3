@@ -3,13 +3,18 @@
 //! and testable `CmdRunner` / `NpuCtl` / `Clock` abstractions.
 
 use std::fs;
-use std::io::Write;
+use std::io::{self, Read, Write};
+use std::os::raw::c_int;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use zte_sys::libc_ffi::{ioctl_ptr, OwnedFd, ENOTTY, O_CLOEXEC, O_RDWR};
+use zte_sys::libc_ffi::{
+    fcntl, ioctl_ptr, poll, pollfd, OwnedFd, EINTR, ENOTTY, F_GETFL, F_SETFL, O_CLOEXEC,
+    O_NONBLOCK, O_RDWR, POLLERR, POLLHUP, POLLIN,
+};
 use zte_sys::uapi_npu::{
     zte_npu_tun_op_req, ZteNpuTunV2Req, ZTE_NPU_CTL_DEV_PATH, ZTE_NPU_CTL_IOC_TUN_CFG_V2,
     ZTE_NPU_CTL_IOC_TUN_OP, ZTE_NPU_CTL_VERSION, ZTE_NPU_TUN_OP_SET_CMD, ZTE_NPU_TUN_V2_OP_DISABLE,
@@ -107,24 +112,80 @@ impl RealCmdRunner {
             }
         }
 
-        let out_pipe = child.stdout.take();
-        let err_pipe = child.stderr.take();
-        let out_reader = thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut r) = out_pipe {
-                let _ = std::io::Read::read_to_end(&mut r, &mut buf);
-            }
-            buf
-        });
-        let err_reader = thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut r) = err_pipe {
-                let _ = std::io::Read::read_to_end(&mut r, &mut buf);
-            }
-            buf
-        });
+        let mut out_pipe = child.stdout.take();
+        let mut err_pipe = child.stderr.take();
+        if let Some(ref p) = out_pipe {
+            set_pipe_nonblocking(p.as_raw_fd());
+        }
+        if let Some(ref p) = err_pipe {
+            set_pipe_nonblocking(p.as_raw_fd());
+        }
 
+        let mut stdout_bytes = Vec::new();
+        let mut stderr_bytes = Vec::new();
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(50));
+
+        // Zero-thread non-blocking `libc::poll([out_fd, err_fd])` multiplexer
+        // (eliminates 2 x 2 MiB transient reader thread stacks per subprocess invocation).
+        while out_pipe.is_some() || err_pipe.is_some() {
+            let now = Instant::now();
+            if now >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{bin} timed out after {timeout_ms}ms"));
+            }
+            let rem_ms = deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, 50) as c_int;
+
+            let mut pfds = [pollfd::default(); 2];
+            let mut nfds = 0usize;
+            let mut out_slot = None;
+            let mut err_slot = None;
+            if let Some(ref p) = out_pipe {
+                out_slot = Some(nfds);
+                pfds[nfds] = pollfd {
+                    fd: p.as_raw_fd(),
+                    events: POLLIN,
+                    revents: 0,
+                };
+                nfds += 1;
+            }
+            if let Some(ref p) = err_pipe {
+                err_slot = Some(nfds);
+                pfds[nfds] = pollfd {
+                    fd: p.as_raw_fd(),
+                    events: POLLIN,
+                    revents: 0,
+                };
+                nfds += 1;
+            }
+
+            let prc = unsafe { poll(pfds.as_mut_ptr(), nfds as _, rem_ms) };
+            if prc < 0 {
+                if io::Error::last_os_error().raw_os_error() == Some(EINTR) {
+                    continue;
+                }
+                break;
+            }
+
+            if let Some(slot) = out_slot {
+                if (pfds[slot].revents & (POLLIN | POLLHUP | POLLERR)) != 0
+                    && drain_nonblocking_pipe(&mut out_pipe, &mut stdout_bytes)
+                {
+                    out_pipe = None;
+                }
+            }
+            if let Some(slot) = err_slot {
+                if (pfds[slot].revents & (POLLIN | POLLHUP | POLLERR)) != 0
+                    && drain_nonblocking_pipe(&mut err_pipe, &mut stderr_bytes)
+                {
+                    err_pipe = None;
+                }
+            }
+        }
+
         let status = loop {
             match child.try_wait() {
                 Ok(Some(st)) => break st,
@@ -132,29 +193,49 @@ impl RealCmdRunner {
                     if Instant::now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
-                        let _ = out_reader.join();
-                        let _ = err_reader.join();
                         return Err(format!("{bin} timed out after {timeout_ms}ms"));
                     }
-                    thread::sleep(Duration::from_millis(10));
+                    thread::sleep(Duration::from_millis(5));
                 }
                 Err(e) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = out_reader.join();
-                    let _ = err_reader.join();
                     return Err(format!("wait failed for {bin}: {e}"));
                 }
             }
         };
 
-        let stdout_bytes = out_reader.join().unwrap_or_default();
-        let stderr_bytes = err_reader.join().unwrap_or_default();
         Ok(CmdOutput {
             code: status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
             stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         })
+    }
+}
+
+fn set_pipe_nonblocking(fd: c_int) {
+    unsafe {
+        let flags = fcntl(fd, F_GETFL);
+        if flags >= 0 {
+            let _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        }
+    }
+}
+
+/// Drain all currently buffered bytes from a non-blocking pipe; returns `true` on EOF / fatal error.
+fn drain_nonblocking_pipe<R: Read>(pipe_opt: &mut Option<R>, dst: &mut Vec<u8>) -> bool {
+    let Some(ref mut reader) = pipe_opt else {
+        return true;
+    };
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => return true,
+            Ok(n) => dst.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return false,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return true,
+        }
     }
 }
 

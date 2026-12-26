@@ -316,21 +316,40 @@ pub fn is_bare_binary_init_or_rc(rel: &str) -> bool {
     false
 }
 
+fn is_legacy_backup_artifact(base: &str) -> bool {
+    if base.ends_with(".full.bak") || base.ends_with(".legacy.bak") {
+        return true;
+    }
+    if let Some(stem) = base.strip_suffix(".bak") {
+        if let Some((_, pre_tag)) = stem.rsplit_once(".pre-") {
+            if !pre_tag.is_empty() {
+                return true;
+            }
+        }
+    }
+    if let Some((_, bak_tag)) = base.rsplit_once(".bak-") {
+        if !bak_tag.is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Files always excluded from base file discovery (volatile, transient, package DBs,
-/// regenerated metadata, and ROM-managed keys).
+/// legacy `.bak` artifacts, regenerated metadata, and ROM-managed keys).
 pub fn is_always_excluded(rel: &str) -> bool {
     let base = rel.rsplit('/').next().unwrap_or(rel);
     if base.ends_with(".tmp")
         || base.ends_with(".part")
         || base.ends_with('~')
         || base.ends_with("-opkg")
+        || is_legacy_backup_artifact(base)
     {
         return true;
     }
     if matches!(
         rel,
         "etc/board.json"
-            | "etc/urandom.seed"
             | "etc/luci-uploads/.placeholder"
             | "etc/apk/world"
             | "etc/backup/installed_packages.txt"
@@ -361,6 +380,9 @@ pub fn is_web_config_excluded(rel: &str) -> bool {
     if !is_web_allowed_file_path(rel) {
         return true;
     }
+    if rel == "etc/urandom.seed" {
+        return true;
+    }
     if is_raw_binary_path(rel) || is_geo_asset_path(rel) || is_bare_binary_init_or_rc(rel) {
         return true;
     }
@@ -373,7 +395,7 @@ pub fn is_web_config_excluded(rel: &str) -> bool {
     if rel.starts_with("etc/lucky/") && rel.ends_with(".log") {
         return true;
     }
-    if rel.ends_with(".full.bak") || rel.ends_with(".legacy.bak") {
+    if is_legacy_backup_artifact(rel.rsplit('/').next().unwrap_or(rel)) {
         return true;
     }
     false

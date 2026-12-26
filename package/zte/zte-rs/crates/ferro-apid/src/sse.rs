@@ -13,6 +13,8 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use zte_sys::libc_ffi::monotonic_ms;
+
 /// Matches `docs/ferroos/api/events.yaml` `default_retry_ms: 2000`.
 pub const DEFAULT_SSE_RETRY_MS: u64 = 2000;
 /// Matches `docs/ferroos/api/events.yaml` `max_concurrent_verified_clients: 4`.
@@ -22,6 +24,10 @@ pub const DEFAULT_CLIENT_QUEUE_CAP: usize = 64;
 /// Exact wire heartbeat frame per `docs/ferroos/api/events.yaml` `heartbeat_wire_format`.
 pub const SSE_HEARTBEAT_WIRE: &str = ": heartbeat\n\n";
 const HISTORY_RING_CAP: usize = 128;
+/// Hard byte ceiling across `BusState.history` so large JSON snapshots never accumulate unboundedly.
+pub const HISTORY_MAX_BYTES: usize = 128 * 1024;
+/// Continuous 0-viewer duration after which `history` and idle `live_hw` caches auto-shrink.
+pub const SSE_OFFLINE_SHRINK_MS: u64 = 15_000;
 
 /// Bitmask of dynamic per-page SSE telemetry topics (covers 100% of FerroOS pages).
 pub type TopicMask = u64;
@@ -246,7 +252,14 @@ pub fn event_topic_bit(event: &str) -> TopicMask {
 pub struct SseEvent {
     pub id: u64,
     pub event: String,
-    pub data: String,
+    pub data: Arc<str>,
+}
+
+impl SseEvent {
+    #[inline]
+    fn byte_cost(&self) -> usize {
+        self.event.len().saturating_add(self.data.len())
+    }
 }
 
 /// Format an `SseEvent` strictly per WHATWG Server-Sent Events specification.
@@ -312,6 +325,9 @@ struct BusState {
     topic_gen: u64,
     force_refresh_mask: TopicMask,
     history: VecDeque<SseEvent>,
+    history_bytes: usize,
+    empty_since_ms: Option<u64>,
+    offline_shrunk: bool,
     subs: Vec<SubscriberEntry>,
     shutdown: bool,
 }
@@ -325,6 +341,26 @@ impl BusState {
             }
         }
         mask
+    }
+
+    fn note_subs_changed(&mut self, now_ms: u64) {
+        if self.subs.is_empty() {
+            if !self.offline_shrunk && self.empty_since_ms.is_none() {
+                self.empty_since_ms = Some(now_ms.max(1));
+            }
+        } else {
+            self.empty_since_ms = None;
+            self.offline_shrunk = false;
+        }
+    }
+
+    fn shrink_history_in_place(&mut self) {
+        self.history.clear();
+        self.history_bytes = 0;
+        self.history.shrink_to(8);
+        self.subs.shrink_to(4);
+        self.offline_shrunk = true;
+        self.empty_since_ms = None;
     }
 }
 
@@ -347,7 +383,10 @@ impl SseBus {
                 next_sub_id: 1,
                 topic_gen: 0,
                 force_refresh_mask: 0,
-                history: VecDeque::with_capacity(HISTORY_RING_CAP),
+                history: VecDeque::with_capacity(8),
+                history_bytes: 0,
+                empty_since_ms: None,
+                offline_shrunk: true,
                 subs: Vec::new(),
                 shutdown: false,
             }),
@@ -392,10 +431,10 @@ impl SseBus {
                     initial_queue.push_back(SseEvent {
                         id: st.next_event_id.saturating_sub(1),
                         event: "stream.resync".to_string(),
-                        data: format!(
+                        data: Arc::from(format!(
                             "{{\"reason\":\"last_event_id_evicted\",\"oldest_id\":{}}}",
                             oldest.id
-                        ),
+                        )),
                     });
                 } else {
                     for ev in &st.history {
@@ -411,6 +450,15 @@ impl SseBus {
                         }
                     }
                 }
+            } else if last_id + 1 < st.next_event_id {
+                initial_queue.push_back(SseEvent {
+                    id: st.next_event_id.saturating_sub(1),
+                    event: "stream.resync".to_string(),
+                    data: Arc::from(format!(
+                        "{{\"reason\":\"last_event_id_evicted\",\"oldest_id\":{}}}",
+                        st.next_event_id
+                    )),
+                });
             }
         }
 
@@ -429,6 +477,7 @@ impl SseBus {
             max_queue: self.client_queue_cap,
             inner: Arc::clone(&inner),
         });
+        st.note_subs_changed(monotonic_ms());
         st.topic_gen = st.topic_gen.wrapping_add(1);
         self.topic_signal.notify_all();
 
@@ -476,8 +525,31 @@ impl SseBus {
         st.active_topics_mask()
     }
 
+    /// Shrink `history` to capacity 8 and purge idle `live_hw` caches if `subs.is_empty()`
+    /// has persisted for at least `idle_threshold_ms`. Returns `true` when a shrink executed.
+    pub fn maybe_shrink_idle(&self, now_ms: u64, idle_threshold_ms: u64) -> bool {
+        let do_purge = {
+            let mut st = self.state.lock().unwrap();
+            st.subs.retain(|s| s.inner.0.lock().unwrap().closed.is_none());
+            if !st.subs.is_empty() || st.offline_shrunk {
+                return false;
+            }
+            let since = *st.empty_since_ms.get_or_insert_with(|| now_ms.max(1));
+            if now_ms.saturating_sub(since) < idle_threshold_ms {
+                return false;
+            }
+            st.shrink_history_in_place();
+            true
+        };
+        if do_purge {
+            crate::live_hw::shrink_idle_live_caches();
+        }
+        do_purge
+    }
+
     /// Block efficiently until either shutdown, a topic change/refresh, or `timeout` elapses
-    /// (sleeping indefinitely with zero wakeups while `active_topics_mask == 0`).
+    /// (performing a single one-shot 15s offline heap shrink once `subs.is_empty()`, then
+    /// sleeping indefinitely with zero wakeups while `active_topics_mask == 0`).
     /// Returns `(active_mask, force_refresh_mask, is_shutdown)`.
     pub fn wait_for_topic_wakeup(
         &self,
@@ -490,6 +562,8 @@ impl SseBus {
                 return (0, 0, true);
             }
             st.subs.retain(|s| s.inner.0.lock().unwrap().closed.is_none());
+            let now_ms = monotonic_ms();
+            st.note_subs_changed(now_ms);
             let mask = st.active_topics_mask();
             if st.topic_gen != *last_gen || st.force_refresh_mask != 0 {
                 *last_gen = st.topic_gen;
@@ -498,6 +572,21 @@ impl SseBus {
                 return (mask, force, false);
             }
             if mask == 0 {
+                if st.subs.is_empty() && !st.offline_shrunk {
+                    let since = *st.empty_since_ms.get_or_insert_with(|| now_ms.max(1));
+                    let elapsed = now_ms.saturating_sub(since);
+                    if elapsed >= SSE_OFFLINE_SHRINK_MS {
+                        st.shrink_history_in_place();
+                        drop(st);
+                        crate::live_hw::shrink_idle_live_caches();
+                        st = self.state.lock().unwrap();
+                        continue;
+                    }
+                    let rem = Duration::from_millis(SSE_OFFLINE_SHRINK_MS - elapsed);
+                    let (guard, _) = self.topic_signal.wait_timeout(st, rem).unwrap();
+                    st = guard;
+                    continue;
+                }
                 st = self.topic_signal.wait(st).unwrap();
                 continue;
             }
@@ -507,6 +596,7 @@ impl SseBus {
                 return (0, 0, true);
             }
             st.subs.retain(|s| s.inner.0.lock().unwrap().closed.is_none());
+            st.note_subs_changed(monotonic_ms());
             let next_mask = st.active_topics_mask();
             if st.topic_gen != *last_gen || st.force_refresh_mask != 0 || wait_res.timed_out() {
                 *last_gen = st.topic_gen;
@@ -526,16 +616,25 @@ impl SseBus {
         let mut st = self.state.lock().unwrap();
         let id = st.next_event_id;
         st.next_event_id += 1;
-        let data = build_data(id);
+        let data: Arc<str> = Arc::from(build_data(id));
         let ev = SseEvent {
             id,
             event: event.to_string(),
             data,
         };
-        if st.history.len() >= HISTORY_RING_CAP {
-            st.history.pop_front();
+        let cost = ev.byte_cost();
+        while st.history.len() >= HISTORY_RING_CAP
+            || (!st.history.is_empty() && st.history_bytes.saturating_add(cost) > HISTORY_MAX_BYTES)
+        {
+            if let Some(removed) = st.history.pop_front() {
+                st.history_bytes = st.history_bytes.saturating_sub(removed.byte_cost());
+            }
         }
-        st.history.push_back(ev.clone());
+        if cost <= HISTORY_MAX_BYTES {
+            st.history_bytes = st.history_bytes.saturating_add(cost);
+            st.history.push_back(ev.clone());
+            st.offline_shrunk = false;
+        }
 
         let bit = event_topic_bit(event);
         let mut evicted = false;
@@ -558,7 +657,9 @@ impl SseBus {
             cvar.notify_one();
         }
         st.subs.retain(|s| s.inner.0.lock().unwrap().closed.is_none());
-        if evicted {
+        let now_ms = monotonic_ms();
+        st.note_subs_changed(now_ms);
+        if evicted || (st.subs.is_empty() && !st.offline_shrunk) {
             st.topic_gen = st.topic_gen.wrapping_add(1);
             self.topic_signal.notify_all();
         }
@@ -589,6 +690,7 @@ impl SseBus {
             }
         }
         st.subs.retain(|s| s.inner.0.lock().unwrap().closed.is_none());
+        st.note_subs_changed(monotonic_ms());
         if count > 0 {
             st.topic_gen = st.topic_gen.wrapping_add(1);
             self.topic_signal.notify_all();
@@ -628,6 +730,7 @@ impl SseBus {
         let mut st = self.state.lock().unwrap();
         let before = st.subs.len();
         st.subs.retain(|s| s.sub_id != sub_id);
+        st.note_subs_changed(monotonic_ms());
         if st.subs.len() != before {
             st.topic_gen = st.topic_gen.wrapping_add(1);
             self.topic_signal.notify_all();
@@ -737,5 +840,63 @@ mod tests {
         drop(sub_a);
         drop(sub_b);
         assert_eq!(bus.active_topics_mask(), 0);
+    }
+
+    #[test]
+    fn history_byte_cap_evicts_oldest_and_15s_idle_shrink_preserves_resync() {
+        let bus = Arc::new(SseBus::new(4, 16));
+        let sub1 = bus.subscribe("s1".to_string(), None).unwrap();
+        let sub2 = bus.subscribe("s2".to_string(), None).unwrap();
+
+        // 1. `Arc<str>` shares backing allocation zero-copy across subscribers and history.
+        let big_payload = format!("{{\"blob\":\"{}\"}}", "a".repeat(32 * 1024));
+        bus.publish("overview.delta", big_payload);
+        let ev1 = match sub1.recv_timeout(Duration::from_millis(50)) {
+            SseRecv::Event(e) => e,
+            other => panic!("expected event, got {other:?}"),
+        };
+        let ev2 = match sub2.recv_timeout(Duration::from_millis(50)) {
+            SseRecv::Event(e) => e,
+            other => panic!("expected event, got {other:?}"),
+        };
+        assert!(Arc::ptr_eq(&ev1.data, &ev2.data));
+
+        // 2. Publishing > 128 KiB total evicts oldest frames while staying <= HISTORY_MAX_BYTES.
+        for _ in 0..6 {
+            let chunk = format!("{{\"blob\":\"{}\"}}", "b".repeat(30 * 1024));
+            bus.publish("overview.delta", chunk);
+        }
+        {
+            let st = bus.state.lock().unwrap();
+            assert!(st.history_bytes <= HISTORY_MAX_BYTES);
+            assert!(st.history.front().unwrap().id > 1);
+        }
+
+        // Reconnecting with evicted Last-Event-ID=1 emits `stream.resync`.
+        drop(sub1);
+        drop(sub2);
+        let sub_resync = bus.subscribe("s3".to_string(), Some(1)).unwrap();
+        match sub_resync.recv_timeout(Duration::from_millis(50)) {
+            SseRecv::Event(ev) => assert_eq!(ev.event, "stream.resync"),
+            other => panic!("expected stream.resync, got {other:?}"),
+        }
+        drop(sub_resync);
+
+        // 3. After all clients disconnect for >= 15s, history clears & shrinks to <= 8 capacity,
+        //    and reconnecting with a pre-shrink Last-Event-ID still emits `stream.resync`.
+        let now = monotonic_ms();
+        assert!(!bus.maybe_shrink_idle(now + 5_000, SSE_OFFLINE_SHRINK_MS));
+        assert!(bus.maybe_shrink_idle(now + SSE_OFFLINE_SHRINK_MS + 10, SSE_OFFLINE_SHRINK_MS));
+        {
+            let st = bus.state.lock().unwrap();
+            assert!(st.history.is_empty());
+            assert_eq!(st.history_bytes, 0);
+            assert!(st.history.capacity() <= 8);
+        }
+        let sub_after_shrink = bus.subscribe("s4".to_string(), Some(2)).unwrap();
+        match sub_after_shrink.recv_timeout(Duration::from_millis(50)) {
+            SseRecv::Event(ev) => assert_eq!(ev.event, "stream.resync"),
+            other => panic!("expected stream.resync after shrink, got {other:?}"),
+        }
     }
 }

@@ -302,12 +302,11 @@
  	if (READ_ONCE(experimental_sqm) && READ_ONCE(qos_split_enabled)) {
  		const struct zx279133_scheduler_policy *sp = NULL;
 -		unsigned int chosen_p = 0;
--
--		/* Prefer WAN / PON scheduler policy, fallback to first applied port */
 +		u8 reserved_qmask = BIT(0); /* Keep Q0 dedicated to ctrl_prio0 */
 +		u8 shaped_qmask = 0U;
 +		u8 primary_wan = 4U + eth->primary_xmac_index;
-+
+ 
+-		/* Prefer WAN / PON scheduler policy, fallback to first applied port */
 +		/*
 +		 * Prefer PON WAN, then primary GE XMAC WAN (ZX279133 GE-only
 +		 * routers), then first applied port; exclude strict and
@@ -336,12 +335,11 @@
 +					reserved_qmask |=
 +						BIT(eth->qos.scheduler[p].strict_queue);
  			}
--		}
 +			for (q = 0; q < 8U; q++) {
 +				if (eth->qos.policy[p][q].status.configured)
 +					shaped_qmask |= BIT(q);
 +			}
-+		}
+ 		}
 +
  		if (sp) {
  			u32 w_def = sp->weight[4];
@@ -349,18 +347,18 @@
  			mask = 0U;
  			for (q = 0; q < 8U; q++) {
 -				if (q == sp->strict_queue)
--					continue;
--				if (eth->qos.policy[chosen_p][q].status.configured)
 +				if ((reserved_qmask | shaped_qmask) & BIT(q))
  					continue;
+-				if (eth->qos.policy[chosen_p][q].status.configured)
+-					continue;
  				if (sp->weight[q] == w_def)
  					mask |= BIT(q);
  			}
- 			if (!mask)
++			if (!mask)
 +				mask = (u8)(0xffU & ~(reserved_qmask | shaped_qmask));
 +			if (!mask)
 +				mask = (u8)(0xffU & ~reserved_qmask);
-+			if (!mask)
+ 			if (!mask)
  				mask = BIT(4);
 +		} else {
 +			/* Split active before scheduler applied: keep Q0 & shaped queues off bulk hash. */
@@ -410,10 +408,11 @@
  	unsigned int q;
  
  	if (!eth->red_prepared)
-@@ -278,20 +312,87 @@
+@@ -277,15 +311,34 @@
+ 				return;
  		}
  		policy->red_saved = true;
- 	}
++	}
 +	if (!policy->red_limits_saved) {
 +		bool ok = true;
 +
@@ -430,7 +429,7 @@
 +			}
 +		}
 +		policy->red_limits_saved = ok;
-+	}
+ 	}
  
  	for (q = 0; q < 8; q++) {
  		struct zte_nppt_red_buffer cfg = policy->red_original[q];
@@ -445,10 +444,10 @@
  
  		cfg.green_th0 = clamp_t(u32, (blocks * 3U) / 4U,
  					min_t(u32, 32U, blocks), blocks);
- 		cfg.green_th1 = blocks;
+@@ -293,6 +346,54 @@
  		cfg.yellow_th0 = cfg.green_th0;
  		cfg.yellow_th1 = cfg.green_th1;
-+
+ 
 +		/*
 +		 * RED_CFG BIT(0) (WRED probabilistic drop) stays disabled to
 +		 * match OEM baseline across unshaped/WOE/CPU queues, so silicon
@@ -496,9 +495,10 @@
 +				 (q_in_guard & GENMASK(13, 0)) |
 +				 FIELD_PREP(GENMASK(27, 14), q_in_max);
 +		}
- 
++
  		if (port == ZX279133_QOS_PORT_PON) {
  			bool is_epon = zx279133_qos_is_epon(eth);
+ 			unsigned int t;
 @@ -303,16 +404,26 @@
  			 *  - EPON/10G-EPON: odd T-CONTs (esp. T-CONT 1 Q0 = OAM Q8)
  			 *  - GPON/XG(S)-PON: T-CONT 0 (OMCI)
@@ -586,7 +586,28 @@
  
  	if (port == ZX279133_QOS_PORT_PON)
  		ret = zx279133_native_usch_global_get(eth, &global);
-@@ -1235,10 +1367,10 @@
+@@ -1221,13 +1353,17 @@
+ 	return ret;
+ }
+ 
+-static u64 zx279133_qos_dev_tx_bytes(struct net_device *dev)
++static void zx279133_qos_add_wan_bytes(struct net_device *dev,
++				       u64 *ul_bytes, u64 *dl_bytes)
+ {
++	const struct rtnl_link_stats64 *st;
+ 	struct rtnl_link_stats64 storage;
+ 
+ 	if (!dev)
+-		return 0;
+-	return dev_get_stats(dev, &storage)->tx_bytes;
++		return;
++	st = dev_get_stats(dev, &storage);
++	*ul_bytes += st->tx_bytes;
++	*dl_bytes += st->rx_bytes;
+ }
+ 
+ int zx279133_qos_sample_telemetry(struct zx279133_eth *eth,
+@@ -1235,10 +1371,11 @@
  {
  	struct zte_npu_qos_telemetry snap = {};
  	const struct zte_npu_qos_telemetry *cached;
@@ -597,54 +618,87 @@
 -	u8 pon_mode, primary_xmac;
 +	bool has_pon, usb_ul_active;
 +	u8 pon_mode, primary_xmac, active_ssch_mask = 0;
++	unsigned long wan_mask;
  	unsigned int p, q;
  	u32 epoch;
  
-@@ -1285,27 +1417,44 @@
+@@ -1268,11 +1405,14 @@
+ 	 * the 168-queue indirect RED poll.
+ 	 */
+ 	mutex_lock(&eth->datapath_lock);
++	wan_mask = READ_ONCE(eth->multi_wan_ports);
+ 	{
+ 		struct net_device *pon = READ_ONCE(eth->pon_ndev);
+ 
+-		if (eth->has_pon_port && pon)
+-			ul_bytes += zx279133_qos_dev_tx_bytes(pon);
++		if (eth->has_pon_port && pon &&
++		    (!eth->multi_port_mode || !wan_mask ||
++		     test_bit(zx279133_pon_hw_port(eth), &wan_mask)))
++			zx279133_qos_add_wan_bytes(pon, &ul_bytes, &dl_bytes);
+ 	}
+ 	if (READ_ONCE(eth->usb.smac0_active)) {
+ 		struct net_device *usb_dev;
+@@ -1280,32 +1420,54 @@
+ 		rcu_read_lock();
+ 		usb_dev = rcu_dereference(eth->usb.usb_ndev);
+ 		if (usb_dev)
+-			ul_bytes += zx279133_qos_dev_tx_bytes(usb_dev);
++			zx279133_qos_add_wan_bytes(usb_dev, &ul_bytes,
++						   &dl_bytes);
+ 		rcu_read_unlock();
  	}
  	if (eth->ndev) {
- 		if (!eth->multi_port_mode ||
+-		if (!eth->multi_port_mode ||
 -		    test_bit(eth->primary_hw_port, &eth->multi_wan_ports))
-+		    test_bit(eth->primary_hw_port, &eth->multi_wan_ports)) {
- 			ul_bytes += zx279133_qos_dev_tx_bytes(eth->ndev);
+-			ul_bytes += zx279133_qos_dev_tx_bytes(eth->ndev);
 -		else
-+		} else {
- 			dl_bytes += zx279133_qos_dev_tx_bytes(eth->ndev);
--	}
--	if (eth->lan_ndev)
-+			if ((4U + eth->primary_xmac_index) <= 5U &&
-+			    (eth->zx201_tagging ?
-+			     netif_running(eth->ndev) :
-+			     (netif_running(eth->ndev) &&
-+			      READ_ONCE(eth->primary_link_up))))
-+				active_ssch_mask |=
-+					BIT(4U + eth->primary_xmac_index);
+-			dl_bytes += zx279133_qos_dev_tx_bytes(eth->ndev);
++		if (eth->multi_port_mode &&
++		    test_bit(eth->primary_hw_port, &wan_mask)) {
++			struct net_device *c_lan;
++
++			rcu_read_lock();
++			c_lan = eth->zx201_tagging ?
++				rcu_dereference(eth->companion_lan_ndev) : NULL;
++			zx279133_qos_add_wan_bytes(c_lan ?: eth->ndev,
++						   &ul_bytes, &dl_bytes);
++			rcu_read_unlock();
++		} else if (!eth->multi_port_mode && !eth->has_pon_port) {
++			zx279133_qos_add_wan_bytes(eth->ndev, &ul_bytes,
++						   &dl_bytes);
++		} else if (eth->multi_port_mode &&
++			   (4U + eth->primary_xmac_index) <= 5U &&
++			   (eth->zx201_tagging ?
++			    netif_running(eth->ndev) :
++			    (netif_running(eth->ndev) &&
++			     READ_ONCE(eth->primary_link_up)))) {
++			active_ssch_mask |=
++				BIT(4U + eth->primary_xmac_index);
 +		}
-+	}
-+	if (eth->lan_ndev) {
- 		dl_bytes += zx279133_qos_dev_tx_bytes(eth->lan_ndev);
-+		if (netif_running(eth->lan_ndev))
-+			active_ssch_mask |= BIT(4);
-+	}
+ 	}
+-	if (eth->lan_ndev)
+-		dl_bytes += zx279133_qos_dev_tx_bytes(eth->lan_ndev);
++	if (eth->lan_ndev && netif_running(eth->lan_ndev))
++		active_ssch_mask |= BIT(4);
  	for (p = 0; p < ARRAY_SIZE(eth->phys_ports); p++) {
  		struct net_device *ndev = READ_ONCE(eth->phys_ports[p].ndev);
  
  		if (!ndev)
  			continue;
 -		if (test_bit(eth->phys_ports[p].hw_port, &eth->multi_wan_ports))
-+		if (test_bit(eth->phys_ports[p].hw_port, &eth->multi_wan_ports)) {
- 			ul_bytes += zx279133_qos_dev_tx_bytes(ndev);
+-			ul_bytes += zx279133_qos_dev_tx_bytes(ndev);
 -		else
-+		} else {
- 			dl_bytes += zx279133_qos_dev_tx_bytes(ndev);
--	}
-+			if (eth->phys_ports[p].mac_index <= 5U &&
-+			    eth->phys_ports[p].opened &&
-+			    eth->phys_ports[p].link_up)
-+				active_ssch_mask |=
-+					BIT(eth->phys_ports[p].mac_index);
+-			dl_bytes += zx279133_qos_dev_tx_bytes(ndev);
++		if (test_bit(eth->phys_ports[p].hw_port, &wan_mask)) {
++			zx279133_qos_add_wan_bytes(ndev, &ul_bytes, &dl_bytes);
++		} else if (eth->phys_ports[p].mac_index <= 5U &&
++			   eth->phys_ports[p].opened &&
++			   eth->phys_ports[p].link_up) {
++			active_ssch_mask |=
++				BIT(eth->phys_ports[p].mac_index);
 +		}
-+	}
+ 	}
 +	sample_ns = ktime_get_ns();
  
  	hw_ready = eth->hardware_prepared;
@@ -653,17 +707,16 @@
  	usb_ul_active = READ_ONCE(eth->usb.smac0_active) &&
  			zx279133_qos_port_shaped(eth, 0);
  	primary_xmac = eth->primary_xmac_index;
-@@ -1331,13 +1480,11 @@
+@@ -1331,13 +1493,11 @@
  					break;
  				}
  				for (q = 0; q < 8; q++) {
 -					struct zte_nppt_red_usage_full u;
 -					u32 cur;
--
++					u32 cur = 0;
+ 
 -					if (zx279133_native_red_usage_full_get(
 -						    eth, t * 8U + q, &u))
-+					u32 cur = 0;
-+
 +					if (zx279133_native_red_output_qlen_get(
 +						    eth, t * 8U + q, &cur))
  						continue;
@@ -671,7 +724,7 @@
  					snap.usch_red_qlen_sum += cur;
  					if (cur > snap.usch_red_qlen_max)
  						snap.usch_red_qlen_max = cur;
-@@ -1351,17 +1498,15 @@
+@@ -1351,17 +1511,15 @@
  			wan_ssch = 4 + primary_xmac;
  
  			for (q = 0; q < 8; q++) {
@@ -692,7 +745,7 @@
  				snap.usch_red_qlen_sum += cur;
  				if (cur > snap.usch_red_qlen_max)
  					snap.usch_red_qlen_max = cur;
-@@ -1371,17 +1516,15 @@
+@@ -1371,17 +1529,15 @@
  
  		if (!red_aborted && usb_ul_active) {
  			for (q = 0; q < 8; q++) {
@@ -713,7 +766,7 @@
  				snap.usch_red_qlen_sum += cur;
  				if (cur > snap.usch_red_qlen_max)
  					snap.usch_red_qlen_max = cur;
-@@ -1394,20 +1537,18 @@
+@@ -1394,20 +1550,18 @@
  		for (p = 0; !red_aborted && p <= 5; p++) {
  			if (p == wan_ssch || (usb_ul_active && p == 0))
  				continue;
@@ -727,11 +780,10 @@
  			for (q = 0; q < 8; q++) {
 -				struct zte_nppt_red_usage_full u;
 -				u32 cur;
--
++				u32 cur = 0;
+ 
 -				if (zx279133_native_red_usage_full_get(
 -					    eth, 320U + p * 8U + q, &u))
-+				u32 cur = 0;
-+
 +				if (zx279133_native_red_output_qlen_get(
 +					    eth, 320U + p * 8U + q, &cur))
  					continue;
@@ -739,7 +791,7 @@
  				snap.ssch_red_qlen_sum += cur;
  				if (cur > snap.ssch_red_qlen_max)
  					snap.ssch_red_qlen_max = cur;
-@@ -1426,7 +1567,7 @@
+@@ -1426,7 +1580,7 @@
  	snap.flags = (hw_ready && !red_aborted) ? ZTE_NPU_QOS_TELEM_F_HW_READY : 0U;
  	if (sample_red && !red_aborted)
  		snap.flags |= ZTE_NPU_QOS_TELEM_F_RED_VALID;

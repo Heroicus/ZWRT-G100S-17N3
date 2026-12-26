@@ -13,6 +13,8 @@ use crate::sys::resolve_root;
 
 pub const SWANCTL_CONF_DIR: &str = "/etc/swanctl/conf.d";
 pub const MANAGED_SWANCTL_CONF: &str = "ferro-ipsec-gw.conf";
+pub const RUNTIME_STRONGSWAN_CONF: &str = "/var/ipsec/strongswan.conf";
+pub const OPTIONAL_CHARON_PLUGINS: &[&str] = &["constraints", "drbg", "openssl", "resolve"];
 pub const MANAGED_SWANCTL_HEADER: &str =
     "# Managed by FerroOS ferro-ipsec-gw (do not edit if configuring via Web UI).";
 
@@ -633,4 +635,40 @@ pub fn align_all_swanctl_confs(
         }
     }
     Ok(modified)
+}
+
+/// Generate/sync `/var/ipsec/strongswan.conf` (included by `/etc/strongswan.conf`):
+/// - Caps `charon { threads = 6 }` (trimming 10 idle worker threads -> saves `~340 KB` RAM).
+/// - Suppresses `load = no` for optional plugins (`constraints`, `drbg`, `openssl`, `resolve`)
+///   whose `/usr/lib/ipsec/plugins/libstrongswan-<p>.so` is absent in the trimmed ROM.
+/// - Strictly idempotent: zero disk write when `/var/ipsec/strongswan.conf` already matches.
+pub fn sync_runtime_strongswan_conf(root: &Path) -> Result<bool, String> {
+    let mut missing: Vec<&str> = Vec::new();
+    for &plug in OPTIONAL_CHARON_PLUGINS {
+        let so_rel = format!("/usr/lib/ipsec/plugins/libstrongswan-{plug}.so");
+        if !resolve_root(root, &so_rel).exists() {
+            missing.push(plug);
+        }
+    }
+
+    let mut rendered = String::with_capacity(384);
+    rendered.push_str("# Managed by FerroOS ferro-ipsec (runtime charon tuning).\n");
+    rendered.push_str("charon {\n");
+    rendered.push_str("    threads = 6\n");
+    if !missing.is_empty() {
+        rendered.push_str("    plugins {\n");
+        for plug in missing {
+            rendered.push_str(&format!("        {plug} {{\n            load = no\n        }}\n"));
+        }
+        rendered.push_str("    }\n");
+    }
+    rendered.push_str("}\n");
+
+    let out_path = resolve_root(root, RUNTIME_STRONGSWAN_CONF);
+    if fs::read_to_string(&out_path).ok().as_deref() == Some(rendered.as_str()) {
+        return Ok(false);
+    }
+    atomic_io::write_atomic_str(&out_path, &rendered, 0o644)
+        .map_err(|e| format!("failed writing {}: {e}", out_path.display()))?;
+    Ok(true)
 }

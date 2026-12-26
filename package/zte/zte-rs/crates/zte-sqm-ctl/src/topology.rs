@@ -121,7 +121,7 @@ fn is_eligible_wan_port(io: &dyn CtlIo, ifname: &str, is_dsa: bool) -> bool {
     }
     if matches!(
         drv.as_str(),
-        "zx279133-pon" | "zx279133-eth" | "zx279133-sg351-ge"
+        "zx279133-pon" | "zx279133-eth" | "zx279133-ge" | "zx279133-sg351-ge"
     ) {
         return true;
     }
@@ -419,7 +419,10 @@ pub fn sqm_is_direct_eth_port(io: &dyn CtlIo, ifname: &str) -> bool {
         return false;
     }
     if let Some(drv) = read_driver_basename(io, ifname) {
-        return drv == "zx279133-eth" || drv == "zx279133-sg351-ge";
+        return matches!(
+            drv.as_str(),
+            "zx279133-eth" | "zx279133-ge" | "zx279133-sg351-ge"
+        );
     }
     ifname.starts_with("lan")
         && ifname
@@ -487,4 +490,82 @@ pub fn collect_lan_shaper_ports(
         out.push(name.clone());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io_adapter::LinuxCtlIo;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn make_sysroot(tag: &str) -> PathBuf {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "zte-sqm-ctl-topo-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn mk_netdev(root: &PathBuf, name: &str, driver: &str) {
+        let dev_dir = root.join(format!("sys/class/net/{name}/device"));
+        fs::create_dir_all(&dev_dir).unwrap();
+        symlink(
+            format!("../../../bus/platform/drivers/{driver}"),
+            dev_dir.join("driver"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn zx279133_ge_ports_lan2_to_lan5_included_in_shaper_and_wan_discovery() {
+        let root = make_sysroot("ge-lan2-5");
+        mk_netdev(&root, "pon", "zx279133-pon");
+        mk_netdev(&root, "lan1", "zx279133-eth");
+        for idx in 2..=5 {
+            mk_netdev(&root, &format!("lan{idx}"), "zx279133-ge");
+        }
+        fs::create_dir_all(root.join("etc/config")).unwrap();
+        fs::write(
+            root.join("etc/config/network"),
+            "config interface 'wan'\n\toption proto 'pppoe'\n\toption device 'pon.41'\n\
+             config interface 'wan_eth'\n\toption proto 'dhcp'\n\toption device 'lan5'\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("etc/config/firewall"),
+            "config zone\n\toption name 'wan'\n\tlist network 'wan'\n\tlist network 'wan_eth'\n\toption masq '1'\n",
+        )
+        .unwrap();
+
+        let io = LinuxCtlIo::with_root_prefix(root.to_string_lossy());
+        for idx in 2..=5 {
+            let port = format!("lan{idx}");
+            assert!(
+                sqm_is_direct_eth_port(&io, &port),
+                "{port} bound to zx279133-ge must be recognized as direct eth port"
+            );
+        }
+
+        let wreq = collect_wan_phys_ports(&io);
+        assert_eq!(wreq.count, 2);
+        assert_eq!(cstr_from_buf(&wreq.ifnames[0]), "pon");
+        assert_eq!(cstr_from_buf(&wreq.ifnames[1]), "lan5");
+
+        let mut lan_ports = collect_lan_shaper_ports(&io, "pon", &wreq);
+        lan_ports.sort();
+        assert_eq!(
+            lan_ports,
+            vec!["lan1", "lan2", "lan3", "lan4"],
+            "lan2..lan4 on zx279133-ge must join LAN SSCH shaper ports while WAN lan5 is excluded"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

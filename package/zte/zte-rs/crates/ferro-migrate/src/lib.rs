@@ -171,6 +171,7 @@ fn detect_is_upgrade(env: &Env, state: &MigrationState) -> bool {
         "g100s_wifi_mesh_init",
         "g100s_wifi_lowlat_v213",
         "g100s_wifi_mlo_lowlat_v221",
+        "g100s_wifi_clean_v602",
         "g100s_mt7996e_mru_init",
         "ferro_apid_uhttpd_init",
         "zte_duid_ll_migrated",
@@ -339,6 +340,7 @@ pub fn run_phase(root: &Path, phase: Phase) -> Result<RunReport, String> {
                 save_schema_version(&env, 14, boot_mode_tag)?;
                 state.schema_version = 14;
             }
+            wifi::step_wifi_clean_v602(&env)?;
 
             // Per-upgrade / invariant reconcilers R1–R10 (strictly idempotent & non-destructive;
             // failures in non-critical reconcilers log warnings instead of blocking subsequent ones).
@@ -360,6 +362,11 @@ pub fn run_phase(root: &Path, phase: Phase) -> Result<RunReport, String> {
             let _ = reconcile::reconcile_r8_ttyd_init_guard_nonfatal(&env, &mut warnings);
             if let Err(err) = reconcile::reconcile_r9_leds(&env) {
                 let msg = format!("R9 warning: {err}");
+                eprintln!("ferro-migrate: {msg}");
+                warnings.push(msg);
+            }
+            if let Err(err) = reconcile::reconcile_r11_v602_daemon_and_sysctl_hygiene(&env) {
+                let msg = format!("R11 warning: {err}");
                 eprintln!("ferro-migrate: {msg}");
                 warnings.push(msg);
             }

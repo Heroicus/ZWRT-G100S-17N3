@@ -37,7 +37,7 @@ Wi-Fi-populated board device trees.
  # pci_root.c driver but don't support standard ECAM config access.
 --- /dev/null
 +++ b/drivers/pci/controller/dwc/pcie-zx279133.c
-@@ -0,0 +1,1365 @@
+@@ -0,0 +1,1378 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * PCIe Root Complex and MSI controller driver for ZTE ZX279133 / ZX279132 SoCs
@@ -851,7 +851,13 @@ Wi-Fi-populated board device trees.
 +
 +	val = readl(pcie->phy_base + 0x000);
 +	writel(val | 0x00000707, pcie->phy_base + 0x000);
-+	msleep(500);
++	/* Hold PERST# >= 100 ms (T_PVPERL), then poll SerDes lock up to 500 ms */
++	msleep(100);
++	for (i = 0; i < 20; i++) {
++		if ((readl(pcie->csr_base + ZX_PCIE_CSR_PHY_STATUS) & lock_mask) == 0)
++			break;
++		msleep(20);
++	}
 +
 +	/* Bounded poll for PHY ready bits clearing in CSR + 0x10cc */
 +	ret = readl_poll_timeout(pcie->csr_base + ZX_PCIE_CSR_PHY_STATUS,
@@ -996,6 +1002,8 @@ Wi-Fi-populated board device trees.
 +	zx279133_pcie_program_spimode(pcie);
 +
 +	if (!zx279133_pcie_link_up(pci)) {
++		unsigned int poll;
++
 +		zx279133_pcie_config_dbi_lanes(pcie);
 +
 +		/* Toggle then enable hardware LTSSM (CSR + 0x1008 BIT(11)) */
@@ -1019,7 +1027,11 @@ Wi-Fi-populated board device trees.
 +		writel(val | ZX_SYS_PERST_RELEASE,
 +		       pcie->sys_base + pcie->perst_off);
 +
-+		msleep(100);
++		for (poll = 0; poll < 25; poll++) {
++			if (zx279133_pcie_link_up(pci))
++				break;
++			msleep(20);
++		}
 +	}
 +
 +	return 0;
@@ -1381,6 +1393,7 @@ Wi-Fi-populated board device trees.
 +	.driver = {
 +		.name		= "zx279133-pcie",
 +		.of_match_table	= zx279133_pcie_of_match,
++		.probe_type	= PROBE_PREFER_ASYNCHRONOUS,
 +		.suppress_bind_attrs = true,
 +	},
 +	.probe = zx279133_pcie_probe,

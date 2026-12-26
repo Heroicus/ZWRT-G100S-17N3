@@ -293,7 +293,7 @@ pub fn is_eligible_wan_port_with(fs_ops: &dyn TopologyFs, ifname: &str, is_dsa: 
 
     if matches!(
         drv.as_deref(),
-        Some("zx279133-pon" | "zx279133-eth" | "zx279133-sg351-ge")
+        Some("zx279133-pon" | "zx279133-eth" | "zx279133-ge" | "zx279133-sg351-ge")
     ) {
         return true;
     }
@@ -1436,7 +1436,7 @@ pub fn probe_usb_wan_offload_with(fs_ops: &dyn TopologyFs) -> UsbWanCapabilityRe
         // Sysfs fallback: if `lan5` is bound to ZX279133 direct-GE driver, SMAC0 is occupied.
         if matches!(
             read_driver_basename(fs_ops, "lan5").as_deref(),
-            Some("zx279133-eth" | "zx279133-sg351-ge")
+            Some("zx279133-eth" | "zx279133-ge" | "zx279133-sg351-ge")
         ) {
             return UsbWanCapabilityReport {
                 status: UsbWanOffload::UnsupportedSmac0InUse,
@@ -1560,7 +1560,7 @@ pub fn probe_usb_wan_offload_with(fs_ops: &dyn TopologyFs) -> UsbWanCapabilityRe
     // 4. Secondary sysfs check: if `lan5` exists on ZX279133 GE driver despite minimal DT fixture
     if matches!(
         read_driver_basename(fs_ops, "lan5").as_deref(),
-        Some("zx279133-eth" | "zx279133-sg351-ge")
+        Some("zx279133-eth" | "zx279133-ge" | "zx279133-sg351-ge")
     ) {
         return UsbWanCapabilityReport {
             status: UsbWanOffload::UnsupportedSmac0InUse,
@@ -1690,6 +1690,98 @@ fn sorted_port_names(count: u32, buf: &[[u8; 16]; ZTE_NPU_WAN_MAX_PORTS]) -> Vec
     ports
 }
 
+pub const WAN_PORTS_STAMP_REL_PATH: &str = "/var/run/zx279133-wan-ports.stamp";
+pub const WAN_PORTS_STAMP_TTL_MS: u64 = 1_000;
+
+fn fnv1a64_feed(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Compute a zero-fork state fingerprint over UCI `network`/`firewall`, `/sys/class/net`
+/// topology, PPPoE session files, and CLI arguments so redundant boot-storm invocations
+/// within 1s can short-circuit before spawning `/bin/ubus` or issuing duplicate ioctls.
+fn compute_wan_ports_state_digest(fs_ops: &dyn TopologyFs, args: &[String]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for arg in args.iter().skip(1) {
+        h = fnv1a64_feed(h, arg.as_bytes());
+        h = fnv1a64_feed(h, &[0xff]);
+    }
+    for cfg in ["/etc/config/network", "/etc/config/firewall"] {
+        h = fnv1a64_feed(h, cfg.as_bytes());
+        if let Some(bytes) = fs_ops.read_bytes(cfg) {
+            h = fnv1a64_feed(h, &bytes);
+        }
+        h = fnv1a64_feed(h, &[0xfe]);
+    }
+    if let Some(mut devs) = fs_ops.read_dir_names("/sys/class/net") {
+        devs.sort();
+        for d in devs {
+            if d.starts_with('.') {
+                continue;
+            }
+            h = fnv1a64_feed(h, d.as_bytes());
+            if fs_ops.exists(&format!("/sys/class/net/{d}/brport")) {
+                h = fnv1a64_feed(h, b":brport");
+            }
+            if let Some(ifx) = fs_ops.read_bytes(&format!("/sys/class/net/{d}/ifindex")) {
+                h = fnv1a64_feed(h, &ifx);
+            }
+            h = fnv1a64_feed(h, &[0xfd]);
+        }
+    }
+    if let Some(mut sids) = fs_ops.read_dir_names("/run/zwrt-pppoe") {
+        sids.sort();
+        for s in sids {
+            if s.starts_with('.') {
+                continue;
+            }
+            h = fnv1a64_feed(h, s.as_bytes());
+            if let Some(b) = fs_ops.read_bytes(&format!("/run/zwrt-pppoe/{s}")) {
+                h = fnv1a64_feed(h, &b);
+            }
+            h = fnv1a64_feed(h, &[0xfc]);
+        }
+    }
+    h
+}
+
+fn stamp_path_for(fs_ops: &dyn TopologyFs) -> PathBuf {
+    resolve_root_path(fs_ops.root_path(), WAN_PORTS_STAMP_REL_PATH)
+}
+
+fn stamp_is_fresh(stamp_path: &Path, now_ms: u64, ttl_ms: u64, expected_digest: u64) -> bool {
+    if ttl_ms == 0 {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(stamp_path) else {
+        return false;
+    };
+    let mut ts_opt: Option<u64> = None;
+    let mut dig_opt: Option<u64> = None;
+    for tok in raw.split_ascii_whitespace() {
+        if let Some(v) = tok.strip_prefix("mono_ms=") {
+            ts_opt = v.parse::<u64>().ok();
+        } else if let Some(v) = tok.strip_prefix("digest=") {
+            dig_opt = u64::from_str_radix(v, 16).ok();
+        }
+    }
+    match (ts_opt, dig_opt) {
+        (Some(prev_ms), Some(dig)) => {
+            dig == expected_digest && now_ms >= prev_ms && now_ms.saturating_sub(prev_ms) < ttl_ms
+        }
+        _ => false,
+    }
+}
+
+fn write_stamp(stamp_path: &Path, now_ms: u64, digest: u64) {
+    let body = format!("mono_ms={now_ms} digest={digest:016x}\n");
+    let _ = atomic_io::write_atomic_str(stamp_path, &body, 0o644);
+}
+
 fn wan_ports_match_live_status(desired: &zte_npu_wan_ports_req, ctl: &dyn NpuCtl) -> bool {
     let mut cur = *desired;
     cur.version = ZTE_NPU_CTL_VERSION;
@@ -1710,6 +1802,33 @@ pub fn run_wan_ports(
     ctl: &dyn NpuCtl,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
+) -> i32 {
+    let ttl_ms = if fs_ops.is_mock_root() {
+        0
+    } else {
+        WAN_PORTS_STAMP_TTL_MS
+    };
+    run_wan_ports_with_stamp(
+        args,
+        fs_ops,
+        ctl,
+        stdout,
+        stderr,
+        zte_sys::libc_ffi::monotonic_ms(),
+        ttl_ms,
+    )
+}
+
+/// Inner runner with explicit monotonic timestamp & stamp TTL (`1_000 ms` in production)
+/// for deterministic idempotency testing.
+pub fn run_wan_ports_with_stamp(
+    args: &[String],
+    fs_ops: &dyn TopologyFs,
+    ctl: &dyn NpuCtl,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    now_ms: u64,
+    stamp_ttl_ms: u64,
 ) -> i32 {
     let command = args.get(1).map(String::as_str);
     if command == Some("--usb-wan-cap") {
@@ -1740,6 +1859,20 @@ pub fn run_wan_ports(
         };
         return handle_ppp_down(fs_ops, ctl, iface, pppdev, sid_opt, stderr);
     }
+
+    let eligible_for_stamp = stamp_ttl_ms > 0
+        && (command.is_none()
+            || (command == Some("--hotplug") && args.get(3).map(String::as_str) != Some("ifdown")));
+    let stamp_info = if eligible_for_stamp {
+        let sp = stamp_path_for(fs_ops);
+        let dig = compute_wan_ports_state_digest(fs_ops, args);
+        if stamp_is_fresh(&sp, now_ms, stamp_ttl_ms, dig) {
+            return 0;
+        }
+        Some((sp, dig))
+    } else {
+        None
+    };
 
     if command == Some("--binding") || command == Some("--hotplug") {
         let event = command == Some("--hotplug");
@@ -1831,8 +1964,15 @@ pub fn run_wan_ports(
     }
 
     let mut req = collect_wan_phys_ports_with(fs_ops);
-    if !wan_ports_match_live_status(&req, ctl) {
-        let _ = ctl.sync_wan_ports(&mut req, true);
+    let synced_ok = if wan_ports_match_live_status(&req, ctl) {
+        true
+    } else {
+        ctl.sync_wan_ports(&mut req, true).is_ok()
+    };
+    if synced_ok {
+        if let Some((sp, dig)) = stamp_info {
+            write_stamp(&sp, now_ms, dig);
+        }
     }
     // Tolerate early boot when kmod-zte-fnoffload is not yet loaded
     0
@@ -2762,5 +2902,111 @@ mod tests {
         );
         assert!(ctl.flows.borrow().is_empty());
         assert!(!wan2_sid.exists(), "wan2.sid must be unlinked on full --ppp-down");
+    }
+
+    #[test]
+    fn zx279133_ge_driver_and_1s_stamp_dedup_suppress_boot_storm() {
+        #[derive(Default)]
+        struct CountCtl {
+            calls: RefCell<usize>,
+            last_sync: RefCell<Option<zte_npu_wan_ports_req>>,
+        }
+        impl NpuCtl for CountCtl {
+            fn wan_binding(&self, _req: &mut zte_npu_wan_binding_req) -> Result<(), i32> {
+                *self.calls.borrow_mut() += 1;
+                Ok(())
+            }
+            fn get_qos_status(&self, _st: &mut zte_npu_qos_status) -> Result<(), i32> { Ok(()) }
+            fn qos_op(&self, _req: &mut zte_npu_qos_op_req) -> Result<(), i32> { Ok(()) }
+            fn tun_op(&self, _req: &mut zte_npu_tun_op_req, _writable: bool) -> Result<(), i32> { Ok(()) }
+            fn get_clients(&self, _resp: &mut zte_npu_clients_resp) -> Result<(), i32> { Ok(()) }
+            fn set_client(&self, _req: &mut zte_npu_client_req) -> Result<(), i32> { Ok(()) }
+            fn sync_wan_ports(&self, req: &mut zte_npu_wan_ports_req, writable: bool) -> Result<(), i32> {
+                *self.calls.borrow_mut() += 1;
+                if writable {
+                    *self.last_sync.borrow_mut() = Some(*req);
+                }
+                Ok(())
+            }
+        }
+
+        let root = TempRoot::new("ge_and_stamp");
+        root.mk_netdev("pon", Some("zx279133-pon"));
+        for idx in 2..=5 {
+            root.mk_netdev(&format!("lan{idx}"), Some("zx279133-ge"));
+        }
+        root.write(
+            "etc/config/firewall",
+            b"config zone\n\toption name 'wan'\n\tlist network 'wan'\n\tlist network 'wan2'\n\toption masq '1'\n",
+        );
+        root.write(
+            "etc/config/network",
+            b"config interface 'wan'\n\toption proto 'pppoe'\n\toption device 'pon.41'\n\
+              config interface 'wan2'\n\toption proto 'dhcp'\n\toption device 'lan2'\n",
+        );
+
+        let fs_ops = root.fs();
+        // Verify USB-WAN sysfs fallback also recognizes `lan5` on `zx279133-ge`
+        assert_eq!(
+            probe_usb_wan_offload_with(&fs_ops).status,
+            UsbWanOffload::UnsupportedSmac0InUse
+        );
+
+        let ctl = CountCtl::default();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let args = svec(&["zx279133-wan-ports"]);
+
+        // 1st call @ T=10_000ms: syncs ["pon", "lan2"] (lan2 via zx279133-ge) and writes stamp
+        assert_eq!(
+            run_wan_ports_with_stamp(&args, &fs_ops, &ctl, &mut out, &mut err, 10_000, 1_000),
+            0
+        );
+        let synced = ctl.last_sync.borrow().unwrap();
+        assert_eq!(synced.count, 2);
+        assert_eq!(cstr_from_buf(&synced.ifnames[0]), "pon");
+        assert_eq!(cstr_from_buf(&synced.ifnames[1]), "lan2");
+        let calls_after_first = *ctl.calls.borrow();
+        assert!(calls_after_first >= 1);
+        assert!(root.0.join("var/run/zx279133-wan-ports.stamp").is_file());
+
+        // 11 repeated calls within < 1000ms with identical state -> 0 ioctls!
+        for offset in [10u64, 50, 120, 300, 600, 999] {
+            assert_eq!(
+                run_wan_ports_with_stamp(
+                    &args,
+                    &fs_ops,
+                    &ctl,
+                    &mut out,
+                    &mut err,
+                    10_000 + offset,
+                    1_000,
+                ),
+                0
+            );
+        }
+        assert_eq!(*ctl.calls.borrow(), calls_after_first);
+
+        // Config change within 1s (lan2 -> lan4 on zx279133-ge) invalidates digest immediately!
+        root.write(
+            "etc/config/network",
+            b"config interface 'wan'\n\toption proto 'pppoe'\n\toption device 'pon.41'\n\
+              config interface 'wan2'\n\toption proto 'dhcp'\n\toption device 'lan4'\n",
+        );
+        assert_eq!(
+            run_wan_ports_with_stamp(&args, &fs_ops, &ctl, &mut out, &mut err, 10_500, 1_000),
+            0
+        );
+        assert!(*ctl.calls.borrow() > calls_after_first);
+        let synced2 = ctl.last_sync.borrow().unwrap();
+        assert_eq!(cstr_from_buf(&synced2.ifnames[1]), "lan4");
+
+        // After >= 1000ms TTL expires, re-verifies live status
+        let calls_before_expiry = *ctl.calls.borrow();
+        assert_eq!(
+            run_wan_ports_with_stamp(&args, &fs_ops, &ctl, &mut out, &mut err, 11_501, 1_000),
+            0
+        );
+        assert!(*ctl.calls.borrow() > calls_before_expiry);
     }
 }

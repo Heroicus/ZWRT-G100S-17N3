@@ -188,11 +188,7 @@ pub fn upgrade_htmode_to_eht(band: &str, raw_htmode: Option<&str>) -> Option<Str
     let up = raw.to_ascii_uppercase();
     let base = up.trim_end_matches(['+', '-']);
     let target = if is_2g {
-        if base.ends_with("20") && !base.ends_with("320") {
-            "EHT20"
-        } else {
-            "EHT40"
-        }
+        "EHT20"
     } else if base.ends_with("320") || base.ends_with("160") || base.contains("80+80") || base.contains("80P80") {
         "EHT160"
     } else if base.ends_with("20") {
@@ -989,12 +985,12 @@ mod tests {
         assert_eq!(resolve_safe_mlo_channel("5g", "EHT160", "CN", "36"), ("36".to_string(), false));
         assert_eq!(resolve_safe_mlo_channel("5g", "EHT80", "CN", "bad"), ("149".to_string(), true));
 
-        // Smart htmode auto-upgrade helper.
+        // Smart htmode auto-upgrade helper (2.4G always upgrades non-EHT to EHT20 to avoid HT_SCAN -EBUSY).
         assert_eq!(upgrade_htmode_to_eht("2g", Some("EHT20")), None);
         assert_eq!(upgrade_htmode_to_eht("2g", Some("HT20")), Some("EHT20".to_string()));
-        assert_eq!(upgrade_htmode_to_eht("2g", Some("HE40")), Some("EHT40".to_string()));
-        assert_eq!(upgrade_htmode_to_eht("2g", Some("HT40+")), Some("EHT40".to_string()));
-        assert_eq!(upgrade_htmode_to_eht("2g", None), Some("EHT40".to_string()));
+        assert_eq!(upgrade_htmode_to_eht("2g", Some("HE40")), Some("EHT20".to_string()));
+        assert_eq!(upgrade_htmode_to_eht("2g", Some("HT40+")), Some("EHT20".to_string()));
+        assert_eq!(upgrade_htmode_to_eht("2g", None), Some("EHT20".to_string()));
         assert_eq!(upgrade_htmode_to_eht("5g", Some("EHT160")), None);
         assert_eq!(upgrade_htmode_to_eht("5g", Some("VHT20")), Some("EHT20".to_string()));
         assert_eq!(upgrade_htmode_to_eht("5g", Some("HE40")), Some("EHT40".to_string()));

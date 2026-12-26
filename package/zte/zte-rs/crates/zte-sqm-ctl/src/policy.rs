@@ -472,16 +472,16 @@ fn parse_app_rule_queue(raw: &str) -> Option<u8> {
     t.parse::<u8>().ok().filter(|&q| q <= 7)
 }
 
-fn queue_to_oaf_target_and_stem(q: u8) -> (&'static str, &'static str) {
+fn queue_to_oaf_target(q: u8) -> &'static str {
     match q {
-        0 => ("q0", "zte_q0"),
-        1 => ("q1", "zte_q1"),
-        2 => ("q2", "zte_q2"),
-        3 => ("q3", "zte_q3"),
-        4 => ("q4", "zte_q4"),
-        5 => ("q5", "zte_q5"),
-        6 => ("bulk", "zte_bulk"),
-        _ => ("bt", "zte_bt"),
+        0 => "q0",
+        1 => "q1",
+        2 => "q2",
+        3 => "q3",
+        4 => "q4",
+        5 => "q5",
+        6 => "bulk",
+        _ => "bt",
     }
 }
 
@@ -647,7 +647,7 @@ pub fn build_app_rule_oaf_overrides_with_ikuai(
                 }
             }
         } else if let Some(q) = r.queue {
-            let (tgt, stem) = queue_to_oaf_target_and_stem(q);
+            let tgt = queue_to_oaf_target(q);
             for dom in db.domains() {
                 if dom.app_id == r.app_id {
                     if let Some(clean) = sanitize_oaf_domain(db.str_at(dom.pattern)) {
@@ -656,7 +656,6 @@ pub fn build_app_rule_oaf_overrides_with_ikuai(
                             "domain add {clean} {tgt} @1:{cat_id}:{}",
                             r.app_id
                         );
-                        ov.dns_overrides.push((clean, stem));
                         ov.rule_count += 1;
                     }
                 }
@@ -697,9 +696,6 @@ pub fn build_app_rule_oaf_overrides_with_ikuai(
                     "sig add {sname} {pstr} {sp_s} {dp_s} {d_tok} {tgt} {r_tok} {h_tok} @1:{cat_id}:{}",
                     r.app_id
                 );
-                if let Some(clean) = sanitize_oaf_domain(host_raw) {
-                    ov.dns_overrides.push((clean, stem));
-                }
                 ov.rule_count += 1;
             }
         }
@@ -707,7 +703,7 @@ pub fn build_app_rule_oaf_overrides_with_ikuai(
     ov
 }
 
-/// Inject `@1:` custom overrides right before `oaf commit\n` and replace matching dnsmasq nftset lines.
+/// Inject `@1:` custom overrides right before `oaf commit\n` and emit `zte_app_block` dnsmasq nftset lines.
 pub fn apply_oaf_app_rule_overrides(
     oaf_cmd: &mut String,
     dns_buf: &mut String,
@@ -720,11 +716,15 @@ pub fn apply_oaf_app_rule_overrides(
             oaf_cmd.push_str(&ov.kcmd_overrides);
         }
     }
-    if ov.dns_overrides.is_empty() {
-        return;
-    }
-    let mut lines: Vec<String> = dns_buf.lines().map(|l| l.to_string()).collect();
+    let mut lines: Vec<String> = dns_buf
+        .lines()
+        .filter(|l| l.contains("#zte_app_block4,"))
+        .map(|l| l.to_string())
+        .collect();
     for (dom, stem) in &ov.dns_overrides {
+        if *stem != "zte_app_block" {
+            continue;
+        }
         let prefix = format!("nftset=/{dom}/");
         let new_line = format!("nftset=/{dom}/4#inet#zte_sqm#{stem}4,6#inet#zte_sqm#{stem}6");
         if let Some(slot) = lines.iter_mut().find(|l| l.starts_with(&prefix)) {
@@ -1527,14 +1527,6 @@ pub fn build_nft_table_with_app_overrides(
     blocked_app_ports: &[BlockedPortRule],
     stderr_cb: &mut dyn FnMut(&str),
 ) -> String {
-    const STEMS: [&str; 9] = [
-        "zte_q0", "zte_q1", "zte_q2", "zte_q3", "zte_q4", "zte_q5", "zte_game", "zte_bulk",
-        "zte_bt",
-    ];
-    const STEM_MARKS: [u32; 9] = [
-        0x5300_18c0, 0x5300_18c1, 0x5300_18c2, 0x5300_18c3, 0x5300_18c4, 0x5300_18c5,
-        0x5300_1ac1, 0x5300_1cc6, 0x5300_18e7,
-    ];
     let has_app_block = force_has_app_block
         || !blocked_app_ports.is_empty()
         || doc
@@ -1553,18 +1545,48 @@ pub fn build_nft_table_with_app_overrides(
     );
     if is_smart || has_app_block {
         nb.push_str(
-            "\tset zte_app_block4 { type ipv4_addr; flags interval,timeout; timeout 2h; }\n\
-             \tset zte_app_block6 { type ipv6_addr; flags interval,timeout; timeout 2h; }\n",
+            "\tset zte_app_block4 { type ipv4_addr; flags timeout; timeout 2h; }\n\
+             \tset zte_app_block6 { type ipv6_addr; flags timeout; timeout 2h; }\n",
         );
     }
     if is_smart {
         nb.push_str("\tset zte_mac_vip { type ether_addr; }\n");
-        for stem in &STEMS {
-            let _ = write!(
-                nb,
-                "\tset {stem}4 {{ type ipv4_addr; flags interval,timeout; timeout 2h; }}\n\
-                 \tset {stem}6 {{ type ipv6_addr; flags interval,timeout; timeout 2h; }}\n"
-            );
+        if let Some(d) = doc {
+            const LEGACY_STEMS: [&str; 9] = [
+                "zte_q0", "zte_q1", "zte_q2", "zte_q3", "zte_q4", "zte_q5", "zte_game",
+                "zte_bulk", "zte_bt",
+            ];
+            for stem in &LEGACY_STEMS {
+                let s4 = format!("@{stem}4");
+                let s6 = format!("@{stem}6");
+                let sb = format!("@{stem}");
+                let need4 = d.secs.iter().any(|r| {
+                    r.stype == "rule"
+                        && r.get_bool("enabled", true)
+                        && [r.get("src_ip", ""), r.get("dst_ip", "")]
+                            .iter()
+                            .any(|v| *v == s4 || *v == sb)
+                });
+                let need6 = d.secs.iter().any(|r| {
+                    r.stype == "rule"
+                        && r.get_bool("enabled", true)
+                        && [r.get("src_ip", ""), r.get("dst_ip", "")]
+                            .iter()
+                            .any(|v| *v == s6 || *v == sb)
+                });
+                if need4 {
+                    let _ = writeln!(
+                        nb,
+                        "\tset {stem}4 {{ type ipv4_addr; flags timeout; timeout 2h; }}"
+                    );
+                }
+                if need6 {
+                    let _ = writeln!(
+                        nb,
+                        "\tset {stem}6 {{ type ipv6_addr; flags timeout; timeout 2h; }}"
+                    );
+                }
+            }
         }
     }
 
@@ -1789,20 +1811,7 @@ pub fn build_nft_table_with_app_overrides(
         }
     }
 
-    if wan_sec
-        .map(|w| w.get_bool("enable_dns_sets", true))
-        .unwrap_or(true)
-    {
-        for (i, stem) in STEMS.iter().enumerate() {
-            let m = STEM_MARKS[i];
-            let _ = write!(
-                nb,
-                "\t\tct mark == 0 ip daddr @{stem}4 ct mark set 0x{m:08x}\n\
-                 \t\tct mark == 0 ip6 daddr @{stem}6 ct mark set 0x{m:08x}\n"
-            );
-        }
-    }
-
+    let _ = wan_sec;
     nb.push_str("\t}\n}\n");
     append_mac_nft_set_elements(&mut nb, eff, arps, leases, neigh6, true);
     nb
@@ -2504,7 +2513,10 @@ mod pass3_policy_tests {
         let mut dns_buf = "nftset=/game.example.cn/4#inet#zte_sqm#zte_q44,6#inet#zte_sqm#zte_q46\n".to_string();
         apply_oaf_app_rule_overrides(&mut oaf_cmd, &mut dns_buf, &ov);
         assert!(oaf_cmd.starts_with("oaf begin\ndomain add game.example.cn q1 @1:1:5002\noaf commit\n"));
-        assert!(dns_buf.contains("nftset=/game.example.cn/4#inet#zte_sqm#zte_q14,6#inet#zte_sqm#zte_q16"));
+        assert!(
+            !dns_buf.contains("game.example.cn"),
+            "QoS queue overrides must not emit dnsmasq nftset= lines: {dns_buf}"
+        );
         assert!(dns_buf.contains("nftset=/video.example.cn/4#inet#zte_sqm#zte_app_block4,6#inet#zte_sqm#zte_app_block6"));
 
         let nft = build_nft_table_with_app_blocks(
@@ -2518,7 +2530,11 @@ mod pass3_policy_tests {
             &ov.blocked_ports,
             &mut |_| {},
         );
-        assert!(nft.contains("set zte_app_block4"));
+        assert!(nft.contains("set zte_app_block4 { type ipv4_addr; flags timeout; timeout 2h; }"));
+        assert!(nft.contains("set zte_app_block6 { type ipv6_addr; flags timeout; timeout 2h; }"));
+        assert!(!nft.contains("flags interval"), "zte_app_block sets must be pure O(1) hash sets:\n{nft}");
+        assert!(!nft.contains("set zte_q04"), "redundant QoS rbtree sets must be omitted:\n{nft}");
+        assert!(!nft.contains("@zte_game4"), "redundant QoS classify rules must be omitted:\n{nft}");
         assert!(nft.contains("ip daddr @zte_app_block4 counter ct mark set 0x5300fffe"));
         assert!(nft.contains(
             "iifname \"br-lan\" oifname != \"br-lan\" udp dport 1935-1936 counter ct mark set 0x5300fffe"

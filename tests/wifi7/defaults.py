@@ -68,45 +68,18 @@ config wifi-iface 'default_radio{i}'
             return text
 
         expected_lowlat = {
-            "wireless.radio0.he_mu_edca_ac_vo_aifsn": "2",
-            "wireless.radio0.he_mu_edca_ac_vo_ecwmin": "3",
-            "wireless.radio0.he_mu_edca_ac_vo_ecwmax": "4",
-            "wireless.radio0.he_mu_edca_ac_vo_timer": "2",
-            "wireless.radio0.he_mu_edca_ac_vi_aifsn": "3",
-            "wireless.radio0.he_mu_edca_ac_vi_ecwmin": "4",
-            "wireless.radio0.he_mu_edca_ac_vi_ecwmax": "5",
-            "wireless.radio0.he_mu_edca_ac_vi_timer": "2",
-            "wireless.radio0.he_mu_edca_ac_be_aifsn": "3",
-            "wireless.radio0.he_mu_edca_ac_be_ecwmin": "4",
-            "wireless.radio0.he_mu_edca_ac_be_ecwmax": "7",
-            "wireless.radio0.he_mu_edca_ac_be_timer": "2",
-            "wireless.radio0.he_mu_edca_ac_bk_aifsn": "15",
-            "wireless.radio0.he_mu_edca_ac_bk_ecwmin": "6",
-            "wireless.radio0.he_mu_edca_ac_bk_ecwmax": "9",
-            "wireless.radio0.he_mu_edca_ac_bk_timer": "8",
             "wireless.radio0.hostapd_options": "he_twt_responder=0",
-            "wireless.radio1.he_mu_edca_ac_vo_aifsn": "2",
-            "wireless.radio1.he_mu_edca_ac_vo_ecwmin": "3",
-            "wireless.radio1.he_mu_edca_ac_vo_ecwmax": "4",
-            "wireless.radio1.he_mu_edca_ac_vo_timer": "2",
-            "wireless.radio1.he_mu_edca_ac_vi_aifsn": "3",
-            "wireless.radio1.he_mu_edca_ac_vi_ecwmin": "4",
-            "wireless.radio1.he_mu_edca_ac_vi_ecwmax": "5",
-            "wireless.radio1.he_mu_edca_ac_vi_timer": "2",
-            "wireless.radio1.he_mu_edca_ac_be_aifsn": "3",
-            "wireless.radio1.he_mu_edca_ac_be_ecwmin": "4",
-            "wireless.radio1.he_mu_edca_ac_be_ecwmax": "7",
-            "wireless.radio1.he_mu_edca_ac_be_timer": "2",
-            "wireless.radio1.he_mu_edca_ac_bk_aifsn": "15",
-            "wireless.radio1.he_mu_edca_ac_bk_ecwmin": "6",
-            "wireless.radio1.he_mu_edca_ac_bk_ecwmax": "9",
-            "wireless.radio1.he_mu_edca_ac_bk_timer": "8",
             "wireless.radio1.hostapd_options": "he_twt_responder=0",
-            "wireless.radio1.tx_burst": "0",
-            "wireless.radio1.vht_txop_ps": "0",
         }
+        forbidden_lowlat = (
+            "wireless.radio0.he_mu_edca_ac_vo_aifsn",
+            "wireless.radio0.he_mu_edca_ac_be_timer",
+            "wireless.radio1.he_mu_edca_ac_vo_aifsn",
+            "wireless.radio1.he_mu_edca_ac_be_timer",
+            "wireless.radio1.tx_burst",
+            "wireless.radio1.vht_txop_ps",
+        )
         expected_ap = {
-            "wireless.default_radio1.dtim_period": "1",
             "wireless.default_radio1.uapsd": "1",
         }
 
@@ -122,6 +95,9 @@ config wifi-iface 'default_radio{i}'
                 assert get(f"wireless.default_radio{idx}.encryption") == "none"
             for key, val in {**expected_lowlat, **expected_ap}.items():
                 assert get(key) == val, f"{board}: {key}"
+            for key in forbidden_lowlat:
+                assert_missing(key)
+            assert_missing("wireless.default_radio1.dtim_period")
             assert get("ferroos.migration.schema_version") == "14"
             saved = (cfg / "wireless").read_text().replace("EHT160", "EHT80")
             (cfg / "wireless").write_text(saved)
@@ -135,6 +111,10 @@ config wifi-iface 'default_radio{i}'
             ("type 'mac80211'", "country 'CN'\n\toption type 'mac80211'"),
             ("mode 'ap'", "mlo '1'\n\toption mode 'ap'"),
         ):
+            (cfg / "system").write_text("config system\n")
+            (cfg / "ferroos").write_text(
+                "config migration 'migration'\n\toption schema_version '0'\n\toption last_firmware ''\n"
+            )
             modified = initial().replace(field, value)
             (cfg / "wireless").write_text(modified)
             run()
@@ -142,6 +122,8 @@ config wifi-iface 'default_radio{i}'
             assert get("wireless.default_radio1.ssid") != "ZWRT", field
             for key, val in expected_lowlat.items():
                 assert get(key) == val, f"{field}: {key}"
+            for key in forbidden_lowlat:
+                assert_missing(key)
             if "option mlo '1'" in modified:
                 for idx in (0, 1):
                     assert get(f"wireless.default_radio{idx}.mlo") == "1"
@@ -150,6 +132,7 @@ config wifi-iface 'default_radio{i}'
             else:
                 for key, val in expected_ap.items():
                     assert get(key) == val, f"{field}: {key}"
+                assert_missing("wireless.default_radio1.dtim_period")
             migrated = (cfg / "wireless").read_text()
             run()
             assert (cfg / "wireless").read_text() == migrated, field
@@ -167,7 +150,7 @@ config wifi-iface 'default_radio{i}'
         assert get("wireless.radio1.he_mu_edca_ac_be_timer") == "32"
         assert get("wireless.default_radio1.dtim_period") == "3"
         assert get("wireless.default_radio1.uapsd") == "1"
-        assert get("wireless.radio1.he_mu_edca_ac_vo_aifsn") == "2"
+        assert_missing("wireless.radio1.he_mu_edca_ac_vo_aifsn")
         after_custom = (cfg / "wireless").read_text()
         run()
         assert (cfg / "wireless").read_text() == after_custom

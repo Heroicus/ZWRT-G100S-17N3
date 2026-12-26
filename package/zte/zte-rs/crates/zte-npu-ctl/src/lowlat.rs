@@ -3,17 +3,11 @@
 //!
 //! Replaces fragile shell `sleep` hotplug/init subshells with a single procd-managed
 //! Rust daemon that owns:
-//! - CPU0 control-plane thread pinning (`nice +5`) and CPU1 `mt76-tx*` kthread pinning
-//!   (reusing `crate::cpupin` in-process with zero forks);
-//! - PON / MT7993 / WOE hardware IRQ affinity (`zx279133-pon` -> CPU0, `mt7996e` /
-//!   `zx-woe*` -> CPU1);
+//! - Symmetric dual-core SMP thread & hardware IRQ affinity (`0x3` / `"0-1"`) with
+//!   `dnsmasq` nice recovery (never pinning single-core or demoting `dnsmasq`);
 //! - Dynamic Adaptive AQL (`auto` | `gaming` | `throughput`) with 2s enter / 20s exit
 //!   hysteresis driven by kernel `NETLINK_NETFILTER` conntrack events + `inotify`
-//!   config/lease watches (zero idle `/proc/net/nf_conntrack` polling);
-//! - Safe post-reload MLO single-link (`links=1`) watchdog invoking `/usr/sbin/zte-wifi7 heal`
-//!   only outside DFS CAC and within strict cooldown bounds.
-
-mod ttlm;
+//!   config/lease watches (zero idle `/proc/net/nf_conntrack` polling).
 
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -37,7 +31,10 @@ use zte_sys::json::JsonWriter;
 use zte_sys::libc_ffi::{self, kill, pid_t, signal, SIGHUP, SIGINT, SIGTERM, SIGUSR1};
 use zte_sys::sysfs;
 
-use crate::cpupin::{run_cpupin, LinuxProcessControl, ProcessControl};
+use crate::cpupin::{
+    is_numeric_name, parse_strict_int, read_proc_argv0_base, read_proc_comm, run_cpupin,
+    LinuxProcessControl, ProcessControl,
+};
 
 pub const DEFAULT_STATE_PATH: &str = "/var/run/zte-lowlat.json";
 pub const DEFAULT_PID_PATH: &str = "/var/run/zte-lowlat.pid";
@@ -53,20 +50,23 @@ pub const DEFAULT_DHCP_LEASES: &str = "/tmp/dhcp.leases";
 pub const DEFAULT_WIFI7_BIN: &str = "/usr/sbin/zte-wifi7";
 
 pub const CONTROL_PLANE_COMMS: &str =
-    "uhttpd,rpcd,dnsmasq,usteerd,sqm-npu-autorate,sqm-npu-autorat,zte-pond,zte-pon-mgr,zte-lowlat";
+    "uhttpd,rpcd,usteerd,sqm-npu-autorate,sqm-npu-autorat,zte-pond,zte-pon-mgr,zte-lowlat";
 pub const WIFI_KTHREAD_COMMS: &str = "mt76-tx*";
 
 pub const ENTER_HYSTERESIS_SEC: u32 = 2;
 pub const EXIT_HYSTERESIS_SEC: u32 = 20;
 pub const AQL_SCAN_INTERVAL_SEC: u32 = 4;
+pub const MIN_GAME_FLOW_PKTS: u64 = 40;
 pub const POLL_TIMEOUT_ACTIVE_MS: i32 = 1_000;
+pub const POLL_TIMEOUT_CANDIDATE_MS: i32 = 2_000;
 pub const POLL_TIMEOUT_IDLE_MLO_MS: i32 = 5_000;
 pub const POLL_TIMEOUT_IDLE_NO_MLO_MS: i32 = 30_000;
 pub const POLL_TIMEOUT_FALLBACK_MS: i32 = 4_000;
+const CANDIDATE_VERIFY_INTERVAL_SEC: u32 = 2;
+const CANDIDATE_MAX_PROBES: u8 = 4;
 const ARP_PROCFS_REFRESH_SEC: u32 = 16;
 const PIN_SWEEP_INTERVAL_SEC: u32 = 30;
 const STATE_FLUSH_INTERVAL_SEC: u32 = 30;
-const MLO_CHECK_INTERVAL_SEC: u32 = 5;
 const FW4_DEBOUNCE_SEC: u32 = 4;
 const FW4_BRIDGE_RETRY_SEC: u32 = 2;
 const FW4_BRIDGE_RETRY_MAX: u32 = 3;
@@ -74,10 +74,6 @@ const POST_FW4_REPIN_SEC: u32 = 6;
 const COLD_BOOT_WIFI_FW4_DEBOUNCE_MS: u64 = 2_000;
 const WIFI_BRIDGE_WAIT_MAX_MS: u64 = 2_500;
 const WIFI_BRIDGE_WAIT_STEP_MS: u64 = 100;
-const MLO_START_GRACE_SEC: u32 = 90;
-const MLO_DEGRADED_TRIGGER_SEC: u32 = 15;
-const MLO_HEAL_COOLDOWN_SEC: u32 = 120;
-const MLO_HEAL_MAX_PER_HOUR: u32 = 3;
 
 const F_SETFD: c_int = 2;
 const FD_CLOEXEC: c_int = 1;
@@ -111,7 +107,10 @@ const NFNLGRP_CONNTRACK_MASK: u32 = 1 | 2 | 4; // NEW (1) | UPDATE (2) | DESTROY
 const CTA_TUPLE_ORIG: u16 = 1;
 const CTA_STATUS: u16 = 3;
 const CTA_MARK: u16 = 8;
+const CTA_COUNTERS_ORIG: u16 = 9;
+const CTA_COUNTERS_REPLY: u16 = 10;
 const CTA_ID: u16 = 12;
+const CTA_COUNTERS_PACKETS: u16 = 1;
 const CTA_TUPLE_IP: u16 = 1;
 const CTA_TUPLE_PROTO: u16 = 2;
 const CTA_IP_V4_SRC: u16 = 1;
@@ -308,10 +307,10 @@ impl AqlProfile {
     pub fn txq_limits(self) -> [(u8, u32, u32); 4] {
         match self {
             Self::Gaming => [
-                (0, 2000, 5000),
-                (1, 2000, 6000),
-                (2, 2000, 5000),
-                (3, 1500, 3000),
+                (0, 3000, 8000),
+                (1, 3000, 8000),
+                (2, 4000, 9000),
+                (3, 2500, 6000),
             ],
             Self::Throughput => [
                 (0, 5000, 12000),
@@ -324,8 +323,7 @@ impl AqlProfile {
 
     pub fn threshold(self) -> u32 {
         match self {
-            Self::Gaming => 12000,
-            Self::Throughput => 24000,
+            Self::Gaming | Self::Throughput => 24000,
         }
     }
 }
@@ -913,7 +911,23 @@ pub fn resolve_vip_ips(sqm_uci: &str, dhcp_leases: &str, arp_text: &str) -> Vec<
 }
 
 fn is_background_udp_port(port: u16) -> bool {
-    matches!(port, 53 | 67 | 68 | 123 | 137 | 138 | 443 | 546 | 547 | 1900 | 5353 | 5355)
+    matches!(
+        port,
+        53 | 67
+            | 68
+            | 123
+            | 137
+            | 138
+            | 443
+            | 546
+            | 547
+            | 1900
+            | 3478..=3481
+            | 5349
+            | 5353
+            | 5355
+            | 19302..=19309
+    )
 }
 
 fn is_sqm_interactive_mark(mark: u32) -> bool {
@@ -968,6 +982,7 @@ pub struct CtUdpEvent {
     pub tuple: Option<UdpFlowTuple>,
     pub status: u32,
     pub mark: u32,
+    pub counters: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -985,7 +1000,7 @@ pub fn vip_ip_set(vip_ips: &[String]) -> HashSet<FlowIp> {
     vip_ips.iter().filter_map(|s| FlowIp::parse_str(s)).collect()
 }
 
-fn parse_proc_conntrack_udp_line(line: &str) -> Option<(UdpFlowTuple, u32)> {
+fn parse_proc_conntrack_udp_tuple_and_pkts(line: &str) -> Option<(UdpFlowTuple, u32, u64, u64)> {
     let mut toks = line.split_ascii_whitespace();
     let _l3 = toks.next();
     let _l3num = toks.next();
@@ -999,6 +1014,8 @@ fn parse_proc_conntrack_udp_line(line: &str) -> Option<(UdpFlowTuple, u32)> {
     let mut first_dst: Option<&str> = None;
     let mut first_sport: Option<u16> = None;
     let mut first_dport: Option<u16> = None;
+    let mut orig_pkts: Option<u64> = None;
+    let mut repl_pkts: Option<u64> = None;
     let mut mark_val: u32 = 0;
 
     for tok in toks {
@@ -1026,6 +1043,16 @@ fn parse_proc_conntrack_udp_line(line: &str) -> Option<(UdpFlowTuple, u32)> {
                 continue;
             }
         }
+        if let Some(pkts) = tok.strip_prefix("packets=") {
+            if let Ok(n) = pkts.parse::<u64>() {
+                if orig_pkts.is_none() {
+                    orig_pkts = Some(n);
+                } else if repl_pkts.is_none() {
+                    repl_pkts = Some(n);
+                }
+            }
+            continue;
+        }
         if let Some(m) = tok.strip_prefix("mark=") {
             mark_val = if let Some(hex) = m.strip_prefix("0x").or_else(|| m.strip_prefix("0X")) {
                 u32::from_str_radix(hex, 16).unwrap_or(0)
@@ -1036,7 +1063,8 @@ fn parse_proc_conntrack_udp_line(line: &str) -> Option<(UdpFlowTuple, u32)> {
     }
 
     let dport = first_dport?;
-    if is_background_udp_port(dport) {
+    let sport = first_sport.unwrap_or(0);
+    if is_background_udp_port(dport) || is_background_udp_port(sport) {
         return None;
     }
     let src_ip = FlowIp::parse_str(first_src?)?;
@@ -1048,11 +1076,21 @@ fn parse_proc_conntrack_udp_line(line: &str) -> Option<(UdpFlowTuple, u32)> {
         UdpFlowTuple {
             src_ip,
             dst_ip,
-            sport: first_sport.unwrap_or(0),
+            sport,
             dport,
         },
         mark_val,
+        orig_pkts.unwrap_or(0),
+        repl_pkts.unwrap_or(0),
     ))
+}
+
+fn parse_proc_conntrack_udp_line(line: &str) -> Option<(UdpFlowTuple, u32)> {
+    let (tuple, mark_val, orig_pkts, repl_pkts) = parse_proc_conntrack_udp_tuple_and_pkts(line)?;
+    if orig_pkts < MIN_GAME_FLOW_PKTS || repl_pkts < MIN_GAME_FLOW_PKTS {
+        return None;
+    }
+    Some((tuple, mark_val))
 }
 
 fn parse_cta_tuple_ip(attrs: &[u8]) -> (Option<FlowIp>, Option<FlowIp>) {
@@ -1191,6 +1229,33 @@ fn parse_cta_tuple_orig(attrs: &[u8]) -> (Option<u8>, Option<UdpFlowTuple>) {
     (proto, tuple)
 }
 
+fn parse_cta_counters_packets(attrs: &[u8]) -> Option<u64> {
+    let mut off = 0usize;
+    while off + 4 <= attrs.len() {
+        let nla_len = u16::from_ne_bytes([attrs[off], attrs[off + 1]]) as usize;
+        let nla_type = u16::from_ne_bytes([attrs[off + 2], attrs[off + 3]]) & NLA_TYPE_MASK;
+        if nla_len < 4 || off + nla_len > attrs.len() {
+            break;
+        }
+        let val = &attrs[off + 4..off + nla_len];
+        if nla_type == CTA_COUNTERS_PACKETS {
+            if val.len() == 8 {
+                let mut b = [0u8; 8];
+                b.copy_from_slice(val);
+                return Some(u64::from_be_bytes(b));
+            } else if val.len() == 4 {
+                return Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]]) as u64);
+            }
+        }
+        let step = nl_align(nla_len);
+        off = match off.checked_add(step) {
+            Some(next) if next > off => next,
+            _ => break,
+        };
+    }
+    None
+}
+
 /// Decode one or more `NETLINK_NETFILTER` `NFNL_SUBSYS_CTNETLINK` messages in a raw
 /// Netlink datagram into O(1)-filtered UDP conntrack events (zero heap allocation for
 /// rejected TCP/non-UDP messages).
@@ -1228,6 +1293,8 @@ pub fn parse_ctnetlink_datagram(buf: &[u8]) -> CtDatagramResult {
                     let mut status: u32 = 0;
                     let mut mark: u32 = 0;
                     let mut cta_id: Option<u32> = None;
+                    let mut orig_pkts: Option<u64> = None;
+                    let mut repl_pkts: Option<u64> = None;
                     let mut non_udp = false;
 
                     let mut aoff = 0usize;
@@ -1256,6 +1323,12 @@ pub fn parse_ctnetlink_datagram(buf: &[u8]) -> CtDatagramResult {
                             CTA_MARK if val.len() == 4 => {
                                 mark = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
                             }
+                            CTA_COUNTERS_ORIG => {
+                                orig_pkts = parse_cta_counters_packets(val);
+                            }
+                            CTA_COUNTERS_REPLY => {
+                                repl_pkts = parse_cta_counters_packets(val);
+                            }
                             CTA_ID if val.len() == 4 => {
                                 cta_id = Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]]));
                             }
@@ -1274,12 +1347,17 @@ pub fn parse_ctnetlink_datagram(buf: &[u8]) -> CtDatagramResult {
                             CtEventKind::Delete => tuple.is_some() || cta_id.is_some(),
                         };
                         if emit {
+                            let counters = match (orig_pkts, repl_pkts) {
+                                (Some(o), Some(r)) => Some((o, r)),
+                                _ => None,
+                            };
                             res.events.push(CtUdpEvent {
                                 kind,
                                 cta_id,
                                 tuple,
                                 status,
                                 mark,
+                                counters,
                             });
                         }
                     }
@@ -1359,17 +1437,23 @@ pub fn parse_inotify_buffer(buf: &[u8]) -> Vec<InotifyRawEvent> {
 #[derive(Clone, Debug, Default)]
 pub struct GameFlowTracker {
     active: HashSet<FlowKey>,
+    candidates: HashMap<UdpFlowTuple, u8>,
     id_index: HashMap<u32, FlowKey>,
 }
 
 impl GameFlowTracker {
     pub fn clear(&mut self) {
         self.active.clear();
+        self.candidates.clear();
         self.id_index.clear();
     }
 
     pub fn active_count(&self) -> u32 {
         self.active.len() as u32
+    }
+
+    pub fn has_pending_candidates(&self) -> bool {
+        !self.candidates.is_empty()
     }
 
     pub fn resync_from_proc_conntrack(&mut self, conntrack_text: &str, vip_ips: &HashSet<FlowIp>) {
@@ -1384,6 +1468,61 @@ impl GameFlowTracker {
         }
     }
 
+    /// Verify pending candidate flows (whose Netlink `NEW`/`UPDATE` events lacked packet counters
+    /// or had `< MIN_GAME_FLOW_PKTS` packets) against `/proc/net/nf_conntrack`.
+    /// Promotes sustained bidirectional flows (`orig_pkts >= 40 && repl_pkts >= 40`) into `active`
+    /// and ages out short 1-2 packet probes so idle polling returns to zero.
+    pub fn verify_candidates_from_proc_conntrack(
+        &mut self,
+        conntrack_text: &str,
+        vip_ips: &HashSet<FlowIp>,
+    ) -> bool {
+        if self.candidates.is_empty() {
+            return false;
+        }
+        let before = self.active.len();
+        let mut observed: HashMap<UdpFlowTuple, (u32, u64, u64)> = HashMap::new();
+        for line in conntrack_text.lines() {
+            let Some((tuple, mark_val, orig_pkts, repl_pkts)) =
+                parse_proc_conntrack_udp_tuple_and_pkts(line)
+            else {
+                continue;
+            };
+            if self.candidates.contains_key(&tuple) {
+                observed.insert(tuple, (mark_val, orig_pkts, repl_pkts));
+            }
+        }
+
+        let mut evicted_keys: Vec<FlowKey> = Vec::new();
+        self.candidates.retain(|tuple, rem_probes| {
+            let Some(&(mark_val, orig_pkts, repl_pkts)) = observed.get(tuple) else {
+                evicted_keys.push(FlowKey::Tuple(*tuple));
+                return false;
+            };
+            if !(is_sqm_interactive_mark(mark_val) || vip_ips.contains(&tuple.src_ip)) {
+                evicted_keys.push(FlowKey::Tuple(*tuple));
+                return false;
+            }
+            if orig_pkts >= MIN_GAME_FLOW_PKTS && repl_pkts >= MIN_GAME_FLOW_PKTS {
+                self.active.insert(FlowKey::Tuple(*tuple));
+                return false;
+            }
+            *rem_probes = rem_probes.saturating_sub(1);
+            if *rem_probes == 0 {
+                evicted_keys.push(FlowKey::Tuple(*tuple));
+                false
+            } else {
+                true
+            }
+        });
+
+        if !evicted_keys.is_empty() {
+            self.id_index
+                .retain(|_, k| self.active.contains(k) || !evicted_keys.contains(k));
+        }
+        self.active.len() != before
+    }
+
     /// Apply a decoded `NETLINK_NETFILTER` UDP event and return `true` if `active_count` changed.
     pub fn apply_event(&mut self, ev: CtUdpEvent, vip_ips: &HashSet<FlowIp>) -> bool {
         let before = self.active.len();
@@ -1392,12 +1531,16 @@ impl GameFlowTracker {
                 if let Some(tuple) = ev.tuple {
                     let key = FlowKey::Tuple(tuple);
                     self.active.remove(&key);
+                    self.candidates.remove(&tuple);
                     if let Some(id) = ev.cta_id {
                         self.id_index.remove(&id);
                     }
                 } else if let Some(id) = ev.cta_id {
                     if let Some(key) = self.id_index.remove(&id) {
                         self.active.remove(&key);
+                        if let FlowKey::Tuple(t) = key {
+                            self.candidates.remove(&t);
+                        }
                     }
                     self.active.remove(&FlowKey::Id(id));
                 }
@@ -1412,14 +1555,39 @@ impl GameFlowTracker {
                 let qualifies = seen_reply
                     && !dying
                     && !is_background_udp_port(tuple.dport)
+                    && !is_background_udp_port(tuple.sport)
                     && (is_sqm_interactive_mark(ev.mark) || vip_ips.contains(&tuple.src_ip));
                 if qualifies {
-                    self.active.insert(key);
-                    if let Some(id) = ev.cta_id {
-                        self.id_index.insert(id, key);
+                    match ev.counters {
+                        Some((orig_pkts, repl_pkts))
+                            if orig_pkts >= MIN_GAME_FLOW_PKTS
+                                && repl_pkts >= MIN_GAME_FLOW_PKTS =>
+                        {
+                            self.candidates.remove(&tuple);
+                            self.active.insert(key);
+                            if let Some(id) = ev.cta_id {
+                                self.id_index.insert(id, key);
+                            }
+                        }
+                        Some(_) => {
+                            self.active.remove(&key);
+                            self.candidates.insert(tuple, CANDIDATE_MAX_PROBES);
+                            if let Some(id) = ev.cta_id {
+                                self.id_index.insert(id, key);
+                            }
+                        }
+                        None => {
+                            if !self.active.contains(&key) {
+                                self.candidates.insert(tuple, CANDIDATE_MAX_PROBES);
+                            }
+                            if let Some(id) = ev.cta_id {
+                                self.id_index.insert(id, key);
+                            }
+                        }
                     }
                 } else {
                     self.active.remove(&key);
+                    self.candidates.remove(&tuple);
                     if let Some(id) = ev.cta_id {
                         self.id_index.remove(&id);
                     }
@@ -1973,16 +2141,20 @@ pub fn apply_aql_profile(aql_root: &Path, profile: AqlProfile) -> u32 {
     applied
 }
 
-/// Compute IRQ affinity plan from `/proc/interrupts` text.
+/// Compute symmetric SMP IRQ affinity plan from `/proc/interrupts` text.
 ///
-/// Dual-core G100S/G100P layout:
-/// - CPU0 (`0x1`): `zx279133-pon`, `zx-woe-tx`, and NPU/IDM ethernet IRQs (`zx279133-eth`,
-///   `zx-idm`, `zx279133-rx`, `zx279133-tx`, `19000000.ethernet`).
-/// - CPU1 (`0x2`): `mt7996e`, `mt7915e`, `ath12k`, `zx-woe0`, `zx-woe1`, `zx-woe-rx`.
+/// Restores balanced multi-core SMP affinity (`0x3` on dual-core G100S/G100P) across
+/// PON, NPU/IDM (`zx279133-idm*`), WOE (`zx-woe*`), and MT7993 Wi-Fi (`mt7996e`) IRQs,
+/// eliminating single-core TASKLET congestion and cross-CPU IPI storms.
 pub fn plan_irq_affinities(interrupts_text: &str, ncpu: i32) -> Vec<(u32, u32)> {
     if ncpu < 2 {
         return Vec::new();
     }
+    let sym_mask: u32 = if ncpu >= 32 {
+        u32::MAX
+    } else {
+        ((1u64 << (ncpu as u32)) - 1) as u32
+    };
     let mut plan = Vec::new();
     for line in interrupts_text.lines() {
         let Some((lhs, _)) = line.split_once(':') else {
@@ -1991,40 +2163,40 @@ pub fn plan_irq_affinities(interrupts_text: &str, ncpu: i32) -> Vec<(u32, u32)> 
         let Ok(irq) = lhs.trim().parse::<u32>() else {
             continue;
         };
-        let mask = if line.contains("zx279133-pon")
+        let matched = line.contains("zx279133-pon")
             || line.contains("zx279133-eth")
+            || line.contains("zx279133-idm")
+            || line.contains("idm-local")
             || line.contains("zx279133-rx")
             || line.contains("zx279133-tx")
             || line.contains("zx-idm")
             || line.contains("19000000.ethernet")
-        {
-            Some(1u32)
-        } else if line.contains("zx-woe-tx") {
-            Some(if ncpu >= 4 { 4 } else { 1 })
-        } else if line.contains("mt7996e")
+            || line.contains("zx-woe-tx")
+            || line.contains("mt7996e")
             || line.contains("mt7915e")
             || line.contains("ath12k")
             || line.contains("zx-woe0")
-            || line.contains("zx-woe-rx")
-        {
-            Some(2u32)
-        } else if line.contains("zx-woe1") {
-            Some(if ncpu >= 4 { 8 } else { 2 })
-        } else {
-            None
-        };
-        if let Some(m) = mask {
-            plan.push((irq, m));
+            || line.contains("zx-woe1")
+            || line.contains("zx-woe-rx");
+        if matched {
+            plan.push((irq, sym_mask));
         }
     }
     plan
 }
 
-/// Pin PCIe Wi-Fi vendor (`0x14c3` MediaTek / `0x17cb` Qualcomm) MSI & legacy IRQs to CPU1.
+/// Restore PCIe Wi-Fi vendor (`0x14c3` MediaTek / `0x17cb` Qualcomm) MSI & legacy IRQs
+/// to symmetric SMP affinity (`0x3` on dual-core).
 fn apply_pcie_wifi_irqs(proc_root: &Path, pci_root: &Path, ncpu: i32) -> u32 {
     if ncpu < 2 {
         return 0;
     }
+    let sym_mask: u32 = if ncpu >= 32 {
+        u32::MAX
+    } else {
+        ((1u64 << (ncpu as u32)) - 1) as u32
+    };
+    let mask_hex = format!("{sym_mask:x}");
     let Ok(rd) = fs::read_dir(pci_root) else {
         return 0;
     };
@@ -2046,7 +2218,7 @@ fn apply_pcie_wifi_irqs(proc_root: &Path, pci_root: &Path, ncpu: i32) -> u32 {
                 if let Ok(irq) = s.parse::<u32>() {
                     has_msi = true;
                     let aff = proc_root.join("irq").join(irq.to_string()).join("smp_affinity");
-                    if aff.exists() && fs::write(&aff, "2").is_ok() {
+                    if aff.exists() && fs::write(&aff, &mask_hex).is_ok() {
                         wrote += 1;
                     }
                 }
@@ -2057,7 +2229,7 @@ fn apply_pcie_wifi_irqs(proc_root: &Path, pci_root: &Path, ncpu: i32) -> u32 {
                 if let Ok(irq) = irq_s.trim().parse::<u32>() {
                     if irq > 0 {
                         let aff = proc_root.join("irq").join(irq.to_string()).join("smp_affinity");
-                        if aff.exists() && fs::write(&aff, "2").is_ok() {
+                        if aff.exists() && fs::write(&aff, &mask_hex).is_ok() {
                             wrote += 1;
                         }
                     }
@@ -2068,11 +2240,13 @@ fn apply_pcie_wifi_irqs(proc_root: &Path, pci_root: &Path, ncpu: i32) -> u32 {
     wrote
 }
 
-/// Apply PON / NPU / PCIe Wi-Fi / WOE IRQ affinity masks under `proc_root`.
+/// Apply symmetric PON / NPU / PCIe Wi-Fi / WOE IRQ affinity masks under `proc_root`.
+/// Returns `(wrote_count, irq_isolated)` where `irq_isolated` is always `false` under
+/// symmetric dual-core balancing.
 pub fn apply_irq_affinities(proc_root: &Path, pci_root: &Path, ncpu: i32) -> (u32, bool) {
     let mut wrote = apply_pcie_wifi_irqs(proc_root, pci_root, ncpu);
     let Ok(text) = fs::read_to_string(proc_root.join("interrupts")) else {
-        return (wrote, wrote > 0);
+        return (wrote, false);
     };
     let plan = plan_irq_affinities(&text, ncpu);
     for (irq, mask) in &plan {
@@ -2081,7 +2255,7 @@ pub fn apply_irq_affinities(proc_root: &Path, pci_root: &Path, ncpu: i32) -> (u3
             wrote += 1;
         }
     }
-    (wrote, wrote > 0)
+    (wrote, false)
 }
 
 fn pin_threads_in_process(
@@ -2113,35 +2287,96 @@ fn pin_threads_in_process(
     run_cpupin(&args, ops, &mut sink_out, &mut sink_err) == 0
 }
 
-/// Apply full CPU0 control-plane + CPU1 `mt76-tx*` + IRQ isolation.
-pub fn apply_isolation(paths: &LowlatPaths, ops: &dyn ProcessControl) -> (bool, bool) {
-    let ncpu = ops.num_cpus_online();
-    let (_wrote, irq_ok) = apply_irq_affinities(&paths.proc_root, &paths.pci_root, ncpu);
-    if ncpu < 2 {
-        return (false, irq_ok);
-    }
-    let c_ok = pin_threads_in_process(
-        &paths.proc_root,
-        "0",
-        Some(5),
-        CONTROL_PLANE_COMMS,
-        false,
-        ops,
-    );
-    let w_ok = pin_threads_in_process(
-        &paths.proc_root,
-        "1",
-        None,
-        WIFI_KTHREAD_COMMS,
-        true,
-        ops,
-    );
-    (c_ok && w_ok, irq_ok)
+fn read_nice_from_proc_stat(stat_path: &Path) -> Option<i32> {
+    let text = fs::read_to_string(stat_path).ok()?;
+    let rparen = text.rfind(')')?;
+    let after = text.get(rparen + 1..)?.trim_start();
+    // Field 3 (state) is index 0 after ')'; field 19 (nice) is index 16.
+    after.split_ascii_whitespace().nth(16)?.parse::<i32>().ok()
 }
 
-/// Restore default throughput AQL and unpin threads to all CPUs (`nice 0`).
+/// Ensure `dnsmasq` runs across all CPUs (`"all"`) and recover any positive `nice > 0`
+/// back to `0` without demoting negative/zero nice values.
+pub fn recover_dnsmasq_nice_and_affinity(proc_root: &Path, ops: &dyn ProcessControl) {
+    let _ = pin_threads_in_process(proc_root, "all", None, "dnsmasq", false, ops);
+    let Ok(rd) = fs::read_dir(proc_root) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let name_os = entry.file_name();
+        let Some(pid_str) = name_os.to_str() else {
+            continue;
+        };
+        if !is_numeric_name(pid_str) {
+            continue;
+        }
+        let Some(pid_i) = parse_strict_int(pid_str, 1, i32::MAX as i64) else {
+            continue;
+        };
+        let is_dnsmasq = read_proc_comm(proc_root, pid_str)
+            .is_some_and(|c| c == "dnsmasq")
+            || read_proc_argv0_base(proc_root, pid_str).is_some_and(|a| a == "dnsmasq");
+        if !is_dnsmasq {
+            continue;
+        }
+        let proc_dir = proc_root.join(pid_str);
+        let proc_nice = read_nice_from_proc_stat(&proc_dir.join("stat"));
+        let task_dir = proc_dir.join("task");
+        if let Ok(trd) = fs::read_dir(&task_dir) {
+            for tentry in trd.flatten() {
+                let tname_os = tentry.file_name();
+                let Some(tstr) = tname_os.to_str() else {
+                    continue;
+                };
+                if !is_numeric_name(tstr) {
+                    continue;
+                }
+                let Some(tid_i) = parse_strict_int(tstr, 1, i32::MAX as i64) else {
+                    continue;
+                };
+                let tid_nice = read_nice_from_proc_stat(&tentry.path().join("stat")).or(proc_nice);
+                if tid_nice.is_some_and(|n| n > 0) {
+                    let _ = ops.set_priority(tid_i, 0);
+                }
+            }
+        } else if proc_nice.is_some_and(|n| n > 0) {
+            let _ = ops.set_priority(pid_i, 0);
+        }
+    }
+}
+
+/// Apply symmetric dual-core SMP affinity (`"all"` / `0x3`) and recover `dnsmasq` `nice > 0 -> 0`.
+/// Always reports `(false, false)` (`cpu_isolated: false, irq_isolated: false`).
+pub fn apply_isolation(paths: &LowlatPaths, ops: &dyn ProcessControl) -> (bool, bool) {
+    let ncpu = ops.num_cpus_online();
+    let _ = apply_irq_affinities(&paths.proc_root, &paths.pci_root, ncpu);
+    recover_dnsmasq_nice_and_affinity(&paths.proc_root, ops);
+    if ncpu >= 2 {
+        let _ = pin_threads_in_process(
+            &paths.proc_root,
+            "all",
+            None,
+            WIFI_KTHREAD_COMMS,
+            true,
+            ops,
+        );
+        let _ = pin_threads_in_process(
+            &paths.proc_root,
+            "all",
+            Some(0),
+            CONTROL_PLANE_COMMS,
+            false,
+            ops,
+        );
+    }
+    (false, false)
+}
+
+/// Restore default throughput AQL, symmetric IRQ affinity, and unpin threads to all CPUs (`nice 0`).
 pub fn restore_defaults(paths: &LowlatPaths, ops: &dyn ProcessControl) {
     let _ = apply_aql_profile(&paths.aql_root, AqlProfile::Throughput);
+    let _ = apply_irq_affinities(&paths.proc_root, &paths.pci_root, ops.num_cpus_online());
+    recover_dnsmasq_nice_and_affinity(&paths.proc_root, ops);
     let _ = pin_threads_in_process(
         &paths.proc_root,
         "all",
@@ -2160,41 +2395,39 @@ pub fn restore_defaults(paths: &LowlatPaths, ops: &dyn ProcessControl) {
     );
 }
 
-fn read_mlo_live_links() -> Option<u32> {
-    let out = Command::new("iw")
-        .args(["dev", "zte-mld0", "info"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout);
-    let mut links = 0u32;
-    for line in s.lines() {
-        let t = line.trim();
-        if t.starts_with("- link ID ") || (t.starts_with("link ") && t.ends_with(':')) {
-            links += 1;
+fn is_mlo_configured_in_uci(text: &str) -> bool {
+    let mut in_iface = false;
+    let mut mlo_on = false;
+    let mut disabled = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("config ") {
+            if in_iface && mlo_on && !disabled {
+                return true;
+            }
+            let stype = rest.split_ascii_whitespace().next().map(unquote_uci).unwrap_or("");
+            in_iface = stype == "wifi-iface";
+            mlo_on = false;
+            disabled = false;
+            continue;
+        }
+        if in_iface {
+            if let Some(rest) = line.strip_prefix("option ") {
+                let mut toks = rest.splitn(2, char::is_whitespace);
+                let key = toks.next().map(unquote_uci).unwrap_or("");
+                let val = toks.next().map(unquote_uci).unwrap_or("");
+                match key {
+                    "mlo" => mlo_on = matches!(val, "1" | "true" | "on" | "yes"),
+                    "disabled" => disabled = matches!(val, "1" | "true" | "on" | "yes"),
+                    _ => {}
+                }
+            }
         }
     }
-    Some(links)
-}
-
-fn try_heal_degraded_mlo(paths: &LowlatPaths) -> bool {
-    let wifi7 = sysfs::resolve_path(DEFAULT_WIFI7_BIN);
-    if !wifi7.exists() {
-        return false;
-    }
-    let _ = paths;
-    Command::new(&wifi7)
-        .arg("heal")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    in_iface && mlo_on && !disabled
 }
 
 fn signal_supervisor(paths: &LowlatPaths, sig: c_int) -> bool {
@@ -2361,6 +2594,8 @@ fn spawn_fw4_reload_if_offloading(paths: &LowlatPaths) {
         return;
     }
     if std::thread::Builder::new()
+        .name("fw4-reload".into())
+        .stack_size(64 * 1024)
         .spawn(move || {
             run_fw4_reload(&fw_init, &fw4);
             FW4_RELOAD_IN_FLIGHT.store(false, Ordering::Release);
@@ -2395,9 +2630,8 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
     let mut sqm_text = fs::read_to_string(&paths.sqm_uci_path).unwrap_or_default();
     let mut has_mac_policy = sqm_has_mac_policy(&sqm_text);
     let mut mode = parse_aql_mode_from_uci(&sqm_text);
-    let wireless = || ttlm::config(&fs::read_to_string(&paths.wireless_uci_path).unwrap_or_default());
-    let (mut mlo_configured, mut smart_on) = wireless();
-    smart_on &= allow_kernel_netlink;
+    let mut mlo_configured =
+        is_mlo_configured_in_uci(&fs::read_to_string(&paths.wireless_uci_path).unwrap_or_default());
     let mut fsm = AdaptiveAqlFsm::new(mode);
 
     let (mut cpu_ok, mut irq_ok) = apply_isolation(paths, &ops);
@@ -2435,21 +2669,14 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
         }
     }
 
-    let mut smart = ttlm::Controller::default();
-    smart.configure(smart_on);
-    let mut mlo_heals = 0u32;
-    let mut mlo_degraded_sec = 0u32;
-    let mut mlo_cooldown_sec = 0u32;
-    let mut mlo_tick_sec = 0u32;
-    let mut mlo_hour_bucket_start = now_unix_sec();
-    let mut mlo_heals_in_hour = 0u32;
+    let mlo_heals = 0u32;
     // Cold-boot / restart safety net: `hostapd` creates `zte-mld0` before `netifd`
     // enslaves it into `br-lan` and before `g100s-lowlat` (START=99) starts. Arm one
     // debounced `fw4 reload` when flow offloading is enabled so `zte-mld0` enters `@ft`.
     let mut fw4_debounce_countdown = initial_fw4_debounce_sec(paths);
     let mut fw4_bridge_retries = 0u32;
     let mut post_fw4_repin_countdown = 0u32;
-    let mut uptime_sec = 0u32;
+    let mut candidate_verify_tick = 0u32;
     let mut pin_tick = 0u32;
     let mut flush_tick = 0u32;
     let mut fallback_aql_tick = AQL_SCAN_INTERVAL_SEC;
@@ -2477,7 +2704,7 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
 
     let mut last_mono = Instant::now();
     while !STOP_FLAG.load(Ordering::Relaxed) && !paths.stopped_path.exists() {
-        let timeout_ms = compute_poll_timeout_ms(
+        let mut timeout_ms = compute_poll_timeout_ms(
             &fsm,
             mode,
             status.active_game_flows,
@@ -2486,9 +2713,11 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
             mlo_configured,
             ct_sock.is_some(),
         );
+        if mode == AqlMode::Auto && ct_sock.is_some() && tracker.has_pending_candidates() {
+            timeout_ms = timeout_ms.min(POLL_TIMEOUT_CANDIDATE_MS);
+        }
 
-        let timeout_ms = smart.timeout(timeout_ms);
-        let mut pfds = [libc_ffi::pollfd::default(); 5];
+        let mut pfds = [libc_ffi::pollfd::default(); 4];
         let mut nfds: usize = 0;
         let mut sig_idx: Option<usize> = None;
         let mut ct_idx: Option<usize> = None;
@@ -2532,12 +2761,6 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
             nfds += 1;
         }
 
-        let smart_idx = smart.fd().map(|fd| {
-            let idx = nfds;
-            pfds[idx] = libc_ffi::pollfd { fd, events: libc_ffi::POLLIN, revents: 0 };
-            nfds += 1;
-            idx
-        });
         let _rc = unsafe {
             let ptr = if nfds == 0 {
                 std::ptr::null_mut()
@@ -2589,11 +2812,12 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
         }
 
         if dt_sec > 0 {
-            uptime_sec = uptime_sec.saturating_add(dt_sec);
             pin_tick = pin_tick.saturating_add(dt_sec);
             flush_tick = flush_tick.saturating_add(dt_sec);
-            if mlo_cooldown_sec > 0 {
-                mlo_cooldown_sec = mlo_cooldown_sec.saturating_sub(dt_sec);
+            if tracker.has_pending_candidates() {
+                candidate_verify_tick = candidate_verify_tick.saturating_add(dt_sec);
+            } else {
+                candidate_verify_tick = 0;
             }
         }
 
@@ -2646,16 +2870,10 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
         }
 
         if ino_changes.wireless_changed || reloaded || (inotify.is_none() && pin_tick >= PIN_SWEEP_INTERVAL_SEC) {
-            (mlo_configured, smart_on) = wireless();
-            smart_on &= allow_kernel_netlink;
-            smart.configure(smart_on);
-            if !mlo_configured {
-                mlo_degraded_sec = 0;
-                mlo_tick_sec = 0;
-            }
+            mlo_configured = is_mlo_configured_in_uci(
+                &fs::read_to_string(&paths.wireless_uci_path).unwrap_or_default(),
+            );
         }
-
-        smart.tick(smart_idx.is_some_and(|idx| pfds[idx].revents != 0));
 
         // Refresh sqm-npu config on inotify, SIGHUP, or periodic pin sweep when inotify is unavailable.
         let need_sqm_check =
@@ -2743,6 +2961,13 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
                         let _ = sock.drain(&mut tracker, &vip_set);
                     }
                 }
+                if tracker.has_pending_candidates()
+                    && candidate_verify_tick >= CANDIDATE_VERIFY_INTERVAL_SEC
+                {
+                    candidate_verify_tick = 0;
+                    let ct_text = fs::read_to_string(&conntrack_path).unwrap_or_default();
+                    tracker.verify_candidates_from_proc_conntrack(&ct_text, &vip_set);
+                }
                 let active_flows = tracker.active_count();
                 if active_flows != status.active_game_flows {
                     let was_transitioning = fsm.is_transitioning(mode, status.active_game_flows);
@@ -2819,42 +3044,6 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
             }
         }
 
-        // Step G: MLO single-link watchdog (only when MLO is configured in /etc/config/wireless).
-        if mlo_configured && uptime_sec >= MLO_START_GRACE_SEC && mlo_cooldown_sec == 0 && dt_sec > 0
-        {
-            mlo_tick_sec = mlo_tick_sec.saturating_add(dt_sec);
-            if mlo_tick_sec >= MLO_CHECK_INTERVAL_SEC {
-                if smart_on {
-                    smart.configure(true); // recover a replaced hostapd socket without an idle timer
-                }
-                let check_dt = mlo_tick_sec;
-                mlo_tick_sec = 0;
-                let now = now_unix_sec();
-                if now.saturating_sub(mlo_hour_bucket_start) >= 3600 {
-                    mlo_hour_bucket_start = now;
-                    mlo_heals_in_hour = 0;
-                }
-                if mlo_heals_in_hour < MLO_HEAL_MAX_PER_HOUR {
-                    if read_mlo_live_links() == Some(1) {
-                        mlo_degraded_sec = mlo_degraded_sec.saturating_add(check_dt);
-                        if mlo_degraded_sec >= MLO_DEGRADED_TRIGGER_SEC {
-                            mlo_degraded_sec = 0;
-                            mlo_cooldown_sec = MLO_HEAL_COOLDOWN_SEC;
-                            if try_heal_degraded_mlo(paths) {
-                                mlo_heals = mlo_heals.saturating_add(1);
-                                mlo_heals_in_hour = mlo_heals_in_hour.saturating_add(1);
-                                state_dirty = true;
-                            }
-                        }
-                    } else {
-                        mlo_degraded_sec = 0;
-                    }
-                } else {
-                    mlo_degraded_sec = 0;
-                }
-            }
-        }
-
         if state_dirty || flush_tick >= STATE_FLUSH_INTERVAL_SEC {
             flush_tick = 0;
             status.aql_mode = mode;
@@ -2870,7 +3059,6 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
         }
     }
 
-    smart.configure(false);
     // Clean shutdown: restore defaults and mark stopped.
     let _ = fs::write(&paths.stopped_path, "");
     restore_defaults(paths, &ops);
@@ -2995,8 +3183,8 @@ fn cmd_set_aql(paths: &LowlatPaths, mode_str: &str) -> i32 {
         aql_mode: mode,
         aql_effective: effective,
         active_game_flows: active_flows,
-        cpu_isolated: running,
-        irq_isolated: running,
+        cpu_isolated: false,
+        irq_isolated: false,
         mlo_heals: 0,
         updated_at: now_unix_sec(),
     };
@@ -3211,7 +3399,14 @@ fn spawn_notify_wifi_add_worker(fw4_only: bool) -> io::Result<()> {
             });
         }
     }
-    cmd.spawn().map(|_| ())
+    let mut child = cmd.spawn()?;
+    let _ = std::thread::Builder::new()
+        .name("reap".into())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
 }
 
 /// Non-blocking hotplug frontend: marks `pending_path`, returns immediately if a worker
@@ -3502,15 +3697,16 @@ config mac_policy 'ipad_vip'\n\
         let interrupts = "\
  37: 100 0 GICv3 69 Level zx279133-pon\n\
  38: 0 500 GICv3 70 Level mt7996e\n\
+ 41: 50 50 GICv3 73 Level zx279133-idm-local\n\
  44: 10 0 GICv3 76 Level zx-woe-tx\n\
  45: 0 900 GICv3 77 Level zx-woe-rx\n";
         assert_eq!(
             plan_irq_affinities(interrupts, 2),
-            vec![(37, 1), (38, 2), (44, 1), (45, 2)]
+            vec![(37, 3), (38, 3), (41, 3), (44, 3), (45, 3)]
         );
         assert_eq!(
             plan_irq_affinities(interrupts, 4),
-            vec![(37, 1), (38, 2), (44, 4), (45, 2)]
+            vec![(37, 15), (38, 15), (41, 15), (44, 15), (45, 15)]
         );
 
         let tmp = env::temp_dir().join(format!("zte_lowlat_test_{}", std::process::id()));
@@ -3525,10 +3721,10 @@ config mac_policy 'ipad_vip'\n\
         assert_eq!(fs::read_to_string(&thr).unwrap().trim(), "24000");
         assert_eq!(fs::read_to_string(&lim).unwrap(), "3 5000 12000\n");
 
-        // Shorter gaming payload must cleanly replace longer throughput payload via atomic fs::write.
+        // Gentle aggregation-preserving gaming profile keeps threshold=24000 and updates per-AC limits.
         assert_eq!(apply_aql_profile(&tmp, AqlProfile::Gaming), 1);
-        assert_eq!(fs::read_to_string(&thr).unwrap().trim(), "12000");
-        assert_eq!(fs::read_to_string(&lim).unwrap(), "3 1500 3000\n");
+        assert_eq!(fs::read_to_string(&thr).unwrap().trim(), "24000");
+        assert_eq!(fs::read_to_string(&lim).unwrap(), "3 2500 6000\n");
 
         let rewritten = rewrite_aql_mode_in_uci("config wan 'wan'\n\toption enabled '1'\n", AqlMode::Gaming);
         assert_eq!(parse_aql_mode_from_uci(&rewritten), AqlMode::Gaming);
@@ -3547,8 +3743,8 @@ config mac_policy 'ipad_vip'\n\
         let proc_root = tmp.join("proc");
         fs::create_dir_all(&phy0).unwrap();
         fs::create_dir_all(&proc_root).unwrap();
-        fs::write(phy0.join("aql_txq_limit"), "").unwrap();
-        fs::write(phy0.join("aql_threshold"), "12000\n").unwrap();
+        fs::write(phy0.join("aql_txq_limit"), "3 2500 6000\n").unwrap();
+        fs::write(phy0.join("aql_threshold"), "24000\n").unwrap();
         let sqm_uci = tmp.join("sqm-npu");
         fs::write(&sqm_uci, "config wan 'wan'\n\toption aql_mode 'gaming'\n").unwrap();
         let paths = LowlatPaths {
@@ -3564,26 +3760,32 @@ config mac_policy 'ipad_vip'\n\
             dhcp_leases_path: tmp.join("dhcp.leases"),
         };
 
-        // 1. stop sets stopped marker and restores throughput AQL (24000).
+        // 1. stop sets stopped marker and restores throughput AQL.
         assert_eq!(cmd_restore(&paths), 0);
         assert!(paths.stopped_path.exists());
-        assert_eq!(fs::read_to_string(phy0.join("aql_threshold")).unwrap().trim(), "24000");
+        assert_eq!(fs::read_to_string(phy0.join("aql_txq_limit")).unwrap(), "3 5000 12000\n");
 
-        // 2. reload while stopped MUST NOT clear stopped marker or re-apply gaming AQL (12000).
+        // 2. reload while stopped MUST NOT clear stopped marker or re-apply gaming AQL.
         assert_eq!(cmd_reload(&paths), 0);
         assert!(paths.stopped_path.exists());
-        assert_eq!(fs::read_to_string(phy0.join("aql_threshold")).unwrap().trim(), "24000");
+        assert_eq!(fs::read_to_string(phy0.join("aql_txq_limit")).unwrap(), "3 5000 12000\n");
 
         // 3. notify-wifi-add --fw4-only MUST NOT clear stopped marker or re-apply gaming AQL.
         assert_eq!(cmd_notify_wifi_add(&paths, true), 0);
         assert!(paths.stopped_path.exists());
-        assert_eq!(fs::read_to_string(phy0.join("aql_threshold")).unwrap().trim(), "24000");
+        assert_eq!(fs::read_to_string(phy0.join("aql_txq_limit")).unwrap(), "3 5000 12000\n");
 
-        // 4. Clearing stopped marker + apply-once applies gaming AQL (12000).
+        // 4. Clearing stopped marker + apply-once applies gaming AQL (threshold=24000, BK=2500/6000)
+        //    with cpu_isolated=false and irq_isolated=false.
         let _ = fs::remove_file(&paths.stopped_path);
         assert_eq!(cmd_apply_once(&paths), 0);
         assert!(!paths.stopped_path.exists());
-        assert_eq!(fs::read_to_string(phy0.join("aql_threshold")).unwrap().trim(), "12000");
+        assert_eq!(fs::read_to_string(phy0.join("aql_threshold")).unwrap().trim(), "24000");
+        assert_eq!(fs::read_to_string(phy0.join("aql_txq_limit")).unwrap(), "3 2500 6000\n");
+        let st_apply = fs::read_to_string(&paths.state_path).unwrap();
+        assert!(st_apply.contains("\"cpu_isolated\":false"));
+        assert!(st_apply.contains("\"irq_isolated\":false"));
+        assert!(st_apply.contains("\"mlo_heals\":0"));
 
         // 5. set-aql auto persists UCI and updates state JSON atomically.
         assert_eq!(cmd_set_aql(&paths, "auto"), 0);
@@ -3624,13 +3826,14 @@ config mac_policy 'ipad_vip'\n\
         out
     }
 
-    fn build_ctnetlink_msg(
+    fn build_ctnetlink_msg_with_counters(
         msg_type: u8,
         family: u8,
         tuple: Option<(FlowIp, FlowIp, u8, u16, u16)>,
         status: Option<u32>,
         mark: Option<u32>,
         cta_id: Option<u32>,
+        counters: Option<(u64, u64)>,
     ) -> Vec<u8> {
         const NLA_F_NESTED: u16 = 1 << 15;
         let mut payload = Vec::new();
@@ -3667,12 +3870,40 @@ config mac_policy 'ipad_vip'\n\
         if let Some(m) = mark {
             push_nlattr(&mut payload, CTA_MARK, &m.to_be_bytes());
         }
+        if let Some((orig_pkts, repl_pkts)) = counters {
+            let mut c_orig = Vec::new();
+            push_nlattr(&mut c_orig, CTA_COUNTERS_PACKETS, &orig_pkts.to_be_bytes());
+            push_nlattr(&mut payload, CTA_COUNTERS_ORIG | NLA_F_NESTED, &c_orig);
+            let mut c_repl = Vec::new();
+            push_nlattr(&mut c_repl, CTA_COUNTERS_PACKETS, &repl_pkts.to_be_bytes());
+            push_nlattr(&mut payload, CTA_COUNTERS_REPLY | NLA_F_NESTED, &c_repl);
+        }
         if let Some(id) = cta_id {
             push_nlattr(&mut payload, CTA_ID, &id.to_be_bytes());
         }
 
         let nlmsg_type = ((NFNL_SUBSYS_CTNETLINK as u16) << 8) | (msg_type as u16);
         build_nlmsg(nlmsg_type, &payload)
+    }
+
+    fn build_ctnetlink_msg(
+        msg_type: u8,
+        family: u8,
+        tuple: Option<(FlowIp, FlowIp, u8, u16, u16)>,
+        status: Option<u32>,
+        mark: Option<u32>,
+        cta_id: Option<u32>,
+    ) -> Vec<u8> {
+        let default_counters = (msg_type == IPCTNL_MSG_CT_NEW).then_some((64, 64));
+        build_ctnetlink_msg_with_counters(
+            msg_type,
+            family,
+            tuple,
+            status,
+            mark,
+            cta_id,
+            default_counters,
+        )
     }
 
     #[test]
@@ -4247,6 +4478,141 @@ ipv4     2 udp      17 175 src=192.168.1.196 dst=113.96.10.5 sport=55555 dport=1
         fs::create_dir_all(net_root.join("phy0-sta0")).unwrap();
         assert!(!wifi_netdevs_pending_bridge(&net_root, Some("phy0-sta0")));
         assert!(wait_for_wifi_bridge_master(&net_root, Some("phy0-sta0"), 0));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stun_probes_never_enter_gaming_and_dnsmasq_nice_recovered_without_cpu_pinning() {
+        use std::cell::RefCell;
+        use zte_sys::libc_ffi::cpu_set_t;
+
+        // 1. STUN / WebRTC probe ports (3478..=3481, 5349, 19302..=19309) and <40-pkt flows
+        //    MUST NEVER count as active game flows even with Q0 mark or VIP source IP!
+        let ct_probes_and_game = "\
+ipv4     2 udp      17 175 src=192.168.10.50 dst=74.125.250.129 sport=51001 dport=3478 packets=200 bytes=9600 src=74.125.250.129 dst=192.168.10.50 sport=3478 dport=51001 packets=200 bytes=9600 [ASSURED] mark=0x53004d00 use=2\n\
+ipv4     2 udp      17 175 src=192.168.10.50 dst=74.125.250.129 sport=51002 dport=5349 packets=200 bytes=9600 src=74.125.250.129 dst=192.168.10.50 sport=5349 dport=51002 packets=200 bytes=9600 [ASSURED] mark=0x53004d00 use=2\n\
+ipv4     2 udp      17 175 src=192.168.10.50 dst=74.125.250.129 sport=51003 dport=19302 packets=200 bytes=9600 src=74.125.250.129 dst=192.168.10.50 sport=19302 dport=51003 packets=200 bytes=9600 [ASSURED] mark=0x53004d00 use=2\n\
+ipv4     2 udp      17 175 src=192.168.10.50 dst=101.32.10.20 sport=53010 dport=10012 packets=2 bytes=96 src=101.32.10.20 dst=192.168.10.50 sport=10012 dport=53010 packets=2 bytes=96 [ASSURED] mark=0x530038d9 use=2\n\
+ipv4     2 udp      17 175 src=192.168.10.50 dst=101.32.10.20 sport=53011 dport=10012 packets=80 bytes=6400 src=101.32.10.20 dst=192.168.10.50 sport=10012 dport=53011 packets=12 bytes=960 [ASSURED] mark=0x530038d9 use=2\n";
+        let vip_vec = vec!["192.168.10.50".to_string()];
+        assert_eq!(count_active_game_udp_flows(ct_probes_and_game, &vip_vec), 0);
+
+        // Counterless CTNETLINK UPDATE enters candidates (active=0), ages out on 2-pkt probe,
+        // and promotes to active=1 only once /proc/net/nf_conntrack confirms >=40/40 packets.
+        let mut tracker = GameFlowTracker::default();
+        let vip_set = vip_ip_set(&vip_vec);
+        let probe_msg = build_ctnetlink_msg_with_counters(
+            IPCTNL_MSG_CT_NEW,
+            AF_INET_U8,
+            Some((
+                FlowIp::V4([192, 168, 10, 50]),
+                FlowIp::V4([101, 32, 10, 20]),
+                IPPROTO_UDP_U8,
+                53010,
+                10012,
+            )),
+            Some(IPS_SEEN_REPLY | 0x08),
+            Some(0x5300_38d9),
+            Some(77),
+            None,
+        );
+        for ev in parse_ctnetlink_datagram(&probe_msg).events {
+            assert!(!tracker.apply_event(ev, &vip_set));
+        }
+        assert_eq!(tracker.active_count(), 0);
+        assert!(tracker.has_pending_candidates());
+        for _ in 0..CANDIDATE_MAX_PROBES {
+            assert!(!tracker.verify_candidates_from_proc_conntrack(ct_probes_and_game, &vip_set));
+            assert_eq!(tracker.active_count(), 0);
+        }
+        assert!(!tracker.has_pending_candidates());
+
+        // Real sustained bidirectional game flow (>=40/40) promotes cleanly.
+        for ev in parse_ctnetlink_datagram(&probe_msg).events {
+            tracker.apply_event(ev, &vip_set);
+        }
+        let ct_sustained = "\
+ipv4     2 udp      17 175 src=192.168.10.50 dst=101.32.10.20 sport=53010 dport=10012 packets=55 bytes=4400 src=101.32.10.20 dst=192.168.10.50 sport=10012 dport=53010 packets=48 bytes=3840 [ASSURED] mark=0x530038d9 use=2\n";
+        assert!(tracker.verify_candidates_from_proc_conntrack(ct_sustained, &vip_set));
+        assert_eq!(tracker.active_count(), 1);
+        assert!(!tracker.has_pending_candidates());
+
+        // 2. CONTROL_PLANE_COMMS excludes dnsmasq; apply_isolation recovers dnsmasq nice +5 -> 0
+        //    (preserving negative/zero nice) and pins all threads/IRQs symmetrically (0x3).
+        assert!(!CONTROL_PLANE_COMMS.split(',').any(|c| c == "dnsmasq"));
+
+        #[derive(Default)]
+        struct TestProcOps {
+            aff: RefCell<Vec<(pid_t, cpu_set_t)>>,
+            prio: RefCell<Vec<(pid_t, i32)>>,
+        }
+        impl ProcessControl for TestProcOps {
+            fn num_cpus_online(&self) -> i32 {
+                2
+            }
+            fn self_pid(&self) -> pid_t {
+                99999
+            }
+            fn set_affinity(&self, tid: pid_t, mask: &cpu_set_t) -> Result<(), i32> {
+                self.aff.borrow_mut().push((tid, *mask));
+                Ok(())
+            }
+            fn set_priority(&self, tid: pid_t, nice: i32) -> Result<(), i32> {
+                self.prio.borrow_mut().push((tid, nice));
+                Ok(())
+            }
+        }
+
+        let tmp = env::temp_dir().join(format!("zte_lowlat_sym_dns_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let proc_root = tmp.join("proc");
+        let pci_root = tmp.join("pci");
+        fs::create_dir_all(proc_root.join("400/task/400")).unwrap();
+        fs::write(proc_root.join("400/comm"), "dnsmasq\n").unwrap();
+        fs::write(proc_root.join("400/cmdline"), b"/usr/sbin/dnsmasq\0").unwrap();
+        let stat_nice5 = "400 (dnsmasq) S 1 400 400 0 -1 4194304 10 0 0 0 1 1 0 0 25 5 1 0 100\n";
+        fs::write(proc_root.join("400/stat"), stat_nice5).unwrap();
+        fs::write(proc_root.join("400/task/400/stat"), stat_nice5).unwrap();
+
+        fs::create_dir_all(proc_root.join("401/task/401")).unwrap();
+        fs::write(proc_root.join("401/comm"), "dnsmasq\n").unwrap();
+        fs::write(proc_root.join("401/cmdline"), b"/usr/sbin/dnsmasq\0").unwrap();
+        let stat_nicem2 = "401 (dnsmasq) S 1 401 401 0 -1 4194304 10 0 0 0 1 1 0 0 18 -2 1 0 100\n";
+        fs::write(proc_root.join("401/stat"), stat_nicem2).unwrap();
+        fs::write(proc_root.join("401/task/401/stat"), stat_nicem2).unwrap();
+
+        fs::create_dir_all(proc_root.join("irq/38")).unwrap();
+        fs::write(proc_root.join("irq/38/smp_affinity"), "2\n").unwrap();
+        fs::create_dir_all(pci_root.join("0000:01:00.0/msi_irqs")).unwrap();
+        fs::write(pci_root.join("0000:01:00.0/vendor"), "0x14c3\n").unwrap();
+        fs::write(pci_root.join("0000:01:00.0/msi_irqs/38"), "").unwrap();
+
+        let paths = LowlatPaths {
+            state_path: tmp.join("zte-lowlat.json"),
+            pid_path: tmp.join("zte-lowlat.pid"),
+            stopped_path: tmp.join("stopped"),
+            aql_root: tmp.join("aql"),
+            proc_root: proc_root.clone(),
+            pci_root,
+            sqm_uci_path: tmp.join("sqm-npu"),
+            firewall_uci_path: tmp.join("firewall"),
+            wireless_uci_path: tmp.join("wireless"),
+            dhcp_leases_path: tmp.join("dhcp.leases"),
+        };
+        let ops = TestProcOps::default();
+        assert_eq!(apply_isolation(&paths, &ops), (false, false));
+        assert_eq!(fs::read_to_string(proc_root.join("irq/38/smp_affinity")).unwrap(), "3");
+        // PID 400 (nice +5) recovered to 0; PID 401 (nice -2) NOT touched by set_priority!
+        let prios = ops.prio.borrow();
+        assert!(prios.contains(&(400, 0)), "expected (400, 0) in {prios:?}");
+        assert!(!prios.iter().any(|&(tid, _)| tid == 401), "must not demote nice -2: {prios:?}");
+        // Both dnsmasq PIDs unpinned to CPU 0+1.
+        let affs = ops.aff.borrow();
+        for tid in [400, 401] {
+            let mask = affs.iter().find(|&&(t, _)| t == tid).map(|&(_, m)| m).unwrap();
+            assert!(mask.is_set(0) && mask.is_set(1));
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

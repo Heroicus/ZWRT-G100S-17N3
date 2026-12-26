@@ -46,7 +46,7 @@ table inet ipsec_gw {
         ip6 daddr @reserved_v6 return
         ip daddr @china_ip return
         ip6 daddr @china_ip6 return
-        meta nfproto ipv6 reject with icmpx type admin-prohibited comment "lan-overseas-force-ipv4"
+        meta nfproto ipv6 return
         meta mark set meta mark & 0xffffff00 | 0x42 counter
     }
 
@@ -55,11 +55,11 @@ table inet ipsec_gw {
         iifname "br-lan" oifname "xfrm0" tcp flags syn tcp option maxseg size set 1260
         iifname "xfrm0" oifname "br-lan" tcp flags syn tcp option maxseg size set 1260
         iifname != "br-lan" return
-        meta l4proto { tcp, udp } th dport 853 counter reject with icmpx type admin-prohibited
         ip daddr @reserved_v4 return
         ip6 daddr @reserved_v6 return
         ip daddr @china_ip return
         ip6 daddr @china_ip6 return
+        meta l4proto { tcp, udp } th dport 853 counter reject with icmpx type admin-prohibited
         meta nfproto ipv6 reject with icmpx type admin-prohibited comment "lan-overseas-force-ipv4"
     }
 

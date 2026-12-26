@@ -236,7 +236,7 @@ pub fn probe_usb_wan_offload_from_root(sysroot: &Path) -> UsbWanProbeReport {
             .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()));
         if matches!(
             lan5_drv.as_deref(),
-            Some("zx279133-eth" | "zx279133-sg351-ge")
+            Some("zx279133-eth" | "zx279133-ge" | "zx279133-sg351-ge")
         ) {
             return UsbWanProbeReport {
                 status: UsbWanOffload::UnsupportedSmac0InUse,
@@ -1791,5 +1791,26 @@ mod bind_probe_tests {
             let tgt_ip = probe_target("127.0.0.1", timeout, Some(bad_dev));
             assert!(!tgt_ip.reachable);
         }
+    }
+
+    #[test]
+    fn usb_wan_probe_sysfs_fallback_recognizes_zx279133_ge_driver_on_lan5() {
+        let dir = std::env::temp_dir().join(format!(
+            "zwrt-netd-usb-ge-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let dev_dir = dir.join("sys/class/net/lan5/device");
+        fs::create_dir_all(&dev_dir).unwrap();
+        std::os::unix::fs::symlink(
+            "../../../bus/platform/drivers/zx279133-ge",
+            dev_dir.join("driver"),
+        )
+        .unwrap();
+
+        let rep = probe_usb_wan_offload_from_root(&dir);
+        assert_eq!(rep.status, UsbWanOffload::UnsupportedSmac0InUse);
+        assert_eq!(rep.smac0_occupant_label.as_deref(), Some("lan5"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

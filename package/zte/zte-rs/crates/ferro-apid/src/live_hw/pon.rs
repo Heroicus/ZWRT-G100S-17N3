@@ -2,15 +2,31 @@
 //! L2BR `npu_pon` debugfs/params, PON SHM, FTTR/OLT, and `zte-ponctl` DDM telemetry.
 
 use std::fs;
+use std::io;
+use std::os::raw::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use zte_sys::libc_ffi::monotonic_ms;
+use zte_pon_core::crypto::secure_zero;
+use zte_pon_core::types::{
+    auth_meaning_str, mode_to_str, onu_state_str, ZTE_PON_CALIB_STATE, ZTE_PON_SOCK_PATH,
+};
+use zte_pon_core::uci_cfg::{load_factory_info, load_uci_cfg, read_bosa_ddm_raw};
+use zte_sys::json::JsonWriter;
+use zte_sys::libc_ffi::{
+    close, connect, copy_str_to_buf, cstr_from_buf, ioctl_ptr, monotonic_ms, read, setsockopt,
+    sockaddr_un, socket, socklen_t, timeval, write, OwnedFd, AF_UNIX, EINTR, O_CLOEXEC, O_RDONLY,
+    SOCK_STREAM, SOL_SOCKET, SO_RCVTIMEO, SO_SNDTIMEO,
+};
+use zte_sys::uapi_pon::{
+    zte_pon_diag_snap, zte_pon_info, ZTE_PON_DEV_PATH, ZTE_PON_IOC_GET_DIAG_SNAP,
+    ZTE_PON_IOC_GET_INFO, ZTE_PON_MAX_FLOWS, ZTE_PON_VLAN_PUSH_ANI, ZTE_PON_VLAN_TRANSLATE,
+};
 use zte_sys::uapi_shm::{zte_pon_shm, ZTE_PON_SHM_PATH};
 
 use super::cache::{
     cached_string, extract_json_value_raw, is_valid_json_obj, parse_after_token_u64,
-    run_cmd_stdout, TtlCache,
+    read_line_trimmed, read_u64_file, TtlCache,
 };
 
 const L2BR_DEBUGFS_PATH: &str = "/sys/kernel/debug/zx279133-l2br";
@@ -280,12 +296,13 @@ fn read_zwrt_olt_serve_state_json(sysroot: Option<&Path>) -> Option<String> {
 /// Zero-fork in-process `zwrt-olt` status JSON (FTTR OLT UX3326S optical DDM & ONU registry).
 /// Prefers live `/var/run/zwrt-olt/state.json` emitted by running `zwrt-olt serve` (verified
 /// against `/proc/<pid>` on live systems) before falling back to passive `zwrt_olt::status_json()`.
+static FTTR_OLT_CACHE: OnceLock<Mutex<TtlCache<String>>> = OnceLock::new();
+
 pub fn fetch_fttr_olt_json(sysroot: Option<&Path>) -> Option<String> {
     if sysroot.is_some() {
         return read_zwrt_olt_serve_state_json(sysroot);
     }
-    static CACHE: OnceLock<Mutex<TtlCache<String>>> = OnceLock::new();
-    cached_string(&CACHE, 3000, || {
+    cached_string(&FTTR_OLT_CACHE, 3000, || {
         if let Some(live_state) = read_zwrt_olt_serve_state_json(None) {
             return Some(live_state);
         }
@@ -494,24 +511,303 @@ fn pon_detail_cache_stamp() -> (u64, [(u64, u32); 3]) {
     )
 }
 
+type PonStamp = (u64, [(u64, u32); 3]);
+static PON_DETAIL_CACHE: OnceLock<Mutex<(TtlCache<LivePonDetail>, PonStamp)>> = OnceLock::new();
+
+pub(super) fn clear_pon_caches() {
+    if let Some(mtx) = FTTR_OLT_CACHE.get() {
+        let mut g = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        g.fetched_ms = 0;
+        g.value = None;
+    }
+    if let Some(mtx) = PON_DETAIL_CACHE.get() {
+        let mut g = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        g.0.fetched_ms = 0;
+        g.0.value = None;
+    }
+}
+
+fn mw_to_dbm(mw: f64) -> f64 {
+    if mw <= 0.0001 {
+        -40.0
+    } else {
+        10.0 * mw.log10()
+    }
+}
+
+fn read_bosa_model_name() -> String {
+    let mut chip = if zte_sys::pon::is_n6(Path::new("/proc/device-tree/compatible")) {
+        "unknown".to_string()
+    } else {
+        "GN28L96/97".to_string()
+    };
+    if let Ok(body) = fs::read_to_string(ZTE_PON_CALIB_STATE) {
+        for line in body.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let v = v.trim();
+            if !v.is_empty() && matches!(k, "calib_chip" | "chip") {
+                chip = v.to_string();
+            }
+        }
+    }
+    if chip.is_empty() {
+        "BOSA".to_string()
+    } else {
+        clean_cli_dash(&chip)
+    }
+}
+
+fn query_pond_ipc_json(cmd: &str) -> Option<String> {
+    let fd = unsafe { socket(AF_UNIX, SOCK_STREAM, 0) };
+    if fd < 0 {
+        return None;
+    }
+    let tv = timeval {
+        tv_sec: 1,
+        tv_usec: 0,
+    };
+    unsafe {
+        let _ = setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_RCVTIMEO,
+            &tv as *const timeval as *const c_void,
+            std::mem::size_of::<timeval>() as socklen_t,
+        );
+        let _ = setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_SNDTIMEO,
+            &tv as *const timeval as *const c_void,
+            std::mem::size_of::<timeval>() as socklen_t,
+        );
+    }
+    let mut sun = sockaddr_un::default();
+    copy_str_to_buf(&mut sun.sun_path, ZTE_PON_SOCK_PATH);
+    if unsafe {
+        connect(
+            fd,
+            &sun as *const sockaddr_un as *const c_void,
+            std::mem::size_of::<sockaddr_un>() as socklen_t,
+        )
+    } < 0
+    {
+        unsafe {
+            close(fd);
+        }
+        return None;
+    }
+
+    let bytes = cmd.as_bytes();
+    let mut sent = 0usize;
+    while sent < bytes.len() {
+        let w = unsafe {
+            write(
+                fd,
+                bytes[sent..].as_ptr() as *const c_void,
+                bytes.len() - sent,
+            )
+        };
+        if w > 0 {
+            sent += w as usize;
+        } else if w < 0 && io::Error::last_os_error().raw_os_error() == Some(EINTR) {
+            continue;
+        } else {
+            unsafe {
+                close(fd);
+            }
+            return None;
+        }
+    }
+
+    let mut resp = Vec::with_capacity(1024);
+    let mut buf = [0u8; 2048];
+    let mut read_err = false;
+    loop {
+        let n = unsafe { read(fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+        if n > 0 {
+            resp.extend_from_slice(&buf[..n as usize]);
+            if resp.len() > 262_144 {
+                read_err = true;
+                break;
+            }
+        } else if n == 0 {
+            break;
+        } else if io::Error::last_os_error().raw_os_error() == Some(EINTR) {
+            continue;
+        } else {
+            read_err = true;
+            break;
+        }
+    }
+    unsafe {
+        close(fd);
+    }
+    if read_err {
+        return None;
+    }
+    let s = String::from_utf8(resp).ok()?;
+    let trimmed = s.trim();
+    is_valid_json_obj(trimmed).then(|| trimmed.to_string())
+}
+
+fn format_kernel_datapath_fallback(info: &zte_pon_info, snap: &zte_pon_diag_snap) -> String {
+    let cnt = (snap.flow_count as usize).min(ZTE_PON_MAX_FLOWS);
+    let mut j = JsonWriter::with_capacity(512);
+    j.begin_obj();
+    j.kv_bool("service_ready", info.service_ready != 0);
+    j.kv_str("source", "kernel");
+    j.kv_u64("count", cnt as u64);
+    j.key_arr("candidates");
+    for f in &snap.flows[..cnt] {
+        let compat_vid = if (1..=4094).contains(&f.uni_vid) {
+            f.uni_vid
+        } else if (1..=4094).contains(&f.ani_vid) {
+            f.ani_vid
+        } else {
+            4096
+        };
+        let vlan_act_str = match f.vlan_act {
+            ZTE_PON_VLAN_TRANSLATE => "translate",
+            ZTE_PON_VLAN_PUSH_ANI => "push_ani",
+            _ => "pass",
+        };
+        j.begin_obj();
+        j.kv_u64("alloc_id", f.alloc_id as u64);
+        j.kv_u64("gem_id", f.gem_id as u64);
+        j.kv_u64("tcont", f.tcont_idx as u64);
+        j.kv_u64("vlan_id", compat_vid as u64);
+        j.kv_u64("uni_vid", f.uni_vid as u64);
+        j.kv_u64("ani_vid", f.ani_vid as u64);
+        j.kv_u64("vlan_act", f.vlan_act as u64);
+        j.kv_str("vlan_act_str", vlan_act_str);
+        j.kv_null("pbit_mask");
+        j.kv_bool("multicast", f.multicast != 0);
+        j.kv_bool("aes_enable", f.aes_enable != 0);
+        j.end_obj();
+    }
+    j.end_arr();
+    j.end_obj();
+    j.into_string()
+}
+
+/// Zero-fork in-process collector matching `/usr/sbin/zte-ponctl status` 1:1 via
+/// `/dev/zte-pon` ioctls, `zte_pon_core::uci_cfg` BOSA I2C DDM, sysfs netdev counters,
+/// and `/var/run/zte-pond.sock` IPC.
+fn collect_pon_detail_in_process() -> Option<LivePonDetail> {
+    let fd = OwnedFd::open(ZTE_PON_DEV_PATH, O_RDONLY | O_CLOEXEC, 0).ok()?;
+    let mut info = zte_pon_info::default();
+    ioctl_ptr(fd.raw(), ZTE_PON_IOC_GET_INFO, &mut info).ok()?;
+
+    let mut fac = load_factory_info(false).unwrap_or_default();
+    let mut ucfg = load_uci_cfg(
+        Some("/etc/config/pon"),
+        Some("/etc/config/zte-pon"),
+        Some(&fac),
+    )
+    .unwrap_or_default();
+
+    let netdev = if ucfg.netdev.is_empty() {
+        "pon".to_string()
+    } else {
+        ucfg.netdev.clone()
+    };
+    let i2c_bus = ucfg.i2c_bus;
+
+    // Immediately scrub sensitive credentials loaded from factory/UCI.
+    unsafe {
+        secure_zero(fac.loid_passwd.as_bytes_mut());
+        secure_zero(fac.regid.as_bytes_mut());
+        secure_zero(ucfg.loid_passwd.as_bytes_mut());
+        secure_zero(ucfg.regid.as_bytes_mut());
+    }
+
+    let raw_label = onu_state_str(info.onu_state, info.pon_mode);
+    let o_state_label = clean_cli_dash(raw_label);
+    let o_state = clean_cli_dash(raw_label.split_ascii_whitespace().next().unwrap_or(""));
+
+    let mut out = LivePonDetail {
+        mode: clean_cli_dash(mode_to_str(info.pon_mode)),
+        o_state,
+        o_state_label,
+        tx_laser: Some(info.tx_enabled != 0),
+        los: Some(info.rx_los != 0),
+        pll_lock: Some(info.pll_locked != 0),
+        cdr_lock: Some(info.cdr_locked != 0),
+        sync_lock: Some(info.ds_synced != 0),
+        onu_id: Some(info.onu_id as u64),
+        eqd: Some(info.eqd as u64),
+        active_sn: clean_cli_dash(cstr_from_buf(&info.sn)),
+        active_loid: clean_cli_dash(cstr_from_buf(&info.loid)),
+        auth_status: if info.loid_auth_status == 0xff {
+            "unreported".to_string()
+        } else {
+            clean_cli_dash(auth_meaning_str(info.loid_auth_status as i32))
+        },
+        bosa_model: read_bosa_model_name(),
+        ..LivePonDetail::default()
+    };
+
+    if let (Some(a2), _) = read_bosa_ddm_raw(Some(i2c_bus)) {
+        let temp_raw = i16::from_be_bytes([a2[0], a2[1]]);
+        let vcc_raw = u16::from_be_bytes([a2[2], a2[3]]);
+        let bias_raw = u16::from_be_bytes([a2[4], a2[5]]);
+        let tx_raw = u16::from_be_bytes([a2[6], a2[7]]);
+        let rx_raw = u16::from_be_bytes([a2[8], a2[9]]);
+
+        let temp_c = (temp_raw as f64) / 256.0;
+        let vcc_v = (vcc_raw as f64) * 0.0001;
+        let bias_ma = (bias_raw as f64) * 0.002;
+        let tx_dbm = mw_to_dbm((tx_raw as f64) * 0.0001);
+        let rx_dbm = mw_to_dbm((rx_raw as f64) * 0.0001);
+
+        out.rx_dbm = rx_dbm.is_finite().then_some(rx_dbm);
+        out.tx_dbm = tx_dbm.is_finite().then_some(tx_dbm);
+        out.bias_ma = bias_ma.is_finite().then_some(bias_ma);
+        out.temp_c = temp_c.is_finite().then_some(temp_c);
+        out.voltage_v = vcc_v.is_finite().then_some(vcc_v);
+    }
+
+    let base_net = format!("/sys/class/net/{netdev}");
+    if Path::new(&base_net).exists() {
+        out.pon_mac = read_line_trimmed(&format!("{base_net}/address"))
+            .map(|m| clean_cli_dash(&m))
+            .unwrap_or_default();
+        out.pon_rx_pkts = Some(read_u64_file(&format!("{base_net}/statistics/rx_packets"), 0));
+        out.pon_tx_pkts = Some(read_u64_file(&format!("{base_net}/statistics/tx_packets"), 0));
+    } else {
+        out.pon_rx_pkts = Some(0);
+        out.pon_tx_pkts = Some(0);
+    }
+
+    out.daemon_status_json = query_pond_ipc_json("STATUS\n");
+    out.daemon_datapath_json = query_pond_ipc_json("DATAPATH\n").or_else(|| {
+        let mut snap = Box::new(zte_pon_diag_snap::default());
+        ioctl_ptr(fd.raw(), ZTE_PON_IOC_GET_DIAG_SNAP, snap.as_mut())
+            .ok()
+            .map(|_| format_kernel_datapath_fallback(&info, &snap))
+    });
+
+    Some(out)
+}
+
 pub fn fetch_pon_detail(sysroot: Option<&Path>) -> Option<LivePonDetail> {
     if sysroot.is_some() {
         return None;
     }
-    type PonStamp = (u64, [(u64, u32); 3]);
-    static CACHE: OnceLock<Mutex<(TtlCache<LivePonDetail>, PonStamp)>> = OnceLock::new();
-    let mtx = CACHE.get_or_init(|| Mutex::new((TtlCache::new(), (0, [(0, 0); 3]))));
+    let mtx = PON_DETAIL_CACHE.get_or_init(|| Mutex::new((TtlCache::new(), (0, [(0, 0); 3]))));
     let stamp = pon_detail_cache_stamp();
     let now = monotonic_ms();
     {
-        let g = mtx.lock().unwrap();
+        let g = mtx.lock().unwrap_or_else(|e| e.into_inner());
         if g.0.value.is_some() && g.1 == stamp && now.saturating_sub(g.0.fetched_ms) < 2000 {
             return g.0.value.clone();
         }
     }
-    let raw = run_cmd_stdout("/usr/sbin/zte-ponctl", &["status"])?;
-    let parsed = parse_ponctl_output(&raw);
-    let mut g = mtx.lock().unwrap();
+    let parsed = collect_pon_detail_in_process()?;
+    let mut g = mtx.lock().unwrap_or_else(|e| e.into_inner());
     g.0.fetched_ms = monotonic_ms();
     g.0.value = Some(parsed.clone());
     g.1 = pon_detail_cache_stamp();

@@ -1223,7 +1223,7 @@ pub(crate) fn restart_dnsmasq_live() {
             continue;
         };
         if let Ok(comm) = fs::read_to_string(ent.path().join("comm")) {
-            if comm.trim() == "dnsmasq" {
+            if comm.trim() == "dnsmasq" && pid > 1 {
                 unsafe {
                     kill(pid, SIGHUP);
                 }

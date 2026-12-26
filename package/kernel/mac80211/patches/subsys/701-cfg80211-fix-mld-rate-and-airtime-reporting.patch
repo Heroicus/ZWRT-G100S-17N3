@@ -1,17 +1,36 @@
-Subject: [PATCH] cfg80211: select MLD rates by activity and avoid counting airtime twice
+Subject: [PATCH] cfg80211: select MLD rates by activity, avoid 0 dBm idle link signal, and avoid counting airtime twice
 
 Testing the current link against a minimum just updated from the same
 link prevents a newer rate from winning. Track TX and RX sources
 independently, including missing activity data. Preserve a supplied
 station duration: mac80211 may also export that total on every link.
 
+Only populate per-link signal and signal_avg in sta_set_link_sinfo()
+when that link has actually received frames, and track valid signal /
+signal_avg links explicitly in cfg80211_sta_set_mld_sinfo() instead of
+leaving signal_avg initialized to 0 dBm.
+
+--- a/net/mac80211/sta_info.c
++++ b/net/mac80211/sta_info.c
+@@ -2891,8 +2891,9 @@
+ 			ieee80211_ave_rssi(&sdata->vif, -1);
+ 	}
+ 
+-	if (ieee80211_hw_check(&sta->local->hw, SIGNAL_DBM) ||
+-	    ieee80211_hw_check(&sta->local->hw, SIGNAL_UNSPEC)) {
++	if ((ieee80211_hw_check(&sta->local->hw, SIGNAL_DBM) ||
++	     ieee80211_hw_check(&sta->local->hw, SIGNAL_UNSPEC)) &&
++	    (last_rxstats->packets || last_rxstats->fragments)) {
+ 		if (!(link_sinfo->filled & BIT_ULL(NL80211_STA_INFO_SIGNAL))) {
+ 			link_sinfo->signal = (s8)last_rxstats->last_signal;
+ 			link_sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL);
 --- a/net/wireless/nl80211.c
 +++ b/net/wireless/nl80211.c
-@@ -7794,13 +7794,29 @@
+@@ -7794,14 +7794,32 @@
  	genlmsg_cancel(msg, hdr);
  	return -EMSGSIZE;
  }
- 
++
 +/* TX and RX may be reported on different subsets of the links.
 + * Prefer a known activity time, and keep the first sample on ties.
 + */
@@ -20,7 +39,7 @@ station duration: mac80211 may also export that total on every link.
 +			const struct link_station_info *prev)
 +{
 +	const u64 valid = BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME);
-+
+ 
 +	return !prev || ((link->filled & valid) &&
 +			 (!(prev->filled & valid) ||
 +			  link->inactive_time < prev->inactive_time));
@@ -31,14 +50,34 @@ station duration: mac80211 may also export that total on every link.
 +	const struct link_station_info *tx = NULL, *rx = NULL;
 +	const u64 provided = sinfo->filled;
  	struct link_station_info *link_sinfo;
++	bool have_signal = false, have_signal_avg = false;
 +	bool have_inactive = false;
  	int link_id, init = 0;
 -	u32 link_inactive_time;
  
- 	sinfo->signal = -99;
+-	sinfo->signal = -99;
++	sinfo->filled &= ~(BIT_ULL(NL80211_STA_INFO_SIGNAL) |
++			   BIT_ULL(NL80211_STA_INFO_SIGNAL_AVG));
  
  	for_each_valid_link(sinfo, link_id) {
-@@ -7898,18 +7914,14 @@
+ 		link_sinfo = sinfo->links[link_id];
+@@ -7887,28 +7905,27 @@
+ 
+ 		/* Update MLO signal, signal_avg as best among links */
+ 		if ((link_sinfo->filled & BIT_ULL(NL80211_STA_INFO_SIGNAL)) &&
+-		    link_sinfo->signal > sinfo->signal) {
++		    (!have_signal || link_sinfo->signal > sinfo->signal)) {
++			have_signal = true;
+ 			sinfo->signal = link_sinfo->signal;
+ 			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL);
+ 		}
+ 
+ 		if ((link_sinfo->filled &
+ 			BIT_ULL(NL80211_STA_INFO_SIGNAL_AVG)) &&
+-		    link_sinfo->signal_avg > sinfo->signal_avg) {
++		    (!have_signal_avg ||
++		     link_sinfo->signal_avg > sinfo->signal_avg)) {
++			have_signal_avg = true;
  			sinfo->signal_avg = link_sinfo->signal_avg;
  			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL_AVG);
  		}
@@ -61,9 +100,7 @@ station duration: mac80211 may also export that total on every link.
  		}
  
  		if (link_sinfo->filled & BIT_ULL(NL80211_STA_INFO_BSS_PARAM) &&
- 		    (!init ||
-@@ -7922,39 +7934,34 @@
- 				link_sinfo->bss_param.beacon_interval;
+@@ -7923,37 +7940,32 @@
  			sinfo->filled |= NL80211_STA_BSS_PARAM_BEACON_INTERVAL;
  		}
  
@@ -105,13 +142,12 @@ station duration: mac80211 may also export that total on every link.
  			sinfo->tx_duration += link_sinfo->tx_duration;
 -			sinfo->filled |=
 -				BIT_ULL(NL80211_STA_INFO_TX_DURATION);
--		}
++			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_DURATION);
+ 		}
 -		if (link_sinfo->filled &
 -		    BIT_ULL(NL80211_STA_INFO_RX_DURATION) &&
 -		    (!init ||
 -		     link_inactive_time > link_sinfo->inactive_time)) {
-+			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_DURATION);
-+		}
 +		if (link_sinfo->filled & ~provided & BIT_ULL(NL80211_STA_INFO_RX_DURATION)) {
  			sinfo->rx_duration += link_sinfo->rx_duration;
 -			sinfo->filled |=
@@ -120,4 +156,3 @@ station duration: mac80211 may also export that total on every link.
  		}
  		init++;
  
- 		/* pertid stats accumulate for rx/tx fields */

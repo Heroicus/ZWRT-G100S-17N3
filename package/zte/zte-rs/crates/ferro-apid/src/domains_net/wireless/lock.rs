@@ -69,6 +69,7 @@ pub(super) fn spawn_full_wifi_restart() {
     let my_gen = WIFI_RESTART_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     let _ = thread::Builder::new()
         .name("ferro-wifi-rst".to_string())
+        .stack_size(64 * 1024)
         .spawn(move || {
             thread::sleep(Duration::from_millis(800));
             if WIFI_RESTART_GEN.load(std::sync::atomic::Ordering::Acquire) != my_gen {

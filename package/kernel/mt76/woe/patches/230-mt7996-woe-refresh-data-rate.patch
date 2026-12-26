@@ -39,7 +39,7 @@ lock. No new requests, TX reports, synthetic rates or per-client logs.
  
  #define fw_name(_dev, name, ...)	({			\
  	char *_fw;						\
-@@ -651,32 +652,208 @@
+@@ -651,32 +652,210 @@
  	return 0;
  }
  
@@ -71,7 +71,8 @@ lock. No new requests, TX reports, synthetic rates or per-client logs.
 +	    !mt7996_zte_tcf_active(dev) || !sta || sta->mlo ||
 +	    !wcid->idx || wcid->idx > MT7996_WTBL_STA ||
 +	    wcid->def_wcid != wcid || wcid->sta_disabled || wcid->offchannel ||
-+	    !wcid->link_valid || wcid->phy_idx != MT_BAND1 ||
++	    (READ_ONCE(sta->valid_links) && !wcid->link_valid) ||
++	    wcid->phy_idx != MT_BAND1 ||
 +	    !phy || phy->band_idx != MT_BAND1 || READ_ONCE(phy->offchannel))
 +		goto unbound;
 +
@@ -81,7 +82,8 @@ lock. No new requests, TX reports, synthetic rates or per-client logs.
 +	port = READ_ONCE(link->woe_vport);
 +	if (!chan || chan->band != NL80211_BAND_5GHZ ||
 +	    id >= IEEE80211_MLD_MAX_NUM_LINKS ||
-+	    sta->valid_links != BIT(id) ||
++	    (READ_ONCE(sta->valid_links) ?
++	     READ_ONCE(sta->valid_links) != BIT(id) : id != 0) ||
 +	    peer->link_id != id ||
 +	    rcu_dereference(sta->link[id]) != peer ||
 +	    !READ_ONCE(link->woe_pm_fallback) || !READ_ONCE(link->woe_ptk_ready) ||
@@ -263,7 +265,7 @@ lock. No new requests, TX reports, synthetic rates or per-client logs.
  		case UNI_ALL_STA_TXRX_ADM_STAT:
  			wlan_idx = le16_to_cpu(res->adm_stat[i].wlan_idx);
  			wcid = mt76_wcid_ptr(dev, wlan_idx);
-@@ -707,6 +884,7 @@
+@@ -707,6 +886,7 @@
  			break;
  		}
  	}

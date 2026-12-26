@@ -739,4 +739,5 @@ MODULE_AUTHOR("Gabor Juhos <juhosg@openwrt.org>");
 MODULE_AUTHOR("Felix Fietkau <nbd@nbd.name>");
 MODULE_DESCRIPTION("Polled GPIO Buttons hotplug driver");
 MODULE_LICENSE("GPL v2");
+MODULE_INFO(intree, "Y");
 MODULE_ALIAS("platform:" DRV_NAME);

@@ -1047,9 +1047,10 @@ fn test_zoaf_v2_binary_custom_oaf_and_catalog() {
     assert!(kcmd.contains("sig add c5005_0 udp 0 8211 - game - - @1:1:5005\n"));
     assert!(kcmd.contains("domain add mycdn.example.net bulk @1:9:50001\n"));
     assert!(!kcmd.contains("9999")); // ignore=1 subspec dropped
-    assert!(dns.contains("nftset=/weixin.qq.com/4#inet#zte_sqm#zte_q24,6#inet#zte_sqm#zte_q26\n"));
-    assert!(dns.contains("nftset=/mycdn.example.net/4#inet#zte_sqm#zte_bulk4,6#inet#zte_sqm#zte_bulk6\n"));
-    assert!(!dns.contains("bilivideo.com")); // wildcard skipped for dnsmasq nftset
+    assert!(
+        dns.is_empty(),
+        "QoS OAF domains must never emit dnsmasq nftset= lines: {dns}"
+    );
 
     // Verify tmpfs catalog files written & parseable JSON
     assert!(tmp.path(ZTE_SQM_APPS_MAP_PATH).exists());
@@ -1783,8 +1784,10 @@ fn test_oaf_v1_reload_and_balanced_mode() {
     assert!(all_cmds.ends_with("oaf commit\n"));
     assert!(all_cmds.contains("domain add epicgames.com game @0:1:0\n"));
     assert!(all_cmds.contains("sig add bt_udp udp 0 6881-6889 - bt - - @0:11:0\n"));
-    let dns_conf = fs::read_to_string(tmp.path("/tmp/dnsmasq.d/sqm-npu-sets.conf")).unwrap();
-    assert!(dns_conf.contains("nftset=/epicgames.com/4#inet#zte_sqm#zte_game4,6#inet#zte_sqm#zte_game6"));
+    assert!(
+        !tmp.path("/tmp/dnsmasq.d/sqm-npu-sets.conf").exists(),
+        "pure QoS oaf-reload without block app_rules must not create dnsmasq nftset file"
+    );
 
     // Switch to balanced mode -> oaf-reload clears kernel rules atomically & removes dnsmasq sets
     tmp.write(

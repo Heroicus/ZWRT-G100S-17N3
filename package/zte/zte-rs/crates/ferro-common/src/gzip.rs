@@ -88,6 +88,7 @@ impl<W: Write + Send + 'static> GzipStreamWriter<W> {
 
         let spawned = thread::Builder::new()
             .name("ferro-gzip-out".to_string())
+            .stack_size(64 * 1024)
             .spawn(move || -> io::Result<(W, u64, [u8; 2], usize)> {
                 let mut buf = vec![0u8; STREAM_CHUNK];
                 let mut total: u64 = 0;
@@ -252,6 +253,7 @@ impl GunzipStreamReader {
 
         let spawned = thread::Builder::new()
             .name("ferro-gunzip-in".to_string())
+            .stack_size(64 * 1024)
             .spawn(move || -> io::Result<()> {
                 if let Err(e) = stdin.write_all(&magic) {
                     if e.kind() == io::ErrorKind::BrokenPipe || cancelled_bg.load(Ordering::Relaxed)

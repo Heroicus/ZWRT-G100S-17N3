@@ -3867,6 +3867,7 @@ static bool sqm_is_direct_eth_port(const char *ifname)
 		const char *base = strrchr(lbuf, '/');
 		const char *drv = base ? (base + 1) : lbuf;
 		return strcmp(drv, "zx279133-eth") == 0 ||
+		       strcmp(drv, "zx279133-ge") == 0 ||
 		       strcmp(drv, "zx279133-sg351-ge") == 0;
 	}
 	return strncmp(ifname, "lan", 3) == 0 &&

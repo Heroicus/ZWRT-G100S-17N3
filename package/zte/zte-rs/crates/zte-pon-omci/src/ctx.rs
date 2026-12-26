@@ -358,18 +358,35 @@ impl PondCtx {
     }
 
     pub fn log_event(&mut self, kind: &str, msg: impl Into<String>) {
-        self.write_event(kind, msg.into(), std::io::stderr());
+        let detail = msg.into();
+        let lower_kind = kind.to_ascii_lowercase();
+        let lower_msg = detail.to_ascii_lowercase();
+        let is_warn_or_err = matches!(lower_kind.as_str(), "error" | "err" | "warn" | "warning")
+            || lower_msg.contains("warning:")
+            || lower_msg.contains("error:")
+            || lower_msg.contains(" failed")
+            || lower_msg.contains("mismatch");
+        if is_warn_or_err {
+            self.write_event(kind, detail, std::io::stderr());
+        } else {
+            self.write_event(kind, detail, std::io::stdout());
+        }
     }
 
     pub(crate) fn log_info(&mut self, kind: &str, detail: String) {
         self.write_event(kind, detail, std::io::stdout());
     }
 
+    pub(crate) fn log_warn(&mut self, kind: &str, detail: String) {
+        self.write_event(kind, detail, std::io::stderr());
+    }
+
     fn write_event(&mut self, kind: &str, detail: String, mut out: impl std::io::Write) {
-        // procd assigns severity by stream, independently of the ring record.
+        // procd assigns severity by stream (`stdout` -> daemon.info, `stderr` -> daemon.err)
+        // and already prepends `zte-pond[<pid>]:`, so omit redundant `"zte-pond: "` prefix.
         if self.log_to_stderr {
             let norm = zte_pon_core::types::normalize_event_kind(kind);
-            let _ = writeln!(out, "zte-pond: [{norm}] {detail}");
+            let _ = writeln!(out, "[{norm}] {detail}");
         }
         self.rt.log_event_prio(LOG_INFO, kind, detail, realtime_ms());
     }

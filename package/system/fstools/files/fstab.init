@@ -82,7 +82,7 @@ check_block_ready() {
 
 	config_load fstab
 	config_foreach wait_essential mount
-	[ $TIMEOUT -gt 0 ] && echo "fstab: essential device(s) ready after $(($ORIG - $TIMEOUT)) seconds" >/dev/kmsg
+	[ -s "$FS_CONSUMER" ] && [ $TIMEOUT -gt 0 ] && echo "<6>fstab: essential device(s) ready after $(($ORIG - $TIMEOUT)) seconds" >/dev/kmsg
 	rm -f $FS_CONSUMER
 }
 

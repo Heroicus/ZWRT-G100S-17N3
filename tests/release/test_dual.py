@@ -414,7 +414,7 @@ class ReleaseTests(unittest.TestCase):
         files["www/ferro/index.html"] = f"<title>FerroOS {VERIFY['VERSION']}</title><script src='./main.js'></script>\n".encode()
         files["etc/modules.d/mt7996e"] = b"mt7996e zte_woe_en=1 zte_mld5_direct=1 zte_mld5_all=1 zte_mld5_mlo=1 zte_mld2=1 zte_mru=1\n"
         old_wpad = b"mld_link_id mld_sta"
-        capabilities = (b"dtim_period", b"uapsd_advertisement_enabled", b"mlo_5g_steered", b"mlo_prefer_5ghz")
+        capabilities = (b"dtim_period", b"uapsd_advertisement_enabled")
         files["usr/sbin/wpad"] = b" ".join((old_wpad, *capabilities))
         files["sbin/usteerd"] = b"mld_band_steering link_usable"
         files["etc/init.d/usteer"] = b"mld_band_steering"

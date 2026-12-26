@@ -17,7 +17,7 @@ pointer across the NPU worker or admit a stale MLO authorization.
  	u16 woe_setup_wcid;
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
-@@ -682,6 +682,8 @@
+@@ -686,6 +686,8 @@
  		return;
  
  	msta = (void *)sta->drv_priv;
@@ -26,18 +26,23 @@ pointer across the NPU worker or admit a stale MLO authorization.
  	if (sta->mlo) {
  		/* This is the first authorization only. Any key operation,
  		 * link removal or state change invalidates the request.
-@@ -1746,6 +1748,14 @@
+@@ -1750,6 +1752,19 @@
  		mt7996_zte_woe_sta_update(dev, vif, sta, true);
- 		if (ieee80211_vif_is_mld(vif) && msta->deflink.woe_vport &&
+ 		if (msta->deflink.woe_vport &&
  		    msta->deflink.woe_ptk_ready && !msta->deflink.wcid.hw_key_idx) {
 +			u8 band = msta->deflink.wcid.phy_idx;
 +
 +			if (band >= ARRAY_SIZE(msta->vif->woe_setup_bssid))
 +				return err;
 +			msta->woe_rearm_tried = false;
-+			msta->woe_auth_bss = msta->vif->woe_setup_bss[band];
-+			ether_addr_copy(msta->woe_auth_bssid,
-+					msta->vif->woe_setup_bssid[band]);
++			if (is_valid_ether_addr(msta->vif->woe_setup_bssid[band])) {
++				msta->woe_auth_bss = msta->vif->woe_setup_bss[band];
++				ether_addr_copy(msta->woe_auth_bssid,
++						msta->vif->woe_setup_bssid[band]);
++			} else if (!ieee80211_vif_is_mld(vif)) {
++				msta->woe_auth_bss = msta->vif->deflink.mt76.idx;
++				ether_addr_copy(msta->woe_auth_bssid, vif->addr);
++			}
  			msta->woe_link_gen = msta->vif->woe_link_gen;
  			msta->woe_rekey_allowed = true;
  		}

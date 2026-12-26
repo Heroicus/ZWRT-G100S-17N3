@@ -10,14 +10,17 @@ pub use algo::{
     format_state_kv_stack, icmp_checksum_be, match_icmp_echo_reply, parse_q_caps_csv,
     parse_reflector_list, parse_state_kv, should_apply_rate, sync_plcr_caps,
     write_npu_dl_pipe_rate, write_npu_qos_rate, AutorateConfig, AutorateController,
-    AutorateStateSnapshot, CounterDelta, QosActuator, ReflectorAddr, ZteSeddrSqmTelemetry,
-    DEFAULT_REFLECTORS, MAX_PORTS, MAX_REFLECTORS, NPU_QOS_MAX_RATE_KBPS,
-    ZTE_SEDDR_TELEMETRY_MAGIC, ZTE_SEDDR_TELEMETRY_VERSION,
+    AutorateStateSnapshot, CounterDelta, QosActuator, ReflectorAddr, ZteNpuQosTelemetry,
+    ZteSeddrSqmTelemetry, DEFAULT_REFLECTORS, MAX_PORTS, MAX_REFLECTORS, NPU_QOS_MAX_RATE_KBPS,
+    ZTE_NPU_QOS_TELEM_F_HW_READY, ZTE_NPU_QOS_TELEM_F_RED_VALID, ZTE_SEDDR_TELEMETRY_MAGIC,
+    ZTE_SEDDR_TELEMETRY_VERSION,
 };
 pub use io::{
+    clear_state_file_cache, compute_mac_policy_inputs_fingerprint, detect_active_l3_wan_if,
     invoke_hist_flush, maybe_flush_mac_history, maybe_sync_mac_policies, write_state_file_atomic,
     HistFlushState, IcmpProber, LinuxNpuCtl, PortSet, SeddrMmap, AUTORATE_ARGS_PATH,
-    GUARD_FLAG_PATH, SEDDR_DEV_PATH, STATE_OUT_PATH, STATE_TMP_PATH,
+    GUARD_FLAG_PATH, MAC_SYNC_INTERVAL_MS, SEDDR_DEV_PATH, STATE_OUT_PATH, STATE_TMP_PATH,
+    ZTE_NPU_CTL_IOC_GET_QOS_TELEMETRY,
 };
 
 use crate::common::{install_signal_handler, resolve_sys_path};
@@ -147,14 +150,14 @@ pub fn main_sqm_npu_autorate(args: &[String]) -> i32 {
     let lan_ifs = &lan_if_arr[..lan_n];
 
     let mut ctl = LinuxNpuCtl::open();
-    let seddr = SeddrMmap::open();
-    let mut prober = IcmpProber::open(cfg.has_v4, cfg.has_v6);
+    let active_wan = detect_active_l3_wan_if(None);
+    let mut prober = IcmpProber::open_with_wan(cfg.has_v4, cfg.has_v6, active_wan.as_deref());
     let mut last_sock_retry_ns = libc_ffi::monotonic_ns();
 
     let icmp_ident = (unsafe { libc_ffi::getpid() } & 0xffff) as u16;
     let mut icmp_seq: u16 = 1;
 
-    let init_snap = seddr.read_snapshot();
+    let init_snap = ctl.read_qos_telemetry();
     let init_ns = libc_ffi::monotonic_ns();
     let init_ul = if init_snap.is_some() {
         0
@@ -164,7 +167,7 @@ pub fn main_sqm_npu_autorate(args: &[String]) -> i32 {
     let init_dl = if init_snap.is_some() {
         0
     } else {
-        lan_ports.read_tx_bytes()
+        wan_ports.read_rx_bytes()
     };
     let mut ctrl = AutorateController::new(&cfg, init_snap, init_ns, init_ul, init_dl);
 
@@ -181,17 +184,21 @@ pub fn main_sqm_npu_autorate(args: &[String]) -> i32 {
         maybe_flush_mac_history(&mut hs, false);
 
         let now_ns = libc_ffi::monotonic_ns();
-        if (prober.needs_retry(cfg.has_v4, cfg.has_v6) || !ctl.is_ready())
-            && now_ns.saturating_sub(last_sock_retry_ns) >= 5_000_000_000
-        {
+        if now_ns.saturating_sub(last_sock_retry_ns) >= 5_000_000_000 {
             last_sock_retry_ns = now_ns;
-            ctl.retry_open();
-            prober.retry(cfg.has_v4, cfg.has_v6);
+            if !ctl.is_ready() {
+                ctl.retry_open();
+            }
+            let cur_wan = detect_active_l3_wan_if(None);
+            prober.sync_wan_if(cur_wan.as_deref());
+            if prober.needs_retry(cfg.has_v4, cfg.has_v6) {
+                prober.retry(cfg.has_v4, cfg.has_v6);
+            }
         }
 
-        let seddr_snap = seddr.read_snapshot();
-        let Some(delta) = ctrl.sample_counters(seddr.is_mapped(), seddr_snap, now_ns, || {
-            (wan_ports.read_tx_bytes(), lan_ports.read_tx_bytes())
+        let telem_snap = ctl.read_qos_telemetry();
+        let Some(delta) = ctrl.sample_counters(ctl.is_ready(), telem_snap, now_ns, || {
+            (wan_ports.read_tx_bytes(), wan_ports.read_rx_bytes())
         }) else {
             sleep_ms_interruptible(150);
             continue;
@@ -321,6 +328,7 @@ pub fn main_sqm_npu_autorate(args: &[String]) -> i32 {
     }
 
     maybe_flush_mac_history(&mut hs, true);
+    clear_state_file_cache();
     let _ = fs::remove_file(STATE_OUT_PATH);
     0
 }

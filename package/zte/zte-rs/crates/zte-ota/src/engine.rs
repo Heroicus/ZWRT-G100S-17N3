@@ -225,10 +225,17 @@ impl OtaOps for LinuxOtaOps {
             }
         }
 
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn background OTA worker: {e}"))?;
-        Ok(child.id())
+        let pid = child.id();
+        let _ = std::thread::Builder::new()
+            .name("reap".into())
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                let _ = child.wait();
+            });
+        Ok(pid)
     }
 
     fn probe_control_plane(

@@ -104,9 +104,9 @@ pub(super) fn plan_wifi_optimize_ops(
     };
     let pinned_2g_ch = match r2_sec {
         Some(sec) => {
-            let ht = sec.opt("htmode").unwrap_or("EHT40");
+            let ht = sec.opt("htmode").unwrap_or("EHT20");
             let eff_ht = if ensure_mlo_eht && !is_valid_eht_htmode(ht) {
-                "EHT40"
+                "EHT20"
             } else {
                 ht
             };
@@ -151,7 +151,7 @@ pub(super) fn plan_wifi_optimize_ops(
     if r2_sec.is_some() && r2_name != r5_name {
         let r2_ht = r2_sec.and_then(|s| s.opt("htmode")).unwrap_or("");
         if ensure_mlo_eht && !is_valid_eht_htmode(r2_ht) {
-            uci_sets.push((format!("wireless.{r2_name}.htmode"), "EHT40".to_string(), false));
+            uci_sets.push((format!("wireless.{r2_name}.htmode"), "EHT20".to_string(), false));
             radio_uci_dirty = true;
         }
         if let Some(safe_ch2) = pinned_2g_ch {
@@ -192,7 +192,7 @@ pub(super) fn plan_wifi_optimize_ops(
                     if !is_valid_eht_htmode(ht) {
                         let target_ht = if sec.opt("band").unwrap_or("").eq_ignore_ascii_case("2g")
                         {
-                            "EHT40"
+                            "EHT20"
                         } else {
                             "EHT160"
                         };
@@ -908,7 +908,7 @@ pub fn handle_setup_optimize(
             },
         );
         let mut pinned_2g_ch: Option<&'static str> =
-            resolve_safe_fixed_channel("2g", "EHT40", &before_cur.wifi_2g_channel);
+            resolve_safe_fixed_channel("2g", "EHT20", &before_cur.wifi_2g_channel);
 
         if live {
             let mlo_topo_on = effective_mlo_topology_on(&before_cur);

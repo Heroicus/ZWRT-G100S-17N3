@@ -447,7 +447,7 @@ fn log_anig_result(ctx: &mut PondCtx, tci: u16, live: bool) {
         ctx.log_info("omci", detail);
     } else {
         // Failed DDM read: keep the fallback visible on the error stream.
-        ctx.log_event("omci", detail);
+        ctx.log_warn("omci", detail);
     }
 }
 
@@ -1351,6 +1351,10 @@ pub fn handle_pdu(ctx: &mut PondCtx, rx: &[u8], tx: &mut [u8]) -> Result<usize, 
             let seq = get_be16(&payload[0..2]) as usize;
             let mut body = [0u8; 32];
             if let Some(r) = ctx.upload_recs.get(seq).copied() {
+                if seq + 1 >= ctx.upload_recs.len() {
+                    ctx.upload_recs.clear();
+                    ctx.upload_recs.shrink_to_fit();
+                }
                 let vlen = r.val_len as usize;
                 put_be16(&mut body[0..2], r.class_id);
                 put_be16(&mut body[2..4], r.entity_id);
@@ -1375,6 +1379,10 @@ pub fn handle_pdu(ctx: &mut PondCtx, rx: &[u8], tx: &mut [u8]) -> Result<usize, 
                     tx,
                 ))
             } else {
+                if !ctx.upload_recs.is_empty() {
+                    ctx.upload_recs.clear();
+                    ctx.upload_recs.shrink_to_fit();
+                }
                 let blen = if dev_id == 0x0b { 6 } else { 32 };
                 Ok(format_omci_resp(
                     tci,

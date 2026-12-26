@@ -100,7 +100,7 @@ Subject: [PATCH] net: mdio: add ZX279133 MDIO bus controller with OF PHY enumera
  obj-$(CONFIG_MDIO_IPQ8064)		+= mdio-ipq8064.o
 --- /dev/null
 +++ b/drivers/net/mdio/mdio-zx279133.c
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,292 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/bitfield.h>
@@ -350,6 +350,7 @@ Subject: [PATCH] net: mdio: add ZX279133 MDIO bus controller with OF PHY enumera
 +	if (ret)
 +		return ret;
 +
++#ifdef DEBUG
 +	{
 +		int addr, id1, id2;
 +
@@ -364,10 +365,11 @@ Subject: [PATCH] net: mdio: add ZX279133 MDIO bus controller with OF PHY enumera
 +			    (id1 == 0 && id2 == 0))
 +				continue;
 +
-+			dev_info(dev, "PHY addr=%d ID=%04x:%04x\n",
-+				 addr, id1, id2);
++			dev_dbg(dev, "PHY addr=%d ID=%04x:%04x\n",
++				addr, id1, id2);
 +		}
 +	}
++#endif
 +
 +	return 0;
 +}
@@ -383,6 +385,7 @@ Subject: [PATCH] net: mdio: add ZX279133 MDIO bus controller with OF PHY enumera
 +	.driver = {
 +		.name = "zx279133-mdio",
 +		.of_match_table = zx279133_mdio_of_match,
++		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 +		.suppress_bind_attrs = true,
 +	},
 +};

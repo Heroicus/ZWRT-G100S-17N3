@@ -4,10 +4,18 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::raw::{c_char, c_int, c_ulong, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use zte_sys::libc_ffi::{cstr_from_buf, monotonic_ms, realtime_sec};
+use zte_sys::libc_ffi::{
+    cstr_from_buf, fcntl, monotonic_ms, monotonic_ns, open, poll, pollfd, read, realtime_sec,
+    recvfrom, sendto, socket, socklen_t, OwnedFd, AF_INET, EINTR, F_GETFL, F_SETFL, IPPROTO_ICMP,
+    IPPROTO_ICMPV6, O_CLOEXEC, O_NONBLOCK, O_RDONLY, POLLERR, POLLHUP, POLLIN, SOCK_DGRAM,
+    SOCK_RAW,
+};
 use zte_sys::uapi_shm::{zte_pon_shm, ZTE_PON_SHM_MAX_PORTS};
 #[cfg(any(target_os = "linux", test))]
 use zwrt_netd::netlink::{
@@ -18,8 +26,7 @@ use zwrt_netd::netlink::{
 
 use super::cache::{
     cached_string, extract_u64_field, invalidate_live_caches_for_pkg, is_valid_json_obj,
-    read_i32_file, read_line_trimmed, run_cmd_capture_timeout, TtlCache, CACHE_NPU_STATUS,
-    TTL_NPU_STATUS_MS,
+    read_i32_file, read_line_trimmed, TtlCache, CACHE_NPU_STATUS, TTL_NPU_STATUS_MS,
 };
 
 const SFP_COMBO_SYSFS_PATHS: &[&str] = &[
@@ -852,12 +859,13 @@ fn neighbors_from_rtnetlink(links: &[LinkInfo], neighs: &[NeighborInfo]) -> Vec<
     rows
 }
 
+static NEIGHBORS_CACHE: OnceLock<Mutex<TtlCache<Vec<LiveNeighbor>>>> = OnceLock::new();
+
 pub fn fetch_ip_neighbors(sysroot: Option<&Path>) -> Vec<LiveNeighbor> {
     if sysroot.is_some() {
         return Vec::new();
     }
-    static CACHE: OnceLock<Mutex<TtlCache<Vec<LiveNeighbor>>>> = OnceLock::new();
-    let mtx = CACHE.get_or_init(|| Mutex::new(TtlCache::new()));
+    let mtx = NEIGHBORS_CACHE.get_or_init(|| Mutex::new(TtlCache::new()));
     let now = monotonic_ms();
     {
         let g = mtx.lock().unwrap();
@@ -998,12 +1006,14 @@ fn ioctl_get_peer_ipv4(ifname: &str) -> Option<String> {
     }
 }
 
+static IFACE_ADDRS_CACHE: OnceLock<Mutex<TtlCache<BTreeMap<String, LiveIfaceAddr>>>> =
+    OnceLock::new();
+
 pub fn fetch_live_iface_addrs(sysroot: Option<&Path>) -> BTreeMap<String, LiveIfaceAddr> {
     if sysroot.is_some() {
         return BTreeMap::new();
     }
-    static CACHE: OnceLock<Mutex<TtlCache<BTreeMap<String, LiveIfaceAddr>>>> = OnceLock::new();
-    let mtx = CACHE.get_or_init(|| Mutex::new(TtlCache::new()));
+    let mtx = IFACE_ADDRS_CACHE.get_or_init(|| Mutex::new(TtlCache::new()));
     let now = monotonic_ms();
     {
         let g = mtx.lock().unwrap();
@@ -1054,26 +1064,135 @@ pub fn fetch_live_iface_addrs(sysroot: Option<&Path>) -> BTreeMap<String, LiveIf
     map
 }
 
+const WAN_SELECT_CACHE_TTL_MS: u64 = 10_000;
+
 /// Pure sysfs 1 Hz WAN throughput ring buffer (90 seconds, zero forks, zero NAND writes).
 struct WanHistoryRing {
     last_dev: String,
+    selected_ms: u64,
     last_ms: u64,
     last_rx: u64,
     last_tx: u64,
     samples: VecDeque<(u64, u64, u64)>, // (ts_sec, rx_bps, tx_bps)
 }
 
+/// Read up to 31 bytes from `/sys/class/net/<dev>/<leaf>` using pure stack buffers
+/// (0 `String` / `PathBuf` heap allocations during intermediate 1 Hz ticks).
+fn read_sysfs_net_stack<'a>(
+    dev: &str,
+    leaf: &[u8],
+    val_buf: &'a mut [u8; 32],
+) -> Option<&'a [u8]> {
+    let db = dev.as_bytes();
+    if db.is_empty()
+        || db.len() > 24
+        || db.iter().any(|&b| b == 0 || b == b'/')
+        || 16 + db.len() + 1 + leaf.len() + 1 > 96
+    {
+        return None;
+    }
+    let mut path_buf = [0u8; 96];
+    let prefix = b"/sys/class/net/";
+    let mut p = 0usize;
+    path_buf[p..p + prefix.len()].copy_from_slice(prefix);
+    p += prefix.len();
+    path_buf[p..p + db.len()].copy_from_slice(db);
+    p += db.len();
+    path_buf[p] = b'/';
+    p += 1;
+    path_buf[p..p + leaf.len()].copy_from_slice(leaf);
+    p += leaf.len();
+    path_buf[p] = 0;
+
+    let fd = unsafe { open(path_buf.as_ptr() as *const c_char, O_RDONLY | O_CLOEXEC, 0) };
+    if fd < 0 {
+        return None;
+    }
+    let guard = OwnedFd(fd);
+    let n = unsafe { read(guard.raw(), val_buf.as_mut_ptr() as *mut c_void, val_buf.len()) };
+    if n <= 0 {
+        return None;
+    }
+    let mut slice = &val_buf[..n as usize];
+    while let Some((&last, rest)) = slice.split_last() {
+        if last.is_ascii_whitespace() {
+            slice = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&first, rest)) = slice.split_first() {
+        if first.is_ascii_whitespace() {
+            slice = rest;
+        } else {
+            break;
+        }
+    }
+    (!slice.is_empty()).then_some(slice)
+}
+
+fn parse_u64_ascii_bytes(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc = 0u64;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+    }
+    Some(acc)
+}
+
+fn parse_hex_u64_ascii_bytes(bytes: &[u8]) -> Option<u64> {
+    let hex = bytes
+        .strip_prefix(b"0x")
+        .or_else(|| bytes.strip_prefix(b"0X"))
+        .unwrap_or(bytes);
+    if hex.is_empty() {
+        return None;
+    }
+    let mut acc = 0u64;
+    for &b in hex {
+        let d = match b {
+            b'0'..=b'9' => (b - b'0') as u64,
+            b'a'..=b'f' => (b - b'a' + 10) as u64,
+            b'A'..=b'F' => (b - b'A' + 10) as u64,
+            _ => return None,
+        };
+        acc = acc.checked_shl(4)? | d;
+    }
+    Some(acc)
+}
+
+fn netdev_is_up_stack(dev: &str) -> bool {
+    let mut buf = [0u8; 32];
+    if let Some(op) = read_sysfs_net_stack(dev, b"operstate", &mut buf) {
+        if op == b"up" {
+            return true;
+        }
+        if matches!(op, b"down" | b"lowerlayerdown" | b"notpresent") {
+            return false;
+        }
+    }
+    if let Some(car) = read_sysfs_net_stack(dev, b"carrier", &mut buf) {
+        if car == b"1" {
+            return true;
+        }
+    }
+    if let Some(fl_b) = read_sysfs_net_stack(dev, b"flags", &mut buf) {
+        if let Some(fl) = parse_hex_u64_ascii_bytes(fl_b) {
+            return (fl & 0x41) == 0x41;
+        }
+    }
+    false
+}
+
 fn read_netdev_bytes(dev: &str) -> Option<(u64, u64)> {
-    let rx = fs::read_to_string(format!("/sys/class/net/{dev}/statistics/rx_bytes"))
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()?;
-    let tx = fs::read_to_string(format!("/sys/class/net/{dev}/statistics/tx_bytes"))
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()?;
+    let mut buf = [0u8; 32];
+    let rx = parse_u64_ascii_bytes(read_sysfs_net_stack(dev, b"statistics/rx_bytes", &mut buf)?)?;
+    let tx = parse_u64_ascii_bytes(read_sysfs_net_stack(dev, b"statistics/tx_bytes", &mut buf)?)?;
     Some((rx, tx))
 }
 
@@ -1082,6 +1201,7 @@ fn wan_ring() -> &'static Mutex<WanHistoryRing> {
     RING.get_or_init(|| {
         Mutex::new(WanHistoryRing {
             last_dev: String::new(),
+            selected_ms: 0,
             last_ms: 0,
             last_rx: 0,
             last_tx: 0,
@@ -1090,33 +1210,13 @@ fn wan_ring() -> &'static Mutex<WanHistoryRing> {
     })
 }
 
-/// Sample one 1 Hz WAN throughput point directly from the active primary WAN interface
-/// (unified with `select_home_wan_cand` so DHCP / static / multi-WAN / PPPoE all agree).
-pub fn sample_wan_throughput_tick(sysroot: Option<&Path>) {
-    if sysroot.is_some() {
-        return;
+pub(super) fn invalidate_wan_selection_cache() {
+    if let Ok(mut g) = wan_ring().lock() {
+        g.selected_ms = 0;
     }
-    let dev_text = fs::read_to_string("/proc/net/dev").unwrap_or_default();
-    let rt_text = fs::read_to_string("/proc/net/route").unwrap_or_default();
-    let rt6_text = fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
-    let net_uci = fs::read_to_string("/etc/config/network").unwrap_or_default();
-    let (dev, rx, tx): (String, u64, u64) = if let Some(cand) =
-        select_home_wan_cand(&dev_text, &rt_text, &rt6_text, &net_uci, |n| netdev_is_up(n, true))
-    {
-        (cand.name, cand.rx_bytes, cand.tx_bytes)
-    } else if netdev_is_up("pppoe-wan", true) {
-        let Some((r, t)) = read_netdev_bytes("pppoe-wan") else {
-            return;
-        };
-        ("pppoe-wan".to_string(), r, t)
-    } else if let Some((r, t)) = read_netdev_bytes("pon") {
-        ("pon".to_string(), r, t)
-    } else {
-        return;
-    };
-    let now_ms = monotonic_ms();
-    let ts = realtime_sec();
-    let mut g = wan_ring().lock().unwrap();
+}
+
+fn record_wan_ring_sample(g: &mut WanHistoryRing, dev: &str, rx: u64, tx: u64, now_ms: u64, ts: u64) {
     if g.last_dev == dev && g.last_ms > 0 && now_ms > g.last_ms {
         let dt_ms = now_ms - g.last_ms;
         if dt_ms >= 250 {
@@ -1130,11 +1230,77 @@ pub fn sample_wan_throughput_tick(sysroot: Option<&Path>) {
         }
     } else if g.last_dev != dev {
         g.samples.clear();
+        g.last_dev.clear();
+        g.last_dev.push_str(dev);
     }
-    g.last_dev = dev;
     g.last_ms = now_ms;
     g.last_rx = rx;
     g.last_tx = tx;
+}
+
+/// Sample one 1 Hz WAN throughput point directly from the active primary WAN interface.
+/// Caches the selected primary WAN netdev name for 10 seconds (`WAN_SELECT_CACHE_TTL_MS`)
+/// so the intermediate 9 ticks read `/sys/class/net/<wan>/statistics/{rx,tx}_bytes` via
+/// pure stack buffers with ZERO `/etc/config/network` flash reads and ZERO heap allocations.
+pub fn sample_wan_throughput_tick(sysroot: Option<&Path>) {
+    if sysroot.is_some() {
+        return;
+    }
+    let now_ms = monotonic_ms();
+    let mut cached_buf = [0u8; 24];
+    let mut cached_len = 0usize;
+    let mut cache_fresh = false;
+    {
+        let g = wan_ring().lock().unwrap_or_else(|e| e.into_inner());
+        if g.selected_ms != 0 && now_ms.saturating_sub(g.selected_ms) < WAN_SELECT_CACHE_TTL_MS {
+            cache_fresh = true;
+            let b = g.last_dev.as_bytes();
+            if !b.is_empty() && b.len() <= cached_buf.len() {
+                cached_buf[..b.len()].copy_from_slice(b);
+                cached_len = b.len();
+            }
+        }
+    }
+
+    if cache_fresh {
+        if cached_len == 0 {
+            return;
+        }
+        if let Ok(cdev) = std::str::from_utf8(&cached_buf[..cached_len]) {
+            if netdev_is_up_stack(cdev) {
+                if let Some((rx, tx)) = read_netdev_bytes(cdev) {
+                    let ts = realtime_sec();
+                    let mut g = wan_ring().lock().unwrap_or_else(|e| e.into_inner());
+                    record_wan_ring_sample(&mut g, cdev, rx, tx, now_ms, ts);
+                    return;
+                }
+            }
+        }
+    }
+
+    let dev_text = fs::read_to_string("/proc/net/dev").unwrap_or_default();
+    let rt_text = fs::read_to_string("/proc/net/route").unwrap_or_default();
+    let rt6_text = fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
+    let net_uci = fs::read_to_string("/etc/config/network").unwrap_or_default();
+    let selected: Option<(String, u64, u64)> = if let Some(cand) =
+        select_home_wan_cand(&dev_text, &rt_text, &rt6_text, &net_uci, |n| netdev_is_up(n, true))
+    {
+        Some((cand.name, cand.rx_bytes, cand.tx_bytes))
+    } else if netdev_is_up("pppoe-wan", true) {
+        read_netdev_bytes("pppoe-wan").map(|(r, t)| ("pppoe-wan".to_string(), r, t))
+    } else {
+        read_netdev_bytes("pon").map(|(r, t)| ("pon".to_string(), r, t))
+    };
+
+    let sample_ms = monotonic_ms();
+    let ts = realtime_sec();
+    let mut g = wan_ring().lock().unwrap_or_else(|e| e.into_inner());
+    g.selected_ms = sample_ms.max(1);
+    if let Some((dev, rx, tx)) = selected {
+        record_wan_ring_sample(&mut g, &dev, rx, tx, sample_ms, ts);
+    } else {
+        g.last_dev.clear();
+    }
 }
 
 /// Return the latest 1 Hz WAN throughput sample in kbps (O(1) in-memory read, zero I/O).
@@ -1167,25 +1333,445 @@ pub fn export_wan_history_json(sysroot: Option<&Path>) -> Option<String> {
     Some(s)
 }
 
-fn ping_once_ms(target: &str) -> Option<f64> {
-    let (code, text, _) =
-        run_cmd_capture_timeout("ping", &["-c", "1", "-W", "1", target], 1800).ok()?;
-    if code != 0 {
-        return None;
+static LATENCY_RADAR_CACHE: OnceLock<Mutex<TtlCache<String>>> = OnceLock::new();
+
+pub(super) fn clear_network_caches() {
+    if let Some(mtx) = NEIGHBORS_CACHE.get() {
+        let mut g = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        g.fetched_ms = 0;
+        g.value = None;
     }
-    let idx = text.find("time=")?;
-    let rest = &text[idx + 5..];
-    let tok = rest.split_ascii_whitespace().next()?;
-    tok.trim_end_matches("ms").parse::<f64>().ok()
+    if let Some(mtx) = IFACE_ADDRS_CACHE.get() {
+        let mut g = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        g.fetched_ms = 0;
+        g.value = None;
+    }
+    if let Some(mtx) = LATENCY_RADAR_CACHE.get() {
+        let mut g = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        g.fetched_ms = 0;
+        g.value = None;
+    }
 }
 
-/// Parallel 4-target latency radar (cached 12s, on-demand endpoint only).
+// ============================================================================
+// Single-Thread Non-Blocking Native ICMP/ICMPv6 `poll()` Multi-Target Prober
+// ============================================================================
+
+const ICMP_ECHO_REQUEST: u8 = 8;
+const ICMP_ECHO_REPLY: u8 = 0;
+const ICMPV6_ECHO_REQUEST: u8 = 128;
+const ICMPV6_ECHO_REPLY: u8 = 129;
+const ICMP_PACKET_LEN: usize = 64;
+const AF_INET6_OS: c_int = if cfg!(target_os = "macos") { 30 } else { 10 };
+const F_SETFD_CMD: c_int = 2;
+const FD_CLOEXEC_FLAG: c_int = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OsSockAddrIn {
+    #[cfg(target_os = "macos")]
+    sin_len: u8,
+    #[cfg(target_os = "macos")]
+    sin_family: u8,
+    #[cfg(not(target_os = "macos"))]
+    sin_family: u16,
+    sin_port: u16,
+    sin_addr: u32,
+    sin_zero: [u8; 8],
+}
+
+impl OsSockAddrIn {
+    fn new(ip: Ipv4Addr, port: u16) -> Self {
+        Self {
+            #[cfg(target_os = "macos")]
+            sin_len: std::mem::size_of::<Self>() as u8,
+            sin_family: AF_INET as _,
+            sin_port: port.to_be(),
+            sin_addr: u32::from_ne_bytes(ip.octets()),
+            sin_zero: [0; 8],
+        }
+    }
+
+    fn ip(&self) -> Ipv4Addr {
+        Ipv4Addr::from(self.sin_addr.to_ne_bytes())
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OsSockAddrIn6 {
+    #[cfg(target_os = "macos")]
+    sin6_len: u8,
+    #[cfg(target_os = "macos")]
+    sin6_family: u8,
+    #[cfg(not(target_os = "macos"))]
+    sin6_family: u16,
+    sin6_port: u16,
+    sin6_flowinfo: u32,
+    sin6_addr: [u8; 16],
+    sin6_scope_id: u32,
+}
+
+impl OsSockAddrIn6 {
+    fn new(ip: Ipv6Addr, port: u16) -> Self {
+        Self {
+            #[cfg(target_os = "macos")]
+            sin6_len: std::mem::size_of::<Self>() as u8,
+            sin6_family: AF_INET6_OS as _,
+            sin6_port: port.to_be(),
+            sin6_flowinfo: 0,
+            sin6_addr: ip.octets(),
+            sin6_scope_id: 0,
+        }
+    }
+
+    fn ip(&self) -> Ipv6Addr {
+        Ipv6Addr::from(self.sin6_addr)
+    }
+}
+
+/// Standard RFC 1071 16-bit ones' complement checksum.
+fn icmp_rfc1071_checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut chunks = data.chunks_exact(2);
+    for pair in &mut chunks {
+        sum += u16::from_be_bytes([pair[0], pair[1]]) as u32;
+    }
+    if let Some(&rem) = chunks.remainder().first() {
+        sum += u16::from_be_bytes([rem, 0]) as u32;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn build_icmp_echo_packet(
+    icmp_type: u8,
+    ident: u16,
+    seq: u16,
+    magic: u64,
+    slot: u32,
+) -> [u8; ICMP_PACKET_LEN] {
+    let mut pkt = [0u8; ICMP_PACKET_LEN];
+    pkt[0] = icmp_type;
+    pkt[1] = 0;
+    pkt[4..6].copy_from_slice(&ident.to_be_bytes());
+    pkt[6..8].copy_from_slice(&seq.to_be_bytes());
+    pkt[8..16].copy_from_slice(&magic.to_be_bytes());
+    pkt[16..20].copy_from_slice(&slot.to_be_bytes());
+    for (idx, b) in pkt[20..].iter_mut().enumerate() {
+        *b = (0x20u8).wrapping_add(idx as u8);
+    }
+    let csum = icmp_rfc1071_checksum(&pkt);
+    pkt[2..4].copy_from_slice(&csum.to_be_bytes());
+    pkt
+}
+
+fn match_icmp_echo_reply(
+    pkt: &[u8],
+    is_v6: bool,
+    is_raw_v4: bool,
+    expected_id: u16,
+    magic: u64,
+    target_count: usize,
+) -> Option<usize> {
+    if pkt.is_empty() {
+        return None;
+    }
+    let icmp = if !is_v6 {
+        // Bare ICMP Echo Reply starts with type 0 (version nibble 0); IPv4-encapsulated
+        // reply starts with IPv4 version nibble 4 (0x45..0x4f).
+        if (pkt[0] >> 4) == 4 {
+            let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+            if ihl < 20 || pkt.len() < ihl + 20 {
+                return None;
+            }
+            &pkt[ihl..]
+        } else {
+            pkt
+        }
+    } else {
+        pkt
+    };
+    if icmp.len() < 20 {
+        return None;
+    }
+    let want_type = if is_v6 {
+        ICMPV6_ECHO_REPLY
+    } else {
+        ICMP_ECHO_REPLY
+    };
+    if icmp[0] != want_type || icmp[1] != 0 {
+        return None;
+    }
+    if !is_v6 && is_raw_v4 {
+        let got_id = u16::from_be_bytes([icmp[4], icmp[5]]);
+        if got_id != expected_id {
+            return None;
+        }
+    }
+    let got_seq = u16::from_be_bytes([icmp[6], icmp[7]]);
+    let got_magic = u64::from_be_bytes(icmp[8..16].try_into().ok()?);
+    let slot = u32::from_be_bytes(icmp[16..20].try_into().ok()?) as usize;
+    if got_magic != magic || slot >= target_count || got_seq != (slot as u16).wrapping_add(1) {
+        return None;
+    }
+    Some(slot)
+}
+
+fn open_nonblocking_icmp_socket(domain: c_int, proto: c_int) -> Option<(OwnedFd, bool)> {
+    let mut is_raw = false;
+    let mut fd = unsafe { socket(domain, SOCK_DGRAM, proto) };
+    if fd < 0 {
+        fd = unsafe { socket(domain, SOCK_RAW, proto) };
+        if fd < 0 {
+            return None;
+        }
+        is_raw = true;
+    }
+    unsafe {
+        let _ = fcntl(fd, F_SETFD_CMD, FD_CLOEXEC_FLAG);
+        let fl = fcntl(fd, F_GETFL);
+        if fl >= 0 {
+            let _ = fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+        }
+    }
+    Some((OwnedFd(fd), is_raw))
+}
+
+/// Concurrently probe all ICMPv4/ICMPv6 targets in a single `poll()` loop on the current
+/// thread (0 helper threads, 0 `fork+exec`, 64-byte Echo frames, graceful fallback on EACCES/EPERM).
+fn probe_icmp_targets_once(
+    specs: &[(&'static str, String)],
+    timeout_ms: u64,
+) -> Vec<(&'static str, String, Option<f64>)> {
+    let n = specs.len();
+    let mut results: Vec<(&'static str, String, Option<f64>)> = specs
+        .iter()
+        .map(|(label, host)| (*label, host.clone(), None))
+        .collect();
+    if n == 0 {
+        return results;
+    }
+
+    let parsed_ips: Vec<Option<IpAddr>> = specs.iter().map(|(_, h)| h.parse::<IpAddr>().ok()).collect();
+    let need_v4 = parsed_ips.iter().any(|ip| matches!(ip, Some(IpAddr::V4(_))));
+    let need_v6 = parsed_ips.iter().any(|ip| matches!(ip, Some(IpAddr::V6(_))));
+
+    let v4_sock = if need_v4 {
+        open_nonblocking_icmp_socket(AF_INET, IPPROTO_ICMP)
+    } else {
+        None
+    };
+    let v6_sock = if need_v6 {
+        open_nonblocking_icmp_socket(AF_INET6_OS, IPPROTO_ICMPV6)
+    } else {
+        None
+    };
+    if v4_sock.is_none() && v6_sock.is_none() {
+        return results;
+    }
+
+    let seed_ns = monotonic_ns();
+    let ident = ((std::process::id() as u16) ^ (seed_ns as u16)).max(1);
+    let magic = seed_ns ^ 0x4645_5252_4f5f_3630;
+    let mut send_ns = vec![0u64; n];
+    let mut waiting = vec![false; n];
+    let mut pending = 0usize;
+
+    for (slot, ip_opt) in parsed_ips.iter().enumerate() {
+        let seq = (slot as u16).wrapping_add(1);
+        match ip_opt {
+            Some(IpAddr::V4(v4)) => {
+                let Some((ref fd, _)) = v4_sock else {
+                    continue;
+                };
+                let pkt = build_icmp_echo_packet(ICMP_ECHO_REQUEST, ident, seq, magic, slot as u32);
+                let dst = OsSockAddrIn::new(*v4, 0);
+                let t0 = monotonic_ns();
+                let rc = unsafe {
+                    sendto(
+                        fd.raw(),
+                        pkt.as_ptr() as *const c_void,
+                        pkt.len(),
+                        0,
+                        &dst as *const OsSockAddrIn as *const c_void,
+                        std::mem::size_of::<OsSockAddrIn>() as socklen_t,
+                    )
+                };
+                if rc == pkt.len() as isize {
+                    send_ns[slot] = t0;
+                    waiting[slot] = true;
+                    pending += 1;
+                }
+            }
+            Some(IpAddr::V6(v6)) => {
+                let Some((ref fd, _)) = v6_sock else {
+                    continue;
+                };
+                let pkt =
+                    build_icmp_echo_packet(ICMPV6_ECHO_REQUEST, ident, seq, magic, slot as u32);
+                let dst = OsSockAddrIn6::new(*v6, 0);
+                let t0 = monotonic_ns();
+                let rc = unsafe {
+                    sendto(
+                        fd.raw(),
+                        pkt.as_ptr() as *const c_void,
+                        pkt.len(),
+                        0,
+                        &dst as *const OsSockAddrIn6 as *const c_void,
+                        std::mem::size_of::<OsSockAddrIn6>() as socklen_t,
+                    )
+                };
+                if rc == pkt.len() as isize {
+                    send_ns[slot] = t0;
+                    waiting[slot] = true;
+                    pending += 1;
+                }
+            }
+            None => {}
+        }
+    }
+
+    if pending == 0 {
+        return results;
+    }
+
+    let deadline = monotonic_ms().saturating_add(timeout_ms.max(50));
+    let mut rx_buf = [0u8; 256];
+
+    while pending > 0 {
+        let now = monotonic_ms();
+        if now >= deadline {
+            break;
+        }
+        let mut pfds = [pollfd::default(); 2];
+        let mut is_v6_fd = [false; 2];
+        let mut nfds = 0usize;
+
+        if let Some((ref fd, _)) = v4_sock {
+            pfds[nfds] = pollfd {
+                fd: fd.raw(),
+                events: POLLIN,
+                revents: 0,
+            };
+            is_v6_fd[nfds] = false;
+            nfds += 1;
+        }
+        if let Some((ref fd, _)) = v6_sock {
+            pfds[nfds] = pollfd {
+                fd: fd.raw(),
+                events: POLLIN,
+                revents: 0,
+            };
+            is_v6_fd[nfds] = true;
+            nfds += 1;
+        }
+
+        let rem_ms = deadline.saturating_sub(now).min(i32::MAX as u64) as c_int;
+        let rc = unsafe { poll(pfds.as_mut_ptr(), nfds as c_ulong, rem_ms) };
+        if rc < 0 {
+            if io::Error::last_os_error().raw_os_error() == Some(EINTR) {
+                continue;
+            }
+            break;
+        }
+        if rc == 0 {
+            continue;
+        }
+
+        for i in 0..nfds {
+            if (pfds[i].revents & (POLLIN | POLLERR | POLLHUP)) == 0 {
+                continue;
+            }
+            if !is_v6_fd[i] {
+                let Some((ref fd, is_raw_v4)) = v4_sock else {
+                    continue;
+                };
+                loop {
+                    let mut src = OsSockAddrIn::new(Ipv4Addr::UNSPECIFIED, 0);
+                    let mut addrlen = std::mem::size_of::<OsSockAddrIn>() as socklen_t;
+                    let got = unsafe {
+                        recvfrom(
+                            fd.raw(),
+                            rx_buf.as_mut_ptr() as *mut c_void,
+                            rx_buf.len(),
+                            0,
+                            &mut src as *mut OsSockAddrIn as *mut c_void,
+                            &mut addrlen,
+                        )
+                    };
+                    if got <= 0 {
+                        break;
+                    }
+                    let t_recv = monotonic_ns();
+                    if let Some(slot) = match_icmp_echo_reply(
+                        &rx_buf[..got as usize],
+                        false,
+                        is_raw_v4,
+                        ident,
+                        magic,
+                        n,
+                    ) {
+                        if waiting[slot] && parsed_ips[slot] == Some(IpAddr::V4(src.ip())) {
+                            let rtt_ms = (t_recv.saturating_sub(send_ns[slot]) as f64) / 1_000_000.0;
+                            results[slot].2 = Some(rtt_ms);
+                            waiting[slot] = false;
+                            pending = pending.saturating_sub(1);
+                        }
+                    }
+                }
+            } else {
+                let Some((ref fd, _)) = v6_sock else {
+                    continue;
+                };
+                loop {
+                    let mut src = OsSockAddrIn6::new(Ipv6Addr::UNSPECIFIED, 0);
+                    let mut addrlen = std::mem::size_of::<OsSockAddrIn6>() as socklen_t;
+                    let got = unsafe {
+                        recvfrom(
+                            fd.raw(),
+                            rx_buf.as_mut_ptr() as *mut c_void,
+                            rx_buf.len(),
+                            0,
+                            &mut src as *mut OsSockAddrIn6 as *mut c_void,
+                            &mut addrlen,
+                        )
+                    };
+                    if got <= 0 {
+                        break;
+                    }
+                    let t_recv = monotonic_ns();
+                    if let Some(slot) = match_icmp_echo_reply(
+                        &rx_buf[..got as usize],
+                        true,
+                        false,
+                        ident,
+                        magic,
+                        n,
+                    ) {
+                        if waiting[slot] && parsed_ips[slot] == Some(IpAddr::V6(src.ip())) {
+                            let rtt_ms = (t_recv.saturating_sub(send_ns[slot]) as f64) / 1_000_000.0;
+                            results[slot].2 = Some(rtt_ms);
+                            waiting[slot] = false;
+                            pending = pending.saturating_sub(1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    results
+}
+
+/// Concurrent single-thread non-blocking ICMP 4-target latency radar (cached 12s, zero forks, zero threads).
 pub fn fetch_latency_radar_json(sysroot: Option<&Path>) -> String {
     if sysroot.is_some() {
         return "{\"targets\":[]}".to_string();
     }
-    static CACHE: OnceLock<Mutex<TtlCache<String>>> = OnceLock::new();
-    cached_string(&CACHE, 12_000, || {
+    cached_string(&LATENCY_RADAR_CACHE, 12_000, || {
         let addrs = fetch_live_iface_addrs(None);
         let dev_text = fs::read_to_string("/proc/net/dev").unwrap_or_default();
         let rt_text = fs::read_to_string("/proc/net/route").unwrap_or_default();
@@ -1239,7 +1825,7 @@ pub fn fetch_latency_radar_json(sysroot: Option<&Path>) -> String {
                 None
             });
         let has_xfrm = Path::new("/sys/class/net/xfrm0").exists();
-        let mut specs: Vec<(&'static str, String)> = Vec::new();
+        let mut specs: Vec<(&'static str, String)> = Vec::with_capacity(4);
         if let Some(gw) = wan_gw {
             specs.push(("宽带网关", gw));
         }
@@ -1251,30 +1837,19 @@ pub fn fetch_latency_radar_json(sysroot: Option<&Path>) -> String {
             specs.push(("Cloudflare", "1.1.1.1".to_string()));
         }
 
-        let handles: Vec<_> = specs
-            .into_iter()
-            .map(|(label, ip)| {
-                std::thread::spawn(move || {
-                    let rtt = ping_once_ms(&ip);
-                    (label, ip, rtt)
-                })
-            })
-            .collect();
-
+        let probed = probe_icmp_targets_once(&specs, 1000);
         let mut out = String::from("{\"targets\":[");
-        for (i, h) in handles.into_iter().enumerate() {
-            if let Ok((label, ip, rtt)) = h.join() {
-                if i > 0 {
-                    out.push(',');
-                }
-                match rtt {
-                    Some(ms) => out.push_str(&format!(
-                        "{{\"label\":\"{label}\",\"host\":\"{ip}\",\"ok\":true,\"rtt_ms\":{ms:.2}}}"
-                    )),
-                    None => out.push_str(&format!(
-                        "{{\"label\":\"{label}\",\"host\":\"{ip}\",\"ok\":false,\"rtt_ms\":null}}"
-                    )),
-                }
+        for (i, (label, ip, rtt)) in probed.into_iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            match rtt {
+                Some(ms) => out.push_str(&format!(
+                    "{{\"label\":\"{label}\",\"host\":\"{ip}\",\"ok\":true,\"rtt_ms\":{ms:.2}}}"
+                )),
+                None => out.push_str(&format!(
+                    "{{\"label\":\"{label}\",\"host\":\"{ip}\",\"ok\":false,\"rtt_ms\":null}}"
+                )),
             }
         }
         out.push_str("]}");
@@ -1498,6 +2073,60 @@ usb0: 900 9 0 0 0 0 0 0 900 9 0 0 0 0 0 0
         assert!(is_optical_bridge_active("config interface 'wan_bridge'\n\toption proto 'none'\n\toption auto '1'\n", false));
         assert!(!is_optical_bridge_active("config interface 'wan_bridge'\n\toption disabled '1'\n", false));
         assert!(is_optical_bridge_active("", true));
+    }
+
+    #[test]
+    fn native_icmp_checksum_echo_matching_and_graceful_loopback_probe() {
+        let magic = 0x1122_3344_5566_7788u64;
+        let req = build_icmp_echo_packet(ICMP_ECHO_REQUEST, 0x1234, 3, magic, 2);
+        assert_eq!(req.len(), 64);
+        // RFC 1071 invariant: checksum computed over packet including its checksum field == 0
+        assert_eq!(icmp_rfc1071_checksum(&req), 0);
+
+        // Bare SOCK_DGRAM Echo Reply (type 0)
+        let mut bare_rep = req;
+        bare_rep[0] = ICMP_ECHO_REPLY;
+        bare_rep[2] = 0;
+        bare_rep[3] = 0;
+        let cs = icmp_rfc1071_checksum(&bare_rep);
+        bare_rep[2..4].copy_slice_or_assign(cs);
+        assert_eq!(
+            match_icmp_echo_reply(&bare_rep, false, false, 0x9999, magic, 4),
+            Some(2)
+        );
+
+        // IPv4-prefixed SOCK_RAW Echo Reply (0x45 20B IPv4 header + 64B ICMP)
+        let mut raw_rep = Vec::with_capacity(84);
+        raw_rep.push(0x45);
+        raw_rep.resize(20, 0);
+        raw_rep.extend_from_slice(&bare_rep);
+        assert_eq!(
+            match_icmp_echo_reply(&raw_rep, false, true, 0x1234, magic, 4),
+            Some(2)
+        );
+        assert_eq!(
+            match_icmp_echo_reply(&raw_rep, false, true, 0x9999, magic, 4),
+            None
+        );
+
+        // Live probe against loopback + invalid host never panics (gracefully degrades if EPERM).
+        let specs = [
+            ("loop4", "127.0.0.1".to_string()),
+            ("loop6", "::1".to_string()),
+            ("bad", "not-an-ip".to_string()),
+        ];
+        let out = probe_icmp_targets_once(&specs, 120);
+        assert_eq!(out.len(), 3);
+        assert!(out[2].2.is_none());
+    }
+
+    trait CopyTwoBytes {
+        fn copy_slice_or_assign(&mut self, val: u16);
+    }
+    impl CopyTwoBytes for [u8] {
+        fn copy_slice_or_assign(&mut self, val: u16) {
+            self.copy_from_slice(&val.to_be_bytes());
+        }
     }
 
 }

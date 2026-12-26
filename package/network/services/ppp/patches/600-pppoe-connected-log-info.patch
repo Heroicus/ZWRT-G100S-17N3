@@ -1,0 +1,16 @@
+Subject: [PATCH] pppoe: log normal session establishment at LOG_INFO instead of LOG_WARNING
+
+Successful PPPoE session connection is an informational lifecycle event,
+not a warning condition. Use info() instead of warn().
+---
+--- a/pppd/plugins/pppoe/plugin.c
++++ b/pppd/plugins/pppoe/plugin.c
+@@ -244,7 +244,7 @@ PPPOEConnectDevice(void)
+ 	    (unsigned) conn->peerEth[3],
+ 	    (unsigned) conn->peerEth[4],
+ 	    (unsigned) conn->peerEth[5]);
+-    warn("Connected to %s via interface %s", remote_number, conn->ifName);
++    info("Connected to %s via interface %s", remote_number, conn->ifName);
+     ppp_set_remote_number(remote_number);
+ 
+     ppp_script_setenv("MACREMOTE", remote_number, 0);

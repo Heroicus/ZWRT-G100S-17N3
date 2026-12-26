@@ -40,7 +40,7 @@ hwclock_save(){
 find_max_time() {
 	local file newest
 
-	for file in $( find /etc -type f ) ; do
+	for file in $( find /etc/.last_saved_time /etc/config /etc/backup /etc/ferro -type f 2>/dev/null ) ; do
 		[ -z "$newest" -o "$newest" -ot "$file" ] && newest=$file
 	done
 	[ "$newest" ] && date -r "$newest" +%s

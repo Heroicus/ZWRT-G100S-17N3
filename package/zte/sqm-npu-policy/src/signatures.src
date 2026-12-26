@@ -37,7 +37,7 @@ sig cloud_game udp 0 47998-48010 - q1 - - # 云游戏串流
 #class 实时通话 @q0
 5091 Apple通话:[udp;;16384-16402;;;][;;;facetime.apple.com;;]
 sig im_voip_udp udp 0 16285 - q0 - - # 即时音视频通话
-sig stun_rtc_udp udp 0 3478-3479 - q0 - - # 实时音视频通话
+sig stun_rtc_udp udp 0 3478-3479 - q2 - - # 实时音视频通话
 
 #class 办公协作 @q1
 5401 飞书:[;;;feishu.cn,feishu.net,larksuite.com,larkoffice.com,feishucdn.com,bytelark.com,feishuapp.cn,feishuapp.com,feishuapp-cdn.net,feishudoc.cn,feishudoc.com,feishuhuiyi.cn,feishuhuiyi.com,feishuimg.com,feishukacdn.com,feishumeetings.cn,feishumeetings.com,feishuoffice.cn,feishuoffice.com,feishupkg.com,feishuvc.cn,feishuvc.com,getfeishu.cn,getfeishu.com,larksuitecdn.com;;]

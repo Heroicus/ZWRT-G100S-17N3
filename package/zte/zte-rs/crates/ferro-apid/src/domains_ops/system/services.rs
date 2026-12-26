@@ -5,8 +5,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use zte_sys::json::JsonWriter;
+use zte_sys::libc_ffi::monotonic_ms;
 
 use super::super::shared::{
     find_live_uci_section_ref, is_live_openwrt_sysroot, read_ttyd_uci_enabled, run_uci_cmd,
@@ -118,6 +120,46 @@ const SERVICE_PROC_ALIASES: [(&str, &str); 10] = [
 ];
 
 const UBUS_SOCK_PATH: &str = "/var/run/ubus/ubus.sock";
+const TTL_SYSTEM_SERVICES_MS: u64 = 3_000;
+
+struct ServicesTtlCache {
+    fetched_ms: u64,
+    value: Option<String>,
+}
+
+impl ServicesTtlCache {
+    const fn new() -> Self {
+        Self {
+            fetched_ms: 0,
+            value: None,
+        }
+    }
+}
+
+static CACHE_SYSTEM_SERVICES: OnceLock<Mutex<ServicesTtlCache>> = OnceLock::new();
+
+pub(crate) fn invalidate_system_services_cache() {
+    if let Some(mtx) = CACHE_SYSTEM_SERVICES.get() {
+        let mut g = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        g.fetched_ms = 0;
+        g.value = None;
+    }
+}
+
+fn cached_live_services_json(ttl_ms: u64, fetcher: impl FnOnce() -> String) -> String {
+    let mtx = CACHE_SYSTEM_SERVICES.get_or_init(|| Mutex::new(ServicesTtlCache::new()));
+    let mut g = mtx.lock().unwrap_or_else(|e| e.into_inner());
+    let now = monotonic_ms();
+    if let Some(ref cached) = g.value {
+        if now.saturating_sub(g.fetched_ms) < ttl_ms {
+            return cached.clone();
+        }
+    }
+    let fresh = fetcher();
+    g.fetched_ms = monotonic_ms();
+    g.value = Some(fresh.clone());
+    fresh
+}
 
 /// Parse the JSON output of `ubus call service list` into `service_name -> running`.
 /// A service is marked running when at least one entry in its `"instances"` object has
@@ -666,10 +708,10 @@ fn apply_optional_plugin_action_live(
     }
 }
 
-pub fn handle_system_services_get(
+fn build_system_services_json(
     sysroot: Option<&Path>,
     board: &BoardCapabilities,
-) -> HttpResponse {
+) -> String {
     let init_dir = resolve_in_sysroot(sysroot, "/etc/init.d");
     let mut names = Vec::new();
     if let Ok(rd) = fs::read_dir(&init_dir) {
@@ -766,7 +808,21 @@ pub fn handle_system_services_get(
     w.key("receipt");
     receipt.write_json(&mut w);
     w.end_obj();
-    HttpResponse::json(200, w.into_string())
+    w.into_string()
+}
+
+pub fn handle_system_services_get(
+    sysroot: Option<&Path>,
+    board: &BoardCapabilities,
+) -> HttpResponse {
+    let body = if sysroot.is_none() {
+        cached_live_services_json(TTL_SYSTEM_SERVICES_MS, || {
+            build_system_services_json(None, board)
+        })
+    } else {
+        build_system_services_json(sysroot, board)
+    };
+    HttpResponse::json(200, body)
 }
 
 pub fn handle_system_service_action(
@@ -871,6 +927,7 @@ pub fn handle_system_service_action(
     } else {
         (0, "accepted", String::new())
     };
+    invalidate_system_services_cache();
 
     let receipt = build_write_receipt(
         board,
@@ -1085,5 +1142,41 @@ mod running_state_tests {
             None
         );
         assert!(ops_idle.events.is_empty());
+    }
+
+    #[test]
+    fn services_ttl_cache_hits_within_3s_and_invalidates_on_action() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        invalidate_system_services_cache();
+        let calls = AtomicUsize::new(0);
+        let first = cached_live_services_json(TTL_SYSTEM_SERVICES_MS, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            "{\"services\":[{\"name\":\"a\"}]}".to_string()
+        });
+        let second = cached_live_services_json(TTL_SYSTEM_SERVICES_MS, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            "{\"services\":[{\"name\":\"b\"}]}".to_string()
+        });
+        assert_eq!(first, "{\"services\":[{\"name\":\"a\"}]}");
+        assert_eq!(second, first);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let dir = tmp_dir("sys_svc_cache_inv");
+        let sysroot = dir.join("sys");
+        fs::create_dir_all(sysroot.join("etc/init.d")).unwrap();
+        fs::write(sysroot.join("etc/init.d/cron"), "#!/bin/sh\n").unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+        let act = handle_system_service_action("cron", "restart", Some(&sysroot), &board, "req-1");
+        assert_eq!(act.status, 200);
+
+        let third = cached_live_services_json(TTL_SYSTEM_SERVICES_MS, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            "{\"services\":[{\"name\":\"b\"}]}".to_string()
+        });
+        assert_eq!(third, "{\"services\":[{\"name\":\"b\"}]}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        invalidate_system_services_cache();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

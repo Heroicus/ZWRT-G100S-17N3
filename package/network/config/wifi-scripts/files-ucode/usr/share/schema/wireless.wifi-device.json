@@ -205,100 +205,76 @@
 			"default": true
 		},
 		"he_mu_edca_ac_be_aci": {
-			"type": "number",
-			"default": 0
+			"type": "number"
 		},
 		"he_mu_edca_ac_be_aifsn": {
-			"type": "number",
-			"default": 8
+			"type": "number"
 		},
 		"he_mu_edca_ac_be_ecwmax": {
-			"type": "number",
-			"default": 10
+			"type": "number"
 		},
 		"he_mu_edca_ac_be_ecwmin": {
-			"type": "number",
-			"default": 9
+			"type": "number"
 		},
 		"he_mu_edca_ac_be_timer": {
-			"type": "number",
-			"default": 255
+			"type": "number"
 		},
 		"he_mu_edca_ac_bk_aci": {
-			"type": "number",
-			"default": 1
+			"type": "number"
 		},
 		"he_mu_edca_ac_bk_aifsn": {
-			"type": "number",
-			"default": 15
+			"type": "number"
 		},
 		"he_mu_edca_ac_bk_ecwmax": {
-			"type": "number",
-			"default": 10
+			"type": "number"
 		},
 		"he_mu_edca_ac_bk_ecwmin": {
-			"type": "number",
-			"default": 9
+			"type": "number"
 		},
 		"he_mu_edca_ac_bk_timer": {
-			"type": "number",
-			"default": 255
+			"type": "number"
 		},
 		"he_mu_edca_ac_vi_aci": {
-			"type": "number",
-			"default": 2
+			"type": "number"
 		},
 		"he_mu_edca_ac_vi_aifsn": {
-			"type": "number",
-			"default": 5
+			"type": "number"
 		},
 		"he_mu_edca_ac_vi_ecwmax": {
-			"type": "number",
-			"default": 7
+			"type": "number"
 		},
 		"he_mu_edca_ac_vi_ecwmin": {
-			"type": "number",
-			"default": 5
+			"type": "number"
 		},
 		"he_mu_edca_ac_vi_timer": {
-			"type": "number",
-			"default": 255
+			"type": "number"
 		},
 		"he_mu_edca_ac_vo_aci": {
-			"type": "number",
-			"default": 3
+			"type": "number"
 		},
 		"he_mu_edca_ac_vo_aifsn": {
-			"type": "number",
-			"default": 5
+			"type": "number"
 		},
 		"he_mu_edca_ac_vo_ecwmax": {
-			"type": "number",
-			"default": 7
+			"type": "number"
 		},
 		"he_mu_edca_ac_vo_ecwmin": {
-			"type": "number",
-			"default": 5
+			"type": "number"
 		},
 		"he_mu_edca_ac_vo_timer": {
-			"type": "number",
-			"default": 255
+			"type": "number"
 		},
 		"he_mu_edca_qos_info_param_count": {
-			"type": "number",
-			"default": 0
+			"type": "number"
 		},
 		"he_mu_edca_qos_info_q_ack": {
-			"type": "number",
-			"default": 0
+			"type": "number"
 		},
 		"he_mu_edca_qos_info_queue_request": {
-			"type": "number",
-			"default": 0
+			"type": "number"
 		},
 		"he_mu_edca_qos_info_txop_request": {
-			"type": "number",
-			"default": 0
+			"type": "number"
 		},
 		"he_oper_centr_freq_seg0_idx": {
 			"description": "",

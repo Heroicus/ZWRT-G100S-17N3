@@ -784,7 +784,7 @@ export async function renderMeshTab(ctx) {
     host.appendChild(crd(topoHead, cls('stack', topoSlot,
       h('div', { class: 'spread', style: { gap: '8px', flexWrap: 'wrap', paddingTop: '8px', borderTop: '1px solid var(--line)' } },
         bandBar || h('span', { class: 'hint' }, localIsAgent ? '当前本机为子节点 (Agent)，上游主控为只读视图。' : '点击节点可设置房间标签、查看回程速率/终端或执行定位与解绑。'),
-        row(8, syncB, !isPrpl && !localIsAgent ? btn('+ 手动纳管', 'btn-sm', ro, () => adoptDlg(ctx, null, aCfg, ro, load)) : null, btn('刷新拓扑', 'btn-sm', false, load))
+        row(8, syncB, !isPrpl && !localIsAgent ? btn('+ 手动纳管', 'btn-sm', ro, () => adoptDlg(ctx, null, aCfg, ro, load)) : null)
       )
     )));
 
@@ -902,7 +902,7 @@ export async function renderMeshTab(ctx) {
       },
     },
       instB ? h('div', { class: 'ota-box ota-box-hi spread', style: { gap: '12px' } }, h('div', { class: 'stack', style: { gap: '3px' } }, h('strong', { style: { color: 'var(--accent)' } }, 'prplMesh EasyMesh 插件未安装（按需下载）'), h('span', { class: 'hint' }, '内置 ZMesh 可直接启用；需 EasyMesh 异品牌组网可一键安装。')), instB) : null,
-      swRow('启用多协议 Mesh 组网', '按需拉起所选引擎，停用时不占内存', enC),
+      swRow('启用多协议 Mesh 组网', '按需启动所选组网引擎，自动同步子节点无线配置', enC),
       cls('grid-3', fld('组网引擎', archS), fld('节点角色', roleS), fld('回程策略', bhS)),
       swRow('双频合一 (Smart Connect)', '关闭后可独立配置 2.4G / 5G 同步网络', scC),
       wifiGrid,

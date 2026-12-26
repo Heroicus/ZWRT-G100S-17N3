@@ -205,6 +205,7 @@ pub fn load_factory_info(force_refresh: bool) -> Result<FactoryInfo, i32> {
                             let p2 = format!("{mnt_dir}/paramtag");
                             res = parse_paramtag_file(&p2);
                         }
+                        cache_bosa_calib_from_mount(Path::new(&mnt_dir), &idx_name, matched_part);
                         let _ = umount_path(&mnt_dir);
                     }
                     let _ = fs::remove_dir(&mnt_dir);
@@ -229,6 +230,87 @@ pub fn load_factory_info(force_refresh: bool) -> Result<FactoryInfo, i32> {
     fill_fallback_hw_ver(&mut out);
     save_factory_cache(&cache_path, &out);
     Ok(out)
+}
+
+pub const ZTE_PON_CALIB_CACHE_DIR: &str = "/tmp/.zte-pon-calib-cache";
+const MAX_CACHED_CALIB_FILE_BYTES: u64 = 64 * 1024;
+
+fn is_cacheable_calib_filename(fname: &str) -> bool {
+    let lower = fname.to_ascii_lowercase();
+    fname == "BOB_CHIP_SELECT"
+        || fname.ends_with("_MCU_MODE")
+        || lower == "bob.cfg"
+        || lower == "config.txt"
+        || lower.ends_with(".ini")
+        || (lower.starts_with("bob") && lower.ends_with(".bin"))
+        || ((lower.starts_with("gn28l") || lower.starts_with("gn25l")) && lower.ends_with(".bin"))
+        || ((fname.starts_with("A2_") || fname.starts_with("Table_")) && lower.ends_with(".txt"))
+}
+
+/// Opportunistically cache small (`<= 64 KiB`) BOSA calibration files into
+/// `/tmp/.zte-pon-calib-cache/` during `S15zte-pon-mac`'s initial `mtdblock3` mount
+/// so `S45zte-pond` (`zte-pon-calibrate`) completes with zero secondary JFFS2 mounts.
+pub fn cache_bosa_calib_from_mount(mnt_root: &Path, part_idx: &str, part_name: &str) {
+    const SUBDIRS: &[&str] = &[
+        "",
+        "bob",
+        "GN28L95_datas",
+        "GN28L95_datas_backup",
+        "GN28L97_datas",
+        "GN28L97_datas_backup",
+        "UX3361",
+        "UX3360",
+        "GN28L95",
+        "GN28L97",
+    ];
+    let cache_root = sysfs::resolve_path(ZTE_PON_CALIB_CACHE_DIR);
+    let mut copied = 0usize;
+    for &sub in SUBDIRS {
+        let src_dir = if sub.is_empty() {
+            mnt_root.to_path_buf()
+        } else {
+            mnt_root.join(sub)
+        };
+        let Ok(entries) = fs::read_dir(&src_dir) else {
+            continue;
+        };
+        for ent in entries.flatten() {
+            let fname_os = ent.file_name();
+            let Some(fname) = fname_os.to_str() else {
+                continue;
+            };
+            if fname.starts_with('.') || !is_cacheable_calib_filename(fname) {
+                continue;
+            }
+            let path = ent.path();
+            let Ok(md) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !md.file_type().is_file() || md.len() == 0 || md.len() > MAX_CACHED_CALIB_FILE_BYTES
+            {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let dst_dir = if sub.is_empty() {
+                cache_root.clone()
+            } else {
+                cache_root.join(sub)
+            };
+            if fs::create_dir_all(&dst_dir).is_ok()
+                && fs::write(dst_dir.join(fname), &bytes).is_ok()
+            {
+                copied += 1;
+            }
+        }
+    }
+    if copied > 0 {
+        let _ = fs::write(
+            cache_root.join(".part_meta"),
+            format!("{part_idx}\n{part_name}\n"),
+        );
+    }
 }
 
 fn detect_pon_netdev() -> Option<String> {

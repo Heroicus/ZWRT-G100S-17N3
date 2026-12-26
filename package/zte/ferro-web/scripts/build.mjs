@@ -27,6 +27,7 @@ const FIRST_SCREEN_REL_PATHS = new Set([
   'lib/client-access.js',
   'lib/icons.js',
   'lib/app-icons-map.js',
+  'lib/fx-engine.js',
   'lib/store.js',
   'lib/api.js',
   'lib/sse.js',

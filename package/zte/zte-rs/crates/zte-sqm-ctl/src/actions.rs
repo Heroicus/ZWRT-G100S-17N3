@@ -2961,9 +2961,9 @@ mod pass3_actions_tests {
             snap: Mutex::new(zte_npu_sqm_snap_req::default()),
             stderr: Mutex::new(String::new()),
         };
-        sync_dnsmasq_sets(&dns_io, true, Some("nftset=/a.test/4#inet#zte_sqm#zte_q14\n"));
-        sync_dnsmasq_sets(&dns_io, true, Some("nftset=/a.test/4#inet#zte_sqm#zte_q14\n")); // unchanged
-        sync_dnsmasq_sets(&dns_io, true, Some("nftset=/b.test/4#inet#zte_sqm#zte_q14\n")); // modified
+        sync_dnsmasq_sets(&dns_io, true, Some("nftset=/a.test/4#inet#zte_sqm#zte_app_block4\n"));
+        sync_dnsmasq_sets(&dns_io, true, Some("nftset=/a.test/4#inet#zte_sqm#zte_app_block4\n")); // unchanged
+        sync_dnsmasq_sets(&dns_io, true, Some("nftset=/b.test/4#inet#zte_sqm#zte_app_block4\n")); // modified
         sync_dnsmasq_sets(&dns_io, false, None); // deleted
         let calls = dns_io.dns_calls.lock().unwrap().clone();
         assert_eq!(

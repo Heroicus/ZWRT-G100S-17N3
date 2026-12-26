@@ -6,6 +6,7 @@ list_zx_netdevs() {
 	local p
 	for p in \
 		/sys/bus/platform/drivers/zx279133-eth/*/net/* \
+		/sys/bus/platform/drivers/zx279133-ge/*/net/* \
 		/sys/bus/platform/drivers/zx279133-sg351-ge/*/net/* \
 		/sys/bus/platform/drivers/zx279133-pon/*/net/*; do
 		[ -d "$p" ] && printf '%s\n' "${p##*/}"

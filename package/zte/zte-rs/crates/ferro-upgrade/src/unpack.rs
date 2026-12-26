@@ -235,7 +235,13 @@ where
                 if norm_path == "etc/shadow" {
                     safe_mode = 0o600;
                 }
-                write_entry_atomic(&dest, &mut entry, safe_mode, hdr.mtime)?;
+                write_entry_atomic(
+                    &dest,
+                    &mut entry,
+                    safe_mode,
+                    hdr.mtime,
+                    opts.mode != UnpackMode::Preinit,
+                )?;
                 extracted_files += 1;
                 extracted_paths.insert(norm_path);
             }
@@ -336,6 +342,7 @@ fn write_entry_atomic<R: Read>(
     reader: &mut R,
     mode: u32,
     mtime: u64,
+    sync_each_file: bool,
 ) -> Result<(), String> {
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     let fname = dest
@@ -363,7 +370,9 @@ fn write_entry_atomic<R: Read>(
             }
             file.write_all(&buf[..n])?;
         }
-        file.sync_all()?;
+        if sync_each_file {
+            file.sync_all()?;
+        }
         Ok(())
     })();
 
@@ -395,7 +404,9 @@ fn write_entry_atomic<R: Read>(
             dest.display()
         ));
     }
-    let _ = sync_dir(parent);
+    if sync_each_file {
+        let _ = sync_dir(parent);
+    }
     Ok(())
 }
 

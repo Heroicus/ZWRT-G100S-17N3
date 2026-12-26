@@ -1,23 +1,22 @@
 Subject: [PATCH] mt7996: arbitrate per-link MLO PS and track drained readmission
 
-Prefer fresh PS_SYNC bitmap state to stale RX fallback. Keep host wake
-synchronous and the retry budget on the association, not a reusable vport.
+Keep host wake synchronous on verified unicast PM=0 data frames without
+40 ms wake suppression, restrict RX PM=1 fallback to links that have not
+yet received firmware PS_SYNC events, and keep the retry budget on the
+association rather than a reusable vport.
 
 --- a/mt7996/mt7996.h
 +++ b/mt7996/mt7996.h
-@@ -268,6 +268,11 @@
+@@ -268,6 +268,8 @@
  	atomic_t woe_ps_not_mlo;
  	atomic_t woe_ps_twt;
  	spinlock_t woe_ps_lock;
-+	unsigned long woe_sync_at;
-+	bool woe_sync_valid;
-+	bool woe_rx_deferred;
 +	bool woe_retry;
 +	unsigned long woe_retry_due;
  	bool woe_pm_fallback;
  	bool woe_rx_ps;
  	unsigned long rx_pm_at;
-@@ -305,6 +310,7 @@
+@@ -305,6 +307,7 @@
  	u8 woe_auth_bssid[ETH_ALEN];
  	u8 woe_auth_bss;
  	bool woe_mlo_pending;
@@ -25,16 +24,15 @@ synchronous and the retry budget on the association, not a reusable vport.
  	u8 woe_setup_id;
  	u16 woe_setup_wcid;
  	u32 woe_link_gen;
-@@ -486,6 +492,8 @@
+@@ -486,6 +489,7 @@
  	atomic_t woe_ps_uni[3];
  	atomic_t woe_ps_ext5;
  	atomic_t woe_ps_bad;
 +	atomic_t woe_wake_suppressed;
-+	struct timer_list woe_ps_timer;
  	struct mt7996_ps_frame_stats woe_ps_frame;
  	struct mt7996_woe_rate_stats woe_rate;
  	struct wiphy_work woe_rekey_work;
-@@ -957,8 +965,18 @@
+@@ -957,8 +961,15 @@
  void mt7996_mac_dump_work(struct work_struct *work);
  void mt7996_woe_ps_binding(struct mt7996_dev *dev,
  			    struct mt7996_sta_link *link, bool bound);
@@ -42,10 +40,7 @@ synchronous and the retry budget on the association, not a reusable vport.
 +	MT7996_PS_RX,
 +	MT7996_PS_MCU,
 +	MT7996_PS_BITMAP,
-+	MT7996_PS_EXPIRE,
 +};
-+
-+void mt7996_mac_ps_expire(struct timer_list *timer);
 +
  void mt7996_mac_ps_update(struct mt7996_dev *dev,
 -			   struct mt7996_sta_link *link, bool asleep, bool from_mcu);
@@ -54,35 +49,9 @@ synchronous and the retry budget on the association, not a reusable vport.
  void mt7996_sta_sync_mlo_ps(struct mt7996_dev *dev, struct ieee80211_sta *sta);
  void mt7996_mac_sta_rc_work(struct work_struct *work);
  void mt7996_woe_rekey_work(struct wiphy *wiphy, struct wiphy_work *work);
---- a/mt7996/init.c
-+++ b/mt7996/init.c
-@@ -1746,6 +1746,7 @@
- 	dev->mt76.phy.priv = &dev->phy;
- 	INIT_WORK(&dev->rc_work, mt7996_mac_sta_rc_work);
- 	wiphy_work_init(&dev->woe_rekey_work, mt7996_woe_rekey_work);
-+	timer_setup(&dev->woe_ps_timer, mt7996_mac_ps_expire, 0);
- 	INIT_DELAYED_WORK(&dev->mphy.mac_work, mt7996_mac_work);
- 	INIT_LIST_HEAD(&dev->sta_rc_list);
- 	INIT_LIST_HEAD(&dev->twt_list);
-@@ -1801,6 +1802,7 @@
- 	return 0;
- 
- error:
-+	timer_shutdown_sync(&dev->woe_ps_timer);
- 	cancel_work_sync(&dev->init_work);
- 
- 	return ret;
-@@ -1808,6 +1810,7 @@
- 
- void mt7996_unregister_device(struct mt7996_dev *dev)
- {
-+	timer_shutdown_sync(&dev->woe_ps_timer);
- 	if (mt76_zte_woe_active(&dev->mt76)) {
- 		dev->recovery.hw_init_done = false;
- 		cancel_work_sync(&dev->dump_work);
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
-@@ -682,18 +682,11 @@
+@@ -686,18 +686,11 @@
  		return;
  
  	msta = (void *)sta->drv_priv;
@@ -104,7 +73,7 @@ synchronous and the retry budget on the association, not a reusable vport.
  	if (!msta->woe_rekey_allowed || msta->deflink.woe_vport ||
  	    !msta->deflink.woe_ptk_ready)
  		return;
-@@ -718,6 +711,16 @@
+@@ -722,6 +715,16 @@
  	ieee80211_iter_keys(mt76_hw(dev), NULL, mt7996_woe_rekey_iter, dev);
  }
  
@@ -121,7 +90,7 @@ synchronous and the retry budget on the association, not a reusable vport.
  static int mt7996_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
  			  struct ieee80211_vif *vif, struct ieee80211_sta *sta,
  			  struct ieee80211_key_conf *key)
-@@ -736,7 +739,7 @@
+@@ -740,7 +743,7 @@
  
  		if (sta->mlo && (msta->woe_mlo_pending || msta->deflink.woe_vport))
  			msta->woe_setup_id = IEEE80211_LINK_UNSPECIFIED;
@@ -130,17 +99,15 @@ synchronous and the retry budget on the association, not a reusable vport.
  		if (!sta->mlo && msta->woe_rekey_allowed && !key->keyidx &&
  		    key->link_id < 0 && !(key->flags & IEEE80211_KEY_FLAG_NO_AUTO_TX))
  			rekey = msta;
-@@ -1295,6 +1298,9 @@
+@@ -1299,6 +1302,7 @@
  	atomic_set(&msta_link->woe_ps_not_mlo, 0);
  	atomic_set(&msta_link->woe_ps_twt, 0);
  	spin_lock_init(&msta_link->woe_ps_lock);
-+	msta_link->woe_sync_valid = false;
-+	msta_link->woe_rx_deferred = false;
 +	msta_link->woe_retry = false;
  	msta_link->woe_pm_fallback = false;
  	msta_link->woe_rx_ps = false;
  	clear_bit(MT_WCID_FLAG_PS, &msta_link->wcid.flags);
-@@ -1482,7 +1488,7 @@
+@@ -1486,7 +1490,7 @@
  	int ret;
  
  	msta->woe_rekey_allowed = false;
@@ -148,8 +115,8 @@ synchronous and the retry budget on the association, not a reusable vport.
 +	mt7996_cancel_mlo_retry(dev, msta);
  	if (rem)
  		msta->woe_setup_id = IEEE80211_LINK_UNSPECIFIED;
- 	if ((sta->mlo || ieee80211_vif_is_mld(vif)) && msta->deflink.woe_vport) {
-@@ -1525,6 +1531,7 @@
+ 	if (msta->deflink.woe_vport) {
+@@ -1529,6 +1533,7 @@
  	msta->deflink_id = IEEE80211_LINK_UNSPECIFIED;
  	msta->seclink_id = IEEE80211_LINK_UNSPECIFIED;
  	spin_lock_init(&msta->mlo_ps_lock);
@@ -157,16 +124,7 @@ synchronous and the retry budget on the association, not a reusable vport.
  	msta->vif = mvif;
  	msta->woe_mlo_pending = false;
  	msta->woe_setup_id = IEEE80211_LINK_UNSPECIFIED;
-@@ -1628,6 +1635,8 @@
- 			spin_lock_bh(&msta_link->woe_ps_lock);
- 			msta_link->woe_pm_fallback = false;
- 			msta_link->woe_rx_ps = false;
-+			msta_link->woe_sync_valid = false;
-+			WRITE_ONCE(msta_link->woe_rx_deferred, false);
- 			clear_bit(MT_WCID_FLAG_PS, &msta_link->wcid.flags);
- 			clear_bit(MT_WCID_FLAG_PS_DRAIN_THROTTLED,
- 				  &msta_link->wcid.flags);
-@@ -1735,7 +1744,7 @@
+@@ -1731,7 +1736,7 @@
  	 * can arm rekey. Any other transition cancels queued restoration.
  	 */
  	msta->woe_rekey_allowed = false;
@@ -177,19 +135,10 @@ synchronous and the retry budget on the association, not a reusable vport.
  	if (old_state == IEEE80211_STA_NOTEXIST &&
 --- a/mt7996/mac.c
 +++ b/mt7996/mac.c
-@@ -490,6 +490,34 @@
- 		mt76_worker_schedule(&dev->mt76.tx_worker);
+@@ -494,6 +494,25 @@
+ 	}
  }
  
-+/* The bitmap describes one link, not the whole MLD. The lifetime is
-+ * deliberately short: a missing PS_SYNC must not disable RX fallback.
-+ */
-+static bool mt7996_ps_sync_fresh(struct mt7996_sta_link *link)
-+{
-+	return link->woe_sync_valid &&
-+	       jiffies - link->woe_sync_at < msecs_to_jiffies(40);
-+}
-+
 +/* A drained setup link can still report its own PS while its vport
 + * belongs to another association. Never infer PS from a sibling link.
 + */
@@ -212,22 +161,22 @@ synchronous and the retry budget on the association, not a reusable vport.
  /* A bound single-link peer or bound 5 GHz MLO setup WCID can use verified
   * unicast RX PM bits on that link itself. No station pointer is retained.
   * Do not clear a firmware-owned PS bit on unbind, and never infer one MLO
-@@ -509,7 +537,13 @@
+@@ -513,17 +532,22 @@
  				(!sta->mlo || wcid->phy_idx == MT_BAND1) &&
  				!wcid->sta_disabled &&
  				READ_ONCE(link->woe_vport);
--	if (!link->woe_pm_fallback && link->woe_rx_ps) {
 +	if (!link->woe_pm_fallback && mt7996_ps_retry_link(sta, link))
 +		goto out;
-+	/* A deferred clear was accepted on the bound setup link. Resolve
-+	 * it before dropping fallback; a later sleep already cancelled it.
-+	 */
-+	if (!link->woe_pm_fallback && (link->woe_rx_ps || link->woe_rx_deferred)) {
-+		WRITE_ONCE(link->woe_rx_deferred, false);
+ 	if (!link->woe_pm_fallback && link->woe_rx_ps) {
  		link->woe_rx_ps = false;
  		mt76_sta_ps_transition(&dev->mt76, wcid, false);
  		sync_mlo = sta && sta->mlo;
-@@ -520,6 +554,7 @@
+ 	} else if (link->woe_pm_fallback && READ_ONCE(link->rx_pm) == 2 &&
++		   !atomic_read(&link->woe_ps_sleep) &&
++		   !atomic_read(&link->woe_ps_wake) &&
+ 		   !READ_ONCE(link->twt.flowid_mask) &&
+ 		   !test_bit(MT_WCID_FLAG_PS, &wcid->flags)) {
+ 		link->woe_rx_ps = true;
  		mt76_sta_ps_transition(&dev->mt76, wcid, true);
  		sync_mlo = sta && sta->mlo;
  	}
@@ -235,7 +184,7 @@ synchronous and the retry budget on the association, not a reusable vport.
  	spin_unlock_bh(&link->woe_ps_lock);
  	if (sync_mlo)
  		mt7996_sta_sync_mlo_ps(dev, sta);
-@@ -531,30 +566,60 @@
+@@ -535,30 +559,48 @@
   * since this chipset buffers the first outstanding frame in hardware.
   */
  void mt7996_mac_ps_update(struct mt7996_dev *dev,
@@ -249,17 +198,22 @@ synchronous and the retry budget on the association, not a reusable vport.
  	bool was_asleep, sync_mlo = false;
  
  	spin_lock_bh(&link->woe_ps_lock);
-+	if (source == MT7996_PS_EXPIRE && !link->woe_rx_deferred)
-+		goto out;
  	sta = wcid_to_sta(wcid);
  	if (!sta || wcid->sta_disabled || wcid->offchannel ||
  	    mt76_wcid_ptr(dev, wcid->idx) != wcid ||
  	    (asleep && READ_ONCE(link->twt.flowid_mask)))
  		goto out;
  
+-	/* An observation rejected by the host must not toggle WOE either.
+-	 * On MLO peers, RX PM fallback is permitted only for a bound 5 GHz
+-	 * setup link observing frames on that link itself.
 +	/* Serialize the RX cache and firmware invalidation with PS transitions.
 +	 * A pre-wake PM-set must never reappear when the link is rebound.
-+	 */
+ 	 */
+-	if (!from_mcu && (!link->woe_pm_fallback ||
+-			  !READ_ONCE(link->woe_vport) ||
+-			  (sta->mlo && wcid->phy_idx != MT_BAND1)))
+-		goto out;
 +	if (source == MT7996_PS_RX) {
 +		u8 pm = asleep ? 2 : 1;
 +
@@ -267,68 +221,30 @@ synchronous and the retry budget on the association, not a reusable vport.
 +			atomic_inc(&link->rx_pm_changes);
 +		WRITE_ONCE(link->rx_pm, pm);
 +		WRITE_ONCE(link->rx_pm_at, jiffies);
-+	}
 +
- 	/* An observation rejected by the host must not toggle WOE either.
--	 * On MLO peers, RX PM fallback is permitted only for a bound 5 GHz
--	 * setup link observing frames on that link itself.
-+	 * A retry may have relinquished its vport while still asleep.
- 	 */
--	if (!from_mcu && (!link->woe_pm_fallback ||
--			  !READ_ONCE(link->woe_vport) ||
--			  (sta->mlo && wcid->phy_idx != MT_BAND1)))
-+	if (source == MT7996_PS_RX && !mt7996_ps_retry_link(sta, link) &&
-+	    (!link->woe_pm_fallback || !READ_ONCE(link->woe_vport) ||
-+	     (sta->mlo && wcid->phy_idx != MT_BAND1)))
- 		goto out;
-+
-+	WRITE_ONCE(link->woe_rx_deferred, false);
-+	/* A new sleep is immediate. Defer a conflicting clear to the
-+	 * bitmap deadline, not 40 ms after the last RX frame.
-+	 */
-+	if (!from_mcu && sta->mlo && !asleep && mt7996_ps_sync_fresh(link)) {
-+		WRITE_ONCE(link->woe_rx_deferred, true);
-+		timer_reduce(&dev->woe_ps_timer,
-+			     link->woe_sync_at + msecs_to_jiffies(40));
-+		goto out;
++		/* Uplink unicast data with PM=0 wakes immediately.
++		 * RX PM=1 is accepted only as a legacy fallback when this
++		 * link has not yet received any firmware PS_SYNC events.
++		 */
++		if (asleep &&
++		    (atomic_read(&link->woe_ps_sleep) ||
++		     atomic_read(&link->woe_ps_wake) ||
++		     (!mt7996_ps_retry_link(sta, link) &&
++		      (!link->woe_pm_fallback || !READ_ONCE(link->woe_vport) ||
++		       (sta->mlo && wcid->phy_idx != MT_BAND1)))))
++			goto out;
 +	}
  
  	was_asleep = test_bit(MT_WCID_FLAG_PS, &wcid->flags);
  	if (from_mcu) {
 +		WRITE_ONCE(link->rx_pm, 0);
-+		link->woe_sync_valid = source == MT7996_PS_BITMAP && asleep;
-+		if (link->woe_sync_valid)
-+			link->woe_sync_at = jiffies;
  		atomic_inc(asleep ? &link->woe_ps_sleep : &link->woe_ps_wake);
  		link->woe_rx_ps = false;
  		mt76_sta_ps_transition(&dev->mt76, wcid, asleep);
-@@ -569,6 +634,40 @@
- 	spin_unlock_bh(&link->woe_ps_lock);
+@@ -574,6 +616,18 @@
  	if (sync_mlo)
  		mt7996_sta_sync_mlo_ps(dev, sta);
-+}
-+
-+/* One device timer holds no station pointer. Revalidate each deferred
-+ * clear under its link lock; later deadlines rearm the earliest timer.
-+ */
-+void mt7996_mac_ps_expire(struct timer_list *timer)
-+{
-+	struct mt7996_dev *dev = timer_container_of(dev, timer, woe_ps_timer);
-+	int i;
-+
-+	rcu_read_lock();
-+	for (i = 0; i < ARRAY_SIZE(dev->mt76.wcid); i++) {
-+		struct mt76_wcid *wcid = mt76_wcid_ptr(dev, i);
-+		struct mt7996_sta_link *link;
-+
-+		if (!wcid_to_sta(wcid))
-+			continue;
-+		link = container_of(wcid, struct mt7996_sta_link, wcid);
-+		if (READ_ONCE(link->woe_rx_deferred))
-+			mt7996_mac_ps_update(dev, link, false, MT7996_PS_EXPIRE);
-+	}
-+	rcu_read_unlock();
-+}
+ }
 +
 +static void mt7996_mac_rx_pm(struct mt7996_dev *dev,
 +			     struct mt7996_sta_link *link, bool asleep)
@@ -340,20 +256,19 @@ synchronous and the retry budget on the association, not a reusable vport.
 +		mt7996_mac_ps_update(dev, link, asleep, MT7996_PS_RX);
 +	else
 +		WRITE_ONCE(link->rx_pm_at, jiffies);
- }
++}
  
  /* TWT ADD has a synchronous MCU reply. Older firmware may omit the
-@@ -590,6 +689,9 @@
+  * separate PS_SYNC notification. Release the previous PS hold only
+@@ -594,6 +648,7 @@
  	    test_bit(MT_WCID_FLAG_PS, &wcid->flags)) {
  		link->woe_rx_ps = false;
  		mt76_sta_ps_transition(&dev->mt76, wcid, false);
-+		link->woe_sync_valid = false;
-+		WRITE_ONCE(link->woe_rx_deferred, false);
 +		WRITE_ONCE(link->rx_pm, 0);
  		mt7996_zte_woe_ps_event(dev, link, false, true);
  		sync_mlo = sta->mlo;
  	}
-@@ -901,19 +1003,9 @@
+@@ -905,19 +960,9 @@
  	    (!hdr_trans || (rxd1 & MT_RXD1_NORMAL_GROUP_4)) &&
  	    ieee80211_is_data(fc)) {
  		struct mt7996_sta_link *link;
@@ -374,32 +289,9 @@ synchronous and the retry budget on the association, not a reusable vport.
  	}
  
  	if (!status->wcid || !ieee80211_is_data_qos(fc) || hw_aggr)
-@@ -1354,6 +1446,13 @@
- 
- 	t = (struct mt76_txwi_cache *)(txwi + mdev->drv->txwi_size);
- 	t->skb = tx_info->skb;
-+#ifdef CONFIG_MT7996_ZTE_WOE
-+	/* Publish immutable host-token identity before inserting into the
-+	 * IDR. Completions may arrive on either link of the same MLD.
-+	 */
-+	t->ps_owner = wcid->def_wcid ? wcid->def_wcid->idx : wcid->idx;
-+	t->ps_enqueued = info->control.enqueue_time;
-+#endif
- 
- 	id = mt76_token_consume(mdev, &t);
- 	if (id < 0)
-@@ -2885,6 +2984,8 @@
- 		link = container_of(wcid, struct mt7996_sta_link, wcid);
- 		spin_lock_bh(&link->woe_ps_lock);
- 		WRITE_ONCE(link->rx_pm, 0);
-+		link->woe_sync_valid = false;
-+		WRITE_ONCE(link->woe_rx_deferred, false);
- 		link->woe_rx_ps = false;
- 		clear_bit(MT_WCID_FLAG_MLO_AWAKE, &wcid->flags);
- 		mt76_sta_ps_transition(&dev->mt76, wcid, false);
 --- a/mt7996/mcu.c
 +++ b/mt7996/mcu.c
-@@ -1045,7 +1045,9 @@
+@@ -1049,7 +1049,9 @@
  	}
  	if (asleep && READ_ONCE(link->twt.flowid_mask))
  		atomic_inc(&link->woe_ps_twt);
@@ -420,30 +312,3 @@ synchronous and the retry budget on the association, not a reusable vport.
  	rcu_read_lock();
  	for (i = 0; i < ARRAY_SIZE(dev->mt76.wcid); i++) {
  		struct mt76_wcid *wcid = mt76_wcid_ptr(dev, i);
---- a/mt76.h
-+++ b/mt76.h
-@@ -469,6 +469,10 @@
- 
- 	u8 qid;
- 	u8 phy_idx;
-+#ifdef CONFIG_MT7996_ZTE_WOE
-+	u16 ps_owner;
-+	u32 ps_enqueued;
-+#endif
- };
- 
- struct mt76_rx_tid {
---- a/tx.c
-+++ b/tx.c
-@@ -530,6 +530,11 @@
- 		head = &wcid->tx_pending;
- 
- 	spin_lock_bh(&head->lock);
-+#ifdef CONFIG_MT7996_ZTE_WOE
-+	/* PS responses can bypass mac80211's per-TID FQ. */
-+	if (wcid->def_wcid)
-+		info->control.enqueue_time = codel_get_time();
-+#endif
- 	__skb_queue_tail(head, skb);
- 	spin_unlock_bh(&head->lock);
- 

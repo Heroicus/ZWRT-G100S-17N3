@@ -56,7 +56,7 @@ impl Wifi7Context {
         }
         let mut additions = String::new();
         if sec.get_entry("dtim_period").is_none() {
-            additions.push_str("\toption dtim_period '1'\n");
+            additions.push_str("\toption dtim_period '2'\n");
         }
         let has_uapsd_long = sec.get_entry("uapsd_advertisement_enabled").is_some();
         let need_uapsd_upgrade = !has_uapsd_long && sec.get_option("uapsd") == Some("0");

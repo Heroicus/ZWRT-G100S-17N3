@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-core
-PKG_VERSION:=6.0.1
+PKG_VERSION:=6.0.2
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 
@@ -20,7 +20,7 @@ define Package/zte-core
 endef
 
 define Package/zte-core/description
-  Production hardware control, signed OTA updates, and FerroOS 6.0.1 ferro-apid
+  Production hardware control, signed OTA updates, and FerroOS 6.0.2 ferro-apid
   deterministic HTTP-over-UDS control plane for OpenWrt (zero standalone
   legacy cockpit, zero AI/MCP features).
 endef
@@ -53,11 +53,12 @@ define Build/Compile
 		STAGING_DIR="$(STAGING_DIR)" \
 		CARGO_TARGET_DIR="$(PKG_BUILD_DIR)/target" \
 		CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$(TARGET_CC)" \
-		RUSTFLAGS="-C target-feature=-crt-static -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--as-needed" \
+		RUSTFLAGS="-C target-feature=-crt-static -C force-unwind-tables=no -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--as-needed -C link-arg=-Wl,--no-eh-frame-hdr" \
 		cargo build --release --offline --locked -p zte-core-bin --no-default-features --features production,ferro-api \
 			--manifest-path $(PKG_BUILD_DIR)/zte-rs/Cargo.toml \
 			--bin zte-core \
 			--target aarch64-unknown-linux-musl
+	$(TARGET_CROSS)objcopy -R .eh_frame -R .eh_frame_hdr -R .gcc_except_table $(PKG_BUILD_DIR)/target/aarch64-unknown-linux-musl/release/zte-core
 endef
 
 ZWRT_BUILD_ID ?= $(shell git -C "$(TOPDIR)" rev-parse --verify HEAD 2>/dev/null)

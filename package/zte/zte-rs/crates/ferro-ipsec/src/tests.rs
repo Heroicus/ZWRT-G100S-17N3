@@ -820,6 +820,78 @@ table inet ipsec_gw {
     assert_eq!(transformed.matches("ip daddr 198.51.100.42 return").count(), 2);
     assert_eq!(transformed.matches("ip6 daddr 2606:4700::1 return").count(), 2);
     assert!(transformed.contains("ip daddr 223.6.6.6 return"));
+
+    // P1-1: When force_overseas_ipv4=true, `chain output` (type route) MUST emit
+    // `meta nfproto ipv6 return` (allowing local router IPv6 OTA/APK), while `chain forward`
+    // retains `meta nfproto ipv6 reject` (after DoT 853) for LAN clients!
+    let mut cfg_v4 = cfg.clone();
+    cfg_v4.route_mode = "split".to_string();
+    cfg_v4.block_dot = true;
+    cfg_v4.force_overseas_ipv4 = true;
+    let split_nft = crate::dataplane::render_managed_nft_ruleset(
+        root.path(),
+        &cfg_v4,
+        &["198.51.100.42".parse().unwrap()],
+        &[],
+    );
+    let out_start = split_nft.find("chain output {").unwrap();
+    let fwd_start = split_nft.find("chain forward {").unwrap();
+    let post_start = split_nft.find("chain postrouting {").unwrap();
+    let out_block = &split_nft[out_start..fwd_start];
+    let fwd_block = &split_nft[fwd_start..post_start];
+    assert!(
+        out_block.contains("meta nfproto ipv6 return") && !out_block.contains("reject"),
+        "chain output must use ipv6 return, never reject: {out_block}"
+    );
+    let dot_pos = fwd_block.find("th dport 853 counter reject").unwrap();
+    let v6_rej_pos = fwd_block
+        .find("meta nfproto ipv6 reject with icmpx type admin-prohibited")
+        .unwrap();
+    assert!(dot_pos < v6_rej_pos, "DoT 853 must precede ipv6 reject in forward");
+
+    // Runtime `/var/ipsec/strongswan.conf` generation (`threads = 6` + missing plugin `load = no`)
+    root.write("/usr/lib/ipsec/plugins/libstrongswan-openssl.so", "ELF");
+    assert!(crate::swanctl::sync_runtime_strongswan_conf(root.path()).unwrap());
+    let ss_conf = root.read("/var/ipsec/strongswan.conf");
+    assert!(ss_conf.contains("threads = 6"));
+    assert!(ss_conf.contains("constraints {\n            load = no"));
+    assert!(ss_conf.contains("drbg {\n            load = no"));
+    assert!(ss_conf.contains("resolve {\n            load = no"));
+    assert!(!ss_conf.contains("openssl"), "installed .so must not be disabled");
+    assert!(
+        !crate::swanctl::sync_runtime_strongswan_conf(root.path()).unwrap(),
+        "second sync must be a zero-write no-op"
+    );
+
+    // Boot DNS idempotent convergence clears stale `2606:4700:4700::1111` once, then zero-write/zero-restart
+    root.write(
+        "/etc/config/dhcp",
+        "config dnsmasq\n\toption noresolv '1'\n\toption confdir '/etc/ipsec-gw/dnsmasq.d'\n\toption dns_redirect '1'\n\tlist server '1.1.1.1'\n\tlist server '8.8.8.8'\n\tlist server '2606:4700:4700::1111'\n",
+    );
+    let dns_runner = MockCmdRunner::new();
+    assert!(
+        crate::dns::ensure_dhcp_dns_converged(root.path(), &cfg_v4, &dns_runner).unwrap(),
+        "stale IPv6 server must be cleaned on boot convergence"
+    );
+    assert!(!root.read("/etc/config/dhcp").contains("2606:4700:4700::1111"));
+    let dns_runner_second = MockCmdRunner::new();
+    assert!(
+        !crate::dns::ensure_dhcp_dns_converged(root.path(), &cfg_v4, &dns_runner_second).unwrap(),
+        "converged dhcp config must perform zero writes and zero dnsmasq restarts"
+    );
+    assert!(!dns_runner_second.called("/etc/init.d/dnsmasq"));
+
+    // Zero-thread `poll` RealCmdRunner captures large stdout+stderr without deadlock
+    let real_out = crate::sys::RealCmdRunner
+        .run(
+            "/bin/sh",
+            &["-c", "printf 'OUT-%04096d' 7; printf 'ERR-%04096d' 9 >&2"],
+            3_000,
+        )
+        .unwrap();
+    assert_eq!(real_out.code, 0);
+    assert!(real_out.stdout.starts_with("OUT-") && real_out.stdout.len() >= 4100);
+    assert!(real_out.stderr.starts_with("ERR-") && real_out.stderr.len() >= 4100);
 }
 
 // ============================================================================
@@ -1424,6 +1496,126 @@ vps: #1, ESTABLISHED, IKEv2, aaaa_i* bbbb_r
     assert!(m_child.step(3_000, &mut ops_child));
     assert_eq!(ops_child.initiate_calls, vec![false, true]);
     assert_eq!(m_child.state(), WatchState::Established);
+}
+
+#[test]
+fn group5_dot_853_ordered_after_china_bypasses_ipv6_dns_filtered_and_compact_cnames_present() {
+    let root = TempSysroot::new("g5_dot_v6dns_cnames");
+    let mut cfg = IpsecGwConfig::default();
+    cfg.route_mode = "china".to_string();
+    cfg.block_dot = true;
+    cfg.force_overseas_ipv4 = true;
+    cfg.overseas_dns = vec![
+        "1.1.1.1".to_string(),
+        "2606:4700:4700::1111".to_string(),
+        "8.8.8.8".to_string(),
+        "2001:4860:4860::8888".to_string(),
+    ];
+
+    // 1. In chain forward, th dport 853 reject MUST come AFTER @reserved_v4/@reserved_v6,
+    //    remote bypasses, and @china_ip/@china_ip6 returns so domestic DoT (dot.pub / dns.alidns.com) works!
+    let nft = render_managed_nft_ruleset(
+        root.path(),
+        &cfg,
+        &["198.51.100.10".parse().unwrap()],
+        &["2606:4700::99".parse().unwrap()],
+    );
+    let fwd_start = nft.find("chain forward {").expect("chain forward");
+    let fwd_end = nft[fwd_start..].find("chain postrouting {").unwrap() + fwd_start;
+    let fwd = &nft[fwd_start..fwd_end];
+    let pos_res4 = fwd.find("ip daddr @reserved_v4 return").unwrap();
+    let pos_res6 = fwd.find("ip6 daddr @reserved_v6 return").unwrap();
+    let pos_rem4 = fwd.find("ip daddr 198.51.100.10 return").unwrap();
+    let pos_rem6 = fwd.find("ip6 daddr 2606:4700::99 return").unwrap();
+    let pos_cn4 = fwd.find("ip daddr @china_ip return").unwrap();
+    let pos_cn6 = fwd.find("ip6 daddr @china_ip6 return").unwrap();
+    let pos_dot = fwd.find("th dport 853 counter reject").unwrap();
+    assert!(
+        pos_dot > pos_res4
+            && pos_dot > pos_res6
+            && pos_dot > pos_rem4
+            && pos_dot > pos_rem6
+            && pos_dot > pos_cn4
+            && pos_dot > pos_cn6,
+        "DoT 853 reject must appear after all domestic/reserved/remote returns:\n{fwd}"
+    );
+
+    // 2. force_overseas_ipv4=true filters IPv6 servers out of dnsmasq server list,
+    //    while all-IPv6 list falls back cleanly and force_overseas_ipv4=false keeps IPv6.
+    let runner = MockCmdRunner::new();
+    apply_dhcp_dns_state(root.path(), &cfg, &runner).unwrap();
+    let dhcp1 = UciPackage::load(root.path(), "dhcp").unwrap();
+    assert_eq!(
+        dhcp1.get_list("@dnsmasq[0]", "server"),
+        vec!["1.1.1.1", "8.8.8.8"]
+    );
+
+    let mut cfg_all_v6 = cfg.clone();
+    cfg_all_v6.overseas_dns = vec!["2606:4700:4700::1111".to_string()];
+    apply_dhcp_dns_state(root.path(), &cfg_all_v6, &runner).unwrap();
+    let dhcp2 = UciPackage::load(root.path(), "dhcp").unwrap();
+    assert_eq!(
+        dhcp2.get_list("@dnsmasq[0]", "server"),
+        vec!["2606:4700:4700::1111"]
+    );
+
+    let mut cfg_dual = cfg.clone();
+    cfg_dual.force_overseas_ipv4 = false;
+    apply_dhcp_dns_state(root.path(), &cfg_dual, &runner).unwrap();
+    let dhcp3 = UciPackage::load(root.path(), "dhcp").unwrap();
+    assert_eq!(
+        dhcp3.get_list("@dnsmasq[0]", "server"),
+        vec![
+            "1.1.1.1",
+            "2606:4700:4700::1111",
+            "8.8.8.8",
+            "2001:4860:4860::8888"
+        ]
+    );
+
+    // 3. Shipped cn-domains-compact.list contains required CDN CNAME roots without duplicates
+    let list_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../ferro-ipsec-gw/files/cn-domains-compact.list");
+    let raw_list = fs::read_to_string(&list_path).expect("read cn-domains-compact.list");
+    let entries: Vec<&str> = raw_list
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    for required in [
+        "cdnbuild.net",
+        "tdnsvod1.cn",
+        "huoshanstatic.com",
+        "xhslink.com",
+        "xhscdn.com",
+        "bdurl.net",
+    ] {
+        assert_eq!(
+            entries.iter().filter(|&&d| d == required).count(),
+            1,
+            "expected exactly 1 occurrence of {required} in cn-domains-compact.list"
+        );
+    }
+    let (rendered_conf, count) = build_compact_cn_domains(
+        &raw_list,
+        IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)),
+        MIN_DOMAINS_COMPACT_COUNT,
+    )
+    .expect("shipped cn-domains-compact.list must build cleanly");
+    assert!(count >= 700);
+    assert!(rendered_conf.contains("server=/cn/223.5.5.5\n"));
+    for non_cn in [
+        "cdnbuild.net",
+        "huoshanstatic.com",
+        "xhslink.com",
+        "xhscdn.com",
+        "bdurl.net",
+    ] {
+        assert!(
+            rendered_conf.contains(&format!("server=/{non_cn}/223.5.5.5\n")),
+            "missing {non_cn} in rendered 10-cn-domains.conf"
+        );
+    }
 }
 
 

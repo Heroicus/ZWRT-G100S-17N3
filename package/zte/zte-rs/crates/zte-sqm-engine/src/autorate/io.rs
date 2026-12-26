@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Linux I/O adapters for sqm-npu-autorate: SE-DDR SeqLock mmap, persistent sysfs TX counters,
-//! `/dev/zx279133-ctl` QoS/SQM ioctls, dual-stack ICMP/ICMPv6 prober, and policy/history hooks.
+//! Linux I/O adapters for sqm-npu-autorate: `/dev/zx279133-ctl` QoS telemetry & shaper ioctls,
+//! persistent sysfs WAN RX/TX counters, WAN-bound dual-stack ICMP/ICMPv6 prober, and policy hooks.
 
 use super::algo::{
     build_icmp_echo_packet, format_state_kv_stack, match_icmp_echo_reply, QosActuator,
-    ReflectorAddr, ZteSeddrSqmTelemetry, MAX_PORTS, ZTE_SEDDR_TELEMETRY_MAGIC,
-    ZTE_SEDDR_TELEMETRY_VERSION,
+    ReflectorAddr, ZteNpuQosTelemetry, ZteSeddrSqmTelemetry, MAX_PORTS,
 };
 use crate::common::{epoch_to_local, resolve_sys_path, MSG_DONTWAIT};
 use crate::sqm_hist::{clock_synced, SQM_HIST_FLAG_PATH, SQM_HIST_NTP_MARKER};
@@ -14,27 +13,35 @@ use crate::qos_v6::{
     ZTE_NPU_QOS_QUEUE_WAN_DL_PIPE,
 };
 use std::fs;
-use std::os::raw::{c_int, c_void};
+use std::os::raw::{c_int, c_ulong, c_void};
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 use zte_sys::libc_ffi;
 use zte_sys::uapi_npu::{
-    zte_npu_qos_op_req, zte_npu_sqm_cmd_req, ZTE_NPU_CTL_DEV_PATH, ZTE_NPU_CTL_IOC_QOS_OP,
-    ZTE_NPU_CTL_IOC_SQM_CMD, ZTE_NPU_CTL_VERSION, ZTE_NPU_QOS_OP_SET_SHAPER,
+    zte_npu_qos_op_req, zte_npu_sqm_cmd_req, ZTE_NPU_CTL_DEV_PATH, ZTE_NPU_CTL_IOC_MAGIC,
+    ZTE_NPU_CTL_IOC_QOS_OP, ZTE_NPU_CTL_IOC_SQM_CMD, ZTE_NPU_CTL_VERSION,
+    ZTE_NPU_QOS_OP_SET_SHAPER,
 };
 
-pub const SEDDR_DEV_PATH: &str = "/dev/zx279133-seddr";
+pub const SEDDR_DEV_PATH: &str = ZTE_NPU_CTL_DEV_PATH;
+pub const ZTE_NPU_CTL_IOC_GET_QOS_TELEMETRY: c_ulong =
+    libc_ffi::ior::<ZteNpuQosTelemetry>(ZTE_NPU_CTL_IOC_MAGIC, 0x0d);
+const _: () = assert!(ZTE_NPU_CTL_IOC_GET_QOS_TELEMETRY == 0x8060_4e0d);
+
 pub const AUTORATE_ARGS_PATH: &str = "/var/run/sqm-npu-autorate.args";
 pub const STATE_OUT_PATH: &str = "/var/run/sqm-npu-autorate.state";
 pub const STATE_TMP_PATH: &str = "/var/run/sqm-npu-autorate.state.tmp";
 pub const GUARD_FLAG_PATH: &str = "/var/run/sqm-npu-mac-guard.enable";
+pub const MAC_SYNC_INTERVAL_MS: u64 = 60_000;
 
-/// Persistent set of network port `/sys/class/net/<if>/statistics/tx_bytes` file descriptors.
+/// Persistent set of network port `/sys/class/net/<if>/statistics/{tx,rx}_bytes` file descriptors.
 pub struct PortSet {
     names: [[u8; 32]; MAX_PORTS],
     name_lens: [u8; MAX_PORTS],
     tx_fds: [c_int; MAX_PORTS],
+    rx_fds: [c_int; MAX_PORTS],
     count: usize,
 }
 
@@ -44,6 +51,7 @@ impl PortSet {
             names: [[0; 32]; MAX_PORTS],
             name_lens: [0; MAX_PORTS],
             tx_fds: [-1; MAX_PORTS],
+            rx_fds: [-1; MAX_PORTS],
             count: 0,
         };
         let s = csv.trim();
@@ -64,13 +72,23 @@ impl PortSet {
             ps.names[idx][..n].copy_from_slice(&tb[..n]);
             ps.name_lens[idx] = n as u8;
 
-            let sys_abs = format!("/sys/class/net/{t}/statistics/tx_bytes");
-            let resolved = resolve_sys_path(root_override, &sys_abs);
-            if let Some(path_str) = resolved.to_str() {
+            let tx_abs = format!("/sys/class/net/{t}/statistics/tx_bytes");
+            let tx_resolved = resolve_sys_path(root_override, &tx_abs);
+            if let Some(path_str) = tx_resolved.to_str() {
                 if let Ok(fd) =
                     libc_ffi::open_path(path_str, libc_ffi::O_RDONLY | libc_ffi::O_CLOEXEC, 0)
                 {
                     ps.tx_fds[idx] = fd;
+                }
+            }
+
+            let rx_abs = format!("/sys/class/net/{t}/statistics/rx_bytes");
+            let rx_resolved = resolve_sys_path(root_override, &rx_abs);
+            if let Some(path_str) = rx_resolved.to_str() {
+                if let Ok(fd) =
+                    libc_ffi::open_path(path_str, libc_ffi::O_RDONLY | libc_ffi::O_CLOEXEC, 0)
+                {
+                    ps.rx_fds[idx] = fd;
                 }
             }
             ps.count += 1;
@@ -91,12 +109,10 @@ impl PortSet {
         self.count
     }
 
-    /// Zero-alloc sum of `tx_bytes` across all open port fds via `pread(0)`.
-    pub fn read_tx_bytes(&self) -> u64 {
+    fn sum_fds(fds: &[c_int; MAX_PORTS], count: usize) -> u64 {
         let mut sum = 0u64;
         let mut buf = [0u8; 40];
-        for i in 0..self.count {
-            let fd = self.tx_fds[i];
+        for &fd in fds.iter().take(count) {
             if fd < 0 {
                 continue;
             }
@@ -115,11 +131,28 @@ impl PortSet {
         }
         sum
     }
+
+    /// Zero-alloc sum of `tx_bytes` across all open port fds via `pread(0)`.
+    pub fn read_tx_bytes(&self) -> u64 {
+        Self::sum_fds(&self.tx_fds, self.count)
+    }
+
+    /// Zero-alloc sum of `rx_bytes` across all open port fds via `pread(0)`.
+    pub fn read_rx_bytes(&self) -> u64 {
+        Self::sum_fds(&self.rx_fds, self.count)
+    }
 }
 
 impl Drop for PortSet {
     fn drop(&mut self) {
         for &fd in &self.tx_fds {
+            if fd >= 0 {
+                unsafe {
+                    let _ = libc_ffi::close(fd);
+                }
+            }
+        }
+        for &fd in &self.rx_fds {
             if fd >= 0 {
                 unsafe {
                     let _ = libc_ffi::close(fd);
@@ -154,6 +187,19 @@ impl LinuxNpuCtl {
             )
             .unwrap_or(-1);
         }
+    }
+
+    /// Query hardware USCH/SSCH queue depth & counter snapshot via `/dev/zx279133-ctl`
+    /// `ZTE_NPU_CTL_IOC_GET_QOS_TELEMETRY` (`0x8060_4e0d`), matching `sqm-npu-autorate.c:510`.
+    pub fn read_qos_telemetry(&self) -> Option<ZteSeddrSqmTelemetry> {
+        if self.fd < 0 {
+            return None;
+        }
+        let mut raw = ZteNpuQosTelemetry::default();
+        if libc_ffi::ioctl_ptr(self.fd, ZTE_NPU_CTL_IOC_GET_QOS_TELEMETRY, &mut raw).is_err() {
+            return None;
+        }
+        raw.into_telemetry_snapshot(ZTE_NPU_CTL_VERSION)
     }
 }
 
@@ -223,108 +269,118 @@ impl Drop for LinuxNpuCtl {
     }
 }
 
-/// SE-DDR zero-copy SeqLock mmap telemetry reader (`/dev/zx279133-seddr`).
+/// Compatibility telemetry handle backed by `/dev/zx279133-ctl` `ZTE_NPU_CTL_IOC_GET_QOS_TELEMETRY`
+/// (replaces non-existent `/dev/zx279133-seddr` `mmap`).
 pub struct SeddrMmap {
-    fd: c_int,
-    map: *const ZteSeddrSqmTelemetry,
+    ctl: LinuxNpuCtl,
 }
 
 impl SeddrMmap {
     pub fn open() -> Self {
-        let fd = libc_ffi::open_path(SEDDR_DEV_PATH, libc_ffi::O_RDONLY | libc_ffi::O_CLOEXEC, 0)
-            .unwrap_or(-1);
-        if fd < 0 {
-            return Self {
-                fd: -1,
-                map: std::ptr::null(),
-            };
-        }
-        let ptr = unsafe {
-            libc_ffi::mmap(
-                std::ptr::null_mut(),
-                4096,
-                libc_ffi::PROT_READ,
-                libc_ffi::MAP_SHARED,
-                fd,
-                0,
-            )
-        };
-        if ptr == libc_ffi::MAP_FAILED || ptr.is_null() {
-            Self {
-                fd,
-                map: std::ptr::null(),
-            }
-        } else {
-            Self {
-                fd,
-                map: ptr as *const ZteSeddrSqmTelemetry,
-            }
+        Self {
+            ctl: LinuxNpuCtl::open(),
         }
     }
 
     pub fn is_mapped(&self) -> bool {
-        !self.map.is_null()
+        self.ctl.is_ready()
     }
 
-    /// Lockless SeqLock snapshot read matching C `read_seddr_snapshot()`.
     pub fn read_snapshot(&self) -> Option<ZteSeddrSqmTelemetry> {
-        if self.map.is_null() {
-            return None;
-        }
-        unsafe {
-            let seq_ptr = std::ptr::addr_of!((*self.map).seq) as *const AtomicU32;
-            for _ in 0..8 {
-                let s1 = (*seq_ptr).load(Ordering::Acquire);
-                if (s1 & 1) != 0 {
-                    continue;
-                }
-                let snap = std::ptr::read_volatile(self.map);
-                fence(Ordering::Acquire);
-                let s2 = (*seq_ptr).load(Ordering::Relaxed);
-                if s1 == s2
-                    && snap.magic == ZTE_SEDDR_TELEMETRY_MAGIC
-                    && snap.version == ZTE_SEDDR_TELEMETRY_VERSION
-                {
-                    return Some(snap);
-                }
-            }
-        }
-        None
+        self.ctl.read_qos_telemetry()
     }
 }
 
-impl Drop for SeddrMmap {
-    fn drop(&mut self) {
-        if !self.map.is_null() {
-            unsafe {
-                let _ = libc_ffi::munmap(self.map as *mut c_void, 4096);
-            }
-        }
-        if self.fd >= 0 {
-            unsafe {
-                let _ = libc_ffi::close(self.fd);
+/// Detect the active non-tunnel L3 WAN interface (e.g. `pppoe-wan`, `pon.41`, `lan2`)
+/// from `/proc/net/route` / `/proc/net/ipv6_route` so `IcmpProber` binds directly to WAN
+/// via `SO_BINDTODEVICE` and bypasses `xfrm0` / TPROXY policy routing.
+pub fn detect_active_l3_wan_if(root_override: Option<&Path>) -> Option<String> {
+    let is_excluded = |dev: &str| {
+        dev.is_empty()
+            || dev.len() >= 16
+            || dev == "lo"
+            || dev == "br-lan"
+            || dev.starts_with("lan_")
+            || dev.starts_with("xfrm")
+            || dev.starts_with("tun")
+            || dev.starts_with("utun")
+            || dev.starts_with("mihomo")
+            || dev.starts_with("tailscale")
+            || dev.starts_with("zt")
+            || dev.starts_with("zx201")
+            || dev.starts_with("fttr")
+    };
+
+    let v4_path = resolve_sys_path(root_override, "/proc/net/route");
+    if let Ok(text) = fs::read_to_string(&v4_path) {
+        for line in text.lines().skip(1) {
+            let mut cols = line.split_ascii_whitespace();
+            let Some(iface) = cols.next() else { continue };
+            let Some(dest) = cols.next() else { continue };
+            let _gw = cols.next();
+            let Some(flags_hex) = cols.next() else { continue };
+            if dest == "00000000" && !is_excluded(iface) {
+                let flags = u32::from_str_radix(flags_hex, 16).unwrap_or(0);
+                if (flags & 0x1) != 0 {
+                    return Some(iface.to_string());
+                }
             }
         }
     }
+
+    let v6_path = resolve_sys_path(root_override, "/proc/net/ipv6_route");
+    if let Ok(text) = fs::read_to_string(&v6_path) {
+        for line in text.lines() {
+            let cols: Vec<&str> = line.split_ascii_whitespace().collect();
+            if cols.len() >= 10
+                && cols[0] == "00000000000000000000000000000000"
+                && cols[1] == "00"
+                && !is_excluded(cols[9])
+            {
+                let flags = u32::from_str_radix(cols[8], 16).unwrap_or(0);
+                // RTF_UP = 0x0001, exclude RTF_REJECT (0x0200)
+                if (flags & 0x1) != 0 && (flags & 0x0200) == 0 {
+                    return Some(cols[9].to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
-/// Dual-stack IPv4/IPv6 ICMP Echo prober (DGRAM preferred, RAW fallback with ICMP6_FILTER).
+/// Dual-stack IPv4/IPv6 ICMP Echo prober (DGRAM preferred, RAW fallback with ICMP6_FILTER)
+/// with graceful `SO_BINDTODEVICE` binding to the active WAN interface.
 pub struct IcmpProber {
     fd4: c_int,
     raw4: bool,
     fd6: c_int,
     raw6: bool,
+    wan_if: [u8; 16],
+    wan_if_len: usize,
 }
 
 impl IcmpProber {
     pub fn open(need_v4: bool, need_v6: bool) -> Self {
+        Self::open_with_wan(need_v4, need_v6, None)
+    }
+
+    pub fn open_with_wan(need_v4: bool, need_v6: bool, wan_if: Option<&str>) -> Self {
+        let mut dev_buf = [0u8; 16];
+        let dev_len = match wan_if.map(str::trim).filter(|s| !s.is_empty() && s.len() < 16) {
+            Some(s) => {
+                dev_buf[..s.len()].copy_from_slice(s.as_bytes());
+                s.len()
+            }
+            None => 0,
+        };
+        let bind_opt = (dev_len > 0).then(|| &dev_buf[..=dev_len]);
         let (fd4, raw4) = if need_v4 {
-            open_icmp_socket(false)
+            open_icmp_socket(false, bind_opt)
         } else {
             (-1, false)
         };
         let (fd6, raw6) = if need_v6 {
-            open_icmp_socket(true)
+            open_icmp_socket(true, bind_opt)
         } else {
             (-1, false)
         };
@@ -333,6 +389,41 @@ impl IcmpProber {
             raw4,
             fd6,
             raw6,
+            wan_if: dev_buf,
+            wan_if_len: dev_len,
+        }
+    }
+
+    pub fn bound_wan_if(&self) -> Option<&str> {
+        if self.wan_if_len == 0 {
+            None
+        } else {
+            std::str::from_utf8(&self.wan_if[..self.wan_if_len]).ok()
+        }
+    }
+
+    /// Update `SO_BINDTODEVICE` on existing/newly-opened sockets if the active WAN interface changed.
+    pub fn sync_wan_if(&mut self, wan_if: Option<&str>) {
+        let norm = wan_if.map(str::trim).filter(|s| !s.is_empty() && s.len() < 16);
+        if norm == self.bound_wan_if() {
+            return;
+        }
+        self.wan_if = [0u8; 16];
+        self.wan_if_len = 0;
+        if let Some(s) = norm {
+            self.wan_if[..s.len()].copy_from_slice(s.as_bytes());
+            self.wan_if_len = s.len();
+        }
+        let bind_opt = if self.wan_if_len > 0 {
+            Some(&self.wan_if[..=self.wan_if_len])
+        } else {
+            Some(&b"\0"[..])
+        };
+        if self.fd4 >= 0 {
+            bind_socket_to_device_best_effort(self.fd4, bind_opt);
+        }
+        if self.fd6 >= 0 {
+            bind_socket_to_device_best_effort(self.fd6, bind_opt);
         }
     }
 
@@ -345,13 +436,14 @@ impl IcmpProber {
     }
 
     pub fn retry(&mut self, need_v4: bool, need_v6: bool) {
+        let bind_opt = (self.wan_if_len > 0).then(|| &self.wan_if[..=self.wan_if_len]);
         if need_v4 && self.fd4 < 0 {
-            let (fd, raw) = open_icmp_socket(false);
+            let (fd, raw) = open_icmp_socket(false, bind_opt);
             self.fd4 = fd;
             self.raw4 = raw;
         }
         if need_v6 && self.fd6 < 0 {
-            let (fd, raw) = open_icmp_socket(true);
+            let (fd, raw) = open_icmp_socket(true, bind_opt);
             self.fd6 = fd;
             self.raw6 = raw;
         }
@@ -500,7 +592,26 @@ impl Drop for IcmpProber {
     }
 }
 
-fn open_icmp_socket(is_v6: bool) -> (c_int, bool) {
+fn bind_socket_to_device_best_effort(fd: c_int, nul_terminated_ifname: Option<&[u8]>) {
+    #[cfg(target_os = "linux")]
+    if fd >= 0 {
+        if let Some(cstr) = nul_terminated_ifname {
+            unsafe {
+                let _ = libc_ffi::setsockopt(
+                    fd,
+                    libc_ffi::SOL_SOCKET,
+                    libc_ffi::SO_BINDTODEVICE,
+                    cstr.as_ptr() as *const c_void,
+                    cstr.len() as libc_ffi::socklen_t,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (fd, nul_terminated_ifname);
+}
+
+fn open_icmp_socket(is_v6: bool, bind_if_cstr: Option<&[u8]>) -> (c_int, bool) {
     let family = if is_v6 {
         libc_ffi::AF_INET6
     } else {
@@ -527,6 +638,7 @@ fn open_icmp_socket(is_v6: bool) -> (c_int, bool) {
                 std::mem::size_of::<libc_ffi::timeval>() as libc_ffi::socklen_t,
             );
         }
+        bind_socket_to_device_best_effort(fd, bind_if_cstr);
         return (fd, false);
     }
 
@@ -554,12 +666,22 @@ fn open_icmp_socket(is_v6: bool) -> (c_int, bool) {
                 );
             }
         }
+        bind_socket_to_device_best_effort(fd, bind_if_cstr);
         return (fd, true);
     }
     (-1, false)
 }
 
-/// Zero-alloc atomic write of `/var/run/sqm-npu-autorate.state`.
+static LAST_WRITTEN_STATE: Mutex<([u8; 320], usize)> = Mutex::new(([0u8; 320], 0));
+
+pub fn clear_state_file_cache() {
+    if let Ok(mut guard) = LAST_WRITTEN_STATE.lock() {
+        guard.1 = 0;
+    }
+}
+
+/// Zero-alloc atomic write of `/var/run/sqm-npu-autorate.state`, skipping redundant
+/// tmpfs rewrites every 5s when rendered content is identical.
 #[allow(clippy::too_many_arguments)]
 pub fn write_state_file_atomic(
     zone: &str,
@@ -596,6 +718,11 @@ pub fn write_state_file_atomic(
     if len == 0 {
         return;
     }
+    if let Ok(guard) = LAST_WRITTEN_STATE.lock() {
+        if guard.1 == len && guard.0[..len] == buf[..len] && Path::new(STATE_OUT_PATH).exists() {
+            return;
+        }
+    }
     if let Ok(fd) = libc_ffi::open_path(
         STATE_TMP_PATH,
         libc_ffi::O_WRONLY | libc_ffi::O_CREAT | libc_ffi::O_TRUNC | libc_ffi::O_CLOEXEC,
@@ -605,7 +732,12 @@ pub fn write_state_file_atomic(
             let _ = libc_ffi::write(fd, buf.as_ptr() as *const c_void, len);
             let _ = libc_ffi::close(fd);
         }
-        let _ = fs::rename(STATE_TMP_PATH, STATE_OUT_PATH);
+        if fs::rename(STATE_TMP_PATH, STATE_OUT_PATH).is_ok() {
+            if let Ok(mut guard) = LAST_WRITTEN_STATE.lock() {
+                guard.0[..len].copy_from_slice(&buf[..len]);
+                guard.1 = len;
+            }
+        }
     }
 }
 
@@ -619,9 +751,44 @@ pub struct HistFlushState {
     pub pre_midnight_done: bool,
 }
 
+static LAST_MAC_POLICY_FINGERPRINT: AtomicU64 = AtomicU64::new(0);
+
 fn current_mac_sync_bucket() -> i32 {
-    // 5-second cadence tracks Apple Private MAC rotation promptly while remaining lightweight.
-    (libc_ffi::realtime_sec() / 5) as i32
+    // 60-second cadence matching original C daemon (zero 5s fork+exec storm).
+    (libc_ffi::monotonic_ms() / MAC_SYNC_INTERVAL_MS) as i32
+}
+
+/// Compute `(mtime, size)` FNV-1a fingerprint across `/etc/config/sqm*` and `/tmp/dhcp.leases`.
+pub fn compute_mac_policy_inputs_fingerprint(root_override: Option<&Path>) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    const WATCHED: &[&str] = &[
+        "/etc/config/sqm",
+        "/etc/config/sqm-npu",
+        "/etc/config/sqm_npu",
+        "/tmp/dhcp.leases",
+    ];
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &rel in WATCHED {
+        let p = resolve_sys_path(root_override, rel);
+        if let Ok(md) = fs::metadata(&p) {
+            for b in md.mtime().to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            for b in md.mtime_nsec().to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            for b in md.len().to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        } else {
+            h ^= 0xff;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h | 1
 }
 
 fn sqm_ctl_bin() -> String {
@@ -640,6 +807,10 @@ pub fn maybe_sync_mac_policies(last_bucket: &mut i32) {
         return;
     }
     *last_bucket = cur_bucket;
+    let fp = compute_mac_policy_inputs_fingerprint(None);
+    if LAST_MAC_POLICY_FINGERPRINT.swap(fp, Ordering::Relaxed) == fp {
+        return;
+    }
     let _ = Command::new(sqm_ctl_bin()).arg("sync-mac-policy").status();
 }
 

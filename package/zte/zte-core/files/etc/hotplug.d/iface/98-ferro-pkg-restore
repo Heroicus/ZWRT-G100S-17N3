@@ -7,7 +7,7 @@
 [ "${ACTION:-}" = "ifup" ] || exit 0
 
 case "${INTERFACE:-}" in
-	""|loopback|lo|lan|lan[0-9]*|lan_*) exit 0 ;;
+	""|loopback|lo|lan|lan[0-9]*|lan_*|br-lan|zx201*|fttr*|mini*|zte_iptv*|xfrm*) exit 0 ;;
 esac
 
 [ -x /usr/sbin/ferro-pkg-restore ] || exit 0
@@ -28,11 +28,16 @@ if [ -f /etc/backup/pkg-restore-state.json ] && \
 fi
 
 (
-	err="$(/usr/sbin/ferro-pkg-restore run --reason iface </dev/null 2>&1 >/dev/null)"
+	err_file="/tmp/.ferro-pkg-restore.iface.$$"
+	out="$(/usr/sbin/ferro-pkg-restore run --reason iface </dev/null 2>"$err_file")"
 	rc=$?
-	if [ -n "$err" ]; then
-		printf '%s\n' "$err" | logger -t ferro-pkg-restore -p daemon.warn
+	if [ -n "$out" ]; then
+		printf '%s\n' "$out" | logger -t ferro-pkg-restore -p daemon.info
 	fi
+	if [ -s "$err_file" ]; then
+		logger -t ferro-pkg-restore -p daemon.warn <"$err_file"
+	fi
+	rm -f "$err_file"
 	if [ "$rc" -ne 0 ]; then
 		logger -t ferro-pkg-restore -p daemon.warn "hotplug iface(${INTERFACE:-unknown}) failed (rc=$rc)"
 	fi

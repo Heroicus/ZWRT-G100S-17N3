@@ -8,8 +8,8 @@ the TXQ during MT76_RESET so the worker finds it after an L1 SER.
 
 --- a/tx.c
 +++ b/tx.c
-@@ -807,7 +807,15 @@
- 		}
+@@ -693,7 +693,15 @@
+ 			continue;
  
  		phy = mt76_dev_phy(dev, wcid->phy_idx);
 -		if (test_bit(MT76_RESET, &phy->state) || phy->offchannel)

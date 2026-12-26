@@ -110,8 +110,8 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 # Only rename the release copies. Check each short name against the original
 # OpenWrt profile, fwtool metadata and sysupgrade tar directory below.
-s=FerroOS-G100-17N3-6.0.1
-n=FerroOS-G100-17N6-6.0.1
+s=FerroOS-G100-17N3-6.0.2
+n=FerroOS-G100-17N6-6.0.2
 boards=()
 stage_image() {
     local board=$1 image=$2.bin
@@ -166,7 +166,7 @@ for board in sys.argv[5:]:
     for helper in ("ferro-apid", "ferro-upgrade", "ferro-migrate", "ferro-pkg-restore", "ferro-ipsec", "ferro-ops", "zte-mru", "zte-wifi7", "zte-npu-status", "zte-pon-mgr", "zte-iptv-ctl", "zte-ota", "zwrt-olt"):
         if f" squashfs-root/usr/sbin/{helper} -> zte-core" not in listing:
             sys.exit(f"Missing zte-core symlink for {helper} in {board}")
-    if read("etc/zwrt_version").strip() != "6.0.1":
+    if read("etc/zwrt_version").strip() != "6.0.2":
         sys.exit(f"Missing or invalid etc/zwrt_version in {board}")
     npu_fw = read_bytes("etc/firmware/zte/zx279133/mcode_intel.bin")
     if len(npu_fw) != 103456:
@@ -177,8 +177,8 @@ for board in sys.argv[5:]:
     if "/ferro/" not in root_idx or "location.replace" not in root_idx:
         sys.exit(f"Missing / -> /ferro/ redirect in www/index.html in {board}")
     ferro_idx = read("www/ferro/index.html")
-    if "FerroOS 6.0.1" not in ferro_idx or "./main.js" not in ferro_idx:
-        sys.exit(f"Missing FerroOS 6.0.1 cockpit index in {board}")
+    if "FerroOS 6.0.2" not in ferro_idx or "./main.js" not in ferro_idx:
+        sys.exit(f"Missing FerroOS 6.0.2 cockpit index in {board}")
     for forbidden_path in (" squashfs-root/www/cgi-bin/luci", " squashfs-root/www/luci-static", " squashfs-root/usr/lib/lua"):
         if forbidden_path in listing:
             sys.exit(f"Forbidden legacy LuCI path {forbidden_path.strip()} in {board}")

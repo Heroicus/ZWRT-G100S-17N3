@@ -70,20 +70,26 @@ pub struct NetstatTcpExt {
     pub tcp_lost_retransmit: u64,
 }
 
-/// Parse paired `TcpExt:` header/value lines from `/proc/net/netstat`.
+/// Parse paired `TcpExt:` header/value lines from `/proc/net/netstat` with zero heap allocations.
 pub fn parse_proc_netstat(text: &str) -> NetstatTcpExt {
     let mut out = NetstatTcpExt::default();
-    let lines: Vec<&str> = text.lines().collect();
-    let mut i = 0;
-    while i + 1 < lines.len() {
-        let hdr = lines[i].trim();
-        let val = lines[i + 1].trim();
-        if hdr.starts_with("TcpExt:") && val.starts_with("TcpExt:") {
-            let keys: Vec<&str> = hdr.split_ascii_whitespace().skip(1).collect();
-            let vals: Vec<&str> = val.split_ascii_whitespace().skip(1).collect();
-            for (k, v) in keys.iter().zip(vals.iter()) {
+    let mut lines = text.lines().peekable();
+    while let Some(hdr_raw) = lines.next() {
+        let hdr = hdr_raw.trim();
+        if !hdr.starts_with("TcpExt:") {
+            continue;
+        }
+        let Some(&val_raw) = lines.peek() else {
+            break;
+        };
+        let val = val_raw.trim();
+        if val.starts_with("TcpExt:") {
+            let _ = lines.next();
+            let keys = hdr.split_ascii_whitespace().skip(1);
+            let vals = val.split_ascii_whitespace().skip(1);
+            for (k, v) in keys.zip(vals) {
                 let n = v.parse::<u64>().unwrap_or(0);
-                match *k {
+                match k {
                     "TCPOFOQueue" => out.tcp_ofo_queue = n,
                     "TCPOFODrop" => out.tcp_ofo_drop = n,
                     "TCPOFOMerge" => out.tcp_ofo_merge = n,
@@ -92,9 +98,6 @@ pub fn parse_proc_netstat(text: &str) -> NetstatTcpExt {
                     _ => {}
                 }
             }
-            i += 2;
-        } else {
-            i += 1;
         }
     }
     out

@@ -50,23 +50,23 @@ its in-use WCID to a new peer.
  }
  
  void mt7996_vif_link_remove(struct mt76_phy *mphy, struct ieee80211_vif *vif,
-@@ -445,14 +450,9 @@
+@@ -445,12 +450,13 @@
  
  	if (vif->type == NL80211_IFTYPE_AP && !mlink->offchannel) {
  		mt7996_zte_mru_bss(phy, mlink->idx, false);
-+		mt7996_woe_mlo_leave(vif);
+-		if (mlink->band_idx <= 1 &&
+-		    !ether_addr_equal(mvif->woe_setup_bssid, link_conf->addr))
++		if (mlink->band_idx <= 1 &&
++		    !ether_addr_equal(mvif->woe_setup_bssid[mlink->band_idx],
++				      link_conf->addr))
+ 			mt7996_zte_mld5_unpin(vif, link_conf->addr, mlink->idx);
+ 		mt7996_woe_mlo_leave(vif);
  		if (!ieee80211_vif_is_mld(vif))
  			mt7996_zte_woe_vif_remove(dev, vif, mlink->band_idx);
--		else {
--			if (mlink->band_idx == 1 &&
--			    !ether_addr_equal(mvif->woe_setup_bssid, link_conf->addr))
--				mt7996_zte_mld5_unpin(vif, link_conf->addr, mlink->idx);
--			mt7996_woe_mlo_leave(vif);
--		}
  	}
  
  	if (!mlink->wcid->offchannel)
-@@ -1137,6 +1137,17 @@
+@@ -1135,6 +1141,17 @@
  	mutex_unlock(&dev->mt76.mutex);
  }
  
@@ -75,7 +75,7 @@ its in-use WCID to a new peer.
 +mt7996_pre_channel_switch(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 +			   struct ieee80211_channel_switch *ch_switch)
 +{
-+	if (vif->type == NL80211_IFTYPE_AP && ieee80211_vif_is_mld(vif))
++	if (vif->type == NL80211_IFTYPE_AP)
 +		mt7996_woe_mlo_leave(vif);
 +
 +	return 0;
@@ -84,8 +84,8 @@ its in-use WCID to a new peer.
  static void
  mt7996_channel_switch_beacon(struct ieee80211_hw *hw,
  			     struct ieee80211_vif *vif,
-@@ -1455,8 +1466,18 @@
- 	if ((sta->mlo || ieee80211_vif_is_mld(vif)) && msta->deflink.woe_vport) {
+@@ -1453,8 +1470,18 @@
+ 	if (msta->deflink.woe_vport) {
  		msta->deflink.woe_ptk_ready = false;
  		mt7996_zte_woe_sta_update(dev, vif, sta, false);
 -		if (msta->deflink.woe_vport)
@@ -104,7 +104,7 @@ its in-use WCID to a new peer.
  	}
  	mutex_lock(&dev->mt76.mutex);
  
-@@ -2745,6 +2766,7 @@
+@@ -2743,6 +2770,7 @@
  	.cancel_remain_on_channel = mt76_cancel_remain_on_channel,
  	.release_buffered_frames = mt76_release_buffered_frames,
  	.get_txpower = mt7996_get_txpower,

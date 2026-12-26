@@ -1328,7 +1328,7 @@ pub fn main_zte_pond(args: &[String]) -> i32 {
         let mut nl_slot: Option<usize> = None;
         let mut sig_slot: Option<usize> = None;
         let mut ipc_slots: [Option<usize>; ZTE_IPC_MAX_CLIENTS] = [None; ZTE_IPC_MAX_CLIENTS];
-        let mut timeout_ms: i32 = 1000;
+        let mut timeout_ms: i32 = 10_000;
 
         if RELOAD_FLAG.swap(false, Ordering::Relaxed) {
             reload_runtime_cfg(&mut ctx, &mut shm, pon_cfg_path);
@@ -1342,6 +1342,8 @@ pub fn main_zte_pond(args: &[String]) -> i32 {
                 sync_kernel_state(&mut ctx, &mut shm, &mut carrier_wd);
                 drain_omci_channel(&mut ctx, &mut shm, &mut rx_buf, &mut tx_buf);
                 shm_refresh(&mut ctx, &mut shm, monotonic_ms(), true);
+            } else {
+                timeout_ms = timeout_ms.min(1000);
             }
         } else if !ctx.cfg.enabled && (ctx.pon_fd >= 0 || ctx.oam_fd >= 0) {
             if ctx.pon_fd >= 0 {
@@ -1364,20 +1366,32 @@ pub fn main_zte_pond(args: &[String]) -> i32 {
         let now_ms = monotonic_ms();
         if ctx.cfg.enabled && mode_is_epon(ctx.cfg.pon_mode) {
             try_open_oam_socket(&mut ctx, now_ms);
+            if ctx.oam_fd < 0 {
+                timeout_ms = timeout_ms.min(1000);
+            }
         } else if ctx.oam_fd >= 0 {
             epon_oam::oam_close_socket(&mut ctx.rt);
         }
         ensure_ipc_server_alive(&mut ctx, sock_path, now_ms);
 
-        if ctx.pon_fd >= 0 && now_ms >= ctx.next_led_poll_ms {
-            ctx.next_led_poll_ms = now_ms + 1000;
-            sync_kernel_state(&mut ctx, &mut shm, &mut carrier_wd);
-        }
-        if ctx.pon_fd >= 0 && now_ms >= ctx.next_peers_sync_ms {
-            ctx.next_peers_sync_ms = now_ms + ZTE_PEERS_SYNC_MS;
-            if !mode_is_epon(ctx.cfg.pon_mode) {
-                let _ = crate::peers::sync(ctx.pon_fd, false);
+        if ctx.pon_fd >= 0 {
+            if now_ms >= ctx.next_led_poll_ms {
+                let led_iv = if ctx.service_ready { 10_000 } else { 1_000 };
+                ctx.next_led_poll_ms = now_ms + led_iv;
+                sync_kernel_state(&mut ctx, &mut shm, &mut carrier_wd);
             }
+            let rem = ctx.next_led_poll_ms.saturating_sub(now_ms).min(timeout_ms as u64) as i32;
+            timeout_ms = timeout_ms.min(rem.max(1));
+        }
+        if ctx.pon_fd >= 0 {
+            if now_ms >= ctx.next_peers_sync_ms {
+                ctx.next_peers_sync_ms = now_ms + ZTE_PEERS_SYNC_MS;
+                if !mode_is_epon(ctx.cfg.pon_mode) {
+                    let _ = crate::peers::sync(ctx.pon_fd, false);
+                }
+            }
+            let rem = ctx.next_peers_sync_ms.saturating_sub(now_ms).min(timeout_ms as u64) as i32;
+            timeout_ms = timeout_ms.min(rem.max(1));
         }
         if ctx.olt_reboot_due_ms != 0 {
             if now_ms >= ctx.olt_reboot_due_ms {
@@ -1400,17 +1414,21 @@ pub fn main_zte_pond(args: &[String]) -> i32 {
             }
         }
 
-        if ctx.channel_available
-            && !mode_is_epon(ctx.cfg.pon_mode)
-            && now_ms >= ctx.next_subif_poll_ms
-        {
-            let nh = scan_subif_hash(&ctx.cfg.netdev);
-            ctx.next_subif_poll_ms = now_ms + 1000;
-            if nh != ctx.subif_vlan_hash {
-                ctx.subif_vlan_hash = nh;
-                ctx.datapath_dirty = true;
-                ctx.datapath_due_ms = now_ms + 50;
+        let has_nl_events = shm.as_ref().is_some_and(|e| e.netlink_fd() >= 0);
+        if ctx.channel_available && !mode_is_epon(ctx.cfg.pon_mode) {
+            if now_ms >= ctx.next_subif_poll_ms {
+                let nh = scan_subif_hash(&ctx.cfg.netdev);
+                let subif_iv = if has_nl_events { 10_000 } else { 1_000 };
+                ctx.next_subif_poll_ms = now_ms + subif_iv;
+                if nh != ctx.subif_vlan_hash {
+                    ctx.subif_vlan_hash = nh;
+                    ctx.datapath_dirty = true;
+                    ctx.datapath_due_ms = now_ms + 50;
+                    timeout_ms = timeout_ms.min(50);
+                }
             }
+            let rem = ctx.next_subif_poll_ms.saturating_sub(now_ms).min(timeout_ms as u64) as i32;
+            timeout_ms = timeout_ms.min(rem.max(1));
         }
 
         if let Some(ref mut eng) = shm {
@@ -1551,9 +1569,19 @@ pub fn main_zte_pond(args: &[String]) -> i32 {
 
         if let Some(slot) = nl_slot {
             if (pfds[slot].revents & POLLIN) != 0 {
+                let nl_now = monotonic_ms();
                 if let Some(ref mut eng) = shm {
                     ctx.sync_rt_counts();
-                    eng.drain_netlink(&ctx.rt, monotonic_ms());
+                    eng.drain_netlink(&ctx.rt, nl_now);
+                }
+                if ctx.channel_available && !mode_is_epon(ctx.cfg.pon_mode) {
+                    let nh = scan_subif_hash(&ctx.cfg.netdev);
+                    ctx.next_subif_poll_ms = nl_now + 10_000;
+                    if nh != ctx.subif_vlan_hash {
+                        ctx.subif_vlan_hash = nh;
+                        ctx.datapath_dirty = true;
+                        ctx.datapath_due_ms = nl_now + 50;
+                    }
                 }
             }
         }

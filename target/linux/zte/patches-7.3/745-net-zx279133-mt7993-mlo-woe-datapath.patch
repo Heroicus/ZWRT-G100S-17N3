@@ -846,13 +846,13 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
 +				   struct zx279133_wifi_slot *sl,
 +				   struct net_device *dev, const u8 *bssid)
 +{
-+	return dev && sl->used && !sl->is_usb && !sl->is_wan && !sl->explicit_reg &&
++	(void)bssid;
++	return dev && sl->used && !sl->is_usb && !sl->is_wan &&
 +	       rcu_access_pointer(sl->ndev) == dev && sl->ifindex == dev->ifindex &&
 +	       eth->hardware_prepared && READ_ONCE(eth->wifi_woe_hw_active) &&
 +	       READ_ONCE(eth->wifi_woe_ppu_armed) && zte_woe_any_enabled() &&
 +	       netif_running(dev) && netif_carrier_ok(dev) && sl->up &&
-+	       zx279133_mld5_policy_ready(eth, sl) &&
-+	       !ether_addr_equal(bssid, dev->dev_addr);
++	       zx279133_mld5_policy_ready(eth, sl);
 +}
 +
 +/* Reverse lookup never treats a stale child as a new parent. Normal
@@ -1262,7 +1262,7 @@ Consolidates verified G100 MT7993 MLO WOE patches (740..754) cleanly onto ZFP V4
 +	parent = &eth->wifi_slots[sta->mld5_parent - ZX279133_WIFI_VPORT_BASE];
 +	if (!parent->mld5_pinned || parent->vport != sta->mld5_parent ||
 +	    !parent->used || parent->mld5_reserved || parent->is_usb ||
-+	    parent->is_wan || parent->explicit_reg || !rcu_access_pointer(parent->ndev))
++	    parent->is_wan || !rcu_access_pointer(parent->ndev))
 +		goto release;
 +
 +	/* The STA worker holds datapath_lock while taking and publishing

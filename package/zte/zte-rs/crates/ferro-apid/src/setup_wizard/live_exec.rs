@@ -147,6 +147,7 @@ pub(super) fn select_wifi_reload_plan(
 pub(super) fn spawn_delayed_reload(program: &'static str, args: Vec<String>) {
     let _ = thread::Builder::new()
         .name("ferro-setup-reload".to_string())
+        .stack_size(64 * 1024)
         .spawn(move || {
             thread::sleep(Duration::from_millis(150));
             let _ = Command::new(program)
@@ -162,6 +163,7 @@ pub(super) fn spawn_delayed_reload(program: &'static str, args: Vec<String>) {
 pub(super) fn spawn_delayed_wifi_full_restart() {
     let _ = thread::Builder::new()
         .name("ferro-setup-wifi-restart".to_string())
+        .stack_size(64 * 1024)
         .spawn(move || {
             thread::sleep(Duration::from_millis(300));
             let Ok(_wifi_lock) = crate::domains_net::try_lock_wifi_write(

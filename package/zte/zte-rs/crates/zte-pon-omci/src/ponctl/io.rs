@@ -474,7 +474,7 @@ pub fn find_pon_netdev_name() -> Option<String> {
 }
 
 pub fn collect_lan_and_extra_netdevs(pon_name: Option<&str>) -> ([Option<String>; 16], Vec<String>, usize) {
-    const LAN_DRVS: &[&str] = &["zx279133-eth", "zx279133-sg351-ge"];
+    const LAN_DRVS: &[&str] = &["zx279133-eth", "zx279133-ge", "zx279133-sg351-ge"];
     let mut lan_names: [Option<String>; 16] = Default::default();
     let mut extra_names: Vec<String> = Vec::new();
     let mut max_lan_idx: usize = 0;
@@ -697,5 +697,58 @@ pub fn run_calib_script(force: bool) -> i32 {
     match cmd.status() {
         Ok(st) => st.code().unwrap_or(1),
         Err(_) => 1,
+    }
+}
+
+#[cfg(test)]
+mod ge_driver_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn collect_lan_and_extra_netdevs_recognizes_zx279133_ge_ports() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "zte-ponctl-ge-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let mk = |name: &str, drv: &str| {
+            let d = root.join(format!("sys/class/net/{name}/device"));
+            fs::create_dir_all(&d).unwrap();
+            std::os::unix::fs::symlink(
+                format!("../../../bus/platform/drivers/{drv}"),
+                d.join("driver"),
+            )
+            .unwrap();
+        };
+        mk("pon", "zx279133-pon");
+        mk("lan1", "zx279133-eth");
+        for idx in 2..=5 {
+            mk(&format!("lan{idx}"), "zx279133-ge");
+        }
+
+        let prev = std::env::var_os("ZTE_PON_SYSFS_ROOT");
+        let prev_alt = std::env::var_os("ZTE_SYSROOT");
+        std::env::set_var("ZTE_PON_SYSFS_ROOT", &root);
+        std::env::set_var("ZTE_SYSROOT", &root);
+        let (lans, extras, max_idx) = collect_lan_and_extra_netdevs(Some("pon"));
+        match prev {
+            Some(v) => std::env::set_var("ZTE_PON_SYSFS_ROOT", v),
+            None => std::env::remove_var("ZTE_PON_SYSFS_ROOT"),
+        }
+        match prev_alt {
+            Some(v) => std::env::set_var("ZTE_SYSROOT", v),
+            None => std::env::remove_var("ZTE_SYSROOT"),
+        }
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(max_idx, 5);
+        assert!(extras.is_empty());
+        for idx in 1..=5 {
+            assert_eq!(lans[idx].as_deref(), Some(format!("lan{idx}")).as_deref());
+        }
     }
 }

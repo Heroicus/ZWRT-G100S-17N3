@@ -1915,7 +1915,7 @@ static bool mac_in_list(const uint8_t cand[6], const uint8_t list[][6],
 static int cmd_apply_mac(const char *pon_cfg_path, bool refresh)
 {
 	static const char * const lan_drvs[] = {
-		"zx279133-eth", "zx279133-sg351-ge"
+		"zx279133-eth", "zx279133-ge", "zx279133-sg351-ge"
 	};
 	struct zte_factory_info fac;
 	struct zte_uci_cfg ucfg;

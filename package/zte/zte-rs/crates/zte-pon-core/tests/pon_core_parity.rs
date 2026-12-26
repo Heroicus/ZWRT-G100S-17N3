@@ -154,9 +154,10 @@ fn test_pon_shm_mmap_writer_reader_and_viewer_heartbeat() {
     let mut eng = ShmEngine::init_at(eng_str, &ctx, false, true).expect("init engine");
     let eng_reader = ShmReader::open(eng_str, true).expect("open engine reader");
 
-    // Idle refresh -> 30s cadence
+    // Idle refresh -> 30s cadence (unclamped when no viewer is active)
     eng.refresh(&ctx, 100_000, true);
     assert_eq!(eng_reader.read_snapshot().unwrap().sample_interval_ms, SHM_IDLE_INTERVAL_MS as u32);
+    assert_eq!(eng.next_due_ms(100_500), 100_000 + SHM_IDLE_INTERVAL_MS);
 
     // Active viewer lease -> 2s cadence
     eng_reader.touch_viewer_ms(101_000);

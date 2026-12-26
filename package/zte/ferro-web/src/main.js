@@ -6,6 +6,7 @@ import { createApiClient, normalizeTxPayload } from './lib/api.js';
 import { createSseClient } from './lib/sse.js';
 import { parseHash } from './lib/router.js';
 import { mountAppShell, topicsForRoute } from './shell/app-shell.js';
+import { mountWebGLBackdrop, installBorderGlow } from './lib/fx-engine.js';
 
 function installMobilePinchLock() {
   if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
@@ -19,6 +20,8 @@ function installMobilePinchLock() {
 
 async function bootstrap() {
   installMobilePinchLock();
+  mountWebGLBackdrop();
+  installBorderGlow();
   const rootEl = document.getElementById('app');
   if (!rootEl) return;
 

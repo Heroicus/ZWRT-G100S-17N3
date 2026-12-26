@@ -73,6 +73,18 @@
 	};
 
 	/*
+	 * Fixed 3.3V board rail supplying the two NXP PCA9535 I/O expanders
+	 * (@ 0x21 and 0x22), eliminating regulator dummy fallback warnings.
+	 */
+	reg_vcc_3v3: regulator-vcc-3v3 {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc-3v3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+	};
+
+	/*
 	 * Bitbang I2C bus 5 from stock bspdriver.ko (SCL=gpio1.9/p5-0,
 	 * SDA=gpio1.10/p5-1) driving two NXP PCA9535 expanders:
 	 *  - 0x21 (8-bit 0x42): status & LAN LEDs
@@ -91,6 +103,7 @@
 			reg = <0x21>;
 			gpio-controller;
 			#gpio-cells = <2>;
+			vcc-supply = <&reg_vcc_3v3>;
 		};
 
 		/*
@@ -103,6 +116,7 @@
 			reg = <0x22>;
 			gpio-controller;
 			#gpio-cells = <2>;
+			vcc-supply = <&reg_vcc_3v3>;
 			status = "disabled";
 		};
 	};

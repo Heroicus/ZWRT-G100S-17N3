@@ -12,6 +12,7 @@ for ubidev in /sys/class/ubi/*/total_eraseblocks; do
 set ubihealthd.$ubidev=ubi-device
 set ubihealthd.$ubidev.device="/dev/$ubidev"
 set ubihealthd.$ubidev.enable=1
+set ubihealthd.$ubidev.interval='86400'
 EOF
 done
 

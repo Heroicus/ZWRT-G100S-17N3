@@ -85,7 +85,7 @@ Keep firmware notifications visible separately from RX observations.
  #ifdef CONFIG_MT7996_ZTE_WOE
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
-@@ -1284,6 +1284,12 @@
+@@ -1288,6 +1288,12 @@
  	atomic_set(&msta_link->free_no_try, 0);
  	atomic_set(&msta_link->free_ps, 0);
  	atomic_set(&msta_link->rx_pm_changes, 0);
@@ -98,7 +98,7 @@ Keep firmware notifications visible separately from RX observations.
  	msta_link->rx_pm_at = 0;
  	msta_link->rx_pm = 0;
  	msta_link->woe_vport = 0;
-@@ -1304,8 +1310,8 @@
+@@ -1308,8 +1314,8 @@
  	mt7996_mcu_add_sta(dev, link_conf, link_sta, link, msta_link,
  			   CONN_STATE_DISCONNECT, true);
  
@@ -108,7 +108,7 @@ Keep firmware notifications visible separately from RX observations.
  
  	return 0;
  }
-@@ -1596,6 +1602,12 @@
+@@ -1600,6 +1606,12 @@
  							    msta_link);
  			msta_link->wcid.sta_disabled = 1;
  			msta_link->wcid.sta = 0;
@@ -311,7 +311,7 @@ Keep firmware notifications visible separately from RX observations.
  }
 --- a/mt7996/mcu.c
 +++ b/mt7996/mcu.c
-@@ -833,6 +833,89 @@
+@@ -833,6 +833,90 @@
  	}
  }
  
@@ -327,7 +327,8 @@ Keep firmware notifications visible separately from RX observations.
 +	struct ieee80211_sta *sta = wcid_to_sta(wcid);
 +	struct mt7996_sta_link *link;
 +
-+	if (!sta || (mld_only && !sta->mlo) || wcid->idx != idx ||
++	if (!sta || (mld_only && !sta->mlo && !is_mt7990(&dev->mt76)) ||
++	    wcid->idx != idx ||
 +	    wcid->sta_disabled || wcid->offchannel)
 +		return;
 +
@@ -401,7 +402,7 @@ Keep firmware notifications visible separately from RX observations.
  static void
  mt7996_mcu_uni_rx_unsolicited_event(struct mt7996_dev *dev, struct sk_buff *skb)
  {
-@@ -853,6 +936,9 @@
+@@ -853,6 +937,9 @@
  		break;
  	case MCU_UNI_EVENT_WED_RRO:
  		mt7996_mcu_wed_rro_event(dev, skb);

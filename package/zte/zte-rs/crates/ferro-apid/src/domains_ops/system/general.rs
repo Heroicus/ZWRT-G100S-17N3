@@ -340,6 +340,26 @@ pub fn handle_system_general_get(
         .find(|s| s.stype == "timeserver" && (s.name == "ntp" || s.name.is_empty()))
         .or_else(|| sys_uci.iter().find(|s| s.stype == "timeserver"));
     let ntp_enabled = ntp_sec.map(|s| s.opt_bool("enabled", true)).unwrap_or(false);
+    let ntp_server_enabled = ntp_sec
+        .map(|s| s.opt_bool("enable_server", false))
+        .unwrap_or(false);
+    let log_size_kb = sys_sec
+        .and_then(|s| s.opt("log_size"))
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&sz| (64..=8192).contains(&sz))
+        .unwrap_or(512);
+    let log_ip = sys_sec.and_then(|s| s.opt("log_ip")).unwrap_or("");
+    let log_port = sys_sec
+        .and_then(|s| s.opt("log_port"))
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&p| (1..=65535).contains(&p))
+        .unwrap_or(514);
+    let log_proto_raw = sys_sec.and_then(|s| s.opt("log_proto")).unwrap_or("udp");
+    let log_proto = if log_proto_raw.trim().eq_ignore_ascii_case("tcp") {
+        "tcp"
+    } else {
+        "udp"
+    };
     let mut ntp_servers: Vec<String> = Vec::new();
     if let Some(ns) = ntp_sec {
         if let Some(list) = ns.lists.get("server") {
@@ -385,11 +405,16 @@ pub fn handle_system_general_get(
     w.kv_str("zonename", sys_sec.and_then(|s| s.opt("zonename")).unwrap_or("Asia/Shanghai"));
     w.kv_str("current_time_utc", &current_time_utc);
     w.kv_bool("ntp_enabled", ntp_enabled);
+    w.kv_bool("ntp_server_enabled", ntp_server_enabled);
     w.key_arr("ntp_servers");
     for srv in &ntp_servers {
         w.val_str(srv);
     }
     w.end_arr();
+    w.kv_u64("log_size_kb", log_size_kb);
+    w.kv_str("log_ip", log_ip);
+    w.kv_u64("log_port", log_port);
+    w.kv_str("log_proto", log_proto);
     w.kv_u64("uptime_sec", uptime_sec);
     w.kv_str("loadavg", &loadavg);
     w.kv_u64("mem_total_kib", *mem.get("MemTotal").unwrap_or(&0));
@@ -619,6 +644,7 @@ pub fn handle_system_general_post(
     let timezone = extract_json_string(body, "timezone");
     let zonename = extract_json_string(body, "zonename");
     let ntp_enabled = extract_json_bool_flex(body, "ntp_enabled");
+    let ntp_server_enabled = extract_json_bool_flex(body, "ntp_server_enabled");
     let ntp_servers = extract_json_string_list(body, "ntp_servers").or_else(|| {
         extract_json_string(body, "ntp_servers").map(|s| {
             s.split(|c: char| c == ',' || c.is_ascii_whitespace())
@@ -627,6 +653,10 @@ pub fn handle_system_general_post(
                 .collect()
         })
     });
+    let log_size_kb = extract_json_u64_flex(body, "log_size_kb");
+    let log_ip = extract_json_string(body, "log_ip");
+    let log_port = extract_json_u64_flex(body, "log_port");
+    let log_proto = extract_json_string(body, "log_proto");
 
     if let Some(ref h) = hostname {
         if !is_valid_rfc1123_hostname(h) {
@@ -681,6 +711,50 @@ pub fn handle_system_general_post(
             }
         }
     }
+    if let Some(sz) = log_size_kb {
+        if !(64..=8192).contains(&sz) {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "log_size_kb must be between 64 and 8192",
+                request_id,
+            );
+        }
+    }
+    if let Some(ref ip) = log_ip {
+        let t = ip.trim();
+        if !t.is_empty()
+            && (!is_safe_uci_value(t) || t.contains(char::is_whitespace) || t.len() > 128)
+        {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "invalid remote syslog server address",
+                request_id,
+            );
+        }
+    }
+    if let Some(p) = log_port {
+        if !(1..=65535).contains(&p) {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "log_port must be between 1 and 65535",
+                request_id,
+            );
+        }
+    }
+    if let Some(ref pr) = log_proto {
+        let p = pr.trim().to_ascii_lowercase();
+        if p != "udp" && p != "tcp" {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "log_proto must be udp or tcp",
+                request_id,
+            );
+        }
+    }
 
     let target = resolve_tx_target(tx_state_dir);
     let live = target.is_live();
@@ -710,7 +784,29 @@ pub fn handle_system_general_post(
                 sec.set_option("zonename", zn.trim());
             }
         }
-        let touch_ntp = ntp_enabled.is_some() || ntp_servers.is_some();
+        if let Some(sz) = log_size_kb {
+            sec.set_option("log_size", &sz.to_string());
+        }
+        if let Some(ref ip) = log_ip {
+            let t = ip.trim();
+            if t.is_empty() {
+                sec.delete_option("log_ip");
+            } else {
+                sec.set_option("log_ip", t);
+            }
+        }
+        if let Some(p) = log_port {
+            sec.set_option("log_port", &p.to_string());
+        }
+        if let Some(ref pr) = log_proto {
+            sec.set_option("log_proto", &pr.trim().to_ascii_lowercase());
+        }
+        let touch_log = log_size_kb.is_some()
+            || log_ip.is_some()
+            || log_port.is_some()
+            || log_proto.is_some();
+        let touch_ntp =
+            ntp_enabled.is_some() || ntp_server_enabled.is_some() || ntp_servers.is_some();
         if touch_ntp {
             let ntp_idx = doc
                 .sections
@@ -725,6 +821,9 @@ pub fn handle_system_general_post(
             if let Some(en) = ntp_enabled {
                 ntp_sec.set_option("enabled", if en { "1" } else { "0" });
             }
+            if let Some(srv_en) = ntp_server_enabled {
+                ntp_sec.set_option("enable_server", if srv_en { "1" } else { "0" });
+            }
             if let Some(ref servers) = ntp_servers {
                 let clean: Vec<String> = servers
                     .iter()
@@ -734,14 +833,13 @@ pub fn handle_system_general_post(
                 ntp_sec.set_list("server", &clean);
             }
         }
-        let reloads: &[(&str, &[&str])] = if touch_ntp && Path::new("/etc/init.d/sysntpd").exists() {
-            &[
-                ("/etc/init.d/system", &["reload"]),
-                ("/etc/init.d/sysntpd", &["restart"]),
-            ]
-        } else {
-            &[("/etc/init.d/system", &["reload"])]
-        };
+        let mut reload_vec: Vec<(&str, &[&str])> = vec![("/etc/init.d/system", &["reload"])];
+        if touch_log && Path::new("/etc/init.d/log").exists() {
+            reload_vec.push(("/etc/init.d/log", &["reload"]));
+        }
+        if touch_ntp && Path::new("/etc/init.d/sysntpd").exists() {
+            reload_vec.push(("/etc/init.d/sysntpd", &["restart"]));
+        }
         if let Err(e) = apply_uci_sync(
             sysroot_opt,
             "system_general",
@@ -749,7 +847,7 @@ pub fn handle_system_general_post(
             doc.render(),
             0o644,
             Vec::new(),
-            reloads,
+            &reload_vec,
             |_| Ok(()),
         ) {
             return e.to_http_response(request_id);
@@ -774,8 +872,26 @@ pub fn handle_system_general_post(
         if let Some(en) = ntp_enabled {
             map.insert("ntp_enabled".to_string(), if en { "1" } else { "0" }.to_string());
         }
+        if let Some(srv_en) = ntp_server_enabled {
+            map.insert(
+                "ntp_server_enabled".to_string(),
+                if srv_en { "1" } else { "0" }.to_string(),
+            );
+        }
         if let Some(servers) = ntp_servers {
             map.insert("ntp_servers".to_string(), servers.join(","));
+        }
+        if let Some(sz) = log_size_kb {
+            map.insert("log_size_kb".to_string(), sz.to_string());
+        }
+        if let Some(ip) = log_ip {
+            map.insert("log_ip".to_string(), ip);
+        }
+        if let Some(p) = log_port {
+            map.insert("log_port".to_string(), p.to_string());
+        }
+        if let Some(pr) = log_proto {
+            map.insert("log_proto".to_string(), pr);
         }
         if let Err(e) = save_tsv_map(&path, &map) {
             return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
@@ -1066,6 +1182,79 @@ pub fn handle_system_processes(sysroot: Option<&Path>, board: &BoardCapabilities
     HttpResponse::json(200, w.into_string())
 }
 
+/// Strip leading `<digits>` kernel syslog priority tags emitted by `klogctl(SYSLOG_ACTION_READ_ALL)`
+/// so each line aligns with standard `dmesg` formatting (`[    0.000000] ...`).
+#[cfg(any(target_os = "linux", test))]
+fn strip_klog_level_prefixes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for (idx, line) in raw.lines().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let stripped = if let Some(after_lt) = line.strip_prefix('<') {
+            let max_scan = after_lt.len().min(5);
+            if let Some(gt_pos) = after_lt[..max_scan].find('>') {
+                if gt_pos > 0 && after_lt[..gt_pos].bytes().all(|b| b.is_ascii_digit()) {
+                    &after_lt[gt_pos + 1..]
+                } else {
+                    line
+                }
+            } else {
+                line
+            }
+        } else {
+            line
+        };
+        out.push_str(stripped);
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn read_kernel_dmesg_klogctl() -> Option<String> {
+    use std::os::raw::{c_char, c_int};
+
+    const SYSLOG_ACTION_READ_ALL: c_int = 3;
+    const SYSLOG_ACTION_SIZE_BUFFER: c_int = 10;
+
+    extern "C" {
+        fn klogctl(ty: c_int, bufp: *mut c_char, len: c_int) -> c_int;
+    }
+
+    let size_rc = unsafe { klogctl(SYSLOG_ACTION_SIZE_BUFFER, std::ptr::null_mut(), 0) };
+    if size_rc < 0 {
+        return None;
+    }
+    let cap = if size_rc == 0 {
+        64 * 1024
+    } else {
+        (size_rc as usize).clamp(16 * 1024, 2 * 1024 * 1024)
+    };
+    let mut buf = vec![0u8; cap];
+    let n = unsafe {
+        klogctl(
+            SYSLOG_ACTION_READ_ALL,
+            buf.as_mut_ptr() as *mut c_char,
+            cap as c_int,
+        )
+    };
+    if n < 0 {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&buf[..n as usize]);
+    let cleaned = strip_klog_level_prefixes(&raw);
+    if cleaned.trim().is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_kernel_dmesg_klogctl() -> Option<String> {
+    None
+}
+
 pub fn handle_system_logs(
     sysroot: Option<&Path>,
     is_dmesg: bool,
@@ -1075,15 +1264,23 @@ pub fn handle_system_logs(
     let mut found = false;
 
     if is_live_openwrt_sysroot(sysroot) {
-        let cmd_res = if is_dmesg {
-            crate::live_hw::run_cmd_capture_timeout("dmesg", &[], 3000)
-        } else {
-            crate::live_hw::run_cmd_capture_timeout("logread", &["-l", "200"], 3000)
-        };
-        if let Ok((0, out, _)) = cmd_res {
-            if !out.trim().is_empty() {
-                raw = out;
+        if is_dmesg {
+            if let Some(klog) = read_kernel_dmesg_klogctl() {
+                raw = klog;
                 found = true;
+            }
+        }
+        if !found {
+            let cmd_res = if is_dmesg {
+                crate::live_hw::run_cmd_capture_timeout("dmesg", &[], 3000)
+            } else {
+                crate::live_hw::run_cmd_capture_timeout("logread", &["-l", "200"], 3000)
+            };
+            if let Ok((0, out, _)) = cmd_res {
+                if !out.trim().is_empty() {
+                    raw = out;
+                    found = true;
+                }
             }
         }
     }
@@ -1502,4 +1699,25 @@ pub fn handle_system_power_action(
     receipt.write_json(&mut w);
     w.end_obj();
     HttpResponse::json(202, w.into_string())
+}
+
+#[cfg(test)]
+mod klog_tests {
+    use super::strip_klog_level_prefixes;
+
+    #[test]
+    fn strip_klog_level_prefixes_matches_dmesg_format() {
+        let sample = "<6>[    0.000000] Booting Linux on physical CPU 0x0\n\
+                      <14>[   12.345678] procd: init complete\n\
+                      <not_level>[   13.000000] keep bracket\n\
+                      plain kernel continuation";
+        let out = strip_klog_level_prefixes(sample);
+        assert_eq!(
+            out,
+            "[    0.000000] Booting Linux on physical CPU 0x0\n\
+             [   12.345678] procd: init complete\n\
+             <not_level>[   13.000000] keep bracket\n\
+             plain kernel continuation"
+        );
+    }
 }

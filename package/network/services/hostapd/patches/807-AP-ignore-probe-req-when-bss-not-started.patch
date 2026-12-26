@@ -14,7 +14,7 @@ transmit Probe Responses.
 ---
 --- a/src/ap/beacon.c
 +++ b/src/ap/beacon.c
-@@ -1519,6 +1519,9 @@ void handle_probe_req(struct hostapd_dat
+@@ -1448,6 +1448,9 @@ void handle_probe_req(struct hostapd_dat
  		.ssi_signal = ssi_signal,
  		.elems = &elems,
  	};

@@ -181,6 +181,15 @@ mod tests {
         assert!(action_names.contains(&"switch_wan"));
         assert!(action_names.contains(&"recover_woe_path"));
         assert!(action_names.contains(&"throttle_sandbox"));
+        for r in &recs {
+            for ghost in ["zwrt-wifid", "zwrt-sandbox", "set-profile", "zx279133_np"] {
+                assert!(
+                    !r.command_hint.contains(ghost),
+                    "heal command_hint must not reference ghost command '{ghost}': {}",
+                    r.command_hint
+                );
+            }
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -422,7 +431,11 @@ loid = \"光宽带LOID001\"
 
         let mut engine = BlackboxEngine::new();
         assert_eq!(engine.ring().ram_bytes(), 128 * 1024);
-        assert_eq!(engine.freeze().ram_bytes(), 64 * 1024);
+        assert_eq!(
+            engine.freeze().ram_bytes(),
+            0,
+            "FreezeWindow must lazily defer 64 KiB allocation until triggered"
+        );
 
         let f = engine.record_raw(
             RawBlackboxInput {

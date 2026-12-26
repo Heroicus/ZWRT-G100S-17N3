@@ -21,6 +21,8 @@ pub const MAX_OTA_UPLOAD_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_BACKUP_RESTORE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum raw file size accepted exclusively on `POST /api/services/filetransfer`.
 pub const MAX_FILETRANSFER_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum `.apk` package archive size accepted exclusively on `POST /api/system/packages/upload`.
+pub const MAX_PKG_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 /// Normalize legacy `/api/v2/...` paths transparently to canonical `/api/...`.
 pub fn normalize_api_path(path: &str) -> String {
@@ -441,7 +443,10 @@ pub fn read_http_request<R: Read>(stream: &mut R) -> Result<HttpRequest, ReadHtt
     let is_ota_upload = method == "POST" && norm_path == "/api/system/ota/upload";
     let is_backup_restore = method == "POST" && norm_path == "/api/system/backup/restore";
     let is_filetransfer = method == "POST" && norm_path == "/api/services/filetransfer";
-    let max_body_bytes = if is_filetransfer {
+    let is_pkg_upload = method == "POST" && norm_path == "/api/system/packages/upload";
+    let max_body_bytes = if is_pkg_upload {
+        MAX_PKG_UPLOAD_BYTES
+    } else if is_filetransfer {
         MAX_FILETRANSFER_BYTES
     } else if is_backup_restore {
         MAX_BACKUP_RESTORE_BYTES
@@ -498,7 +503,9 @@ pub fn read_http_request<R: Read>(stream: &mut R) -> Result<HttpRequest, ReadHtt
                 return Err(ReadHttpError::Http(
                     413,
                     "VALIDATION_ERROR",
-                    if is_filetransfer {
+                    if is_pkg_upload {
+                        "package archive exceeds 64 MiB"
+                    } else if is_filetransfer {
                         "file upload exceeds 16 MiB"
                     } else if is_backup_restore {
                         "backup archive exceeds 8 MiB"
@@ -525,7 +532,7 @@ pub fn read_http_request<R: Read>(stream: &mut R) -> Result<HttpRequest, ReadHtt
         }
     }
 
-    let mut body = Vec::with_capacity(content_length);
+    let mut body = Vec::with_capacity(content_length.min(1024 * 1024));
     let extra = &raw[header_end..];
     if !extra.is_empty() {
         let take = extra.len().min(content_length);

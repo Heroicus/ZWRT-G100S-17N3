@@ -711,7 +711,7 @@ pub(super) fn parse_and_validate_radio_patches(
         let eff_htmode = htmode_opt
             .as_deref()
             .or_else(|| uci_sec.and_then(|s| s.opt("htmode")))
-            .unwrap_or(if band_str.contains('2') { "EHT40" } else { "EHT80" });
+            .unwrap_or(if band_str.contains('2') { "EHT20" } else { "EHT80" });
         let country_opt = extract_json_string(obj, "country")
             .map(|s| s.trim().to_ascii_uppercase())
             .filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_uppercase()))

@@ -27,7 +27,7 @@ Keep legacy and TWT behavior. Only record counters, never addresses or frame pay
  	u8 zte_mru_request;
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
-@@ -1291,6 +1291,9 @@
+@@ -1295,6 +1295,9 @@
  	atomic_set(&msta_link->rx_pm_changes, 0);
  	atomic_set(&msta_link->woe_ps_sleep, 0);
  	atomic_set(&msta_link->woe_ps_wake, 0);
@@ -51,7 +51,7 @@ Keep legacy and TWT behavior. Only record counters, never addresses or frame pay
  		mt7996_mcu_rx_ext_event(dev, skb);
  		break;
  	case MCU_UNI_EVENT_THERMAL:
-@@ -839,17 +844,28 @@
+@@ -839,18 +844,29 @@
   */
  static void
  mt7996_mcu_ps_transition(struct mt7996_dev *dev, u16 idx, bool asleep,
@@ -62,7 +62,8 @@ Keep legacy and TWT behavior. Only record counters, never addresses or frame pay
  	struct ieee80211_sta *sta = wcid_to_sta(wcid);
  	struct mt7996_sta_link *link;
  
--	if (!sta || (mld_only && !sta->mlo) || wcid->idx != idx ||
+-	if (!sta || (mld_only && !sta->mlo && !is_mt7990(&dev->mt76)) ||
+-	    wcid->idx != idx ||
 +	if (!sta || wcid->idx != idx || tag >= 3 ||
  	    wcid->sta_disabled || wcid->offchannel)
  		return;
@@ -71,7 +72,8 @@ Keep legacy and TWT behavior. Only record counters, never addresses or frame pay
 +	atomic_inc(&link->woe_ps_tag[tag][asleep]);
 +	if (tag == UNI_PS_MULTI_CLIENT_INFO_BITMAP && !sta->mlo) {
 +		atomic_inc(&link->woe_ps_not_mlo);
-+		return;
++		if (!is_mt7990(&dev->mt76))
++			return;
 +	}
 +	if (tag == UNI_PS_CLIENT_INFO) {
 +		if (!asleep)
@@ -83,7 +85,7 @@ Keep legacy and TWT behavior. Only record counters, never addresses or frame pay
  	mt7996_mac_ps_update(dev, link, asleep, true);
  }
  
-@@ -871,42 +887,56 @@
+@@ -872,42 +888,56 @@
  		u16 len = le16_to_cpu(tlv->len);
  		unsigned int i, count;
  

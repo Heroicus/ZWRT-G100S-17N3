@@ -10,6 +10,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::FromRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -21,7 +22,9 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use zte_sqm_ctl::hw_slots::HwRateSlotManager;
 use zte_sys::json::JsonWriter;
-use zte_sys::libc_ffi::{monotonic_ms, realtime_sec, umask};
+use zte_sys::libc_ffi::{
+    monotonic_ms, poll, pollfd, realtime_sec, umask, EINTR, POLLERR, POLLHUP, POLLIN,
+};
 use zwrt_flight::{sample_unattended_o1, BlackboxEngine, UnattendedPaths};
 
 use crate::auth::{
@@ -93,7 +96,8 @@ pub const DEFAULT_READY_MARKER_PATH: &str = "/run/ferro/control-plane.ready";
 pub const DEFAULT_STATE_DIR: &str = "/run/zwrt/tx";
 pub const DEFAULT_WWW_ROOT: &str = "/www";
 const MAX_CONCURRENT_CONNS: usize = 32;
-const WORKER_STACK_BYTES: usize = 256 * 1024;
+const WORKER_STACK_BYTES: usize = 128 * 1024;
+const SHORT_TASK_STACK_BYTES: usize = 64 * 1024;
 const OVERVIEW_SSE_INTERVAL_MS: u64 = 3_000;
 const CLIENTS_SSE_INTERVAL_MS: u64 = 4_000;
 const MAX_STATIC_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -403,6 +407,7 @@ struct SharedState {
     stop: AtomicBool,
     stop_signal: (Mutex<bool>, Condvar),
     active_conns: AtomicUsize,
+    dev_id_running: AtomicBool,
 }
 
 /// Running handle for a bound `ApidServer`.
@@ -414,10 +419,8 @@ pub struct ApidHandle {
     ready_marker_identity: Option<(u64, u64)>,
     shared: Arc<SharedState>,
     accept_thread: Option<JoinHandle<()>>,
-    tcp_accept_thread: Option<JoinHandle<()>>,
     sampler_thread: Option<JoinHandle<()>>,
     sse_pub_thread: Option<JoinHandle<()>>,
-    discovery_thread: Option<JoinHandle<()>>,
     mwan_watcher_thread: Option<JoinHandle<()>>,
 }
 
@@ -529,20 +532,14 @@ impl ApidHandle {
             }
         }
         if let Some(h) = self.accept_thread.take() {
-            if socket_still_ours {
+            if socket_still_ours || self.tcp_local_addr.is_some() {
                 let _ = h.join();
             }
-        }
-        if let Some(h) = self.tcp_accept_thread.take() {
-            let _ = h.join();
         }
         if let Some(h) = self.sampler_thread.take() {
             let _ = h.join();
         }
         if let Some(h) = self.sse_pub_thread.take() {
-            let _ = h.join();
-        }
-        if let Some(h) = self.discovery_thread.take() {
             let _ = h.join();
         }
         if let Some(h) = self.mwan_watcher_thread.take() {
@@ -596,14 +593,19 @@ impl ApidServer {
         };
         let _ = fs::set_permissions(&cfg.socket_path, fs::Permissions::from_mode(0o660));
         let socket_identity = path_dev_ino(&cfg.socket_path);
-        // Strictly blocking accept() -> 0.00 Hz idle CPU wakeups!
-        listener.set_nonblocking(false)?;
+        // Non-blocking listener multiplexed via single `poll([uds_fd, tcp_fd], -1)` thread
+        // (0.00 Hz idle CPU wakeups; accepted client sockets are immediately restored to blocking!).
+        listener.set_nonblocking(true)?;
 
         // Bind optional native HTTP TCP listener (dual-stack `[::]:80` with IPv4 fallback)
         // before spawning worker threads so bind errors clean up cleanly without orphaned threads.
         let tcp_bound = match cfg.listen_http.as_deref() {
             Some(addr) => match bind_http_listener(addr) {
                 Ok(tl) => {
+                    if let Err(err) = tl.set_nonblocking(true) {
+                        remove_file_if_same_inode(&cfg.socket_path, socket_identity);
+                        return Err(err);
+                    }
                     let local = tl.local_addr().ok();
                     Some((tl, local))
                 }
@@ -637,9 +639,11 @@ impl ApidServer {
             stop: AtomicBool::new(false),
             stop_signal: (Mutex::new(false), Condvar::new()),
             active_conns: AtomicUsize::new(0),
+            dev_id_running: AtomicBool::new(false),
         });
 
-        // 1. Unattended 1 Hz RAM-only Blackbox background sampler (Condvar-paced, 1 wakeup/sec)
+        // 1. Unattended 1 Hz RAM-only Blackbox background sampler (Condvar-paced, 1 wakeup/sec;
+        //    also triggers short-lived 64 KiB LAN device discovery sweep every 120 ticks on live HW).
         let sampler_shared = Arc::clone(&shared);
         let sampler_thread = thread::Builder::new()
             .name("ferro-bb-1hz".to_string())
@@ -653,19 +657,7 @@ impl ApidServer {
             .stack_size(WORKER_STACK_BYTES)
             .spawn(move || run_on_demand_sse_publisher(sse_pub_shared))?;
 
-        // 1b. Live-only low-priority LAN device discovery thread (mDNS / SSDP / NetBIOS, 120s cycle)
-        let discovery_thread = if shared.cfg.sysroot.is_none() {
-            let disc_shared = Arc::clone(&shared);
-            thread::Builder::new()
-                .name("ferro-dev-id".to_string())
-                .stack_size(WORKER_STACK_BYTES)
-                .spawn(move || run_device_discovery_worker(disc_shared))
-                .ok()
-        } else {
-            None
-        };
-
-        // 1c. Live-only event-driven Multi-WAN RTNETLINK watcher + active L3 prober
+        // 1b. Live-only event-driven Multi-WAN RTNETLINK watcher + active L3 prober
         //     (0.00 Hz idle wakeups when Multi-WAN disabled or <2 WANs!)
         let mwan_watcher_thread = if shared.cfg.sysroot.is_none() {
             let mwan_shared = Arc::clone(&shared);
@@ -682,25 +674,16 @@ impl ApidServer {
             None
         };
 
-        // 2. Blocking HTTP/1.1-over-UDS accept loop (0 idle wakeups/sec)
+        // 2. Unified `poll([uds_fd, tcp_fd])` HTTP/1.1 accept loop (1 thread instead of 2; 0 idle wakeups/sec)
+        let (tcp_listener_opt, tcp_local_addr) = match tcp_bound {
+            Some((tl, local)) => (Some(tl), local),
+            None => (None, None),
+        };
         let accept_shared = Arc::clone(&shared);
         let accept_thread = thread::Builder::new()
-            .name("ferro-uds-acc".to_string())
+            .name("ferro-acc".to_string())
             .stack_size(WORKER_STACK_BYTES)
-            .spawn(move || run_accept_loop(listener, accept_shared))?;
-
-        // 2b. Optional blocking native HTTP TCP accept loop (0 idle wakeups/sec)
-        let (tcp_local_addr, tcp_accept_thread) = if let Some((tcp_listener, local_addr)) = tcp_bound
-        {
-            let tcp_shared = Arc::clone(&shared);
-            let h = thread::Builder::new()
-                .name("ferro-tcp-acc".to_string())
-                .stack_size(WORKER_STACK_BYTES)
-                .spawn(move || run_tcp_accept_loop(tcp_listener, tcp_shared))?;
-            (local_addr, Some(h))
-        } else {
-            (None, None)
-        };
+            .spawn(move || run_unified_accept_loop(listener, tcp_listener_opt, accept_shared))?;
 
         // 3. Anti-brick P1 #6: atomically publish `/run/ferro/control-plane.ready` after UDS bind
         // and worker threads are live, using the exact healthz JSON payload consumed by `zte-ota`.
@@ -735,38 +718,49 @@ impl ApidServer {
             ready_marker_identity,
             shared,
             accept_thread: Some(accept_thread),
-            tcp_accept_thread,
             sampler_thread: Some(sampler_thread),
             sse_pub_thread: Some(sse_pub_thread),
-            discovery_thread,
             mwan_watcher_thread,
         })
     }
 }
 
-fn run_device_discovery_worker(shared: Arc<SharedState>) {
-    let wait_or_stop = |secs: u64| -> bool {
-        let (mtx, cv) = &shared.stop_signal;
-        let g = mtx.lock().unwrap_or_else(|e| e.into_inner());
-        if *g || shared.stop.load(Ordering::Relaxed) {
-            return true;
-        }
-        let (g2, _) = cv
-            .wait_timeout(g, Duration::from_secs(secs))
-            .unwrap_or_else(|e| e.into_inner());
-        *g2 || shared.stop.load(Ordering::Relaxed)
-    };
-    if wait_or_stop(crate::device_id::DEVICE_DISCOVERY_INITIAL_DELAY_SECS) {
+struct ResetAtomicBoolOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for ResetAtomicBoolOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn maybe_spawn_ephemeral_device_discovery(shared: &Arc<SharedState>, live_ticks: u64) {
+    let init_delay = crate::device_id::DEVICE_DISCOVERY_INITIAL_DELAY_SECS;
+    let period = crate::device_id::DEVICE_DISCOVERY_INTERVAL_SECS.max(1);
+    let due = live_ticks == init_delay
+        || (live_ticks > init_delay && (live_ticks - init_delay) % period == 0);
+    if !due || shared.stop.load(Ordering::Acquire) {
         return;
     }
-    loop {
-        if shared.stop.load(Ordering::Relaxed) {
-            break;
-        }
-        crate::device_id::run_device_discovery_cycle(&shared.stop);
-        if wait_or_stop(crate::device_id::DEVICE_DISCOVERY_INTERVAL_SECS) {
-            break;
-        }
+    if shared
+        .dev_id_running
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let disc_shared = Arc::clone(shared);
+    if thread::Builder::new()
+        .name("ferro-dev-id".to_string())
+        .stack_size(SHORT_TASK_STACK_BYTES)
+        .spawn(move || {
+            let _guard = ResetAtomicBoolOnDrop(&disc_shared.dev_id_running);
+            if !disc_shared.stop.load(Ordering::Relaxed) {
+                crate::device_id::run_device_discovery_cycle(&disc_shared.stop);
+            }
+        })
+        .is_err()
+    {
+        shared.dev_id_running.store(false, Ordering::Release);
     }
 }
 
@@ -790,12 +784,17 @@ fn run_unattended_blackbox_loop(shared: Arc<SharedState>) {
 
     let (lock, cvar) = &shared.stop_signal;
     let mut last_tx_sig: Option<(String, String)> = None;
+    let mut live_ticks: u64 = 0;
     let mut stopped = lock.lock().unwrap();
     while !*stopped && !shared.stop.load(Ordering::Acquire) {
         drop(stopped);
 
         let active_viewers = shared.sse.active_clients();
         let sysroot = shared.snapshots.sysroot();
+        if sysroot.is_none() {
+            live_ticks = live_ticks.saturating_add(1);
+            maybe_spawn_ephemeral_device_discovery(&shared, live_ticks);
+        }
         crate::live_hw::sample_wan_throughput_tick(sysroot);
         crate::traffic_stats::sample_tick(sysroot);
         crate::ikuai_ctrl::schedule_tick(sysroot);
@@ -1423,141 +1422,200 @@ fn bind_http_listener(addr: &str) -> io::Result<TcpListener> {
     unreachable!()
 }
 
-fn run_accept_loop(listener: UnixListener, shared: Arc<SharedState>) {
-    while !shared.stop.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((stream, _addr)) => {
-                if shared.stop.load(Ordering::Acquire) {
-                    break;
-                }
-                let prev = shared.active_conns.fetch_add(1, Ordering::AcqRel);
-                if prev >= MAX_CONCURRENT_CONNS {
-                    shared.active_conns.fetch_sub(1, Ordering::AcqRel);
-                    let mut s = stream;
-                    let _ = s.set_nonblocking(false);
-                    let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
-                    let req_id = next_request_id();
-                    let resp = HttpResponse::error_json_reason(
-                        503,
-                        "RESOURCE_GUARD_REJECTED",
-                        "ferro-apid concurrent connection limit reached",
-                        &req_id,
-                        "too_many_connections",
-                    );
-                    let _ = resp.write_to(&mut s);
-                    continue;
-                }
+fn dispatch_accepted_uds(stream: UnixStream, shared: &Arc<SharedState>) {
+    // CRITICAL: restore accepted stream to blocking mode immediately (BSD/macOS inherits
+    // O_NONBLOCK from non-blocking listening sockets; downstream HTTP I/O expects blocking + timeouts).
+    let _ = stream.set_nonblocking(false);
+    if shared.stop.load(Ordering::Acquire) {
+        return;
+    }
+    let prev = shared.active_conns.fetch_add(1, Ordering::AcqRel);
+    if prev >= MAX_CONCURRENT_CONNS {
+        shared.active_conns.fetch_sub(1, Ordering::AcqRel);
+        let mut s = stream;
+        let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
+        let req_id = next_request_id();
+        let resp = HttpResponse::error_json_reason(
+            503,
+            "RESOURCE_GUARD_REJECTED",
+            "ferro-apid concurrent connection limit reached",
+            &req_id,
+            "too_many_connections",
+        );
+        let _ = resp.write_to(&mut s);
+        return;
+    }
 
-                // Clone handle before spawn so spawn failure still returns 503 cleanly
-                // AND decrements `active_conns` with zero counter leak.
-                let fallback_stream = stream.try_clone().ok();
-                let conn_shared = Arc::clone(&shared);
-                if thread::Builder::new()
-                    .name("ferro-uds-conn".to_string())
-                    .stack_size(WORKER_STACK_BYTES)
-                    .spawn(move || {
-                        handle_connection(ConnStream::Uds(stream), &conn_shared);
-                        conn_shared.active_conns.fetch_sub(1, Ordering::AcqRel);
-                    })
-                    .is_err()
-                {
-                    shared.active_conns.fetch_sub(1, Ordering::AcqRel);
-                    if let Some(mut fs) = fallback_stream {
-                        let _ = fs.set_nonblocking(false);
-                        let _ = fs.set_write_timeout(Some(Duration::from_secs(1)));
-                        let req_id = next_request_id();
-                        let resp = HttpResponse::error_json_reason(
-                            503,
-                            "RESOURCE_GUARD_REJECTED",
-                            "failed to allocate worker thread for request",
-                            &req_id,
-                            "thread_spawn_failed",
-                        );
-                        let _ = resp.write_to(&mut fs);
-                    }
-                }
-            }
-            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => {
-                if shared.stop.load(Ordering::Acquire) {
-                    break;
-                }
-                // Back off gently on transient EMFILE / ENFILE without busy-spinning
-                let (lock, cvar) = &shared.stop_signal;
-                let guard = lock.lock().unwrap();
-                if *guard {
-                    break;
-                }
-                let _ = cvar.wait_timeout(guard, Duration::from_millis(50));
-            }
+    let fallback_stream = stream.try_clone().ok();
+    let conn_shared = Arc::clone(shared);
+    if thread::Builder::new()
+        .name("ferro-uds-conn".to_string())
+        .stack_size(WORKER_STACK_BYTES)
+        .spawn(move || {
+            handle_connection(ConnStream::Uds(stream), &conn_shared);
+            conn_shared.active_conns.fetch_sub(1, Ordering::AcqRel);
+        })
+        .is_err()
+    {
+        shared.active_conns.fetch_sub(1, Ordering::AcqRel);
+        if let Some(mut fs) = fallback_stream {
+            let _ = fs.set_nonblocking(false);
+            let _ = fs.set_write_timeout(Some(Duration::from_secs(1)));
+            let req_id = next_request_id();
+            let resp = HttpResponse::error_json_reason(
+                503,
+                "RESOURCE_GUARD_REJECTED",
+                "failed to allocate worker thread for request",
+                &req_id,
+                "thread_spawn_failed",
+            );
+            let _ = resp.write_to(&mut fs);
         }
     }
 }
 
-fn run_tcp_accept_loop(listener: TcpListener, shared: Arc<SharedState>) {
-    while !shared.stop.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((stream, _peer)) => {
-                if shared.stop.load(Ordering::Acquire) {
-                    break;
-                }
-                let _ = stream.set_nodelay(true);
-                let prev = shared.active_conns.fetch_add(1, Ordering::AcqRel);
-                if prev >= MAX_CONCURRENT_CONNS {
-                    shared.active_conns.fetch_sub(1, Ordering::AcqRel);
-                    let mut s = stream;
-                    let _ = s.set_nonblocking(false);
-                    let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
-                    let req_id = next_request_id();
-                    let resp = HttpResponse::error_json_reason(
-                        503,
-                        "RESOURCE_GUARD_REJECTED",
-                        "ferro-apid concurrent connection limit reached",
-                        &req_id,
-                        "too_many_connections",
-                    );
-                    let _ = resp.write_to(&mut s);
-                    continue;
-                }
+fn dispatch_accepted_tcp(stream: TcpStream, shared: &Arc<SharedState>) {
+    // CRITICAL: restore accepted stream to blocking mode immediately before downstream HTTP timeouts.
+    let _ = stream.set_nonblocking(false);
+    if shared.stop.load(Ordering::Acquire) {
+        return;
+    }
+    let _ = stream.set_nodelay(true);
+    let prev = shared.active_conns.fetch_add(1, Ordering::AcqRel);
+    if prev >= MAX_CONCURRENT_CONNS {
+        shared.active_conns.fetch_sub(1, Ordering::AcqRel);
+        let mut s = stream;
+        let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
+        let req_id = next_request_id();
+        let resp = HttpResponse::error_json_reason(
+            503,
+            "RESOURCE_GUARD_REJECTED",
+            "ferro-apid concurrent connection limit reached",
+            &req_id,
+            "too_many_connections",
+        );
+        let _ = resp.write_to(&mut s);
+        return;
+    }
 
-                let fallback_stream = stream.try_clone().ok();
-                let conn_shared = Arc::clone(&shared);
-                if thread::Builder::new()
-                    .name("ferro-tcp-conn".to_string())
-                    .stack_size(WORKER_STACK_BYTES)
-                    .spawn(move || {
-                        handle_connection(ConnStream::Tcp(stream), &conn_shared);
-                        conn_shared.active_conns.fetch_sub(1, Ordering::AcqRel);
-                    })
-                    .is_err()
-                {
-                    shared.active_conns.fetch_sub(1, Ordering::AcqRel);
-                    if let Some(mut fs) = fallback_stream {
-                        let _ = fs.set_nonblocking(false);
-                        let _ = fs.set_write_timeout(Some(Duration::from_secs(1)));
-                        let req_id = next_request_id();
-                        let resp = HttpResponse::error_json_reason(
-                            503,
-                            "RESOURCE_GUARD_REJECTED",
-                            "failed to allocate worker thread for request",
-                            &req_id,
-                            "thread_spawn_failed",
-                        );
-                        let _ = resp.write_to(&mut fs);
+    let fallback_stream = stream.try_clone().ok();
+    let conn_shared = Arc::clone(shared);
+    if thread::Builder::new()
+        .name("ferro-tcp-conn".to_string())
+        .stack_size(WORKER_STACK_BYTES)
+        .spawn(move || {
+            handle_connection(ConnStream::Tcp(stream), &conn_shared);
+            conn_shared.active_conns.fetch_sub(1, Ordering::AcqRel);
+        })
+        .is_err()
+    {
+        shared.active_conns.fetch_sub(1, Ordering::AcqRel);
+        if let Some(mut fs) = fallback_stream {
+            let _ = fs.set_nonblocking(false);
+            let _ = fs.set_write_timeout(Some(Duration::from_secs(1)));
+            let req_id = next_request_id();
+            let resp = HttpResponse::error_json_reason(
+                503,
+                "RESOURCE_GUARD_REJECTED",
+                "failed to allocate worker thread for request",
+                &req_id,
+                "thread_spawn_failed",
+            );
+            let _ = resp.write_to(&mut fs);
+        }
+    }
+}
+
+fn backoff_on_transient_accept_err(shared: &Arc<SharedState>) -> bool {
+    if shared.stop.load(Ordering::Acquire) {
+        return true;
+    }
+    let (lock, cvar) = &shared.stop_signal;
+    let guard = lock.lock().unwrap();
+    if *guard {
+        return true;
+    }
+    let _ = cvar.wait_timeout(guard, Duration::from_millis(50));
+    shared.stop.load(Ordering::Acquire)
+}
+
+fn run_unified_accept_loop(
+    uds_listener: UnixListener,
+    tcp_listener: Option<TcpListener>,
+    shared: Arc<SharedState>,
+) {
+    let uds_fd = uds_listener.as_raw_fd();
+    let tcp_fd = tcp_listener.as_ref().map(|l| l.as_raw_fd());
+
+    while !shared.stop.load(Ordering::Acquire) {
+        let mut pfds = [
+            pollfd {
+                fd: uds_fd,
+                events: POLLIN,
+                revents: 0,
+            },
+            pollfd {
+                fd: tcp_fd.unwrap_or(-1),
+                events: POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds: std::os::raw::c_ulong = if tcp_fd.is_some() { 2 } else { 1 };
+        let rc = unsafe { poll(pfds.as_mut_ptr(), nfds, -1) };
+        if shared.stop.load(Ordering::Acquire) {
+            break;
+        }
+        if rc < 0 {
+            if io::Error::last_os_error().raw_os_error() == Some(EINTR) {
+                continue;
+            }
+            if backoff_on_transient_accept_err(&shared) {
+                break;
+            }
+            continue;
+        }
+
+        if (pfds[0].revents & (POLLIN | POLLERR | POLLHUP)) != 0 {
+            loop {
+                match uds_listener.accept() {
+                    Ok((stream, _addr)) => {
+                        if shared.stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        dispatch_accepted_uds(stream, &shared);
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        if backoff_on_transient_accept_err(&shared) {
+                            return;
+                        }
+                        break;
                     }
                 }
             }
-            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => {
-                if shared.stop.load(Ordering::Acquire) {
-                    break;
+        }
+
+        if nfds == 2 && (pfds[1].revents & (POLLIN | POLLERR | POLLHUP)) != 0 {
+            if let Some(ref tl) = tcp_listener {
+                loop {
+                    match tl.accept() {
+                        Ok((stream, _peer)) => {
+                            if shared.stop.load(Ordering::Acquire) {
+                                return;
+                            }
+                            dispatch_accepted_tcp(stream, &shared);
+                        }
+                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            if backoff_on_transient_accept_err(&shared) {
+                                return;
+                            }
+                            break;
+                        }
+                    }
                 }
-                let (lock, cvar) = &shared.stop_signal;
-                let guard = lock.lock().unwrap();
-                if *guard {
-                    break;
-                }
-                let _ = cvar.wait_timeout(guard, Duration::from_millis(50));
             }
         }
     }
@@ -1883,6 +1941,7 @@ impl<'a> UploadTimeoutReader<'a> {
                             | "/api/system/ota/upload"
                             | "/api/system/app-config/mihomo-upload"
                             | "/api/system/backup/restore"
+                            | "/api/system/packages/upload"
                     )
                 {
                     let _ = self.stream.set_read_timeout(Some(Duration::from_secs(60)));
@@ -3068,6 +3127,9 @@ fn dispatch_rest(
         }
         ("POST", "/api/system/packages") | ("POST", "/api/system/extensions") => {
             crate::pkg_mgr::handle_system_packages_post(req, sysroot, &board, req_id)
+        }
+        ("POST", "/api/system/packages/upload") => {
+            crate::pkg_mgr::handle_system_packages_upload(req, sysroot, &board, req_id)
         }
         ("GET", "/api/system/app-config") => {
             crate::app_store::handle_app_config_get(req, sysroot, &board)

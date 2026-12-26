@@ -1192,7 +1192,7 @@ fn codex_2b_14_eht160_radio_optimize_runs_alongside_enable_mlo_toggle() {
     assert!(plan
         .uci_sets
         .iter()
-        .any(|(k, v, _)| k == "wireless.radio0.htmode" && v == "EHT40"));
+        .any(|(k, v, _)| k == "wireless.radio0.htmode" && v == "EHT20"));
     assert!(plan
         .uci_sets
         .iter()

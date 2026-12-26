@@ -233,10 +233,12 @@ pub fn cmd_up_locked_with(
         return Err(e);
     }
 
-    // 9. Atomically align IPv6 local_addrs per-connection across swanctl confs (`0600`).
+    // 9. Atomically align IPv6 local_addrs per-connection across swanctl confs (`0600`)
+    //    and generate `/var/ipsec/strongswan.conf` (`threads = 6`, missing plugin suppression).
     let wan_v6 = discover_wan_global_v6(&wan_devs, runner);
     let live_v6s = discover_all_live_global_v6(runner);
     let _ = align_all_swanctl_confs(root, wan_v6, &live_v6s);
+    let _ = swanctl::sync_runtime_strongswan_conf(root);
 
     // 10. Start strongSwan & verify `swanctl --load-all` succeeds BEFORE mutating DNS!
     let _ = runner.run("/etc/init.d/swanctl", &["enable"], CMD_TIMEOUT_MS);

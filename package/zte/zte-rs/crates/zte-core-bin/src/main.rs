@@ -12,7 +12,12 @@ static APPLETS: &[Applet] = include!(concat!(env!("OUT_DIR"), "/applets.rs"));
 
 fn run(raw_args: &[String]) -> i32 {
     match dispatch::resolve(APPLETS, raw_args) {
-        Action::Run { applet_index, argv } => (APPLETS[applet_index].entry)(&argv),
+        Action::Run { applet_index, argv } => {
+            if APPLETS[applet_index].name == "zte-pond" {
+                zte_pon_omci::shm::home::register_apps(zte_sqm_ctl::home_snapshot::collect);
+            }
+            (APPLETS[applet_index].entry)(&argv)
+        }
         Action::List => {
             let _ = io::stdout().write_all(dispatch::format_list(APPLETS).as_bytes());
             0
@@ -37,7 +42,6 @@ fn run(raw_args: &[String]) -> i32 {
 }
 
 fn main() {
-    zte_pon_omci::shm::home::register_apps(zte_sqm_ctl::home_snapshot::collect);
     let args: Vec<String> = std::env::args().collect();
     let code = run(&args);
     std::process::exit(code);

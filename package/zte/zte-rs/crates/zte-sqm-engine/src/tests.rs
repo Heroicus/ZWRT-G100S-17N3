@@ -172,12 +172,11 @@ sig my_stream tcp 0 1935 00:03 q3 - live.local # 直播互动·自定义·自建
     assert!(built.cmd_text.contains("domain add pvp.qq.com game @0:1:5002\n"));
     assert!(built.cmd_text.contains("00:ab|01:cd/0f"));
     assert!(!built.cmd_text.contains("9999")); // ignored OAF 3.0 subspec
-    assert!(built
-        .dnsmasq_text
-        .contains("nftset=/pvp.qq.com/4#inet#zte_sqm#zte_game4,6#inet#zte_sqm#zte_game6\n"));
-    assert!(built
-        .dnsmasq_text
-        .contains("nftset=/my-tracker.org/4#inet#zte_sqm#zte_bt4,6#inet#zte_sqm#zte_bt6\n"));
+    assert!(
+        built.dnsmasq_text.is_empty(),
+        "QoS queue domains must never emit dnsmasq nftset= lines: {}",
+        built.dnsmasq_text
+    );
 
     // Verify tmpfs catalog files written & display name sanitization
     let reloaded = OafCatalog::load_tmpfs(Some(tmp.path()));
@@ -2041,4 +2040,102 @@ fn test_autorate_v6_dl_pipe_plcr_mode_and_uci() {
         ),
         -1
     );
+}
+
+#[test]
+fn test_v602_autorate_ioctl_telem_wan_rx_woe_light_ul_guard_and_calib_cache() {
+    use crate::autorate::{
+        detect_active_l3_wan_if, PortSet, ZteNpuQosTelemetry, ZTE_NPU_CTL_IOC_GET_QOS_TELEMETRY,
+        ZTE_NPU_QOS_TELEM_F_HW_READY, ZTE_NPU_QOS_TELEM_F_RED_VALID,
+    };
+    use zte_sys::uapi_npu::ZTE_NPU_CTL_VERSION;
+
+    // 1. Exact ABI ioctl number & RED_VALID gating for ZTE_NPU_CTL_IOC_GET_QOS_TELEMETRY (0x8060_4e0d)
+    assert_eq!(ZTE_NPU_CTL_IOC_GET_QOS_TELEMETRY, 0x8060_4e0d);
+    let mut raw = ZteNpuQosTelemetry {
+        version: ZTE_NPU_CTL_VERSION,
+        flags: ZTE_NPU_QOS_TELEM_F_HW_READY,
+        mono_ns: 5_000_000_000,
+        ul_tx_bytes: 50_000,
+        dl_tx_bytes: 900_000,
+        usch_red_qlen_max: 7,
+        ssch_red_qlen_max: 9,
+        ..Default::default()
+    };
+    let snap_no_red = raw.into_telemetry_snapshot(ZTE_NPU_CTL_VERSION).unwrap();
+    assert_eq!((snap_no_red.usch_red_qlen_max, snap_no_red.ssch_red_qlen_max), (0, 0));
+    raw.flags |= ZTE_NPU_QOS_TELEM_F_RED_VALID;
+    let snap_red = raw.into_telemetry_snapshot(ZTE_NPU_CTL_VERSION).unwrap();
+    assert_eq!((snap_red.usch_red_qlen_max, snap_red.ssch_red_qlen_max), (7, 9));
+
+    // 2. PortSet reads both WAN rx_bytes (Wi-Fi 7 WOE + wired DL) and tx_bytes (UL),
+    //    and detect_active_l3_wan_if picks pppoe-wan while ignoring xfrm0/br-lan.
+    let tmp = std::env::temp_dir().join(format!(
+        "zte-sqm-engine-v602-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("sys/class/net/pon/statistics")).unwrap();
+    std::fs::write(tmp.join("sys/class/net/pon/statistics/tx_bytes"), "123456\n").unwrap();
+    std::fs::write(tmp.join("sys/class/net/pon/statistics/rx_bytes"), "2504292718\n").unwrap();
+    std::fs::create_dir_all(tmp.join("proc/net")).unwrap();
+    std::fs::write(
+        tmp.join("proc/net/route"),
+        "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+         br-lan\t000AA8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n\
+         xfrm0\t00000000\t00000000\t0001\t0\t0\t0\t00800000\t0\t0\t0\n\
+         pppoe-wan\t00000000\t0100000A\t0003\t0\t0\t0\t00000000\t0\t0\t0\n",
+    )
+    .unwrap();
+    let ps = PortSet::open("pon", Some(&tmp));
+    assert_eq!(ps.read_tx_bytes(), 123_456);
+    assert_eq!(ps.read_rx_bytes(), 2_504_292_718);
+    assert_eq!(
+        detect_active_l3_wan_if(Some(&tmp)).as_deref(),
+        Some("pppoe-wan")
+    );
+
+    // 3. Light-load UL (< 50%, qlen == 0) MUST NOT be falsely cut by external reflector RTT spikes!
+    let cfg = AutorateConfig::build(
+        "pon", "lan1,lan2,lan3,lan4,lan5", 50_000, 400_000, "223.5.5.5", 5, 12, 35, 105, 0, 65,
+        85, 25,
+    );
+    let mut act = MockQosActuator {
+        ready: true,
+        ..MockQosActuator::default()
+    };
+    let mut ctrl = AutorateController::new(&cfg, None, 1_000_000_000, 0, 0);
+    ctrl.update_idle_baseline(0, 15_000, cfg.dec_ms);
+    let _ = ctrl.step_loaded(
+        &cfg, &mut act, &["pon"], &["lan1"], 2_000_000_000, 0, 30, 30, 5, 0, 0, 40_000, true,
+    );
+    let (zone_light, _, _) = ctrl.step_loaded(
+        &cfg, &mut act, &["pon"], &["lan1"], 3_000_000_000, 0, 30, 30, 5, 0, 0, 42_000, true,
+    );
+    assert_eq!(zone_light, "hold", "external jitter on 30% light UL with qlen=0 must hold");
+    assert_eq!(ctrl.cur_up, 50_000, "UL shaper must not be falsely cut");
+
+    // Dominant >= 50% DL load (e.g. Wi-Fi 7 WOE 52% DL, qlen=0) attributes cleanly to DL
+    let _ = ctrl.step_loaded(
+        &cfg, &mut act, &["pon"], &["lan1"], 4_000_000_000, 0, 52, 10, 52, 0, 0, 40_000, true,
+    );
+    let (zone_dl, _, _) = ctrl.step_loaded(
+        &cfg, &mut act, &["pon"], &["lan1"], 5_000_000_000, 0, 52, 10, 52, 0, 0, 42_000, true,
+    );
+    assert_eq!(zone_dl, "alarm_dl");
+    assert_eq!(ctrl.cur_up, 50_000);
+    assert_eq!(ctrl.cur_down, 340_000);
+
+    // 4. `/tmp/.zte-pon-calib-cache` hit satisfies CalibMountSet with 0 JFFS2 mounts
+    let cache_dir = tmp.join("tmp/.zte-pon-calib-cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::write(cache_dir.join(".part_meta"), "mtd3\nparameter tags\n").unwrap();
+    std::fs::write(cache_dir.join("BOB_CHIP_SELECT"), "1\n").unwrap();
+    let mset = crate::pon_calibrate::sources::CalibMountSet::open_lazy(Some(&tmp));
+    assert_eq!(mset.mounts.len(), 1);
+    assert!(!mset.mounts[0].mounted, "cache hit must not mount any JFFS2 partition");
+    assert_eq!(mset.mounts[0].part_idx, "mtd3");
+    assert_eq!(mset.mounts[0].part_name, "parameter tags");
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

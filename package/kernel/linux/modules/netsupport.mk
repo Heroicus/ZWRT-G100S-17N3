@@ -218,7 +218,7 @@ define KernelPackage/ipsec
 	CONFIG_INET_IPCOMP \
 	CONFIG_XFRM_IPCOMP
   FILES:=$(foreach mod,$(IPSEC-m),$(LINUX_DIR)/net/$(mod).ko)
-  AUTOLOAD:=$(call AutoLoad,30,$(notdir $(IPSEC-m)))
+  AUTOLOAD:=$(call AutoLoad,30,xfrm_algo xfrm_ipcomp xfrm_user)
 endef
 
 define KernelPackage/ipsec/description

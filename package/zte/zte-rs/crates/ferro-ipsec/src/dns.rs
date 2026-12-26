@@ -290,6 +290,65 @@ pub fn remove_cn_domains_for_global_mode(root: &Path) -> bool {
     }
 }
 
+/// Compute the effective dnsmasq upstream `server` list for `cfg`
+/// (filtering out IPv6 upstreams when `cfg.force_overseas_ipv4` is enabled).
+pub fn effective_overseas_dns_servers(cfg: &IpsecGwConfig) -> Vec<String> {
+    if cfg.force_overseas_ipv4 {
+        let v4_only: Vec<String> = cfg
+            .overseas_dns
+            .iter()
+            .filter(|ns| {
+                let ip_part = ns.split('#').next().unwrap_or(ns.as_str()).trim();
+                !matches!(
+                    ip_part.parse::<std::net::IpAddr>(),
+                    Ok(std::net::IpAddr::V6(_))
+                )
+            })
+            .cloned()
+            .collect();
+        if v4_only.is_empty() {
+            cfg.overseas_dns.clone()
+        } else {
+            v4_only
+        }
+    } else {
+        cfg.overseas_dns.clone()
+    }
+}
+
+/// Idempotently verify `/etc/config/dhcp` matches `cfg` on `ferro-ipsec` boot/watch startup:
+/// - Cleans stale IPv6 upstreams (e.g. `2606:4700:4700::1111`) left by pre-v6.0.2 configs.
+/// - Performs **zero disk writes and zero `dnsmasq` restarts** when already converged!
+pub fn ensure_dhcp_dns_converged(
+    root: &Path,
+    cfg: &IpsecGwConfig,
+    runner: &dyn CmdRunner,
+) -> Result<bool, String> {
+    let dhcp_path = resolve_root(root, "/etc/config/dhcp");
+    if !dhcp_path.exists() {
+        return Ok(false);
+    }
+    let pkg = UciPackage::load(root, "dhcp")
+        .map_err(|e| format!("failed loading /etc/config/dhcp: {e}"))?;
+    let spec = "@dnsmasq[0]";
+    let desired = effective_overseas_dns_servers(cfg);
+    let global_cn_clean =
+        cfg.route_mode != "global" || !resolve_root(root, CN_DOMAINS_CONF).exists();
+
+    if pkg.resolve_section(spec).is_some()
+        && pkg.get(spec, "noresolv") == Some("1")
+        && pkg.get(spec, "confdir") == Some(DNSMASQ_CONFDIR)
+        && pkg.get(spec, "dns_redirect") == Some("1")
+        && read_dnsmasq_servers(&pkg, spec) == desired
+        && global_cn_clean
+    {
+        return Ok(false);
+    }
+
+    apply_dhcp_dns_state(root, cfg, runner)?;
+    Ok(true)
+}
+
 /// Commit-last DNS mutation: snapshots all 7 keys + `applied_overseas_dns` into `0600` `dns.pre.json`,
 /// updates `<root>/etc/config/dhcp` atomically via `UciPackage`, and restarts `dnsmasq`.
 pub fn apply_dhcp_dns_state(
@@ -304,11 +363,13 @@ pub fn apply_dhcp_dns_state(
     }
     let spec = "@dnsmasq[0]";
 
+    let effective_overseas_dns = effective_overseas_dns_servers(cfg);
+
     let mut pre = match load_dns_pre_state(root) {
         Some(existing) => existing,
         None => snapshot_current_dnsmasq(&pkg, spec),
     };
-    for ns in &cfg.overseas_dns {
+    for ns in &effective_overseas_dns {
         if !pre.applied_overseas_dns.iter().any(|x| x == ns) {
             pre.applied_overseas_dns.push(ns.clone());
         }
@@ -316,7 +377,7 @@ pub fn apply_dhcp_dns_state(
     save_dns_pre_state(root, &pre)?;
 
     pkg.set(spec, "noresolv", "1");
-    let ns_refs: Vec<&str> = cfg.overseas_dns.iter().map(String::as_str).collect();
+    let ns_refs: Vec<&str> = effective_overseas_dns.iter().map(|s| s.as_str()).collect();
     pkg.set_list(spec, "server", &ns_refs);
 
     if cfg.route_mode == "global" {

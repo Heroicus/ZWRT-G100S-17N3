@@ -436,16 +436,31 @@ function device_htmode_append(config) {
 		append_vars(config, [
 			'ieee80211ax', 'he_oper_chwidth', 'he_oper_centr_freq_seg0_idx',
 			'he_su_beamformer', 'he_su_beamformee', 'he_mu_beamformer', 'he_twt_required',
-			'he_default_pe_duration', 'he_rts_threshold', 'he_mu_edca_qos_info_param_count',
-			'he_mu_edca_qos_info_q_ack', 'he_mu_edca_qos_info_queue_request', 'he_mu_edca_qos_info_txop_request',
+			'he_default_pe_duration', 'he_rts_threshold'
+		]);
+
+		let he_mu_edca_ac_vars = [
 			'he_mu_edca_ac_be_aifsn', 'he_mu_edca_ac_be_aci', 'he_mu_edca_ac_be_ecwmin',
 			'he_mu_edca_ac_be_ecwmax', 'he_mu_edca_ac_be_timer', 'he_mu_edca_ac_bk_aifsn',
 			'he_mu_edca_ac_bk_aci', 'he_mu_edca_ac_bk_ecwmin', 'he_mu_edca_ac_bk_ecwmax',
 			'he_mu_edca_ac_bk_timer', 'he_mu_edca_ac_vi_ecwmin', 'he_mu_edca_ac_vi_ecwmax',
 			'he_mu_edca_ac_vi_aifsn', 'he_mu_edca_ac_vi_aci', 'he_mu_edca_ac_vi_timer',
 			'he_mu_edca_ac_vo_aifsn', 'he_mu_edca_ac_vo_aci', 'he_mu_edca_ac_vo_ecwmin',
-			'he_mu_edca_ac_vo_ecwmax', 'he_mu_edca_ac_vo_timer',
-		]);
+			'he_mu_edca_ac_vo_ecwmax', 'he_mu_edca_ac_vo_timer'
+		];
+		if (length(filter(he_mu_edca_ac_vars, (k) => config[k] != null)) > 0) {
+			set_default(config, 'he_mu_edca_ac_be_aci', 0);
+			set_default(config, 'he_mu_edca_ac_bk_aci', 1);
+			set_default(config, 'he_mu_edca_ac_vi_aci', 2);
+			set_default(config, 'he_mu_edca_ac_vo_aci', 3);
+			append_vars(config, [
+				'he_mu_edca_qos_info_param_count',
+				'he_mu_edca_qos_info_q_ack',
+				'he_mu_edca_qos_info_queue_request',
+				'he_mu_edca_qos_info_txop_request'
+			]);
+			append_vars(config, he_mu_edca_ac_vars);
+		}
 	}
 
 	if (wildcard(config.htmode, 'EHT*')) {

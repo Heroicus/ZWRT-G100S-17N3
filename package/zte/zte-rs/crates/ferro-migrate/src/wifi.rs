@@ -7,11 +7,32 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
+use ferro_common::atomic_io;
 use ferro_common::json;
-use ferro_common::uci::{UciPackage, UciSection};
+use ferro_common::sha256::Sha256;
+use ferro_common::uci::{format_uci_value, UciPackage, UciSection};
 
 use crate::early::patch_mt7996e_mru;
 use crate::env::{is_truthy, run_quiet, Env};
+
+const MU_EDCA_KEYS: [&str; 16] = [
+    "he_mu_edca_ac_vo_aifsn",
+    "he_mu_edca_ac_vo_ecwmin",
+    "he_mu_edca_ac_vo_ecwmax",
+    "he_mu_edca_ac_vo_timer",
+    "he_mu_edca_ac_vi_aifsn",
+    "he_mu_edca_ac_vi_ecwmin",
+    "he_mu_edca_ac_vi_ecwmax",
+    "he_mu_edca_ac_vi_timer",
+    "he_mu_edca_ac_be_aifsn",
+    "he_mu_edca_ac_be_ecwmin",
+    "he_mu_edca_ac_be_ecwmax",
+    "he_mu_edca_ac_be_timer",
+    "he_mu_edca_ac_bk_aifsn",
+    "he_mu_edca_ac_bk_ecwmin",
+    "he_mu_edca_ac_bk_ecwmax",
+    "he_mu_edca_ac_bk_timer",
+];
 
 fn sys_opt(env: &Env, key: &str) -> Option<String> {
     env.load_uci("system")
@@ -359,27 +380,9 @@ pub fn step_s12_wifi_mru_and_fresh_baseline(env: &Env, is_upgrade: bool) -> Resu
     Ok(())
 }
 
-fn mu_edca_is_legacy_full_profile(sec: &UciSection) -> bool {
-    const KEYS: [&str; 16] = [
-        "he_mu_edca_ac_vo_aifsn",
-        "he_mu_edca_ac_vo_ecwmin",
-        "he_mu_edca_ac_vo_ecwmax",
-        "he_mu_edca_ac_vo_timer",
-        "he_mu_edca_ac_vi_aifsn",
-        "he_mu_edca_ac_vi_ecwmin",
-        "he_mu_edca_ac_vi_ecwmax",
-        "he_mu_edca_ac_vi_timer",
-        "he_mu_edca_ac_be_aifsn",
-        "he_mu_edca_ac_be_ecwmin",
-        "he_mu_edca_ac_be_ecwmax",
-        "he_mu_edca_ac_be_timer",
-        "he_mu_edca_ac_bk_aifsn",
-        "he_mu_edca_ac_bk_ecwmin",
-        "he_mu_edca_ac_bk_ecwmax",
-        "he_mu_edca_ac_bk_timer",
-    ];
+fn mu_edca_matches_legacy_preset(sec: &UciSection) -> bool {
     let mut sig = String::new();
-    for k in KEYS {
+    for k in MU_EDCA_KEYS {
         if let Some(v) = sec.get(k) {
             sig.push_str(v);
         }
@@ -387,7 +390,10 @@ fn mu_edca_is_legacy_full_profile(sec: &UciSection) -> bool {
     }
     matches!(
         sig.as_str(),
-        "5/5/7/8/5/5/7/8/8/4/10/8/15/5/10/8/"
+        // S13 v2.1.3..v6.0.1 preset
+        "2/3/4/2/3/4/5/2/3/4/7/2/15/6/9/8/"
+            // Earlier FerroOS / OpenWrt presets
+            | "5/5/7/8/5/5/7/8/8/4/10/8/15/5/10/8/"
             | "5/5/7/255/5/5/7/255/8/9/10/255/15/9/10/255/"
             | "2/3/4/4/3/4/5/4/6/5/7/8/15/6/9/8/"
     )
@@ -523,8 +529,8 @@ fn has_2g_peer_conflicts(
 }
 
 /// S13 — `wifi_lowlat_radio_and_ap`:
-/// Applies `he_twt_responder=0`, monotonic HE MU-EDCA, 5G `tx_burst=0`/`vht_txop_ps=0`,
-/// and single-band 5G AP `dtim_period=1`/`uapsd=1` (peer-safe; never touches `zte_wifi7_mlo`).
+/// Applies `he_twt_responder=0` on 2.4G/5G radios and single-band 5G AP `uapsd=1`
+/// (peer-safe; never touches `zte_wifi7_mlo`, `tx_burst`, `vht_txop_ps`, `MU_EDCA`, or `dtim_period`).
 pub fn step_s13_wifi_lowlat_radio_and_ap(env: &Env) -> Result<(), String> {
     if !env.is_g100_board() {
         return Ok(());
@@ -548,35 +554,9 @@ pub fn step_s13_wifi_lowlat_radio_and_ap(env: &Env) -> Result<(), String> {
         .map_err(|e| format!("S13 load wireless failed: {e}"))?;
     let (devs_2g, devs_5g) = collect_radio_bands(&w);
 
-    const MU_EDCA: &[(&str, &str)] = &[
-        ("he_mu_edca_ac_vo_aifsn", "2"),
-        ("he_mu_edca_ac_vo_ecwmin", "3"),
-        ("he_mu_edca_ac_vo_ecwmax", "4"),
-        ("he_mu_edca_ac_vo_timer", "2"),
-        ("he_mu_edca_ac_vi_aifsn", "3"),
-        ("he_mu_edca_ac_vi_ecwmin", "4"),
-        ("he_mu_edca_ac_vi_ecwmax", "5"),
-        ("he_mu_edca_ac_vi_timer", "2"),
-        ("he_mu_edca_ac_be_aifsn", "3"),
-        ("he_mu_edca_ac_be_ecwmin", "4"),
-        ("he_mu_edca_ac_be_ecwmax", "7"),
-        ("he_mu_edca_ac_be_timer", "2"),
-        ("he_mu_edca_ac_bk_aifsn", "15"),
-        ("he_mu_edca_ac_bk_ecwmin", "6"),
-        ("he_mu_edca_ac_bk_ecwmax", "9"),
-        ("he_mu_edca_ac_bk_timer", "8"),
-    ];
-
-    for (dev, is_5g) in devs_2g
-        .iter()
-        .map(|d| (d, false))
-        .chain(devs_5g.iter().map(|d| (d, true)))
-    {
-        let (has_twt, force_mu) = match w.section_by_name(dev) {
-            Some(sec) => (
-                has_hostapd_key(sec, "he_twt_responder"),
-                mu_edca_is_legacy_full_profile(sec),
-            ),
+    for dev in devs_2g.iter().chain(devs_5g.iter()) {
+        let has_twt = match w.section_by_name(dev) {
+            Some(sec) => has_hostapd_key(sec, "he_twt_responder"),
             None => continue,
         };
         if !has_twt {
@@ -590,23 +570,6 @@ pub fn step_s13_wifi_lowlat_radio_and_ap(env: &Env) -> Result<(), String> {
                 w.add_list_unique(dev, "hostapd_options", "he_twt_responder=0");
             }
         }
-        for &(k, v) in MU_EDCA {
-            if force_mu || w.get(dev, k).map(str::is_empty).unwrap_or(true) {
-                w.set(dev, k, v);
-            }
-        }
-        if is_5g {
-            if w.get(dev, "tx_burst").map(str::is_empty).unwrap_or(true)
-                && w.get(dev, "tx_queue_data2_burst")
-                    .map(str::is_empty)
-                    .unwrap_or(true)
-            {
-                w.set(dev, "tx_burst", "0");
-            }
-            if w.get(dev, "vht_txop_ps").map(str::is_empty).unwrap_or(true) {
-                w.set(dev, "vht_txop_ps", "0");
-            }
-        }
     }
 
     let ifaces = collect_iface_specs(&w);
@@ -614,10 +577,7 @@ pub fn step_s13_wifi_lowlat_radio_and_ap(env: &Env) -> Result<(), String> {
         if !is_single_band_5g_ap(&w, iface, &devs_5g) {
             continue;
         }
-        let (skip_dtim, skip_uapsd) = has_2g_peer_conflicts(&w, iface, &ifaces, &devs_2g);
-        if !skip_dtim && w.get(iface, "dtim_period").map(str::is_empty).unwrap_or(true) {
-            w.set(iface, "dtim_period", "1");
-        }
+        let (_skip_dtim, skip_uapsd) = has_2g_peer_conflicts(&w, iface, &ifaces, &devs_2g);
         if !skip_uapsd
             && w.get(iface, "uapsd").map(str::is_empty).unwrap_or(true)
             && w.get(iface, "uapsd_advertisement_enabled")
@@ -743,4 +703,268 @@ pub fn step_s14_wifi_uapsd_v507_once(
     }
 
     Ok(())
+}
+
+fn sha256_hex_bytes(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize_hex()
+}
+
+fn clean_wireless_package_v602(w: &mut UciPackage) -> bool {
+    let mut changed = false;
+    let dev_specs: Vec<(String, Option<&'static str>, bool)> = w
+        .sections_of_type("wifi-device")
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| {
+            let spec = s
+                .name()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("@wifi-device[{idx}]"));
+            let band = wifi_device_band(s);
+            let clean_mu = mu_edca_matches_legacy_preset(s);
+            (spec, band, clean_mu)
+        })
+        .collect();
+
+    for (spec, band, clean_mu) in dev_specs {
+        if w.get(&spec, "tx_burst") == Some("0") {
+            changed |= w.delete_option(&spec, "tx_burst");
+        }
+        if w.get(&spec, "vht_txop_ps") == Some("0") {
+            changed |= w.delete_option(&spec, "vht_txop_ps");
+        }
+        if clean_mu {
+            for k in MU_EDCA_KEYS {
+                changed |= w.delete_option(&spec, k);
+            }
+        }
+        if band == Some("2g") {
+            let next_ht = match w.get(&spec, "htmode") {
+                Some(ht) if ht.eq_ignore_ascii_case("EHT40") => Some("EHT20"),
+                Some(ht) if ht.eq_ignore_ascii_case("HE40") => Some("HE20"),
+                _ => None,
+            };
+            if let Some(target_ht) = next_ht {
+                changed |= w.set(&spec, "htmode", target_ht);
+            }
+        }
+    }
+
+    let iface_specs = collect_iface_specs(w);
+    for spec in iface_specs {
+        if w.get(&spec, "dtim_period") == Some("1") {
+            changed |= w.set(&spec, "dtim_period", "2");
+        }
+    }
+    changed
+}
+
+/// Compute `zte-wifi7` `owner` digest (`sha256` of `uci -q -s -X show snapshot.zte_wifi7_mlo`).
+fn compute_mlo_owner_digest(w: &UciPackage) -> Option<String> {
+    let sec = w.section_by_name("zte_wifi7_mlo")?;
+    if sec.stype() != "wifi-iface" {
+        return None;
+    }
+    // Parse raw rendered section lines in first-seen entry order matching `UciDoc::show_section`.
+    enum Val {
+        Opt(String),
+        Lst(Vec<String>),
+    }
+    let mut entries: Vec<(String, Val)> = Vec::new();
+    let rendered = w.render();
+    let single_pkg = UciPackage::parse(&rendered);
+    let target = single_pkg.section_by_name("zte_wifi7_mlo")?;
+
+    // Reconstruct ordered keys from rendered text of `zte_wifi7_mlo` section.
+    let mut in_mlo = false;
+    for raw in rendered.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with("config ") || line.starts_with("config\t") {
+            if in_mlo {
+                break;
+            }
+            let toks: Vec<&str> = line.split_ascii_whitespace().collect();
+            if toks.len() >= 3
+                && toks[1].trim_matches(['\'', '"']) == "wifi-iface"
+                && toks[2].trim_matches(['\'', '"']) == "zte_wifi7_mlo"
+            {
+                in_mlo = true;
+            }
+            continue;
+        }
+        if !in_mlo {
+            continue;
+        }
+        let mut toks = line.split_ascii_whitespace();
+        let kw = toks.next().unwrap_or("");
+        let Some(key_raw) = toks.next() else { continue };
+        let key = key_raw.trim_matches(['\'', '"']);
+        if kw == "option" {
+            if let Some(val) = target.get(key) {
+                if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| k == key) {
+                    *slot = Val::Opt(val.to_string());
+                } else {
+                    entries.push((key.to_string(), Val::Opt(val.to_string())));
+                }
+            }
+        } else if kw == "list" {
+            let vals: Vec<String> = target.get_list(key).into_iter().map(str::to_string).collect();
+            if !vals.is_empty() {
+                if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| k == key) {
+                    *slot = Val::Lst(vals);
+                } else {
+                    entries.push((key.to_string(), Val::Lst(vals)));
+                }
+            }
+        }
+    }
+
+    let mut shown = String::from("snapshot.zte_wifi7_mlo=wifi-iface\n");
+    for (k, v) in &entries {
+        shown.push_str("snapshot.zte_wifi7_mlo.");
+        shown.push_str(k);
+        shown.push('=');
+        match v {
+            Val::Opt(s) => shown.push_str(&format_uci_value(s)),
+            Val::Lst(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        shown.push(' ');
+                    }
+                    shown.push_str(&format_uci_value(item));
+                }
+            }
+        }
+        shown.push('\n');
+    }
+    Some(sha256_hex_bytes(shown.as_bytes()))
+}
+
+fn sync_cleaned_mlo_backup_snapshot(env: &Env, live_w: &UciPackage, live_bytes: &[u8]) {
+    let backup = env.path("/etc/config/.zte-wifi7-original");
+    if !backup.is_dir() || backup.join("migrate-lowlat.undo").exists() {
+        return;
+    }
+    for req in ["original", "aps", "enabled", "owner", "manifest"] {
+        if !backup.join(req).is_file() {
+            return;
+        }
+    }
+    let Ok(orig_text) = fs::read_to_string(backup.join("original")) else {
+        return;
+    };
+    let Ok(aps_text) = fs::read_to_string(backup.join("aps")) else {
+        return;
+    };
+    let Ok(old_manifest) = fs::read_to_string(backup.join("manifest")) else {
+        return;
+    };
+
+    let mut orig_pkg = UciPackage::parse(&orig_text);
+    let orig_changed = clean_wireless_package_v602(&mut orig_pkg);
+    let new_orig_bytes = if orig_changed {
+        orig_pkg.render().into_bytes()
+    } else {
+        orig_text.into_bytes()
+    };
+
+    let mut aps_pkg = UciPackage::parse(&aps_text);
+    let aps_changed = clean_wireless_package_v602(&mut aps_pkg);
+    let new_aps_bytes = if aps_changed {
+        aps_pkg.render().into_bytes()
+    } else {
+        aps_text.into_bytes()
+    };
+
+    let new_enabled = if live_w.get("zte_wifi7_mlo", "zte_owner") == Some("zte-wifi7-v2") {
+        format!("{}\n", sha256_hex_bytes(live_bytes)).into_bytes()
+    } else {
+        fs::read(backup.join("enabled")).unwrap_or_default()
+    };
+    let new_owner = if let Some(digest) = compute_mlo_owner_digest(live_w) {
+        format!("{digest}\n").into_bytes()
+    } else {
+        fs::read(backup.join("owner")).unwrap_or_default()
+    };
+
+    let has_merged = old_manifest
+        .lines()
+        .any(|line| line.ends_with("  merged_creds"))
+        && backup.join("merged_creds").is_file();
+    let merged_bytes = if has_merged {
+        fs::read(backup.join("merged_creds")).ok()
+    } else {
+        None
+    };
+
+    let mut manifest = String::new();
+    for (name, bytes) in [
+        ("original", new_orig_bytes.as_slice()),
+        ("aps", new_aps_bytes.as_slice()),
+        ("enabled", new_enabled.as_slice()),
+        ("owner", new_owner.as_slice()),
+    ] {
+        manifest.push_str(&sha256_hex_bytes(bytes));
+        manifest.push_str("  ");
+        manifest.push_str(name);
+        manifest.push('\n');
+    }
+    if let Some(ref mb) = merged_bytes {
+        manifest.push_str(&sha256_hex_bytes(mb));
+        manifest.push_str("  merged_creds\n");
+    }
+
+    let _ = atomic_io::write_atomic(&backup.join("original"), &new_orig_bytes, 0o600);
+    let _ = atomic_io::write_atomic(&backup.join("aps"), &new_aps_bytes, 0o600);
+    let _ = atomic_io::write_atomic(&backup.join("enabled"), &new_enabled, 0o600);
+    let _ = atomic_io::write_atomic(&backup.join("owner"), &new_owner, 0o600);
+    let _ = atomic_io::write_atomic(&backup.join("manifest"), manifest.as_bytes(), 0o600);
+}
+
+/// Idempotent v6.0.2 wireless negative-optimization cleanup (`system.@system[0].g100s_wifi_clean_v602 = '1'`):
+/// - Preserves user SSID, password, encryption, channel, country, and MLO toggle untouched;
+/// - Deletes legacy `tx_burst='0'`, `vht_txop_ps='0'`, and all 16 `he_mu_edca_*` (ONLY when
+///   matching legacy S13 / OpenWrt presets, preserving user-customized MU-EDCA);
+/// - Normalizes `dtim_period='1'` -> `'2'`;
+/// - Normalizes 2.4G `EHT40`/`HE40` -> `EHT20`/`HE20`;
+/// - Synchronizes `/etc/config/.zte-wifi7-original` backup snapshot if present so toggling
+///   MLO OFF after firmware upgrade never resurrects stale negative parameters.
+pub fn step_wifi_clean_v602(env: &Env) -> Result<bool, String> {
+    if !env.is_g100_board() {
+        return Ok(false);
+    }
+    if sys_opt(env, "g100s_wifi_clean_v602").as_deref() == Some("1") {
+        return Ok(false);
+    }
+    if !has_committed_wifi_device(env) {
+        return Ok(false);
+    }
+
+    let mut w = env
+        .load_uci("wireless")
+        .map_err(|e| format!("v602 wifi clean load wireless failed: {e}"))?;
+    let changed = clean_wireless_package_v602(&mut w);
+    w.save_if_dirty()
+        .map_err(|e| format!("v602 wifi clean commit wireless failed: {e}"))?;
+
+    if let Ok(live_bytes) = fs::read(env.path("/etc/config/wireless")) {
+        sync_cleaned_mlo_backup_snapshot(env, &w, &live_bytes);
+    }
+
+    let mut sys = env
+        .load_uci_or_empty("system")
+        .map_err(|e| format!("v602 wifi clean load system failed: {e}"))?;
+    if sys.resolve_section("@system[0]").is_none() {
+        sys.add_unnamed_section("system");
+    }
+    sys.set("@system[0]", "g100s_wifi_clean_v602", "1");
+    sys.save_if_dirty()
+        .map_err(|e| format!("v602 wifi clean commit system failed: {e}"))?;
+
+    Ok(changed)
 }

@@ -5,7 +5,7 @@
  				 &msta_link->wcid, cmd);
  
 +	/* hw_key_idx is set before the MCU call, even if it fails. */
-+	if (sta && ieee80211_vif_is_mld(vif) && !sta->mlo &&
++	if (sta && vif->type == NL80211_IFTYPE_AP && !sta->mlo &&
 +	    (key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
 +		msta_link->woe_ptk_ready = !err && cmd == SET_KEY &&
 +			(key->cipher == WLAN_CIPHER_SUITE_CCMP ||
@@ -18,10 +18,10 @@
  		mt7996_mcu_add_beacon(hw, vif, link_conf, false);
 @@ -417,6 +426,8 @@
  		mt7996_zte_mru_bss(phy, mlink->idx, false);
++		if (mlink->band_idx <= 1)
++			mt7996_zte_mld5_unpin(vif, link_conf->addr, mlink->idx);
  		if (!ieee80211_vif_is_mld(vif))
  			mt7996_zte_woe_vif_remove(dev, vif, mlink->band_idx);
-+		else if (mlink->band_idx == 1)
-+			mt7996_zte_mld5_unpin(vif, link_conf->addr, mlink->idx);
  	}
  
  	if (!mlink->wcid->offchannel)
@@ -32,7 +32,7 @@
 +
 +	/* A changed or withdrawn pairwise key invalidates a lab mapping.
 +	 * DISABLE_KEY must still clear the old index: mac80211 won't retry. */
-+	if (sta && !sta->mlo && ieee80211_vif_is_mld(vif) &&
++	if (sta && !sta->mlo && vif->type == NL80211_IFTYPE_AP &&
 +	    (key->flags & IEEE80211_KEY_FLAG_PAIRWISE)) {
 +		struct mt7996_sta *msta = (void *)sta->drv_priv;
 +
@@ -61,7 +61,7 @@
 +	struct mt7996_sta *msta = (void *)sta->drv_priv;
  	int ret;
  
-+	if (ieee80211_vif_is_mld(vif) && msta->deflink.woe_vport) {
++	if (msta->deflink.woe_vport) {
 +		msta->deflink.woe_ptk_ready = false;
 +		mt7996_zte_woe_sta_update(dev, vif, sta, false);
 +		if (msta->deflink.woe_vport)

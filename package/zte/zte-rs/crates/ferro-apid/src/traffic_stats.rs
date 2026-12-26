@@ -113,7 +113,11 @@ struct TrafficEngine {
     interfaces: BTreeMap<String, IfaceStat>,
     clients: BTreeMap<String, ClientStat>,
     prev_flows: HashMap<FlowKey, (u64, u64)>,
+    scratch_flows: HashMap<FlowKey, (u64, u64)>,
     prev_ft_clients: HashMap<String, (u64, u64)>,
+    scratch_ft_clients: HashMap<String, (u64, u64)>,
+    scratch_ip_to_client: HashMap<FlowAddr, (String, String, String)>,
+    scratch_mac_to_meta: HashMap<String, (String, String)>,
 }
 
 impl Default for TrafficEngine {
@@ -134,7 +138,11 @@ impl Default for TrafficEngine {
             interfaces: BTreeMap::new(),
             clients: BTreeMap::new(),
             prev_flows: HashMap::new(),
+            scratch_flows: HashMap::new(),
             prev_ft_clients: HashMap::new(),
+            scratch_ft_clients: HashMap::new(),
+            scratch_ip_to_client: HashMap::new(),
+            scratch_mac_to_meta: HashMap::new(),
         }
     }
 }
@@ -366,8 +374,10 @@ impl TrafficEngine {
         }
         self.clients.clear();
         self.prev_flows.clear();
+        self.scratch_flows.clear();
         self.flows_baselined = false;
         self.prev_ft_clients.clear();
+        self.scratch_ft_clients.clear();
         self.ft_clients_baselined = false;
         self.dirty = true;
     }
@@ -458,8 +468,10 @@ impl TrafficEngine {
     }
 
     fn sample_clients(&mut self, sysroot: Option<&Path>, now_sec: u64) {
-        let mut ip_to_client: HashMap<FlowAddr, (String, String, String)> = HashMap::new();
-        let mut mac_to_meta: HashMap<String, (String, String)> = HashMap::new();
+        let mut ip_to_client = std::mem::take(&mut self.scratch_ip_to_client);
+        ip_to_client.clear();
+        let mut mac_to_meta = std::mem::take(&mut self.scratch_mac_to_meta);
+        mac_to_meta.clear();
 
         // /tmp/dhcp.leases: "<expiry> <mac> <ip> <hostname> <client_id>"
         let leases_path = resolve_in_sysroot(sysroot, "/tmp/dhcp.leases");
@@ -587,8 +599,11 @@ impl TrafficEngine {
         //     (strictly `record=mac` lines so `record=ip` sub-records are never double-counted).
         //     When present & readable, skip `[OFFLOAD]` / `[HW_OFFLOAD]` conntrack lines below.
         let ft_clients_present = self.sample_flowtable_clients(sysroot, &mac_to_meta, now_sec);
+        mac_to_meta.clear();
+        self.scratch_mac_to_meta = mac_to_meta;
 
         if ip_to_client.is_empty() {
+            self.scratch_ip_to_client = ip_to_client;
             return;
         }
 
@@ -596,12 +611,15 @@ impl TrafficEngine {
 
         let ct_path = resolve_in_sysroot(sysroot, "/proc/net/nf_conntrack");
         let Ok(file) = fs::File::open(&ct_path) else {
+            ip_to_client.clear();
+            self.scratch_ip_to_client = ip_to_client;
             return;
         };
         let mut reader = BufReader::new(file);
         let mut line = String::new();
         let mut scanned = 0usize;
-        let mut cur_flows: HashMap<FlowKey, (u64, u64)> = HashMap::new();
+        let mut cur_flows = std::mem::take(&mut self.scratch_flows);
+        cur_flows.clear();
         let is_baseline_pass = !self.flows_baselined;
 
         loop {
@@ -702,7 +720,13 @@ impl TrafficEngine {
             }
         }
 
-        self.prev_flows = cur_flows;
+        ip_to_client.clear();
+        self.scratch_ip_to_client = ip_to_client;
+
+        // Swap + clear preserves allocated HashMap bucket table across 10s ticks (0 mmap/munmap churn).
+        let mut old_flows = std::mem::replace(&mut self.prev_flows, cur_flows);
+        old_flows.clear();
+        self.scratch_flows = old_flows;
         self.flows_baselined = true;
         self.prune_clients();
     }
@@ -718,7 +742,8 @@ impl TrafficEngine {
             return false;
         };
         let is_baseline = !self.ft_clients_baselined;
-        let mut cur: HashMap<String, (u64, u64)> = HashMap::new();
+        let mut cur = std::mem::take(&mut self.scratch_ft_clients);
+        cur.clear();
         for line in raw.lines() {
             let Some((mac, total_up, total_dn)) = parse_flowtable_client_line(line) else {
                 continue;
@@ -757,7 +782,9 @@ impl TrafficEngine {
                 self.dirty = true;
             }
         }
-        self.prev_ft_clients = cur;
+        let mut old_ft = std::mem::replace(&mut self.prev_ft_clients, cur);
+        old_ft.clear();
+        self.scratch_ft_clients = old_ft;
         self.ft_clients_baselined = true;
         self.prune_clients();
         true
@@ -2416,6 +2443,9 @@ ipv6 10 tcp 6 59 ESTABLISHED src=2001:db8:10::20 dst=2606:4700:4700::1111 sport=
         let pc2 = eng2.clients.get("aa:bb:cc:dd:ee:01").expect("PC tracked");
         assert_eq!(pc2.tx_bytes, 1000);
         assert_eq!(pc2.rx_bytes, 5000);
+        // Dual HashMap swap+clear preserves allocated capacity across ticks (0 mmap/munmap churn).
+        assert!(eng2.prev_flows.capacity() > 0);
+        assert!(eng2.scratch_ip_to_client.capacity() > 0);
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);

@@ -36,8 +36,8 @@ binding to a secondary WCID when the association link disappears.
  				 &msta_link->wcid, cmd);
  
  	/* hw_key_idx is set before the MCU call, even if it fails. */
--	if (sta && ieee80211_vif_is_mld(vif) && !sta->mlo &&
-+	if (sta && ieee80211_vif_is_mld(vif) &&
+-	if (sta && vif->type == NL80211_IFTYPE_AP && !sta->mlo &&
++	if (sta && vif->type == NL80211_IFTYPE_AP &&
  	    (key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
  		msta_link->woe_ptk_ready = !err && cmd == SET_KEY &&
 +			(!sta->mlo || (!key->keyidx && key->link_id < 0)) &&
@@ -65,28 +65,27 @@ binding to a secondary WCID when the association link disappears.
  void mt7996_vif_link_remove(struct mt76_phy *mphy, struct ieee80211_vif *vif,
  			    struct ieee80211_bss_conf *link_conf,
  			    struct mt76_vif_link *mlink)
-@@ -430,9 +445,11 @@
+@@ -429,10 +444,10 @@
+ 	if (vif->type == NL80211_IFTYPE_AP && !mlink->offchannel) {
  		mt7996_zte_mru_bss(phy, mlink->idx, false);
+-		if (mlink->band_idx <= 1) {
+-			mvif->woe_link_gen++;
++		if (mlink->band_idx <= 1 &&
++		    !ether_addr_equal(mvif->woe_setup_bssid, link_conf->addr))
+ 			mt7996_zte_mld5_unpin(vif, link_conf->addr, mlink->idx);
+-		}
++		mt7996_woe_mlo_leave(vif);
  		if (!ieee80211_vif_is_mld(vif))
  			mt7996_zte_woe_vif_remove(dev, vif, mlink->band_idx);
--		else if (mlink->band_idx == 1) {
--			mvif->woe_link_gen++;
--			mt7996_zte_mld5_unpin(vif, link_conf->addr, mlink->idx);
-+		else {
-+			if (mlink->band_idx == 1 &&
-+			    !ether_addr_equal(mvif->woe_setup_bssid, link_conf->addr))
-+				mt7996_zte_mld5_unpin(vif, link_conf->addr, mlink->idx);
-+			mt7996_woe_mlo_leave(vif);
- 		}
  	}
  
-@@ -656,13 +673,23 @@
+@@ -656,13 +671,23 @@
  	struct mt7996_vif *mvif = (void *)vif->drv_priv;
  	struct mt7996_sta *msta;
  
 -	if (!sta || sta->mlo || vif->type != NL80211_IFTYPE_AP ||
 +	if (!sta || vif->type != NL80211_IFTYPE_AP ||
- 	    !ieee80211_vif_is_mld(vif) || key->keyidx || key->link_id >= 0 ||
+ 	    key->keyidx || key->link_id >= 0 ||
  	    !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE) ||
  	    (key->flags & IEEE80211_KEY_FLAG_NO_AUTO_TX))
  		return;
@@ -105,12 +104,12 @@ binding to a secondary WCID when the association link disappears.
  	if (!msta->woe_rekey_allowed || msta->deflink.woe_vport ||
  	    !msta->deflink.woe_ptk_ready)
  		return;
-@@ -699,11 +726,14 @@
+@@ -699,11 +724,14 @@
  
  	/* A changed or withdrawn pairwise key invalidates a lab mapping.
  	 * DISABLE_KEY must still clear the old index: mac80211 won't retry. */
--	if (sta && !sta->mlo && ieee80211_vif_is_mld(vif) &&
-+	if (sta && (sta->mlo || ieee80211_vif_is_mld(vif)) &&
+-	if (sta && !sta->mlo && vif->type == NL80211_IFTYPE_AP &&
++	if (sta && vif->type == NL80211_IFTYPE_AP &&
  	    (key->flags & IEEE80211_KEY_FLAG_PAIRWISE)) {
  		struct mt7996_sta *msta = (void *)sta->drv_priv;
  
@@ -122,7 +121,7 @@ binding to a secondary WCID when the association link disappears.
  		    key->link_id < 0 && !(key->flags & IEEE80211_KEY_FLAG_NO_AUTO_TX))
  			rekey = msta;
  		msta->woe_rekey_allowed = false;
-@@ -749,6 +779,22 @@
+@@ -749,6 +777,22 @@
  
  	mutex_lock(&dev->mt76.mutex);
  
@@ -145,11 +144,11 @@ binding to a secondary WCID when the association link disappears.
  	if (key->link_id >= 0)
  		links = BIT(key->link_id);
  	else if (sta && sta->valid_links)
-@@ -995,6 +1041,11 @@
+@@ -995,6 +1039,11 @@
  	struct mt7996_phy *phy;
  	struct mt76_phy *mphy;
  
-+	if (vif->type == NL80211_IFTYPE_AP && ieee80211_vif_is_mld(vif) &&
++	if (vif->type == NL80211_IFTYPE_AP &&
 +	    ((changed & BSS_CHANGED_BSSID) ||
 +	     ((changed & BSS_CHANGED_BEACON_ENABLED) && !info->enable_beacon)))
 +		mt7996_woe_mlo_leave(vif);
@@ -157,29 +156,28 @@ binding to a secondary WCID when the association link disappears.
  	mutex_lock(&dev->mt76.mutex);
  
  	link = mt7996_vif_conf_link(dev, vif, info);
-@@ -1093,6 +1144,9 @@
+@@ -1093,6 +1142,9 @@
  	struct mt7996_phy *phy = mt7996_band_phy(dev, chandef->chan->band);
  	struct ieee80211_bss_conf *link_conf;
  	unsigned int link_id;
 +
-+	if (vif->type == NL80211_IFTYPE_AP && ieee80211_vif_is_mld(vif))
++	if (vif->type == NL80211_IFTYPE_AP)
 +		mt7996_woe_mlo_leave(vif);
  
  	mutex_lock(&dev->mt76.mutex);
  
-@@ -1393,7 +1447,10 @@
+@@ -1393,7 +1445,10 @@
  	int ret;
  
  	msta->woe_rekey_allowed = false;
--	if (ieee80211_vif_is_mld(vif) && msta->deflink.woe_vport) {
 +	msta->woe_mlo_pending = false;
 +	if (rem)
 +		msta->woe_setup_id = IEEE80211_LINK_UNSPECIFIED;
-+	if ((sta->mlo || ieee80211_vif_is_mld(vif)) && msta->deflink.woe_vport) {
+ 	if (msta->deflink.woe_vport) {
  		msta->deflink.woe_ptk_ready = false;
  		mt7996_zte_woe_sta_update(dev, vif, sta, false);
  		if (msta->deflink.woe_vport)
-@@ -1569,6 +1626,9 @@
+@@ -1569,6 +1624,9 @@
  	 * can arm rekey. Any other transition cancels queued restoration.
  	 */
  	msta->woe_rekey_allowed = false;
@@ -189,7 +187,7 @@ binding to a secondary WCID when the association link disappears.
  	if (old_state == IEEE80211_STA_NOTEXIST &&
  	    new_state == IEEE80211_STA_NONE)
  		return mt7996_mac_sta_add(dev, vif, sta);
-@@ -1603,9 +1663,19 @@
+@@ -1603,9 +1661,19 @@
  	}
  
  	err = mt7996_mac_sta_event(dev, vif, sta, ev);

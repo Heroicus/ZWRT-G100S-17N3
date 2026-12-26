@@ -1,0 +1,18 @@
+Subject: [PATCH] fw4: hotplug: skip firewall reload on non-address ifupdate events
+
+netifd emits ACTION=ifupdate with only IFUPDATE_DATA=1 right after PPPoE or
+DHCP ifup when lease/DNS metadata settles without any IPv4 address or IPv6
+prefix change. Skip the redundant full nftables ruleset reload unless
+IFUPDATE_ADDRESSES or IFUPDATE_PREFIXES is non-empty and non-zero.
+---
+--- a/root/etc/hotplug.d/iface/20-firewall
++++ b/root/etc/hotplug.d/iface/20-firewall
+@@ -7,7 +7,7 @@ has_zone() {
+ }
+ 
+ [ "$ACTION" = ifup -o "$ACTION" = ifupdate ] || exit 0
+-[ "$ACTION" = ifupdate -a -z "$IFUPDATE_ADDRESSES" -a -z "$IFUPDATE_DATA" ] && exit 0
++[ "$ACTION" = ifupdate ] && [ "${IFUPDATE_ADDRESSES:-0}" = "0" ] && [ "${IFUPDATE_PREFIXES:-0}" = "0" ] && exit 0
+ 
+ /etc/init.d/firewall enabled || exit 0
+ 
