@@ -25,19 +25,45 @@ DHCPSCRIPT_DEPENDS="/usr/share/libubox/jshn.sh /usr/bin/jshn /bin/ubus /usr/bin/
 DNSMASQ_DHCP_VER=4
 DNSMASQ_FEATURES_CACHE="/var/run/dnsmasq/features.cache"
 
+dnsmasq_cache_features() {
+	local cache_dir="${DNSMASQ_FEATURES_CACHE%/*}"
+
+	case "$dnsmasq_features" in
+		*" DHCP "*|*" no-DHCP "*)
+			if [ -d "$cache_dir" ]; then
+				printf '%s\n' "$dnsmasq_features" > "${DNSMASQ_FEATURES_CACHE}.$$" 2>/dev/null &&
+					mv -f "${DNSMASQ_FEATURES_CACHE}.$$" "$DNSMASQ_FEATURES_CACHE" 2>/dev/null ||
+					rm -f "${DNSMASQ_FEATURES_CACHE}.$$" 2>/dev/null
+			fi
+			;;
+	esac
+}
+
 dnsmasq_load_features() {
+	local raw
 	[ -n "$dnsmasq_features" ] && return 0
 
 	if [ -s "$DNSMASQ_FEATURES_CACHE" ]; then
-		IFS= read -r dnsmasq_features < "$DNSMASQ_FEATURES_CACHE"
+		IFS= read -r raw < "$DNSMASQ_FEATURES_CACHE"
+		case " $raw " in
+			*" DHCP "*|*" no-DHCP "*)
+				raw="${raw# }"
+				dnsmasq_features=" ${raw% } "
+				;;
+			*)
+				rm -f "$DNSMASQ_FEATURES_CACHE" 2>/dev/null
+				;;
+		esac
 	fi
 	if [ -z "$dnsmasq_features" ]; then
-		dnsmasq_features="$("$PROG" --version 2>/dev/null | sed -n 's/^Compile time options:/ /p;q') "
-		if [ -d /var/run/dnsmasq ] && [ -n "${dnsmasq_features// /}" ]; then
-			printf '%s\n' "$dnsmasq_features" > "${DNSMASQ_FEATURES_CACHE}.$$" 2>/dev/null &&
-				mv -f "${DNSMASQ_FEATURES_CACHE}.$$" "$DNSMASQ_FEATURES_CACHE" 2>/dev/null ||
-				rm -f "${DNSMASQ_FEATURES_CACHE}.$$" 2>/dev/null
-		fi
+		raw="$("$PROG" --version 2>/dev/null | sed -n '/^Compile time options:/{s/^Compile time options:/ /p;q;}')"
+		case " $raw " in
+			*" DHCP "*|*" no-DHCP "*)
+				raw="${raw# }"
+				dnsmasq_features=" ${raw% } "
+				dnsmasq_cache_features
+				;;
+		esac
 	fi
 
 	[ "${dnsmasq_features#* DHCP }" = "$dnsmasq_features" ] || dnsmasq_has_dhcp=1
@@ -970,11 +996,7 @@ dnsmasq_start()
 	}
 
 	dnsmasq_load_features
-	if [ ! -s "$DNSMASQ_FEATURES_CACHE" ] && [ -n "${dnsmasq_features// /}" ]; then
-		printf '%s\n' "$dnsmasq_features" > "${DNSMASQ_FEATURES_CACHE}.$$" 2>/dev/null &&
-			mv -f "${DNSMASQ_FEATURES_CACHE}.$$" "$DNSMASQ_FEATURES_CACHE" 2>/dev/null ||
-			rm -f "${DNSMASQ_FEATURES_CACHE}.$$" 2>/dev/null
-	fi
+	[ -s "$DNSMASQ_FEATURES_CACHE" ] || dnsmasq_cache_features
 	[ -n "$dnsmasq_has_dhcp6" ] && DHCPv6CAPABLE=1 || DHCPv6CAPABLE=0
 
 

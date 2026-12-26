@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.2 Initial Network & Wi-Fi 7 Guided Setup Assistant
+// FerroOS 6.0.3 Initial Network & Wi-Fi 7 Guided Setup Assistant
 
 import {
   h,

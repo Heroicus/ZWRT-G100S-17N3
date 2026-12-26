@@ -661,6 +661,8 @@ config dnsmasq
 \toption cachesize '512'
 \toption min_cache_ttl '15'
 \toption use_stale_cache '60'
+\toption nonegcache '1'
+\toption allservers '0'
 
 config host
 \toption name 'printer'
@@ -690,6 +692,8 @@ config host
     assert_eq!(dhcp_up.get("@dnsmasq[0]", "cachesize"), Some("2000"));
     assert_eq!(dhcp_up.get("@dnsmasq[0]", "min_cache_ttl"), Some("60"));
     assert_eq!(dhcp_up.get("@dnsmasq[0]", "use_stale_cache"), Some("300"));
+    assert_eq!(dhcp_up.get("@dnsmasq[0]", "nonegcache"), Some("0"));
+    assert_eq!(dhcp_up.get("@dnsmasq[0]", "allservers"), Some("1"));
 
     // 2. User changes overseas_dns while running to [9.9.9.9], then runs down!
     let mut cfg = load_config(root.path()).unwrap();
@@ -711,6 +715,8 @@ config host
     assert_eq!(dhcp_down.get("@dnsmasq[0]", "cachesize"), Some("512"));
     assert_eq!(dhcp_down.get("@dnsmasq[0]", "min_cache_ttl"), Some("15"));
     assert_eq!(dhcp_down.get("@dnsmasq[0]", "use_stale_cache"), Some("60"));
+    assert_eq!(dhcp_down.get("@dnsmasq[0]", "nonegcache"), Some("1"));
+    assert_eq!(dhcp_down.get("@dnsmasq[0]", "allservers"), Some("0"));
     assert_eq!(dhcp_down.get("@host[0]", "name"), Some("printer")); // static lease survived!
     assert!(!root.exists("/etc/ipsec-gw/dns.pre.json"));
 
@@ -844,10 +850,16 @@ table inet ipsec_gw {
         "chain output must use ipv6 return, never reject: {out_block}"
     );
     let dot_pos = fwd_block.find("th dport 853 counter reject").unwrap();
+    let v6_tcp_rst_pos = fwd_block
+        .find("meta nfproto ipv6 meta l4proto tcp reject with tcp reset comment \"lan-overseas-force-ipv4-tcp\"")
+        .expect("chain forward must emit IPv6 TCP reset before icmpx admin-prohibited");
     let v6_rej_pos = fwd_block
-        .find("meta nfproto ipv6 reject with icmpx type admin-prohibited")
+        .find("meta nfproto ipv6 reject with icmpx type admin-prohibited comment \"lan-overseas-force-ipv4\"")
         .unwrap();
-    assert!(dot_pos < v6_rej_pos, "DoT 853 must precede ipv6 reject in forward");
+    assert!(
+        dot_pos < v6_tcp_rst_pos && v6_tcp_rst_pos < v6_rej_pos,
+        "DoT 853 -> IPv6 TCP reset -> IPv6 icmpx admin-prohibited ordering violated:\n{fwd_block}"
+    );
 
     // Runtime `/var/ipsec/strongswan.conf` generation (`threads = 6` + missing plugin `load = no`)
     root.write("/usr/lib/ipsec/plugins/libstrongswan-openssl.so", "ELF");
@@ -873,7 +885,10 @@ table inet ipsec_gw {
         crate::dns::ensure_dhcp_dns_converged(root.path(), &cfg_v4, &dns_runner).unwrap(),
         "stale IPv6 server must be cleaned on boot convergence"
     );
+    let converged_dhcp = UciPackage::load(root.path(), "dhcp").unwrap();
     assert!(!root.read("/etc/config/dhcp").contains("2606:4700:4700::1111"));
+    assert_eq!(converged_dhcp.get("@dnsmasq[0]", "nonegcache"), Some("0"));
+    assert_eq!(converged_dhcp.get("@dnsmasq[0]", "allservers"), Some("1"));
     let dns_runner_second = MockCmdRunner::new();
     assert!(
         !crate::dns::ensure_dhcp_dns_converged(root.path(), &cfg_v4, &dns_runner_second).unwrap(),
@@ -1616,6 +1631,119 @@ fn group5_dot_853_ordered_after_china_bypasses_ipv6_dns_filtered_and_compact_cna
             "missing {non_cn} in rendered 10-cn-domains.conf"
         );
     }
+}
+
+#[test]
+fn group6_v603_wan_speed_defaults_ipv6_tcp_rst_dropin_repair_and_encap_option() {
+    let root = TempSysroot::new("g6_wan_speed_opt");
+
+    // 1. Default MTU=1408 / MSS=1348 / encap=false (native IPv6 ESP proto 50)
+    let def = IpsecGwConfig::default();
+    assert_eq!(def.mtu, 1408);
+    assert_eq!(def.mss, 1348);
+    assert!(!def.encap);
+
+    // Managed nft ruleset emits input ESP accept (scoped to peer), MSS 1348, and IPv6 TCP reset before icmpx
+    let r4: Ipv4Addr = "203.0.113.10".parse().unwrap();
+    let r6: Ipv6Addr = "2001:db8:1::10".parse().unwrap();
+    let nft = render_managed_nft_ruleset(root.path(), &def, &[r4], &[r6]);
+    assert!(nft.contains("chain input {"), "{nft}");
+    assert!(
+        nft.contains("ip saddr 203.0.113.10 ip protocol esp counter accept comment \"ipsec-gw-esp\""),
+        "{nft}"
+    );
+    assert!(
+        nft.contains("ip6 saddr 2001:db8:1::10 ip6 nexthdr esp counter accept comment \"ipsec-gw-esp\""),
+        "{nft}"
+    );
+    assert!(nft.contains("maxseg size set 1348"), "{nft}");
+    let rst_pos = nft
+        .find("meta nfproto ipv6 meta l4proto tcp reject with tcp reset comment \"lan-overseas-force-ipv4-tcp\"")
+        .expect("missing IPv6 TCP reset rule");
+    let icmp_pos = nft
+        .find("meta nfproto ipv6 reject with icmpx type admin-prohibited comment \"lan-overseas-force-ipv4\"")
+        .expect("missing IPv6 icmpx rule");
+    assert!(rst_pos < icmp_pos);
+
+    // 2. Managed swanctl defaults to encap=no, unique=replace, replay_window=1024; UCI `option encap '1'` toggles encap=yes
+    let mut cfg = def.clone();
+    cfg.server_v6 = Some("2001:db8:1::10".to_string());
+    cfg.psk = "test-secret-value".to_string();
+    save_config(root.path(), &cfg).unwrap();
+    assert!(sync_managed_swanctl(root.path(), &cfg).unwrap());
+    let sc_default = root.read("/etc/swanctl/conf.d/ferro-ipsec-gw.conf");
+    assert!(sc_default.contains("encap = no\n"), "{sc_default}");
+    assert!(sc_default.contains("unique = replace\n"), "{sc_default}");
+    assert!(sc_default.contains("replay_window = 1024\n"), "{sc_default}");
+
+    cfg.encap = true;
+    save_config(root.path(), &cfg).unwrap();
+    let reloaded = load_config(root.path()).unwrap();
+    assert!(reloaded.encap);
+    assert!(sync_managed_swanctl(root.path(), &reloaded).unwrap());
+    assert!(root
+        .read("/etc/swanctl/conf.d/ferro-ipsec-gw.conf")
+        .contains("encap = yes\n"));
+
+    // 3. apply_fw_zone adds xfrm0 + ipsec_gw_esp rule for fw4 input_wan; remove_fw_zone removes both
+    root.write(
+        "/etc/config/firewall",
+        "config zone\n\toption name 'wan'\n\tlist network 'wan'\n",
+    );
+    let fw_r = MockCmdRunner::new();
+    assert!(crate::dataplane::apply_fw_zone(root.path(), &fw_r).unwrap());
+    let fw_up = root.read("/etc/config/firewall");
+    assert!(fw_up.contains("list device 'xfrm0'"), "{fw_up}");
+    assert!(fw_up.contains("config rule 'ipsec_gw_esp'"), "{fw_up}");
+    assert!(fw_up.contains("option proto 'esp'"), "{fw_up}");
+    // Pass 2 strictly idempotent
+    let fw_r2 = MockCmdRunner::new();
+    assert!(!crate::dataplane::apply_fw_zone(root.path(), &fw_r2).unwrap());
+    assert!(crate::dataplane::remove_fw_zone(root.path(), &fw_r2).unwrap());
+    let fw_down = root.read("/etc/config/firewall");
+    assert!(!fw_down.contains("ipsec_gw_esp"), "{fw_down}");
+
+    // 4. Legacy 1-upstream or 2-upstream 00-*.conf drop-in expands to all configured overseas upstreams
+    //    (e.g. 3-way 10.250.0.1 + 1.1.1.1 + 8.8.8.8), leaving custom internal resolvers untouched & idempotent.
+    let mut cfg3 = def.clone();
+    cfg3.overseas_dns = vec![
+        "10.250.0.1".to_string(),
+        "1.1.1.1".to_string(),
+        "8.8.8.8".to_string(),
+    ];
+    root.write(
+        "/etc/config/dhcp",
+        "config dnsmasq\n\toption noresolv '1'\n\toption confdir '/etc/ipsec-gw/dnsmasq.d'\n\toption dns_redirect '1'\n\toption nonegcache '0'\n\toption allservers '1'\n\tlist server '10.250.0.1'\n\tlist server '1.1.1.1'\n\tlist server '8.8.8.8'\n",
+    );
+    root.write(
+        "/etc/ipsec-gw/dnsmasq.d/00-overseas-pinned.conf",
+        "# Pinned overseas domains\n\
+         server=/example.com/1.1.1.1\n\
+         server=/example.org/1.1.1.1\n\
+         server=/example.org/8.8.8.8\n\
+         server=/corp.internal/10.0.0.53\n",
+    );
+    let r1 = MockCmdRunner::new();
+    assert!(
+        crate::dns::ensure_dhcp_dns_converged(root.path(), &cfg3, &r1).unwrap(),
+        "under-expanded 00-*.conf drop-in must trigger repair and dnsmasq restart"
+    );
+    assert!(r1.called("/etc/init.d/dnsmasq restart"));
+    let repaired = root.read("/etc/ipsec-gw/dnsmasq.d/00-overseas-pinned.conf");
+    assert!(repaired.contains("server=/example.com/10.250.0.1\n"));
+    assert!(repaired.contains("server=/example.com/1.1.1.1\n"));
+    assert!(repaired.contains("server=/example.com/8.8.8.8\n"));
+    assert!(repaired.contains("server=/example.org/10.250.0.1\n"));
+    assert!(repaired.contains("server=/corp.internal/10.0.0.53\n"));
+    assert!(!repaired.contains("server=/corp.internal/10.250.0.1"));
+
+    // Pass 2: strictly idempotent (zero writes, zero restarts)
+    let r2 = MockCmdRunner::new();
+    assert!(
+        !crate::dns::ensure_dhcp_dns_converged(root.path(), &cfg3, &r2).unwrap(),
+        "already-repaired drop-in must not restart dnsmasq on pass 2"
+    );
+    assert!(!r2.called("/etc/init.d/dnsmasq"));
 }
 
 

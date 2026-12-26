@@ -15,8 +15,8 @@ pub const DEFAULT_TUNNEL_V6: &str = "fd25::2/126";
 pub const DEFAULT_IF_ID: u32 = 42;
 pub const DEFAULT_FWMARK: u8 = 0x42;
 pub const DEFAULT_ROUTE_TABLE: u32 = 42;
-pub const DEFAULT_MTU: u16 = 1360;
-pub const DEFAULT_MSS: u16 = 1260;
+pub const DEFAULT_MTU: u16 = 1408;
+pub const DEFAULT_MSS: u16 = 1348;
 pub const DEFAULT_ROUTE_MODE: &str = "split";
 pub const DEFAULT_DNS_MODE: &str = "compact";
 pub const DEFAULT_CN_DNS: &str = "223.5.5.5";
@@ -44,6 +44,7 @@ pub struct IpsecGwConfig {
     pub overseas_dns: Vec<String>,
     pub block_dot: bool,
     pub force_overseas_ipv4: bool,
+    pub encap: bool,
     pub wan_iface: String,
 }
 
@@ -70,6 +71,7 @@ impl Default for IpsecGwConfig {
             overseas_dns: DEFAULT_OVERSEAS_DNS.iter().map(|s| (*s).to_string()).collect(),
             block_dot: true,
             force_overseas_ipv4: true,
+            encap: false,
             wan_iface: String::new(),
         }
     }
@@ -267,6 +269,7 @@ pub fn load_config(root: &Path) -> Result<IpsecGwConfig, String> {
         overseas_dns: Vec::new(),
         block_dot: parse_uci_bool(sec.get("block_dot"), true),
         force_overseas_ipv4: parse_uci_bool(sec.get("force_overseas_ipv4"), true),
+        encap: parse_uci_bool(sec.get("encap"), false),
         wan_iface: get_non_empty("wan_iface")
             .or_else(|| get_non_empty("wan_dev"))
             .unwrap_or_default(),
@@ -507,6 +510,11 @@ pub fn save_config_locked(root: &Path, cfg: &IpsecGwConfig) -> Result<(), String
         "force_overseas_ipv4",
         if cfg.force_overseas_ipv4 { "1" } else { "0" },
     );
+    if cfg.encap {
+        pkg.set(&spec, "encap", "1");
+    } else if pkg.get(&spec, "encap").is_some() {
+        pkg.set(&spec, "encap", "0");
+    }
     if cfg.wan_iface.is_empty() {
         pkg.delete_option(&spec, "wan_iface");
         pkg.delete_option(&spec, "wan_dev");

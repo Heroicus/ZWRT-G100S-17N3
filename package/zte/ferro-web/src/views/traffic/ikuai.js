@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.2 Brand App Policy Engine & Protocol Feature Library
+// FerroOS 6.0.3 Brand App Policy Engine & Protocol Feature Library
 
 import {
   h, clearEl, createAutoRefresh, preserveUiState, renderAlert, renderBadge, renderButton, renderCard,

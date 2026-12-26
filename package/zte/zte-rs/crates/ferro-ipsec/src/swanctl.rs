@@ -166,7 +166,11 @@ pub fn sync_managed_swanctl(root: &Path, cfg: &IpsecGwConfig) -> Result<bool, St
     rendered.push_str("        version = 2\n");
     rendered.push_str("        local_addrs = %any\n");
     rendered.push_str(&format!("        remote_addrs = {remotes_str}\n"));
-    rendered.push_str("        encap = yes\n");
+    rendered.push_str(&format!(
+        "        encap = {}\n",
+        if cfg.encap { "yes" } else { "no" }
+    ));
+    rendered.push_str("        unique = replace\n");
     rendered.push_str("        dpd_delay = 30s\n");
     rendered.push_str(
         "        proposals = aes128gcm16-prfsha256-x25519,aes256gcm16-prfsha384-x25519\n",
@@ -192,6 +196,7 @@ pub fn sync_managed_swanctl(root: &Path, cfg: &IpsecGwConfig) -> Result<bool, St
     );
     rendered.push_str("                dpd_action = restart\n");
     rendered.push_str("                start_action = start\n");
+    rendered.push_str("                replay_window = 1024\n");
     rendered.push_str("            }\n");
     rendered.push_str("        }\n");
     rendered.push_str("    }\n");

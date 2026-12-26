@@ -1095,6 +1095,38 @@ pub fn reconcile_r11_v602_daemon_and_sysctl_hygiene(env: &Env) -> Result<bool, S
         }
     }
 
+    // 5. Smoothly upgrade unmodified legacy IPsec MTU/MSS defaults (1360/1260 or 1400/1340 -> 1408/1348)
+    //    for native IPv6 ESP zero-fragmentation throughput while preserving custom user overrides.
+    if env.exists("/etc/config/ipsec_gw") {
+        let mut gw = env
+            .load_uci("ipsec_gw")
+            .map_err(|e| format!("R11 load ipsec_gw failed: {e}"))?;
+        let spec = if gw.resolve_section("main").is_some() {
+            Some("main")
+        } else if gw.resolve_section("@ipsec_gw[0]").is_some() {
+            Some("@ipsec_gw[0]")
+        } else {
+            None
+        };
+        if let Some(s) = spec {
+            let cur_pair = (gw.get(s, "mtu").map(str::trim), gw.get(s, "mss").map(str::trim));
+            if matches!(
+                cur_pair,
+                (Some("1360"), Some("1260")) | (Some("1400"), Some("1340"))
+            ) {
+                gw.set(s, "mtu", "1408");
+                gw.set(s, "mss", "1348");
+                gw.set_file_mode(0o600);
+                if gw
+                    .save_if_dirty()
+                    .map_err(|e| format!("R11 commit ipsec_gw failed: {e}"))?
+                {
+                    changed = true;
+                }
+            }
+        }
+    }
+
     Ok(changed)
 }
 
@@ -1246,6 +1278,56 @@ mod r5_ipsec_unshadow_tests {
         assert!(!reconcile_r5_unshadow_rc_local_and_keep(&env).unwrap());
         assert!(!reconcile_r6_ota_crontab_ensure(&env).unwrap());
         assert!(!reconcile_r11_v602_daemon_and_sysctl_hygiene(&env).unwrap());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r11_upgrades_legacy_ipsec_mtu_mss_defaults_and_preserves_custom_values() {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "ferro-migrate-r11-ipsec-mtu-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("etc/config")).unwrap();
+
+        // 1. Legacy unmodified defaults (1360/1260 and 1400/1340) upgrade cleanly to 1408/1348 with 0600 mode
+        let gw_path = root.join("etc/config/ipsec_gw");
+        for (old_mtu, old_mss) in [("1360", "1260"), ("1400", "1340")] {
+            fs::write(
+                &gw_path,
+                format!(
+                    "config ipsec_gw 'main'\n\toption enabled '1'\n\toption mtu '{old_mtu}'\n\toption mss '{old_mss}'\n"
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&gw_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+            let env = Env::new(&root);
+            assert!(reconcile_r11_v602_daemon_and_sysctl_hygiene(&env).unwrap());
+            let gw = env.load_uci("ipsec_gw").unwrap();
+            assert_eq!(gw.get("main", "mtu"), Some("1408"));
+            assert_eq!(gw.get("main", "mss"), Some("1348"));
+            assert_eq!(
+                fs::metadata(&gw_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            // Pass 2 is strictly idempotent
+            assert!(!reconcile_r11_v602_daemon_and_sysctl_hygiene(&env).unwrap());
+        }
+
+        // 2. Custom user overrides (e.g. 1360/1240 or 1320/1260) are never clobbered
+        let env = Env::new(&root);
+        fs::write(
+            &gw_path,
+            "config ipsec_gw 'main'\n\toption enabled '1'\n\toption mtu '1360'\n\toption mss '1240'\n",
+        )
+        .unwrap();
+        assert!(!reconcile_r11_v602_daemon_and_sysctl_hygiene(&env).unwrap());
+        let gw_custom = env.load_uci("ipsec_gw").unwrap();
+        assert_eq!(gw_custom.get("main", "mtu"), Some("1360"));
+        assert_eq!(gw_custom.get("main", "mss"), Some("1240"));
 
         let _ = fs::remove_dir_all(&root);
     }

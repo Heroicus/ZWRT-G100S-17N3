@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.2 Unified WAN Mode Switcher, Broadband Dial, Multi-WAN Load Balancing & Policy Routing
+// FerroOS 6.0.3 Unified WAN Mode Switcher, Broadband Dial, Multi-WAN Load Balancing & Policy Routing
 
 import {
   h, createAutoRefresh, isUserBusyIn, preserveUiState, fmtBytes, fmtDuration, renderAlert, renderBadge, renderButton, renderCard,

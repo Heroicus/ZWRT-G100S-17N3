@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.2 System Settings: General & Security, Firmware Partitions & OTA, Services & Cron, Graded Logs, Backup & Change Ledger
+// FerroOS 6.0.3 System Settings: General & Security, Firmware Partitions & OTA, Services & Cron, Graded Logs, Backup & Change Ledger
 
 import {
   h,
@@ -138,7 +138,7 @@ const clock = () => new Date().toTimeString().slice(0, 8);
 const fmtVer = (r) => String(r || '').trim().replace(/^v/i, '').replace(/^(\d+\.\d+)\.0(?=$|-)/, '$1');
 const fVer = (r) => {
   const v = fmtVer(r);
-  return !v || v.toLowerCase() === 'n/a' ? '6.0.2' : v;
+  return !v || v.toLowerCase() === 'n/a' ? '6.0.3' : v;
 };
 const fTopo = (t) =>
   t === 'single_ubi_no_rescue'

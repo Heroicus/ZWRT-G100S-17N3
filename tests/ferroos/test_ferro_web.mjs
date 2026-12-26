@@ -4386,9 +4386,15 @@ test('FerroOS 6.0.1 Pillar 4C: app-icons-map, createAppMultiPicker, per-device m
 test('FerroOS 6.0.2 Apple 27 Liquid Glass Mandates: 1x8 ports strip, open App Store .apk dropzone + save_repos, System NTP/Syslog & zero banned jargon', async () => {
   const dom = installMiniDom();
   try {
-    // 1. Overview 1x8 ports strip + inline health strip + zero black-box/programmer jargon
+    // 1. Overview 5-row golden layout: topology -> apps tiles -> traffic+silicon -> 1x8 ports (no .port-diag-strip) -> 6-col clients
+    const ovStore = createStore({
+      clients: [
+        { mac: 'AA:BB:CC:DD:EE:01', ip: '192.168.10.21', hostname: 'iPhone', device_model: 'iPhone 18 Pro Max', vendor: 'Apple', online: true, access_type: 'wifi', mld_sta: true, signal_dbm: -46, rx_bit_s: 142000000, tx_bit_s: 12000000 },
+        { mac: 'AA:BB:CC:DD:EE:02', ip: '240e:3b3:2f10:8a40:c8d2:7a9f:fe12:4b91', hostname: 'HEROICUS-MAC', vendor: 'Apple', online: true, access_type: 'wired', interface: 'lan1', rx_bit_s: 8800000, tx_bit_s: 2100000 },
+      ],
+    });
     const ovView = await renderOverviewView({
-      store: createStore(),
+      store: ovStore,
       api: {
         isReplayMode: () => false,
         get: async () => ({
@@ -4398,14 +4404,43 @@ test('FerroOS 6.0.2 Apple 27 Liquid Glass Mandates: 1x8 ports strip, open App St
             wan: { up: true, rx_bps: 120000000, tx_bps: 25000000, rtt_ms: 9 },
             npu: { flowtable_hw: 12, flowtable_total: 12, flowtable_hw_pct: 100, ct_total: 32 },
           },
+          live_apps: [
+            { app_id: 101, cat_id: 4, name: '视频 · 抖音', live_bps: 42000000, devices: [{ ip: '192.168.10.21', mac: 'AA:BB:CC:DD:EE:01', live_bps: 42000000 }] },
+          ],
         }),
         post: async () => ({ ok: true }),
       },
     }, 'overview');
     assert.equal(dom.findAll(ovView, (n) => n.className === 'ports-strip-1x8').length, 1, 'expected 1x8 ports backplane');
+    assert.equal(dom.findAll(ovView, (n) => n.className === 'port-diag-strip').length, 0, 'must remove persistent .port-diag-strip');
     assert.equal(dom.findAll(ovView, (n) => n.className === 'health-inline-strip').length, 1, 'expected inline health strip');
+    assert.equal(dom.findAll(ovView, (n) => String(n.className || '').includes('ov-apps-tile-grid')).length, 1, 'expected horizontal apps tile grid');
+    assert.equal(dom.findAll(ovView, (n) => String(n.className || '').includes('ov-app-meter')).length, 0, 'apps tiles must not render progress bars');
+    const bento = dom.findAll(ovView, (n) => String(n.className || '').includes('ov-bento'))[0];
+    assert.equal(bento.children.length, 6, 'expected 6 cards across 5 rows');
+    assert.deepEqual(
+      bento.children.map((c) => dom.collectText(dom.findAll(c, (n) => n.tagName === 'H3')[0])),
+      ['全链路光路与网络拓扑', '活跃应用', '网络总览', '系统与硬件加速', '物理端口', '在线终端'],
+      'overview cards must strictly follow 5-row top-to-bottom order'
+    );
+    const cliTable = dom.findAll(ovView, (n) => String(n.className || '').includes('ov-clients-table'))[0];
+    assert.equal(dom.findAll(cliTable, (n) => n.tagName === 'TH').length, 6, 'full-width clients table must have 6 columns');
+    const firstPortBtn = dom.findAll(ovView, (n) => n.tagName === 'BUTTON' && String(n.className || '').includes('port-tile'))[0];
+    await firstPortBtn.click();
+    assert.equal(ovStore.getState().modal.open, true, 'clicking a physical port must open port detail modal directly');
+    ovStore.closeModal();
     const ovTxt = dom.collectText(ovView);
+    assert.ok(ovTxt.includes('iPhone 18 Pro Max'), 'active app tile must resolve friendly device model from clients');
     assert.equal(ovTxt.includes('延迟健康雷达') || ovTxt.includes('8 域事务护盾') || ovTxt.includes('Schema v14'), false);
+    const iconsSrc = fs.readFileSync(path.join(WEB_ROOT, 'src/lib/icons.js'), 'utf8');
+    const logoFnSrc = iconsSrc.slice(iconsSrc.indexOf('export function renderBrandLogoSvg'), iconsSrc.indexOf('export function renderForgeCheckSvg'));
+    const idxHtml = fs.readFileSync(path.join(WEB_ROOT, 'index.html'), 'utf8');
+    const wwwRootHtml = fs.readFileSync(path.join(WEB_ROOT, 'files/www-root-index.html'), 'utf8');
+    for (const darkHex of ['#334155', '#1E293B', '#0F172A', '#0B1120']) {
+      assert.equal(logoFnSrc.toUpperCase().includes(darkHex), false, `renderBrandLogoSvg must not contain dark logo hex ${darkHex}`);
+      assert.equal(idxHtml.toUpperCase().includes(darkHex), false, `index.html must not contain dark logo hex ${darkHex}`);
+      assert.equal(wwwRootHtml.toUpperCase().includes(darkHex), false, `www-root-index.html must not contain dark logo hex ${darkHex}`);
+    }
     ovView._cleanup?.();
 
     // 2. Open App Store: .apk dropzone + custom save_repos + zero <text> monogram icons

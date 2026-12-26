@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.2 Optical PON Telemetry, Registration & Flat Configuration Console (Zero Folded Details)
+// FerroOS 6.0.3 Optical PON Telemetry, Registration & Flat Configuration Console (Zero Folded Details)
 
 import {
   h, createAutoRefresh, fmtTimestamp, ponInfo, renderAlert, renderBadge, renderButton, renderCard,

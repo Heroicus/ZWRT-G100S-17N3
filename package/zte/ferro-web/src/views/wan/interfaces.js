@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.2 Network Interfaces, Devices/Ports & IPv6 Console — Top 3 Tabs & Compact Aligned Tables
+// FerroOS 6.0.3 Network Interfaces, Devices/Ports & IPv6 Console — Top 3 Tabs & Compact Aligned Tables
 
 import {
   h, createAutoRefresh, isUserBusyIn, preserveUiState, fmtBytes, fmtDuration, renderAlert, renderBadge, renderButton, renderCard,

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.2 Global Proxy Workbench, Captive Portal, PPPoE Server & Shared Security Helpers
+// FerroOS 6.0.3 Global Proxy Workbench, Captive Portal, PPPoE Server & Shared Security Helpers
 
 import {
   h, copyText, clearEl, renderButton as mkBtn, renderModalActions as mkFoot,

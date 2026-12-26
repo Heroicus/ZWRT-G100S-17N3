@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.2 IPTV Dedicated Network & Multicast Console — Full Flat Dual-Panel Layout
+// FerroOS 6.0.3 IPTV Dedicated Network & Multicast Console — Full Flat Dual-Panel Layout
 
 import {
   h, isUserBusyIn, renderAlert, renderBadge, renderButton, renderCard, renderField, renderSelect, renderSwitchRow,

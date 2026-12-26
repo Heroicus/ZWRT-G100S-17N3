@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.2 Security Domain: Global Proxy, VPN, Firewall, Port Forwarding Presets & Access/DDNSTO
+// FerroOS 6.0.3 Security Domain: Global Proxy, VPN, Firewall, Port Forwarding Presets & Access/DDNSTO
 
 import {
   h, copyText, clearEl, renderButton as mkBtn, renderModalActions as mkFoot,

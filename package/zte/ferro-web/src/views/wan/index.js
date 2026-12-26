@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.2 WAN & Optical Access Hub (Per-Subroute Lazy Imports)
+// FerroOS 6.0.3 WAN & Optical Access Hub (Per-Subroute Lazy Imports)
 
 const SUB_ALIAS = {
   ipv6: 'interfaces',

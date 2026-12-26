@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* FerroOS 6.0.2 · Apple macOS 27 / iOS 27 Liquid Glass × Precision Hardware Design System */
+/* FerroOS 6.0.3 · Apple macOS 27 / iOS 27 Liquid Glass × Precision Hardware Design System */
 
 /* === SECTION: ui-type-system (Canonical Tokens, Liquid Glass Surfaces & Typography) === */
 :root,
@@ -460,7 +460,8 @@ svg { display: block; flex: none; }
 .boot-logo {
   display: block;
   margin: 0 auto 8px;
-  filter: drop-shadow(0 8px 18px rgba(15, 23, 42, 0.16));
+  background: transparent;
+  filter: drop-shadow(0 8px 18px rgba(0, 122, 255, 0.24));
 }
 .boot-mark { font-size: var(--t-kpi); font-weight: 700; letter-spacing: -0.025em; color: var(--ink); }
 .boot-sub { font-size: var(--t-body); color: var(--muted); }
@@ -546,12 +547,12 @@ svg { display: block; flex: none; }
   position: relative;
   z-index: 1;
   width: 100%;
-  max-width: 1480px;
-  margin: 0 auto;
+  max-width: none;
+  margin: 0;
   min-height: 100dvh;
   display: flex;
-  padding: 12px 16px 16px;
-  gap: 14px;
+  padding: 12px 18px 18px;
+  gap: 16px;
 }
 
 .wb-sidebar {
@@ -587,7 +588,9 @@ svg { display: block; flex: none; }
   width: 36px;
   height: 36px;
   flex-shrink: 0;
-  filter: drop-shadow(0 4px 8px rgba(15, 23, 42, 0.16));
+  background: transparent;
+  box-shadow: none;
+  filter: drop-shadow(0 4px 10px rgba(0, 122, 255, 0.22));
 }
 .sb-brand-text {
   display: flex;
@@ -2438,6 +2441,24 @@ td.ta-right > .act-btn + .act-btn {
 @keyframes scoreSweep { from { stroke-dashoffset: 100; } }
 @keyframes drawerIn { from { transform: translateX(100%); } }
 @keyframes ferroPulseFlow { 0% { stroke-dashoffset: 36; } 100% { stroke-dashoffset: 0; } }
+@keyframes ferroFiberDown { 0% { stroke-dashoffset: 84; } 100% { stroke-dashoffset: 0; } }
+@keyframes ferroFiberUp { 0% { stroke-dashoffset: 0; } 100% { stroke-dashoffset: 84; } }
+@keyframes ferroPhotonRight {
+  0% { left: 4%; opacity: 0; }
+  12% { opacity: 0.96; }
+  88% { opacity: 0.96; }
+  100% { left: 94%; opacity: 0; }
+}
+@keyframes ferroPhotonLeft {
+  0% { left: 94%; opacity: 0; }
+  12% { opacity: 0.88; }
+  88% { opacity: 0.88; }
+  100% { left: 4%; opacity: 0; }
+}
+@keyframes ferroHaloBreath {
+  0%, 100% { opacity: 0.34; }
+  50% { opacity: 0.72; }
+}
 @keyframes drawRing { from { stroke-dashoffset: 44; } }
 @keyframes popTick { from { opacity: 0; transform: scale(0.4); } }
 @keyframes wbSheetUp { from { transform: translateY(100%); } }
@@ -2468,9 +2489,11 @@ td.ta-right > .act-btn + .act-btn {
 .login-card.is-shake { animation: forgeShake 0.34s ease; }
 .login-emblem,
 .ferro-mark.is-hero {
-  width: 62px;
-  height: 62px;
-  filter: drop-shadow(0 10px 20px rgba(15, 23, 42, 0.18));
+  width: 64px;
+  height: 64px;
+  background: transparent;
+  box-shadow: none;
+  filter: drop-shadow(0 12px 24px rgba(0, 122, 255, 0.26));
 }
 .login-brand-head {
   display: flex;
@@ -3154,9 +3177,875 @@ td.ta-right > .act-btn + .act-btn {
 .ov-radar-strip { display: grid; gap: 10px; }
 .ov-radar-strip.cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .ov-radar-strip.cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.ov-cli-cell { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.ov-cli-name { gap: 6px; font-weight: 650; }
-.ov-cli-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-cli-cell { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
+.ov-cli-name { gap: 5px; font-weight: 650; flex-wrap: nowrap; min-width: 0; }
+.ov-cli-name-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.ov-cli-sub { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Row 1 Full-Width Apple Precision Optical Topology Stage */
+.ov-topo-card > .card-head { padding: 10px 16px; }
+.ov-topo-card > .card-body { padding: 12px 14px 14px; }
+.ov-topo-head { width: 100%; align-items: center; gap: 10px 14px; }
+.ov-topo-head-ops { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; margin-left: auto; }
+.ov-topo-card .health-inline-strip {
+  display: inline-grid;
+  grid-template-columns: repeat(4, minmax(0, auto));
+  gap: 6px;
+  align-items: stretch;
+}
+.ov-topo-card .health-pill {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 9px;
+}
+.ov-topo-card .health-pill .hp-top { gap: 5px; font-size: 11px; }
+.ov-topo-card .health-pill .hp-val { font-size: 11.5px; font-weight: 700; }
+.ov-topo-body { display: flex; flex-direction: column; gap: 10px; }
+
+/* Subtle Optical Refraction Depth-of-Field Bench (Zero Dead-Black Framing!) */
+.ov-topo-stage-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0;
+  padding: 15px 18px;
+  border-radius: 16px;
+  border: 0.5px solid rgba(0, 113, 227, 0.11);
+  background:
+    radial-gradient(460px 210px at 56% 50%, rgba(0, 122, 255, 0.11) 0%, rgba(14, 165, 233, 0.045) 45%, rgba(255, 255, 255, 0) 74%),
+    radial-gradient(circle, rgba(0, 113, 227, 0.11) 1px, transparent 1px) 0 0 / 18px 18px,
+    linear-gradient(180deg, rgba(244, 248, 255, 0.72) 0%, rgba(255, 255, 255, 0.56) 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92), inset 0 -1px 0 rgba(0, 113, 227, 0.05);
+  overflow: hidden;
+  min-width: 0;
+}
+:root[data-theme="dark"] .ov-topo-stage-wrap {
+  border-color: rgba(255, 255, 255, 0.075);
+  background:
+    radial-gradient(460px 210px at 56% 50%, rgba(41, 151, 255, 0.14) 0%, rgba(45, 212, 136, 0.045) 46%, rgba(18, 22, 30, 0) 74%),
+    radial-gradient(circle, rgba(148, 163, 184, 0.11) 1px, transparent 1px) 0 0 / 18px 18px,
+    linear-gradient(180deg, rgba(18, 22, 30, 0.54) 0%, rgba(24, 28, 37, 0.42) 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+/* Reversed Spatial Ratio: Tight Compact Hardware Nodes + Expansive Long Dual-Rail Fiber Links */
+.ov-topo-main-chain {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 0;
+}
+.ov-topo-node {
+  appearance: none;
+  min-width: 0;
+  flex: 0 0 clamp(202px, 15.5vw, 236px);
+  padding: 11px 11px;
+  border-radius: 16px;
+  border: 0.5px solid rgba(15, 23, 42, 0.085);
+  background: linear-gradient(165deg, rgba(255, 255, 255, 0.95) 0%, rgba(248, 251, 255, 0.84) 100%);
+  box-shadow:
+    0 4px 14px -4px rgba(15, 23, 42, 0.07),
+    0 1px 2px rgba(15, 23, 42, 0.03),
+    inset 0 1px 0 rgba(255, 255, 255, 0.98);
+  text-align: left;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  transition: transform 0.18s var(--spring), border-color 0.18s ease, background 0.18s ease, box-shadow 0.18s ease;
+}
+:root[data-theme="dark"] .ov-topo-node {
+  border-color: rgba(255, 255, 255, 0.095);
+  background: linear-gradient(165deg, rgba(44, 50, 63, 0.84) 0%, rgba(28, 32, 41, 0.78) 100%);
+  box-shadow:
+    0 8px 20px -6px rgba(0, 0, 0, 0.42),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+.ov-topo-node:hover {
+  transform: translateY(-2px);
+  border-color: var(--accent-line);
+  box-shadow:
+    0 10px 24px -6px rgba(0, 113, 227, 0.14),
+    0 2px 6px rgba(15, 23, 42, 0.05),
+    inset 0 1px 0 #FFFFFF;
+}
+:root[data-theme="dark"] .ov-topo-node:hover {
+  border-color: rgba(41, 151, 255, 0.42);
+  box-shadow:
+    0 12px 26px -6px rgba(0, 0, 0, 0.56),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+
+/* Stage 3 Core Visual Anchor (G100S-17N3 Hardware Hub — Elevated Double-Rim Liquid Glass) */
+.ov-topo-node.is-core {
+  flex: 0 0 clamp(238px, 18.5vw, 276px);
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+  padding: 13px 14px 11px;
+  border-radius: 18px;
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.97) 0%, rgba(236, 245, 255, 0.92) 55%, rgba(242, 252, 248, 0.94) 100%);
+  border: 1px solid rgba(0, 119, 237, 0.30);
+  box-shadow:
+    0 12px 30px -6px rgba(0, 113, 227, 0.16),
+    0 2px 6px rgba(15, 23, 42, 0.05),
+    inset 0 1px 1px rgba(255, 255, 255, 0.92),
+    inset 0 -1px 0 rgba(0, 113, 227, 0.08);
+}
+:root[data-theme="dark"] .ov-topo-node.is-core {
+  background: linear-gradient(155deg, rgba(44, 58, 82, 0.90) 0%, rgba(26, 33, 47, 0.92) 58%, rgba(22, 39, 41, 0.88) 100%);
+  border: 1px solid rgba(41, 151, 255, 0.44);
+  box-shadow:
+    0 14px 34px -6px rgba(0, 113, 227, 0.30),
+    0 3px 10px rgba(0, 0, 0, 0.48),
+    inset 0 1px 1px rgba(255, 255, 255, 0.22);
+}
+.ov-topo-node.is-core:hover {
+  box-shadow:
+    0 16px 36px -6px rgba(0, 113, 227, 0.22),
+    0 3px 8px rgba(15, 23, 42, 0.06),
+    inset 0 1px 1px #FFFFFF;
+}
+.ov-topo-core-main {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+.ov-topo-node.is-warn {
+  background: linear-gradient(165deg, rgba(255, 251, 235, 0.96) 0%, rgba(254, 243, 199, 0.72) 100%);
+  border-color: var(--warn-line);
+}
+:root[data-theme="dark"] .ov-topo-node.is-warn {
+  background: linear-gradient(165deg, rgba(68, 52, 22, 0.72) 0%, rgba(42, 34, 20, 0.76) 100%);
+}
+.ov-topo-node.is-danger {
+  background: linear-gradient(165deg, rgba(255, 241, 242, 0.96) 0%, rgba(254, 226, 226, 0.72) 100%);
+  border-color: var(--danger-line);
+}
+:root[data-theme="dark"] .ov-topo-node.is-danger {
+  background: linear-gradient(165deg, rgba(72, 28, 34, 0.72) 0%, rgba(44, 22, 26, 0.78) 100%);
+}
+
+.ov-topo-node-info {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.ov-topo-node-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+.ov-topo-tag {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--ink-4);
+  flex: none;
+}
+.ov-topo-orb {
+  position: relative;
+  width: 44px;
+  height: 44px;
+  border-radius: 13px;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+}
+.ov-topo-badge-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  filter: drop-shadow(0 5px 10px rgba(0, 113, 227, 0.16));
+}
+.ov-topo-node.is-pon .ov-topo-badge-slot {
+  filter: drop-shadow(0 5px 10px rgba(16, 185, 129, 0.18));
+}
+.ov-topo-node.is-danger .ov-topo-badge-slot {
+  filter: drop-shadow(0 5px 10px rgba(220, 38, 38, 0.22));
+}
+.topo-badge-ring {
+  animation: ferroHaloBreath 2.8s ease-in-out infinite;
+}
+.ov-topo-orb.is-core {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: transparent;
+  box-shadow: none;
+  filter: drop-shadow(0 6px 14px rgba(0, 113, 227, 0.28));
+}
+.ov-topo-orb.is-core svg { width: 44px; height: 44px; }
+.ov-topo-dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid #FFFFFF;
+  background: var(--led-off-bg);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.22);
+}
+:root[data-theme="dark"] .ov-topo-dot { border-color: #1F242E; }
+.ov-topo-dot.is-ok { background: var(--accent-emerald); }
+.ov-topo-dot.is-info { background: var(--accent-blue); }
+.ov-topo-dot.is-warn { background: var(--accent-amber); }
+.ov-topo-dot.is-danger { background: var(--accent-red); }
+.ov-topo-step {
+  font-size: 10.5px;
+  font-weight: 650;
+  color: var(--ok-text);
+  padding: 1.5px 7px;
+  border-radius: var(--r-pill);
+  background: var(--ok-soft);
+  border: 0.5px solid var(--ok-line);
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ov-topo-step.is-core-badge {
+  color: var(--accent-blue);
+  background: rgba(0, 113, 227, 0.10);
+  border-color: rgba(0, 113, 227, 0.24);
+}
+.ov-topo-node.is-warn .ov-topo-step { color: var(--warn-text); background: var(--warn-soft); border-color: var(--warn-line); }
+.ov-topo-node.is-danger .ov-topo-step { color: var(--danger-text); background: var(--danger-soft); border-color: var(--danger-line); }
+.ov-topo-node-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: -0.012em;
+  color: var(--ink-1);
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ov-topo-node.is-core .ov-topo-node-title { font-size: 13px; }
+.ov-topo-node-sub {
+  font-size: 10.8px;
+  color: var(--ink-2);
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ov-topo-node.is-danger .ov-topo-node-sub { color: var(--danger-text); font-weight: 600; white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.ov-topo-node.is-warn .ov-topo-node-sub { color: var(--warn-text); font-weight: 600; white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+
+/* Luminous Crystal Micro-Chip Strip (NPU / WOE / SEC) inside G100S-17N3 Core Anchor */
+.ov-topo-eng-dots {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(0, 113, 227, 0.12);
+}
+:root[data-theme="dark"] .ov-topo-eng-dots {
+  border-top-color: rgba(255, 255, 255, 0.09);
+}
+.ov-eng-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--ink-1);
+  padding: 3px 6px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.80);
+  border: 0.5px solid rgba(15, 23, 42, 0.08);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 1px 2px rgba(15, 23, 42, 0.03);
+}
+:root[data-theme="dark"] .ov-eng-chip {
+  background: rgba(255, 255, 255, 0.065);
+  border-color: rgba(255, 255, 255, 0.10);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+/* Expansive Dual-Rail Luminous Liquid Fiber-Optic Cables */
+.ov-topo-link {
+  flex: 1 1 110px;
+  min-width: 84px;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 20px 0 4px;
+}
+.ov-topo-pill {
+  position: absolute;
+  top: -2px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  font-weight: 650;
+  color: var(--accent-blue);
+  background: rgba(255, 255, 255, 0.88);
+  -webkit-backdrop-filter: blur(12px) saturate(150%);
+  backdrop-filter: blur(12px) saturate(150%);
+  border: 0.5px solid rgba(0, 113, 227, 0.24);
+  box-shadow: 0 3px 10px -2px rgba(0, 113, 227, 0.14), inset 0 1px 0 #FFFFFF;
+  border-radius: var(--r-pill);
+  padding: 2.5px 9px;
+  white-space: nowrap;
+  max-width: calc(100% - 8px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+:root[data-theme="dark"] .ov-topo-pill {
+  background: rgba(30, 36, 48, 0.86);
+  border-color: rgba(41, 151, 255, 0.34);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+.ov-topo-link.is-ok .ov-topo-pill {
+  color: var(--ok-text);
+  border-color: var(--ok-line);
+}
+.ov-topo-link.is-warn .ov-topo-pill {
+  color: var(--warn-text);
+  background: var(--warn-soft);
+  border-color: var(--warn-line);
+}
+.ov-topo-link.is-danger .ov-topo-pill {
+  color: var(--danger-text);
+  background: var(--danger-soft);
+  border-color: var(--danger-line);
+}
+.ov-topo-beam-track {
+  position: relative;
+  width: 100%;
+  height: 38px;
+}
+.ov-topo-line-svg {
+  width: 100%;
+  height: 38px;
+  display: block;
+  overflow: visible;
+}
+.ov-fiber-beam.is-dn {
+  stroke-dasharray: 22 62;
+  animation: ferroFiberDown 1.75s linear infinite;
+}
+.ov-fiber-beam.is-up {
+  stroke-dasharray: 16 68;
+  animation: ferroFiberUp 2.15s linear infinite;
+}
+.ov-svg-photon {
+  opacity: 0.72;
+}
+.ov-photon-orb {
+  position: absolute;
+  width: 16px;
+  height: 4px;
+  border-radius: 999px;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+}
+.ov-photon-orb.is-dn {
+  top: 15px;
+  background: linear-gradient(90deg, rgba(56, 189, 248, 0) 0%, #38BDF8 55%, #FFFFFF 100%);
+  box-shadow: 0 0 8px 1px rgba(0, 122, 255, 0.52);
+  animation: ferroPhotonRight 2.1s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+.ov-photon-orb.is-up {
+  top: 23px;
+  background: linear-gradient(270deg, rgba(16, 185, 129, 0) 0%, #34D399 55%, #FFFFFF 100%);
+  box-shadow: 0 0 7px 1px rgba(16, 185, 129, 0.48);
+  animation: ferroPhotonLeft 2.5s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+.ov-topo-pulse {
+  stroke-dasharray: 10 26;
+  animation: ferroPulseFlow 1.65s linear infinite;
+}
+.ov-topo-pulse.is-fk-b { animation-delay: -0.45s; }
+.ov-topo-pulse.is-fk-c { animation-delay: -0.9s; }
+
+/* Expansive 1-to-3 Tri-Color Smooth Bézier Optical Splitter */
+.ov-topo-fork {
+  flex: 0 0 clamp(78px, 6.5vw, 106px);
+  width: clamp(78px, 6.5vw, 106px);
+  height: 158px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.ov-topo-fork-svg {
+  width: 100%;
+  height: 158px;
+  display: block;
+  overflow: visible;
+}
+
+/* Stage 4: Compact Liquid-Glass Right Device Branch Capsules */
+.ov-topo-branches {
+  flex: 0 0 clamp(244px, 20vw, 288px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.ov-topo-branch {
+  appearance: none;
+  min-width: 0;
+  width: 100%;
+  padding: 8px 12px;
+  border-radius: 13px;
+  border: 0.5px solid rgba(15, 23, 42, 0.08);
+  border-left: 3px solid var(--accent-blue);
+  background: linear-gradient(170deg, rgba(255, 255, 255, 0.94) 0%, rgba(248, 250, 254, 0.82) 100%);
+  box-shadow: 0 3px 10px -3px rgba(15, 23, 42, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.96);
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  text-align: left;
+  cursor: pointer;
+  transition: transform 0.16s var(--spring), background 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+}
+:root[data-theme="dark"] .ov-topo-branch {
+  border-color: rgba(255, 255, 255, 0.09);
+  border-left-color: var(--accent-blue);
+  background: linear-gradient(170deg, rgba(44, 50, 62, 0.82) 0%, rgba(28, 32, 41, 0.76) 100%);
+  box-shadow: 0 6px 16px -4px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+}
+.ov-topo-branch:hover {
+  transform: translateX(2px);
+  border-color: var(--accent-line);
+  box-shadow: 0 6px 16px -4px rgba(0, 113, 227, 0.12), inset 0 1px 0 #FFFFFF;
+}
+.ov-topo-branch.is-wired { border-left-color: var(--accent-emerald); }
+.ov-topo-branch.is-sec { border-left-color: var(--accent-cyan); }
+.ov-topo-branch.is-warn { border-left-color: var(--accent-amber); background: var(--warn-soft); }
+.ov-topo-branch .topo-br-ic { width: 30px; height: 30px; border-radius: 9px; }
+.ov-topo-branch.is-wired .topo-br-ic { background: var(--ok-soft); color: var(--ok-text); }
+.ov-topo-branch.is-sec .topo-br-ic { background: rgba(2, 132, 199, 0.12); color: var(--accent-cyan); }
+
+/* Balanced Mid-Desktop Scaling (1280px–1560px) so Dual-Rail Fiber Cables Stay Spacious */
+@media (max-width: 1560px) and (min-width: 1081px) {
+  .ov-topo-stage-wrap { padding: 13px 12px; }
+  .ov-topo-node { flex: 0 0 clamp(194px, 13.8vw, 218px); padding: 10px 9px; gap: 8px; }
+  .ov-topo-node .ov-topo-node-title { font-size: 11.8px; }
+  .ov-topo-node .ov-topo-node-sub { font-size: 10px; }
+  .ov-topo-node.is-core { flex: 0 0 clamp(222px, 15.6vw, 248px); padding: 11px 11px 10px; }
+  .ov-topo-link { min-width: 88px; }
+  .ov-topo-pill { font-size: 9.5px; padding: 2px 6.5px; gap: 4px; max-width: none; }
+  .ov-topo-fork { flex: 0 0 clamp(58px, 4.4vw, 72px); width: clamp(58px, 4.4vw, 72px); }
+  .ov-topo-branches { flex: 0 0 clamp(214px, 15.2vw, 244px); }
+  .ov-topo-branch { padding: 8px 10px; gap: 8px; }
+}
+
+/* Row 2 Ultra-Slim Full-Width Horizontal Mini Active App Tiles (<= 112px Total Card Height) */
+.ov-apps-slim-card > .card-head {
+  padding: 7px 14px 2px;
+  border-bottom: 0;
+  min-height: 0;
+  background: transparent;
+}
+.ov-apps-slim-card > .card-body {
+  padding: 4px 14px 10px;
+}
+.ov-apps-tile-grid,
+.ov-apps-tile-grid.is-sparse {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  padding: 0;
+  width: 100%;
+  min-width: 0;
+}
+.ov-app-tile {
+  appearance: none;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 12px;
+  min-height: 50px;
+  max-height: 56px;
+  border-radius: 13px;
+  width: auto;
+  min-width: 176px;
+  max-width: 226px;
+  flex: 0 1 auto;
+  text-align: left;
+  border: 0.5px solid rgba(15, 23, 42, 0.08);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.94) 0%, rgba(246, 249, 255, 0.80) 100%);
+  box-shadow:
+    0 1px 4px -1px rgba(15, 23, 42, 0.05),
+    inset 0 1px 0 rgba(255, 255, 255, 0.96);
+  cursor: pointer;
+  transition: transform 0.16s var(--spring), border-color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease;
+}
+:root[data-theme="dark"] .ov-app-tile {
+  border-color: rgba(255, 255, 255, 0.09);
+  background: linear-gradient(180deg, rgba(46, 52, 65, 0.74) 0%, rgba(29, 33, 42, 0.70) 100%);
+  box-shadow:
+    0 2px 8px rgba(0, 0, 0, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.10);
+}
+.ov-app-tile:hover {
+  transform: translateY(-1px);
+  background: linear-gradient(180deg, #FFFFFF 0%, rgba(241, 247, 255, 0.94) 100%);
+  border-color: rgba(0, 113, 227, 0.30);
+  box-shadow:
+    0 8px 18px -6px rgba(0, 113, 227, 0.16),
+    0 1px 4px rgba(15, 23, 42, 0.05),
+    inset 0 1px 0 #FFFFFF;
+}
+:root[data-theme="dark"] .ov-app-tile:hover {
+  background: linear-gradient(180deg, rgba(56, 63, 79, 0.86) 0%, rgba(36, 41, 52, 0.82) 100%);
+  border-color: rgba(41, 151, 255, 0.42);
+  box-shadow:
+    0 8px 20px -6px rgba(0, 0, 0, 0.50),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+.ov-app-tile.is-idle {
+  cursor: default;
+  opacity: 0.86;
+}
+.ov-app-tile.is-idle:hover {
+  transform: none;
+  box-shadow:
+    0 1px 4px -1px rgba(15, 23, 42, 0.05),
+    inset 0 1px 0 rgba(255, 255, 255, 0.96);
+  border-color: rgba(15, 23, 42, 0.08);
+}
+:root[data-theme="dark"] .ov-app-tile.is-idle:hover {
+  box-shadow:
+    0 2px 8px rgba(0, 0, 0, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.10);
+  border-color: rgba(255, 255, 255, 0.09);
+}
+.ov-app-tile-icon {
+  width: 30px;
+  height: 30px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.ov-app-tile-icon > svg {
+  width: 30px;
+  height: 30px;
+  display: block;
+  border-radius: 8px;
+  filter: drop-shadow(0 2px 5px rgba(15, 23, 42, 0.14));
+}
+.ov-app-tile-mid {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ov-app-tile-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.ov-app-tile-name {
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: -0.012em;
+  color: var(--ink-1);
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ov-app-tile-dev {
+  min-width: 0;
+  font-size: 11px;
+  color: var(--ink-3);
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ov-app-tile-dev.is-gw {
+  color: var(--ink-3);
+  opacity: 0.85;
+}
+.ov-app-tile-speed {
+  flex: none;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--accent-blue);
+  line-height: 1.25;
+  white-space: nowrap;
+}
+.ov-app-tile.is-idle .ov-app-tile-speed {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-3);
+}
+@media (max-width: 1560px) and (min-width: 1081px) {
+  .ov-apps-tile-grid,
+  .ov-apps-tile-grid.is-sparse {
+    gap: 8px 10px;
+  }
+  .ov-app-tile {
+    min-width: 162px;
+    max-width: 180px;
+    padding: 7px 9px;
+    gap: 8px;
+  }
+  .ov-app-tile-top {
+    gap: 6px;
+  }
+  .ov-app-tile-speed {
+    font-size: 11.5px;
+  }
+  .ov-apps-tile-grid.is-sparse .ov-app-tile,
+  .ov-apps-tile-grid.is-idle .ov-app-tile {
+    max-width: 226px;
+  }
+}
+
+/* Row 4 Ultra-Slim Physical Ports Card (Zero Triple-Nesting, Mac Studio Machined Aluminum Bays) */
+.ov-ports-slim-card > .card-head {
+  padding: 8px 14px 2px;
+  border-bottom: 0;
+  min-height: 0;
+  background: transparent;
+}
+.ov-ports-slim-card > .card-body {
+  padding: 4px 14px 10px;
+}
+.ov-ports-slim-card .ports-strip-1x8 {
+  gap: 7px;
+}
+.ov-ports-slim-card .ports-strip-1x8 > .port-tile {
+  padding: 7px 6px 6px;
+  border-radius: 12px;
+  gap: 3px;
+  background:
+    repeating-linear-gradient(90deg, rgba(15, 23, 42, 0.008) 0px, rgba(15, 23, 42, 0.008) 1px, transparent 1px, transparent 3px),
+    linear-gradient(180deg, #ECEFF5 0%, #F5F7FB 54%, #FAFCFF 100%);
+  box-shadow:
+    inset 0 1.5px 3px rgba(15, 23, 42, 0.065),
+    inset 0 0 0 1px rgba(15, 23, 42, 0.075),
+    0 1px 0 rgba(255, 255, 255, 0.96);
+}
+:root[data-theme="dark"] .ov-ports-slim-card .ports-strip-1x8 > .port-tile {
+  background:
+    repeating-linear-gradient(90deg, rgba(255, 255, 255, 0.009) 0px, rgba(255, 255, 255, 0.009) 1px, transparent 1px, transparent 3px),
+    linear-gradient(180deg, #161921 0%, #1D212B 55%, #222733 100%);
+  box-shadow:
+    inset 0 2px 4px rgba(0, 0, 0, 0.50),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.08),
+    0 1px 0 rgba(255, 255, 255, 0.05);
+}
+.ov-ports-slim-card .ports-strip-1x8 > .port-tile.is-up {
+  box-shadow:
+    inset 0 1.5px 3px rgba(15, 23, 42, 0.05),
+    inset 0 0 0 1px rgba(18, 156, 92, 0.24),
+    0 1px 0 rgba(255, 255, 255, 0.96);
+}
+.ov-ports-slim-card .ports-strip-1x8 > .port-tile.is-up.is-pon,
+.ov-ports-slim-card .ports-strip-1x8 > .port-tile.is-running.is-fttr {
+  box-shadow:
+    inset 0 1.5px 3px rgba(15, 23, 42, 0.05),
+    inset 0 0 0 1px rgba(0, 113, 227, 0.28),
+    0 1px 0 rgba(255, 255, 255, 0.96);
+}
+:root[data-theme="dark"] .ov-ports-slim-card .ports-strip-1x8 > .port-tile.is-up {
+  box-shadow:
+    inset 0 2px 4px rgba(0, 0, 0, 0.45),
+    inset 0 0 0 1px rgba(45, 212, 136, 0.30),
+    0 1px 0 rgba(255, 255, 255, 0.05);
+}
+:root[data-theme="dark"] .ov-ports-slim-card .ports-strip-1x8 > .port-tile.is-up.is-pon,
+:root[data-theme="dark"] .ov-ports-slim-card .ports-strip-1x8 > .port-tile.is-running.is-fttr {
+  box-shadow:
+    inset 0 2px 4px rgba(0, 0, 0, 0.45),
+    inset 0 0 0 1px rgba(41, 151, 255, 0.34),
+    0 1px 0 rgba(255, 255, 255, 0.05);
+}
+.ov-ports-slim-card .ports-strip-1x8 > .port-tile:hover {
+  transform: translateY(-1px);
+  box-shadow:
+    0 6px 14px -4px rgba(0, 113, 227, 0.14),
+    inset 0 0 0 1px var(--accent-line);
+}
+
+/* Row 3 Equal-Height Traffic & Silicon Cards */
+.ov-bento > .ov-span-6 {
+  display: flex;
+  flex-direction: column;
+}
+.ov-bento > .ov-span-6 > .card-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+.traffic-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.traffic-body > .optical-well {
+  flex: 1;
+  min-height: 148px;
+}
+.sys-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.sys-body > .ferro6-shield {
+  margin-top: auto;
+}
+
+/* PON O1~O5 Stage Diagnostic Stepper inside Modal */
+.pon-stage-stepper {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+}
+.pon-stage-step {
+  padding: 7px 6px;
+  border-radius: 10px;
+  background: var(--row-bg);
+  border: 0.5px solid var(--row-border);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+.pon-stage-step strong { font-size: 12px; color: var(--ink-2); }
+.pon-stage-step span { font-size: 10.5px; color: var(--ink-3); white-space: nowrap; }
+.pon-stage-step.is-done { background: var(--ok-soft); border-color: var(--ok-line); }
+.pon-stage-step.is-done strong { color: var(--ok-text); }
+.pon-stage-step.is-fault { background: var(--danger-soft); border-color: var(--danger-line); }
+.pon-stage-step.is-fault strong,
+.pon-stage-step.is-fault span { color: var(--danger-text); font-weight: 650; }
+.pon-stage-step.is-warn { background: var(--warn-soft); border-color: var(--warn-line); }
+.pon-stage-step.is-warn strong,
+.pon-stage-step.is-warn span { color: var(--warn-text); font-weight: 650; }
+
+/* Row 5 Full-Width 6-Column Online Clients Table (Zero Clipping!) */
+.ov-clients-table {
+  table-layout: fixed;
+  width: 100%;
+}
+.ov-clients-table th,
+.ov-clients-table td {
+  padding: 9px 8px;
+  vertical-align: middle;
+}
+.ov-clients-table th:first-child,
+.ov-clients-table td:first-child { padding-left: 10px; }
+.ov-clients-table th:last-child,
+.ov-clients-table td:last-child { padding-right: 10px; }
+.ov-clients-table tbody tr.ov-cli-row {
+  cursor: pointer;
+}
+.ov-clients-table tbody tr.ov-cli-row:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--accent-blue);
+}
+.ov-cli-ip-col {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  max-width: 100%;
+}
+.ov-cli-ip-main,
+.ov-cli-ip-mac {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ov-cli-ip-main {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-1);
+}
+.ov-cli-ip-mac {
+  font-size: 11px;
+  color: var(--ink-3);
+}
+.ov-cli-band {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+.ov-cli-band .sig-wrap { gap: 4px; flex: none; }
+.ov-cli-sig-dbm {
+  font-size: 11px;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+.ov-cli-app-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 3px 8px 3px 4px;
+  border-radius: 8px;
+  background: var(--chip-bg);
+  border: 0.5px solid var(--chip-border);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-1);
+}
+.ov-cli-app-pill > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.ov-cli-rate {
+  display: inline-block;
+  max-width: 100%;
+  white-space: nowrap;
+  font-size: 11.5px;
+  letter-spacing: -0.02em;
+  font-weight: 650;
+  color: var(--ink-1);
+}
+.ov-traffic-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--divider);
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
 
 .dual-core-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .core-pill { padding: 8px 11px; border-radius: 11px; background: var(--row-bg); border: 0.5px solid var(--row-border); min-width: 0; }
@@ -3167,7 +4056,19 @@ td.ta-right > .act-btn + .act-btn {
 .sys-mem-block { display: flex; flex-direction: column; gap: 4px; }
 .mem-seg-bar { width: 100%; height: 7px; border-radius: var(--r-pill); background: var(--bar-track); overflow: hidden; display: flex; gap: 1.5px; }
 .mem-seg-bar > i { display: block; height: 100%; transition: width 0.3s var(--spring); }
-.mem-seg-legend { font-size: 11px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mem-seg-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  font-size: 11px;
+  color: var(--ink-3);
+  white-space: normal;
+  overflow: visible;
+  line-height: 1.35;
+}
+.mem-seg-legend > span {
+  white-space: nowrap;
+}
 .npu-sub-col { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .npu-primary { font-size: 12px; font-weight: 650; color: var(--ink-1); }
 
@@ -3748,6 +4649,60 @@ html.is-overlay-open, html.is-overlay-open body { overflow: hidden; overscroll-b
   .stat-grid-5 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
+@media (max-width: 1080px) {
+  .ov-topo-head-ops { width: 100%; margin-left: 0; justify-content: space-between; }
+  .ov-topo-card .health-inline-strip { flex: 1 1 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ov-topo-card .health-pill { justify-content: space-between; }
+  .ov-topo-stage-wrap {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 12px;
+  }
+  .ov-topo-main-chain {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+  }
+  .ov-topo-node,
+  .ov-topo-node.is-core {
+    flex: none;
+    width: 100%;
+  }
+  .ov-topo-link {
+    flex: none;
+    width: 100%;
+    min-width: 0;
+    flex-direction: row;
+    justify-content: center;
+    gap: 8px;
+    padding: 3px 0;
+  }
+  .ov-topo-pill {
+    position: static;
+    max-width: none;
+  }
+  .ov-topo-beam-track {
+    width: 24px;
+    height: 18px;
+    flex: none;
+  }
+  .ov-topo-line-svg {
+    width: 24px;
+    height: 18px;
+    transform: rotate(90deg);
+  }
+  .ov-photon-orb { display: none; }
+  .ov-topo-fork { display: none; }
+  .ov-topo-branches {
+    flex: none;
+    width: 100%;
+    padding-top: 8px;
+    border-top: 1px solid var(--divider);
+  }
+  .pon-stage-stepper { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; }
+}
+
 @media (max-width: 960px) {
   .tb-rate, .tb-rate-sep { display: none !important; }
   .store-grid-3x3, .store-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -4098,9 +5053,46 @@ html.is-overlay-open, html.is-overlay-open body { overflow: hidden; overscroll-b
   .data-table td .row { flex-wrap: wrap; justify-content: flex-end; }
   .data-table:not(.is-scroll-table) td:first-child .row { justify-content: flex-start; }
   .data-table:not(.is-scroll-table) td:first-child > .row { flex-wrap: nowrap; align-items: center; }
+  .ov-clients-table .ov-cli-ip-col { align-items: flex-end; }
+  .ov-clients-table .ov-cli-ip-main,
+  .ov-clients-table .ov-cli-ip-mac { text-align: right; }
+  .ov-clients-table .ov-cli-band { justify-content: flex-end; flex-wrap: wrap; }
 }
 
 @media (max-width: 640px) {
+  .ov-apps-slim-card > .card-head { padding: 7px 12px 2px; }
+  .ov-apps-slim-card > .card-body { padding: 4px 12px 10px; }
+  .ov-apps-tile-grid,
+  .ov-apps-tile-grid.is-sparse {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    padding: 0;
+  }
+  .ov-app-tile {
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+    max-height: none;
+    flex: none;
+    padding: 7px 9px;
+    border-radius: 12px;
+    gap: 8px;
+  }
+  .ov-app-tile-top {
+    gap: 4px;
+  }
+  .ov-app-tile-name {
+    font-size: 11.5px;
+  }
+  .ov-app-tile-speed {
+    font-size: 10.5px;
+  }
+  .ov-app-tile-dev {
+    font-size: 10.5px;
+  }
+  .ov-ports-slim-card > .card-head { padding: 8px 12px 2px; }
+  .ov-ports-slim-card > .card-body { padding: 4px 12px 10px; }
   .card-head { padding: 10px 13px; }
   .card-body { padding: 12px 13px; }
   .card-pad { padding: 12px 13px; }

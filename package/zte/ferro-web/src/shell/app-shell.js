@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.2 Apple macOS 27 / iOS 27 Liquid Glass Shell (Zero Jargon, Safe Logout Dialog, Real-Time SSE)
+// FerroOS 6.0.3 Apple macOS 27 / iOS 27 Liquid Glass Shell (Zero Jargon, Safe Logout Dialog, Real-Time SSE)
 
 import { h, clearEl as clear, ponInfo, renderAlert, fmtDuration, fmtSpeedPair, fmtTimestamp, renderForgeField, isUserBusyIn, preserveUiState } from '../lib/ui-kit.js';
 import { normalizeTxPayload, isTxPending, isTxFailed, formatTxDomains } from '../lib/api.js';
@@ -756,7 +756,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       h(
         'div',
         { class: 'sb-brand-text' },
-        h('span', { class: 'sb-brand-title' }, 'FerroOS 6.0.2'),
+        h('span', { class: 'sb-brand-title' }, 'FerroOS 6.0.3'),
         sbBrandSubEl
       )
     );
@@ -1050,7 +1050,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
               'div',
               { style: { minWidth: 0 } },
               h('strong', null, board.model),
-              h('small', { class: 'mono' }, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 6.0.2')
+              h('small', { class: 'mono' }, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 6.0.3')
             )
           ),
           h(
@@ -1959,7 +1959,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
               h('kbd', { class: 'kbd' }, 'ESC'),
               h('span', null, '关闭')
             ),
-            h('span', { class: 'mono' }, 'FerroOS 6.0.2 · ⌘K')
+            h('span', { class: 'mono' }, 'FerroOS 6.0.3 · ⌘K')
           )
         )
       )

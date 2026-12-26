@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.2 Seamless Roaming & Band Steering View — Full Flat Dual-Panel Layout & MLO 802.11r Guard
+// FerroOS 6.0.3 Seamless Roaming & Band Steering View — Full Flat Dual-Panel Layout & MLO 802.11r Guard
 
 import {
   h,

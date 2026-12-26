@@ -740,6 +740,25 @@ pub fn render_managed_nft_ruleset(
 
     let remote_lines = render_remote_bypass_lines(remotes_v4, remotes_v6);
 
+    // chain input: explicitly allow inbound native ESP (proto 50) from configured peer(s)
+    out.push_str("    chain input {\n");
+    out.push_str("        type filter hook input priority filter; policy accept;\n");
+    if remotes_v4.is_empty() && remotes_v6.is_empty() {
+        out.push_str("        meta l4proto esp counter accept comment \"ipsec-gw-esp\"\n");
+    } else {
+        for r4 in remotes_v4 {
+            out.push_str(&format!(
+                "        ip saddr {r4} ip protocol esp counter accept comment \"ipsec-gw-esp\"\n"
+            ));
+        }
+        for r6 in remotes_v6 {
+            out.push_str(&format!(
+                "        ip6 saddr {r6} ip6 nexthdr esp counter accept comment \"ipsec-gw-esp\"\n"
+            ));
+        }
+    }
+    out.push_str("    }\n\n");
+
     // chain prerouting
     out.push_str("    chain prerouting {\n");
     out.push_str("        type filter hook prerouting priority mangle; policy accept;\n");
@@ -819,6 +838,7 @@ pub fn render_managed_nft_ruleset(
         out.push_str("        meta l4proto { tcp, udp } th dport 853 counter reject with icmpx type admin-prohibited\n");
     }
     if cfg.force_overseas_ipv4 {
+        out.push_str("        meta nfproto ipv6 meta l4proto tcp reject with tcp reset comment \"lan-overseas-force-ipv4-tcp\"\n");
         out.push_str("        meta nfproto ipv6 reject with icmpx type admin-prohibited comment \"lan-overseas-force-ipv4\"\n");
     }
     out.push_str("    }\n\n");
@@ -963,7 +983,8 @@ fn find_wan_zone_spec(pkg: &UciPackage) -> Option<String> {
         .map(|sec| sec.name().map(str::to_string).unwrap_or_else(|| "@zone[1]".to_string()))
 }
 
-/// Add `xfrm0` to firewall `wan` zone `device` list using zero-fork UCI; reloads `fw4` only if changed.
+/// Add `xfrm0` to firewall `wan` zone `device` list and ensure `Allow-IPsec-ESP-Input` rule
+/// exists for native ESP (proto 50) using zero-fork UCI; reloads `fw4` only if changed.
 pub fn apply_fw_zone(root: &Path, runner: &dyn CmdRunner) -> Result<bool, String> {
     let fw_path = resolve_root(root, "/etc/config/firewall");
     if !fw_path.exists() {
@@ -974,7 +995,12 @@ pub fn apply_fw_zone(root: &Path, runner: &dyn CmdRunner) -> Result<bool, String
     let Some(zspec) = find_wan_zone_spec(&pkg) else {
         return Ok(false);
     };
-    let changed = pkg.add_list_unique(&zspec, "device", "xfrm0");
+    let mut changed = pkg.add_list_unique(&zspec, "device", "xfrm0");
+    changed |= pkg.ensure_named_section("rule", "ipsec_gw_esp");
+    changed |= pkg.set("ipsec_gw_esp", "name", "Allow-IPsec-ESP-Input");
+    changed |= pkg.set("ipsec_gw_esp", "src", "wan");
+    changed |= pkg.set("ipsec_gw_esp", "proto", "esp");
+    changed |= pkg.set("ipsec_gw_esp", "target", "ACCEPT");
     if changed {
         pkg.save_if_dirty()
             .map_err(|e| format!("failed saving /etc/config/firewall: {e}"))?;
@@ -983,7 +1009,7 @@ pub fn apply_fw_zone(root: &Path, runner: &dyn CmdRunner) -> Result<bool, String
     Ok(changed)
 }
 
-/// Remove `xfrm0` from firewall `wan` zone `device` list (and legacy `ipsec_gw_hook` section).
+/// Remove `xfrm0` from firewall `wan` zone `device` list (and `ipsec_gw_esp` / legacy `ipsec_gw_hook`).
 pub fn remove_fw_zone(root: &Path, runner: &dyn CmdRunner) -> Result<bool, String> {
     let fw_path = resolve_root(root, "/etc/config/firewall");
     if !fw_path.exists() {
@@ -992,6 +1018,7 @@ pub fn remove_fw_zone(root: &Path, runner: &dyn CmdRunner) -> Result<bool, Strin
     let mut pkg = UciPackage::load(root, "firewall")
         .map_err(|e| format!("failed loading /etc/config/firewall: {e}"))?;
     let mut changed = pkg.delete_section("ipsec_gw_hook");
+    changed |= pkg.delete_section("ipsec_gw_esp");
 
     if let Some(zspec) = find_wan_zone_spec(&pkg) {
         let mut devs: Vec<String> = Vec::new();

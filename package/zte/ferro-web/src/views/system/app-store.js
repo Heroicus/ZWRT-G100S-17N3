@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.2 Open Ecosystem App Store, APK Repository Browser, Local .apk Installer & Zero-SSH Plugin Hub
+// FerroOS 6.0.3 Open Ecosystem App Store, APK Repository Browser, Local .apk Installer & Zero-SSH Plugin Hub
 
 import {
   h,

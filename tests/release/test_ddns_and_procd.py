@@ -730,6 +730,83 @@ printf "%s|%s" "$rc" "$update_script"
         self.assertEqual(normalized[0], normalized[1])
         self.assertEqual(normalized[0], normalized[2])
 
+    def test_dnsmasq_init_load_features_multiline_version_and_cache_guard(self):
+        dnsmasq_init = ROOT / 'package/network/services/dnsmasq/files/dnsmasq.init'
+        subprocess.run(['sh', '-n', str(dnsmasq_init)], check=True)
+
+        version_out = (
+            'Dnsmasq version 2.93\n'
+            'Compile time options: IPv6 GNU-getopt no-DBus UBus no-i18n no-IDN '
+            'DHCP DHCPv6 no-Lua TFTP conntrack no-ipset nftset auth cryptohash '
+            'DNSSEC loop-detect inotify dumpfile\n'
+        )
+        with tempfile.TemporaryDirectory(prefix='dnsmasq-features-') as td:
+            td_path = Path(td)
+            mock_prog = td_path / 'mock-dnsmasq'
+            mock_prog.write_text(
+                '#!/bin/sh\n'
+                'if [ "$1" = "--version" ]; then\n'
+                f'  cat <<\'EOF\'\n{version_out}EOF\n'
+                'fi\n',
+                encoding='utf-8',
+            )
+            mock_prog.chmod(0o755)
+            cache_file = td_path / 'features.cache'
+
+            # 1) Cold load from multiline `dnsmasq --version` must parse line 2 and populate cache
+            probe_script = (
+                '. "$1"\n'
+                'PROG="$2"\n'
+                'DNSMASQ_FEATURES_CACHE="$3"\n'
+                'dnsmasq_load_features\n'
+                'dnsmasq_ignore_opt dhcp-range && ign_dhcp=1 || ign_dhcp=0\n'
+                'dnsmasq_ignore_opt dhcp-duid && ign_dhcp6=1 || ign_dhcp6=0\n'
+                'dnsmasq_ignore_opt ipset && ign_ipset=1 || ign_ipset=0\n'
+                'printf "dhcp=%s dhcp6=%s nftset=%s dnssec=%s tftp=%s ipset=%s ign_dhcp=%s ign_dhcp6=%s ign_ipset=%s\\n" '
+                '"${dnsmasq_has_dhcp:-0}" "${dnsmasq_has_dhcp6:-0}" "${dnsmasq_has_nftset:-0}" '
+                '"${dnsmasq_has_dnssec:-0}" "${dnsmasq_has_tftp:-0}" "${dnsmasq_has_ipset:-0}" '
+                '"$ign_dhcp" "$ign_dhcp6" "$ign_ipset"\n'
+            )
+            res = subprocess.run(
+                ['sh', '-c', probe_script, 'sh', str(dnsmasq_init), str(mock_prog), str(cache_file)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            expected = 'dhcp=1 dhcp6=1 nftset=1 dnssec=1 tftp=1 ipset=0 ign_dhcp=0 ign_dhcp6=0 ign_ipset=1'
+            self.assertEqual(res.stdout.strip(), expected)
+            self.assertTrue(cache_file.is_file())
+            self.assertIn(' DHCP ', cache_file.read_text(encoding='utf-8'))
+
+            # 2) Warm load from cache without executing PROG must preserve flags
+            res_cached = subprocess.run(
+                ['sh', '-c', probe_script, 'sh', str(dnsmasq_init), '/nonexistent/dnsmasq', str(cache_file)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(res_cached.stdout.strip(), expected)
+
+            # 3) Corrupt/blank cache must be discarded and healed via PROG, and broken PROG must never write bad cache
+            cache_file.write_text(' \n', encoding='utf-8')
+            res_healed = subprocess.run(
+                ['sh', '-c', probe_script, 'sh', str(dnsmasq_init), str(mock_prog), str(cache_file)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(res_healed.stdout.strip(), expected)
+            self.assertIn(' DHCP ', cache_file.read_text(encoding='utf-8'))
+
+            broken_cache = td_path / 'broken.cache'
+            subprocess.run(
+                ['sh', '-c', probe_script, 'sh', str(dnsmasq_init), '/nonexistent/dnsmasq', str(broken_cache)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertFalse(broken_cache.exists())
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.2 Smart QoS Dual-Panel Workbench & Brand App Control
+// FerroOS 6.0.3 Smart QoS Dual-Panel Workbench & Brand App Control
 
 import {
   h, clearEl, createAutoRefresh, preserveUiState, fmtBytes, fmtBitRate,

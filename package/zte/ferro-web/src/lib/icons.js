@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.2 Apple Precision Hardware & Multi-Layer Vector Icon System (Pure DOM SVG, Zero Raster)
+// FerroOS 6.0.3 Apple Precision Hardware & Multi-Layer Vector Icon System (Pure DOM SVG, Zero Raster)
 
 import { h, svgEl } from './dom.js';
 import { APP_GLYPHS, BRAND_ICON_SPECS, MONOGRAM_SPEC_MAP, matchAppIdentity } from './app-icons-map.js';
@@ -31,7 +31,7 @@ function lineSvg(d, size = 20, cls = '', strokeWidth = 1.75, fillOpacity = 0) {
 
 let _uidSeq = 0;
 
-// 1. Sculpted CNC Space-Titanium Rounded Emblem + Beveled Light-Guide F Prism + Emerald Optical Core
+// 1. Frameless Apple macOS 27 Sapphire Liquid-Glass Prism F + Frosted Optical Crystal Core
 export function renderBrandLogoSvg({ size = 28, variant = 'brand', state = 'ok' } = {}) {
   const cls = [
     'sb-logo',
@@ -43,56 +43,77 @@ export function renderBrandLogoSvg({ size = 28, variant = 'brand', state = 'ok' 
   const id = `fp-${++_uidSeq}`;
   const isDanger = state === 'danger';
   const isWarn = state === 'warn';
-  const core0 = isDanger ? '#FECACA' : isWarn ? '#FDE68A' : '#A7F3D0';
-  const core1 = isDanger ? '#EF4444' : isWarn ? '#F59E0B' : '#10B981';
-  const core2 = isDanger ? '#B91C1C' : isWarn ? '#B45309' : '#047857';
+  const core0 = isDanger ? '#FEE2E2' : isWarn ? '#FEF3C7' : '#A7F3D0';
+  const core1 = isDanger ? '#F87171' : isWarn ? '#FBBF24' : '#34D399';
+  const core2 = isDanger ? '#DC2626' : isWarn ? '#D97706' : '#059669';
 
   return svgEl('svg', { width: size, height: size, viewBox: '0 0 40 40', class: cls, 'aria-hidden': 'true' },
     svgEl('defs', {},
-      svgEl('linearGradient', { id: `${id}-sh`, x1: 0, y1: 0, x2: 0, y2: 1 },
-        svgEl('stop', { offset: '0%', 'stop-color': '#334155' }),
-        svgEl('stop', { offset: '48%', 'stop-color': '#1E293B' }),
-        svgEl('stop', { offset: '100%', 'stop-color': '#0F172A' }),
+      svgEl('linearGradient', { id: `${id}-bk`, x1: 0, y1: 0, x2: 1, y2: 1 },
+        svgEl('stop', { offset: '0%', 'stop-color': '#E0F2FE', 'stop-opacity': 0.88 }),
+        svgEl('stop', { offset: '55%', 'stop-color': '#BAE6FD', 'stop-opacity': 0.68 }),
+        svgEl('stop', { offset: '100%', 'stop-color': '#38BDF8', 'stop-opacity': 0.48 }),
+      ),
+      svgEl('linearGradient', { id: `${id}-bt`, x1: 0.08, y1: 0, x2: 0.92, y2: 1 },
+        svgEl('stop', { offset: '0%', 'stop-color': '#38BDF8' }),
+        svgEl('stop', { offset: '50%', 'stop-color': '#007AFF' }),
+        svgEl('stop', { offset: '100%', 'stop-color': '#0055D4' }),
+      ),
+      svgEl('linearGradient', { id: `${id}-gl`, x1: 0, y1: 0, x2: 0.4, y2: 1 },
+        svgEl('stop', { offset: '0%', 'stop-color': '#FFFFFF', 'stop-opacity': 0.56 }),
+        svgEl('stop', { offset: '100%', 'stop-color': '#FFFFFF', 'stop-opacity': 0.03 }),
       ),
       svgEl('linearGradient', { id: `${id}-rm`, x1: 0, y1: 0, x2: 1, y2: 1 },
-        svgEl('stop', { offset: '0%', 'stop-color': '#FFFFFF', 'stop-opacity': 0.78 }),
-        svgEl('stop', { offset: '50%', 'stop-color': '#94A3B8', 'stop-opacity': 0.28 }),
-        svgEl('stop', { offset: '100%', 'stop-color': '#FFFFFF', 'stop-opacity': 0.22 }),
+        svgEl('stop', { offset: '0%', 'stop-color': '#FFFFFF', 'stop-opacity': 0.82 }),
+        svgEl('stop', { offset: '50%', 'stop-color': '#BAE6FD', 'stop-opacity': 0.36 }),
+        svgEl('stop', { offset: '100%', 'stop-color': '#FFFFFF', 'stop-opacity': 0.28 }),
       ),
-      svgEl('linearGradient', { id: `${id}-bt`, x1: 0, y1: 0, x2: 1, y2: 0.4 },
-        svgEl('stop', { offset: '0%', 'stop-color': '#F8FAFC' }),
-        svgEl('stop', { offset: '100%', 'stop-color': '#CBD5E1' }),
-      ),
-      svgEl('linearGradient', { id: `${id}-bm`, x1: 0, y1: 0, x2: 1, y2: 0.5 },
+      svgEl('linearGradient', { id: `${id}-bm`, x1: 0, y1: 0, x2: 1, y2: 0.85 },
         svgEl('stop', { offset: '0%', 'stop-color': '#7DD3FC' }),
-        svgEl('stop', { offset: '100%', 'stop-color': '#0284C7' }),
+        svgEl('stop', { offset: '52%', 'stop-color': '#0EA5E9' }),
+        svgEl('stop', { offset: '100%', 'stop-color': '#0066E6' }),
       ),
-      svgEl('radialGradient', { id: `${id}-oc`, cx: '38%', cy: '35%', r: '65%' },
+      svgEl('radialGradient', { id: `${id}-hl`, cx: '36%', cy: '32%', r: '70%' },
+        svgEl('stop', { offset: '0%', 'stop-color': '#FFFFFF', 'stop-opacity': 0.95 }),
+        svgEl('stop', { offset: '64%', 'stop-color': '#E0F2FE', 'stop-opacity': 0.78 }),
+        svgEl('stop', { offset: '100%', 'stop-color': '#BAE6FD', 'stop-opacity': 0.46 }),
+      ),
+      svgEl('radialGradient', { id: `${id}-oc`, cx: '36%', cy: '34%', r: '66%' },
         svgEl('stop', { offset: '0%', 'stop-color': core0 }),
-        svgEl('stop', { offset: '55%', 'stop-color': core1 }),
+        svgEl('stop', { offset: '54%', 'stop-color': core1 }),
         svgEl('stop', { offset: '100%', 'stop-color': core2 }),
       ),
     ),
-    svgEl('rect', { x: 1.5, y: 1.5, width: 37, height: 37, rx: 10.5, fill: `url(#${id}-sh)` }),
     svgEl('path', {
-      d: 'M12 2h16c5.5 0 10 4.5 10 10v5.5C31 19.5 23 20.5 2 18v-6C2 6.5 6.5 2 12 2Z',
-      fill: '#FFFFFF',
-      'fill-opacity': 0.09,
+      class: 'fm-back',
+      d: 'M14.2 3.8h17.8c1.9 0 3.2 1.9 2.4 3.7l-1.9 4.3c-.5 1-1.5 1.7-2.6 1.7H19.4v13.2c0 1.7-1.4 3.1-3.1 3.1h-2.1c-1.7 0-3.1-1.4-3.1-3.1V6.9c0-1.7 1.4-3.1 3.1-3.1Z',
+      fill: `url(#${id}-bk)`,
+      stroke: '#FFFFFF',
+      'stroke-opacity': 0.78,
+      'stroke-width': 0.9,
     }),
-    svgEl('rect', { x: 1.5, y: 1.5, width: 37, height: 37, rx: 10.5, fill: 'none', stroke: `url(#${id}-rm)`, 'stroke-width': 1.15 }),
     svgEl('path', {
       class: 'fm-top',
-      d: 'M11.5 10.5C11.5 9.67 12.17 9 13 9h15.2c.66 0 1.1.68.82 1.28l-1.35 2.9a1.1 1.1 0 0 1-1 .62H16.2v16.1c0 .61-.49 1.1-1.1 1.1h-2.5c-.61 0-1.1-.49-1.1-1.1V10.5Z',
+      d: 'M9.4 7.2h19c1.9 0 3.1 1.9 2.3 3.6l-1.5 3.2c-.4.9-1.4 1.5-2.4 1.5H14.4v17.1c0 1.7-1.4 3.1-3.1 3.1H9.3c-1.7 0-3.1-1.4-3.1-3.1V10.4c0-1.8 1.4-3.2 3.2-3.2Z',
       fill: `url(#${id}-bt)`,
+      stroke: `url(#${id}-rm)`,
+      'stroke-width': 0.85,
+    }),
+    svgEl('path', {
+      d: 'M9.7 8.1h18.1c1 0 1.6 1 1.2 1.9l-.6 1.3c-.3.6-.9 1-1.5 1H12c-1.6 0-2.9 1.3-2.9 2.9v4.8c0 .5-.7.8-1.1.4-.3-.3-.5-.7-.5-1.2V10.3c0-1.2 1-2.2 2.2-2.2Z',
+      fill: `url(#${id}-gl)`,
     }),
     svgEl('path', {
       class: 'fm-bar',
-      d: 'M18.2 18.2h8.1c.64 0 1.08.65.83 1.24l-1.15 2.72a1.1 1.1 0 0 1-1.01.67h-6.77v-4.63Z',
+      d: 'M18.1 18h8.6c1.5 0 2.5 1.5 1.9 2.9l-.9 2c-.4.7-1.1 1.2-1.9 1.2h-7.7c-1 0-1.8-.8-1.8-1.8v-2.5c0-1 .8-1.8 1.8-1.8Z',
       fill: `url(#${id}-bm)`,
+      stroke: '#FFFFFF',
+      'stroke-opacity': 0.72,
+      'stroke-width': 0.75,
     }),
-    svgEl('circle', { cx: 27.2, cy: 27.4, r: 4.1, fill: '#0B1120', stroke: '#FFFFFF', 'stroke-opacity': 0.18, 'stroke-width': 0.8 }),
-    svgEl('circle', { class: 'fm-core', cx: 27.2, cy: 27.4, r: 2.6, fill: `url(#${id}-oc)` }),
-    svgEl('circle', { cx: 26.3, cy: 26.5, r: 0.8, fill: '#FFFFFF', 'fill-opacity': 0.88 }),
+    svgEl('circle', { cx: 28.8, cy: 30.6, r: 5.2, fill: `url(#${id}-hl)`, stroke: '#FFFFFF', 'stroke-opacity': 0.88, 'stroke-width': 0.9 }),
+    svgEl('circle', { class: 'fm-core', cx: 28.8, cy: 30.6, r: 3.4, fill: `url(#${id}-oc)` }),
+    svgEl('circle', { cx: 27.6, cy: 29.4, r: 1.05, fill: '#FFFFFF', 'fill-opacity': 0.92 }),
   );
 }
 
@@ -116,6 +137,143 @@ const TOPO_PATHS = {
 export function renderTopoNodeSvg(kind, size = 20) {
   const d = Object.hasOwn(TOPO_PATHS, kind) ? TOPO_PATHS[kind] : TOPO_PATHS.wired;
   return lineSvg(d, size, `topo-glyph is-${kind || 'wired'}`, 1.7, 0.12);
+}
+
+// 2b. Multi-Layer 3D Liquid-Glass Hardware Badges for Row 1 Optical Topology (44x44 Pure Vector)
+export function renderTopoBadgeSvg(kind, { size = 44, state = 'ok', powerPct = 78 } = {}) {
+  const id = `tb-${++_uidSeq}`;
+  const isDanger = state === 'danger';
+  const isWarn = state === 'warn';
+  const svg = svgEl('svg', {
+    width: size,
+    height: size,
+    viewBox: '0 0 44 44',
+    class: `topo-3d-badge is-${kind || 'globe'} is-${state || 'ok'}`,
+    'aria-hidden': 'true',
+    fill: 'none',
+  });
+
+  if (kind === 'fiber') {
+    const bg0 = isDanger ? '#FFF1F2' : isWarn ? '#FFFBEB' : '#ECFDF5';
+    const bg1 = isDanger ? '#FECDD3' : isWarn ? '#FDE68A' : '#A7F3D0';
+    const bg2 = isDanger ? '#FDA4AF' : isWarn ? '#FCD34D' : '#67E8F9';
+    const core0 = isDanger ? '#FFF5F5' : isWarn ? '#FFFBEB' : '#ECFEFF';
+    const core1 = isDanger ? '#F87171' : isWarn ? '#FBBF24' : '#10B981';
+    const core2 = isDanger ? '#DC2626' : isWarn ? '#D97706' : '#0284C7';
+    const rimCol = isDanger ? '#F43F5E' : isWarn ? '#F59E0B' : '#0D9488';
+    const pct = Math.max(12, Math.min(100, Number(powerPct || 0)));
+    const barW = ((pct / 100) * 22).toFixed(1);
+
+    svg.appendChild(svgEl('defs', {},
+      svgEl('linearGradient', { id: `${id}-bg`, x1: 0, y1: 0, x2: 1, y2: 1 },
+        svgEl('stop', { offset: '0%', 'stop-color': bg0, 'stop-opacity': 0.96 }),
+        svgEl('stop', { offset: '56%', 'stop-color': bg1, 'stop-opacity': 0.78 }),
+        svgEl('stop', { offset: '100%', 'stop-color': bg2, 'stop-opacity': 0.72 }),
+      ),
+      svgEl('linearGradient', { id: `${id}-sh`, x1: 0, y1: 0, x2: 0.2, y2: 1 },
+        svgEl('stop', { offset: '0%', 'stop-color': '#FFFFFF', 'stop-opacity': 0.78 }),
+        svgEl('stop', { offset: '100%', 'stop-color': '#FFFFFF', 'stop-opacity': 0.04 }),
+      ),
+      svgEl('linearGradient', { id: `${id}-hs`, x1: 0, y1: 0, x2: 1, y2: 1 },
+        svgEl('stop', { offset: '0%', 'stop-color': '#FFFFFF', 'stop-opacity': 0.96 }),
+        svgEl('stop', { offset: '100%', 'stop-color': bg1, 'stop-opacity': 0.92 }),
+      ),
+      svgEl('radialGradient', { id: `${id}-cr`, cx: '38%', cy: '34%', r: '66%' },
+        svgEl('stop', { offset: '0%', 'stop-color': core0 }),
+        svgEl('stop', { offset: '48%', 'stop-color': core1 }),
+        svgEl('stop', { offset: '100%', 'stop-color': core2 }),
+      ),
+      svgEl('linearGradient', { id: `${id}-br`, x1: 0, y1: 0, x2: 1, y2: 0 },
+        svgEl('stop', { offset: '0%', 'stop-color': core1 }),
+        svgEl('stop', { offset: '100%', 'stop-color': core2 }),
+      ),
+    ));
+    // Translucent liquid-glass housing
+    svg.appendChild(svgEl('rect', { x: 1.5, y: 1.5, width: 41, height: 41, rx: 12.5, fill: `url(#${id}-bg)`, stroke: '#FFFFFF', 'stroke-opacity': 0.88, 'stroke-width': 1.1 }));
+    svg.appendChild(svgEl('rect', { x: 1.2, y: 1.2, width: 41.6, height: 41.6, rx: 12.8, stroke: rimCol, 'stroke-opacity': 0.28, 'stroke-width': 0.8 }));
+    svg.appendChild(svgEl('path', { d: 'M3 13.5C3 7.5 7.5 3 13.5 3h17C36.5 3 41 7.5 41 13.5v4.5c-11.5 3.6-26.5 3.6-38 0v-4.5Z', fill: `url(#${id}-sh)` }));
+    // Left & right optical laser refraction rails
+    svg.appendChild(svgEl('line', { x1: 5.5, y1: 19.5, x2: 11.2, y2: 19.5, stroke: core1, 'stroke-width': 1.8, 'stroke-linecap': 'round', 'stroke-opacity': 0.72 }));
+    svg.appendChild(svgEl('line', { x1: 32.8, y1: 19.5, x2: 38.5, y2: 19.5, stroke: core2, 'stroke-width': 1.8, 'stroke-linecap': 'round', 'stroke-opacity': 0.72 }));
+    // SC/APC faceted optical crystal housing
+    svg.appendChild(svgEl('rect', { x: 11.5, y: 9.2, width: 21, height: 20.6, rx: 6.5, fill: `url(#${id}-hs)`, stroke: rimCol, 'stroke-opacity': 0.34, 'stroke-width': 1 }));
+    // Precision ceramic ferrule outer ring + breathing halo
+    svg.appendChild(svgEl('circle', { cx: 22, cy: 19.5, r: 7.4, fill: '#FFFFFF', 'fill-opacity': 0.92, stroke: rimCol, 'stroke-opacity': 0.25, 'stroke-width': 0.9 }));
+    svg.appendChild(svgEl('circle', { cx: 22, cy: 19.5, r: 6.3, stroke: core1, 'stroke-opacity': 0.42, 'stroke-width': 1.1, class: 'topo-badge-ring' }));
+    // Glowing SC/APC laser crystal core
+    svg.appendChild(svgEl('circle', { cx: 22, cy: 19.5, r: 4.5, fill: `url(#${id}-cr)` }));
+    svg.appendChild(svgEl('circle', { cx: 20.6, cy: 18.1, r: 1.35, fill: '#FFFFFF', 'fill-opacity': 0.94 }));
+    // Integrated real-time optical power micro-bar
+    svg.appendChild(svgEl('rect', { x: 11, y: 34.4, width: 22, height: 3.1, rx: 1.55, fill: rimCol, 'fill-opacity': 0.16 }));
+    svg.appendChild(svgEl('rect', { x: 11, y: 34.4, width: barW, height: 3.1, rx: 1.55, fill: `url(#${id}-br)` }));
+    return svg;
+  }
+
+  if (kind === 'wired') {
+    const bg0 = isDanger ? '#FFF1F2' : '#EEF6FF';
+    const bg1 = isDanger ? '#FECDD3' : '#BFDBFE';
+    const acc = isDanger ? '#DC2626' : '#0071E3';
+    svg.appendChild(svgEl('defs', {},
+      svgEl('linearGradient', { id: `${id}-wb`, x1: 0, y1: 0, x2: 1, y2: 1 },
+        svgEl('stop', { offset: '0%', 'stop-color': bg0, 'stop-opacity': 0.96 }),
+        svgEl('stop', { offset: '100%', 'stop-color': bg1, 'stop-opacity': 0.78 }),
+      ),
+      svgEl('linearGradient', { id: `${id}-gp`, x1: 0, y1: 0, x2: 0, y2: 1 },
+        svgEl('stop', { offset: '0%', 'stop-color': '#FEF08A' }),
+        svgEl('stop', { offset: '100%', 'stop-color': '#D97706' }),
+      ),
+    ));
+    svg.appendChild(svgEl('rect', { x: 1.5, y: 1.5, width: 41, height: 41, rx: 12.5, fill: `url(#${id}-wb)`, stroke: '#FFFFFF', 'stroke-opacity': 0.88, 'stroke-width': 1.1 }));
+    svg.appendChild(svgEl('rect', { x: 1.2, y: 1.2, width: 41.6, height: 41.6, rx: 12.8, stroke: acc, 'stroke-opacity': 0.28, 'stroke-width': 0.8 }));
+    svg.appendChild(svgEl('path', { d: 'M11 13h22v12.5h-4.5v3h-3v2h-7v-2h-3v-3H11V13Z', fill: '#FFFFFF', 'fill-opacity': 0.92, stroke: acc, 'stroke-opacity': 0.42, 'stroke-width': 1.2 }));
+    for (let i = 0; i < 6; i++) {
+      svg.appendChild(svgEl('rect', { x: (14.4 + i * 2.85).toFixed(2), y: 14.3, width: 1.5, height: 6.2, rx: 0.6, fill: `url(#${id}-gp)` }));
+    }
+    svg.appendChild(svgEl('rect', { x: 15, y: 33.8, width: 14, height: 2.8, rx: 1.4, fill: acc, 'fill-opacity': 0.88 }));
+    return svg;
+  }
+
+  // Default: 'globe' (Internet — Ice-Blue Refracted 3D Liquid Glass Globe Orb + Breathing Halo)
+  const bg0 = isDanger ? '#FFF1F2' : isWarn ? '#FFFBEB' : '#F0F8FF';
+  const bg1 = isDanger ? '#FECDD3' : isWarn ? '#FDE68A' : '#CBE6FF';
+  const bg2 = isDanger ? '#FDA4AF' : isWarn ? '#FCD34D' : '#93C5FD';
+  const orb0 = isDanger ? '#FECACA' : isWarn ? '#FEF3C7' : '#BAE6FD';
+  const orb1 = isDanger ? '#EF4444' : isWarn ? '#F59E0B' : '#007AFF';
+  const orb2 = isDanger ? '#B91C1C' : isWarn ? '#B45309' : '#0353B8';
+  const haloCol = isDanger ? '#EF4444' : isWarn ? '#F59E0B' : '#007AFF';
+
+  svg.appendChild(svgEl('defs', {},
+    svgEl('linearGradient', { id: `${id}-gb`, x1: 0, y1: 0, x2: 1, y2: 1 },
+      svgEl('stop', { offset: '0%', 'stop-color': bg0, 'stop-opacity': 0.96 }),
+      svgEl('stop', { offset: '55%', 'stop-color': bg1, 'stop-opacity': 0.78 }),
+      svgEl('stop', { offset: '100%', 'stop-color': bg2, 'stop-opacity': 0.70 }),
+    ),
+    svgEl('linearGradient', { id: `${id}-gs`, x1: 0, y1: 0, x2: 0.25, y2: 1 },
+      svgEl('stop', { offset: '0%', 'stop-color': '#FFFFFF', 'stop-opacity': 0.80 }),
+      svgEl('stop', { offset: '100%', 'stop-color': '#FFFFFF', 'stop-opacity': 0.04 }),
+    ),
+    svgEl('radialGradient', { id: `${id}-sp`, cx: '34%', cy: '28%', r: '72%' },
+      svgEl('stop', { offset: '0%', 'stop-color': '#FFFFFF' }),
+      svgEl('stop', { offset: '26%', 'stop-color': orb0 }),
+      svgEl('stop', { offset: '66%', 'stop-color': orb1 }),
+      svgEl('stop', { offset: '100%', 'stop-color': orb2 }),
+    ),
+  ));
+  svg.appendChild(svgEl('rect', { x: 1.5, y: 1.5, width: 41, height: 41, rx: 12.5, fill: `url(#${id}-gb)`, stroke: '#FFFFFF', 'stroke-opacity': 0.90, 'stroke-width': 1.1 }));
+  svg.appendChild(svgEl('rect', { x: 1.2, y: 1.2, width: 41.6, height: 41.6, rx: 12.8, stroke: haloCol, 'stroke-opacity': 0.28, 'stroke-width': 0.8 }));
+  svg.appendChild(svgEl('path', { d: 'M3 13.5C3 7.5 7.5 3 13.5 3h17C36.5 3 41 7.5 41 13.5v4.5c-11.5 3.6-26.5 3.6-38 0v-4.5Z', fill: `url(#${id}-gs)` }));
+  // Breathing status orbital halo ring
+  svg.appendChild(svgEl('circle', { cx: 22, cy: 22, r: 15.2, stroke: haloCol, 'stroke-opacity': 0.34, 'stroke-width': 1.15, 'stroke-dasharray': '5 3.5', class: 'topo-badge-ring' }));
+  // 3D Liquid-Glass Sapphire Globe Sphere
+  svg.appendChild(svgEl('circle', { cx: 22, cy: 22, r: 11.8, fill: `url(#${id}-sp)`, stroke: '#FFFFFF', 'stroke-opacity': 0.65, 'stroke-width': 0.85 }));
+  // Crystal meridians & latitudes
+  svg.appendChild(svgEl('ellipse', { cx: 22, cy: 22, rx: 5.5, ry: 11.4, stroke: '#FFFFFF', 'stroke-opacity': 0.72, 'stroke-width': 1.05 }));
+  svg.appendChild(svgEl('path', { d: 'M10.8 22 Q22 25.4 33.2 22', stroke: '#FFFFFF', 'stroke-opacity': 0.76, 'stroke-width': 1.05, 'stroke-linecap': 'round' }));
+  svg.appendChild(svgEl('path', { d: 'M12.6 16.4 Q22 19.0 31.4 16.4', stroke: '#FFFFFF', 'stroke-opacity': 0.56, 'stroke-width': 0.95, 'stroke-linecap': 'round' }));
+  svg.appendChild(svgEl('path', { d: 'M12.6 27.6 Q22 30.2 31.4 27.6', stroke: '#FFFFFF', 'stroke-opacity': 0.56, 'stroke-width': 0.95, 'stroke-linecap': 'round' }));
+  // Upper-left specular lens gleam
+  svg.appendChild(svgEl('circle', { cx: 17.8, cy: 16.4, r: 2.1, fill: '#FFFFFF', 'fill-opacity': 0.68 }));
+  return svg;
 }
 
 export const renderGatewayHeroSvg = () => renderTopoNodeSvg('router', 28);

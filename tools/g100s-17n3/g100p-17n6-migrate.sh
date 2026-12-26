@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Stock: sh g100p-17n6-migrate.sh --stock-proof > /tmp/n6.proof
 # PC:    ./g100p-17n6-migrate.sh --help
-# Boot FerroOS-G100-17N6-6.0.2-transit.itb externally in RAM; never install it in an OEM slot.
+# Boot FerroOS-G100-17N6-6.0.3-transit.itb externally in RAM; never install it in an OEM slot.
 # G100P-17N6 clean-install default: http://192.168.1.1/
 set -eu
 umask 077

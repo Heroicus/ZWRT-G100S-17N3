@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.2 Pure Lightweight Optical SVG Helper (Zero WebGL2, Zero Neon Glow Pollution)
+// FerroOS 6.0.3 Pure Lightweight Optical SVG Helper (Zero WebGL2, Zero Neon Glow Pollution)
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 let _beamSeq = 0;

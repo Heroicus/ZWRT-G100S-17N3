@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.2 FTTR Sub-ONT Optical Network View — Full Flat Optical Telemetry, Topology Overview & Eye-Safety Guard
+// FerroOS 6.0.3 FTTR Sub-ONT Optical Network View — Full Flat Optical Telemetry, Topology Overview & Eye-Safety Guard
 
 import {
   h,
