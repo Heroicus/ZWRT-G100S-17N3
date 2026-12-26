@@ -1,9 +1,31 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>FerroOS 6.0.3 · 固件与更新</title>
-<style>body{max-width:44rem;margin:12vh auto;padding:0 1.5rem;font:1.05rem/1.7 system-ui;color:#192736}a{color:#075cb4}small{overflow-wrap:anywhere}</style></head>
-<body><h1>FerroOS 6.0.3</h1><p>稳定版 · 序号 603 · G100 17N3 / 17N6</p>
-<p>建议在管理页使用在线升级，自动匹配板型。手动下载前请核对设备标识，并备份配置和应用数据。</p>
-<p><a href="https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v6.0.3">正式版下载与升级说明</a> · <a href="https://heroicus.github.io/ZWRT-G100S-17N3/kmods/">内核软件源</a></p>
-<p><a href="https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json">更新清单</a> · <a href="https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json.sig">清单签名</a> · <a href="https://heroicus.github.io/ZWRT-G100S-17N3/ota/version.json">版本信息</a></p>
-<small>构建：23848f4d45f66ef3177e1a790784698702fc234c</small></body></html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FerroOS 6.1.0 · 固件下载与在线升级</title>
+<meta name="description" content="中兴 G100 光猫路由系统 · 17N3、17N6 固件下载、签名校验与升级说明">
+<style>
+:root{color-scheme:light;--ink:#102b43;--sea:#00675e;--muted:#455e70;--line:#d4e2e8;--blue:#07539d}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);font:16px/1.65 system-ui,sans-serif;background:radial-gradient(ellipse at 84% 6%,#d5f6ee,transparent 46%),linear-gradient(155deg,#e1edff,#f5f8fb 58%);min-height:100vh}
+main{width:min(100% - 40px,960px);margin:auto;padding:36px 0 48px}nav,footer,.row{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}nav b{letter-spacing:.06em;font-size:1.15rem}nav span{color:var(--sea);font-weight:650;border:1px solid #afd8cc;padding:4px 13px;border-radius:30px;background:#f3fffa}
+h1{font-size:clamp(2.8rem,8vw,5.6rem);letter-spacing:-.065em;line-height:1.05;margin:15px 0}h1 em{color:var(--blue);font-style:normal}h2{font-size:1.25rem;margin:0 0 6px}p{margin:8px 0 18px;color:var(--muted)}.hero{padding:52px 0 24px}.hero p{font-size:1.1rem;max-width:43em}
+a{color:var(--blue);text-underline-offset:4px;text-decoration-thickness:1px}a:hover{text-decoration-thickness:2px}a:focus-visible{outline:3px solid #14748a;outline-offset:5px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:16px}
+article,aside{padding:24px;border:1px solid #fff;border-radius:24px;background:#ffffffd9;box-shadow:0 12px 35px #143d6d0a}article{display:flex;flex-direction:column}article p{flex:1}.btn{display:inline-block;background:#064f96;color:white;font-weight:650;border-radius:13px;padding:10px 18px;text-decoration:none}.btn:hover{background:#003b78}aside{margin:16px 0 26px;border:1px solid var(--line);box-shadow:none}aside p:last-child{margin-bottom:0}footer{border-top:1px solid var(--line);padding-top:20px;font-size:.91rem}small,code{overflow-wrap:anywhere;color:var(--muted)}small{display:block;margin-top:16px}
+</style>
+</head>
+<body><main>
+<nav aria-label="版本"><b>FerroOS &nbsp; / &nbsp; 铁核</b><span>稳定版 · 610</span></nav>
+<section class="hero"><strong>Wi-Fi 7 MLO &nbsp;·&nbsp; ZX279133 NPU &nbsp;·&nbsp; 双签 OTA</strong>
+<h1>FerroOS <em>6.1.0</em></h1>
+<p>已在使用 FerroOS？请先备份配置，在「系统设置 → 常规与固件」检查更新，系统会按板型选择镜像。手动升级时，请核对下面的系统标识。</p>
+<a href="https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v6.1.0">阅读发布说明与完整清单 →</a></section>
+<div class="grid">
+<article><h2>G100S / G100P · 17N3</h2><code>zte,g100s-17n3</code><p>适用于 G100S-17N3 及已迁移到统一布局的 G100P-17N3。旧版 256M 设备请先看下方说明。</p><div class="row"><a class="btn" href="https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.0/FerroOS-G100-17N3-6.1.0.bin">下载 17N3 固件</a><a href="https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.0/FerroOS-G100-17N3-6.1.0.manifest">软件清单</a></div></article>
+<article><h2>G100P · 17N6</h2><code>zte,g100p-17n6</code><p>仅用于 17N6 对应布局。即使闪存容量相同，也请勿与 17N3 互刷。</p><div class="row"><a class="btn" href="https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.0/FerroOS-G100-17N6-6.1.0.bin">下载 17N6 固件</a><a href="https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.0/FerroOS-G100-17N6-6.1.0.manifest">软件清单</a></div></article>
+</div>
+<aside><h2>首次安装与 256M 过渡</h2>
+<p>原厂系统先读<a href="https://github.com/Heroicus/ZWRT-G100S-17N3/blob/v6.1.0/docs/INSTALL_GUIDE_ZH.md">安装指南</a>。过渡 .itb 只用于内存启动，不能当作升级固件。</p>
+<p>旧布局 <code>zte,g100p-17n3-256m</code> 请由 OTA 匹配桥接包。禾扬 HYF2GQ4UTACAE 保持只读，请勿刷写。<a href="https://github.com/Heroicus/ZWRT-G100S-17N3/blob/v6.1.0/docs/G100P_256M_PORT_ZH.md">核对闪存与迁移条件 →</a></p></aside>
+<footer><a href="https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.0/SHA256SUMS.txt">SHA-256 校验</a><a href="https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json">OTA 清单</a><a href="https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json.sig">清单签名</a><a href="https://heroicus.github.io/ZWRT-G100S-17N3/ota/version.json">版本信息</a><a href="https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v6.1.0/packages.adb">签名软件源</a><a href="https://github.com/Heroicus/ZWRT-G100S-17N3/blob/v6.1.0/docs/FAQ_TROUBLESHOOTING_ZH.md">常见问题</a></footer>
+<small>Linux 7.3.10 · OpenWrt 25.12 · 构建 66b453339a6f7bb4de0bdef636c6f37838be28fc</small>
+</main></body></html>
