@@ -1,38 +1,38 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-25T15:30:32Z",
+  "generated_at": "2026-12-26T02:32:03Z",
   "channels": {
     "stable": {
-      "version": "6.0.1",
-      "published_at": "2026-12-25T15:30:32Z",
-      "notes": "FerroOS v6.0.1：1）根治 Wi-Fi 7 MLO 小米 17 Pro Max 等旗舰机 5G 重认证掉回 2.4G、TTLM 休眠卡死与 Gaming 模式 AQL 写入失效及 fw4 阻塞；2）内置阿里云 / DNSPod / Cloudflare / No-IP DDNS 扩展并修复自定义 update_script 覆盖、stop_section_processes 缺失与 procd 日志拼写缺陷；3）旗舰极客工作台 UI 全面重塑（铁核硅片 Logo、线框终端图标、纯矢量应用徽章、NPU 8 队列实时频谱与手机端防缩放/防拖动锁死）；4）升级 134 应用 / 831 条零冲突独占域名特征库（清除共享 CDN 与 Mac 宽端口误报），并打通单设备多选添加应用管控 → 内核 TLS/QUIC SNI DPI + 双向 nftables + NPU 清流全链路真闭环。",
+      "version": "6.0.2",
+      "published_at": "2026-12-26T02:32:03Z",
+      "notes": "FerroOS v6.0.2：1）第一性原理重构 Wi-Fi 7 MLO ON / MLO OFF 双模栈（修复 802.3 数据帧 SW_POWER_MGMT 死空口丢包、打通 MT7993 全单播 PS_SYNC 位图与非 MLO Per-STA 动态子 vport NPU 省电门控、移除非标 AP Neg-TTLM 与 MU-EDCA/tx_burst=0 聚合坍塌、移除 dnsmasq 829 条 QoS nftset 阻塞并放开 BCM-NAT FullCone QUIC 硬卸载）；2）全站升级 Apple Liquid Glass × 精密硬件拟物工作台（1×8 阳极银铝实体背板、内嵌四路健康延迟、全矢量品牌图标、MLO 统一无线配置、开放软件商店全量仓库检索/自定义源/本地 APK 拖拽安装、17 分钟黑匣子平铺与退出二次确认）；3）全系统极速启动、极低内存与日志清零（UBI Fastmap、CMA 32→16MB 释放 +16MB 核心内存、zte-core 剥离 884KB 栈展开表、ferro-apid 热路径零 fork+exec 与 pidfd 子进程回收、恢复 lan2..lan5 NPU 硬件 QoS 与 Autorate WOE 遥测）。",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n3-256m": {
-          "filename": "FerroOS-G100-17N3-6.0.1-256M-ota-bridge.bin",
-          "size": 32594241,
-          "sha256": "916d3aaf5fef5795b8f520359fc03d49c29633f977f7c17a4d0892d9ffe5cea3",
+          "filename": "FerroOS-G100-17N3-6.0.2-256M-ota-bridge.bin",
+          "size": 32471361,
+          "sha256": "cfb0af16e671ae0d0ef200432e0a9ad0497c9a727f970fd7661aca407db23007",
           "compat_version": "1.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.0.1/FerroOS-G100-17N3-6.0.1-256M-ota-bridge.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.0.2/FerroOS-G100-17N3-6.0.2-256M-ota-bridge.bin"
         },
         "zte,g100p-17n6": {
-          "filename": "FerroOS-G100-17N6-6.0.1.bin",
-          "size": 32594545,
-          "sha256": "02ec4f88aa494ff31f3b70a368cfd4a3a3b487d861291cc2aac5ebb5e4384778",
+          "filename": "FerroOS-G100-17N6-6.0.2.bin",
+          "size": 32471665,
+          "sha256": "fb5fb29ae7f0711239cf6fdd60e871d47cf5acc41d6cd4fc7ecaf48a34e7a542",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.0.1/FerroOS-G100-17N6-6.0.1.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.0.2/FerroOS-G100-17N6-6.0.2.bin"
         },
         "zte,g100s-17n3": {
-          "filename": "FerroOS-G100-17N3-6.0.1.bin",
-          "size": 32594587,
-          "sha256": "ea44535e0cc3849168ef7ee9dab4a7fb8fe7079e807904d99881c507ad2afbf9",
+          "filename": "FerroOS-G100-17N3-6.0.2.bin",
+          "size": 32471707,
+          "sha256": "f36f4844e60b67d7b58761a63751abe76bc0ea2920b695c7d1f5932538d7cc73",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.0.1/FerroOS-G100-17N3-6.0.1.bin"
+          "url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.0.2/FerroOS-G100-17N3-6.0.2.bin"
         }
       },
-      "build_id": "f3ad39e7deecfee77267ab4845d3e2be8f013e20",
-      "release_sequence": 601,
-      "expires_at": 1813764632
+      "build_id": "c6878f8a431fe7e88ecf9a4889cbbf4b6dceebca",
+      "release_sequence": 602,
+      "expires_at": 1813804323
     },
     "beta": null
   }
