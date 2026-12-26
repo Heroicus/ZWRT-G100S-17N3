@@ -1,0 +1,418 @@
+From: Felix Fietkau <nbd@nbd.name>
+Date: Sun, 25 Oct 2026 17:00:00 +0100
+Subject: [PATCH] AP MLD: reset an associated non-AP MLD at a new association
+
+A non-AP MLD that is associated can send a new (Re)Association Request
+without a new Authentication, for example a changed request during the
+4-way handshake, or a reassociation to the same AP MLD. handle_assoc()
+keeps its station entries, so ieee80211_ml_process_link() refuses each
+partner link with "MLD: link: Station already exists", and
+add_associated_sta() then removes the station from the driver with all
+its links. The response refuses the partner links, while hostapd keeps
+their entries without a driver station.
+
+IEEE Std 802.11be-2024, 11.3.5.3 l) deletes the states of the earlier
+association for a successful association. Reset such a non-AP MLD as
+after a timed out SA Query: check the request with a new WPA state
+machine, and once hostapd_get_aid() succeeds, free the earlier one and
+re-add the station, which removes the entries of the other links. A
+non-AP MLD with PMF that is authorized reaches this point only after
+its SA Query timed out, because check_sa_query() refuses it before.
+
+The request can come on another link than the association link. Make
+the link of the request the association link of the reset, so that the
+new state machine takes that link, the re-add replaces the station in
+the driver instead of adding a link to the station that it removes, and
+the TX status of the response is handled. A refused request restores
+the earlier association link.
+
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+
+OpenWrt backport for hostap ca266cc2; based on:
+  876-AP-MLD-reset-an-associated-non-AP-MLD-at-a-new-assoc.patch
+  OpenWrt blob d129cfcd92723e88c0c56b2eb166001c822e9771
+  181-ap-mld-re-add-station-after-sa-query-timeout.patch
+  OpenWrt blob 1cc0f6e6db3b595238182fa8a59cd99110edf14f
+  826-AP-MLD-Keep-the-ML-information-of-a-station-whose-as.patch
+  OpenWrt blob 7de067858c89366a43da81d8207aabc1b3f072b6
+  194-AP-find-MLD-stations-by-link-address-in-the-TX-statu.patch
+  OpenWrt blob b6962569f8822278e28da767b8b46e49218a30e0
+OpenWrt 302dcebe89f56743b0ad701aaad2b88a49506fa6, superseded by
+7bae7b74627233275f6c7e22d1723defecf3404b, plus a9d651dd95358ba18ae0e1caef4a7b61e0ac8ef3.
+All four upstream patches by Felix Fietkau <nbd@nbd.name>.
+
+On this older hostap, link STAs share the WPA state machine only once
+the link is accepted. Detach matching pointers before freeing a shared
+instance; a tentative instance never replaces the partner references.
+Check the local ubus veto before retiring the old association. The
+parser updates link flags in place, so start with a fresh link bitmap
+and keep the old one for a refusal. Account for the existing link
+address handling and recover the station in the TX status by that
+address. Keep the existing PMF check, driver and algorithm gates.
+An unacknowledged response may leave provisional partner entries with
+the same AID, originating link and shared state. Retire them at the next
+accepted association, never on a timer or on a rejected request.
+
+--- a/src/ap/ieee802_11.c
++++ b/src/ap/ieee802_11.c
+@@ -3565,14 +3565,10 @@
+ 	if (!sta->added_unassoc && auth_transaction == 1 &&
+ 	    !((sta->flags & WLAN_STA_ASSOC) && (sta->flags & WLAN_STA_MFP) &&
+ 	      ap_sta_is_authorized(sta))) {
++		if (!(sta->flags & WLAN_STA_MFP) || !ap_sta_is_authorized(sta))
++			ap_sta_free_wpa_sm(hapd, sta);
+ 		ap_sta_free_sta_profile(&sta->mld_info);
+ 		os_memset(&sta->mld_info, 0, sizeof(sta->mld_info));
+-		if ((!(sta->flags & WLAN_STA_MFP) ||
+-		     !ap_sta_is_authorized(sta)) && sta->wpa_sm) {
+-			wpa_auth_sta_deinit(sta->wpa_sm);
+-			sta->wpa_sm = NULL;
+-			clear_wpa_sm_for_each_partner_link(hapd, sta);
+-		}
+ 
+ 		if (mld_sta) {
+ 			u8 link_id = hapd->mld_link_id;
+@@ -5894,6 +5890,44 @@
+ 
+ 
+ #ifdef CONFIG_IEEE80211BE
++static bool mld_assoc_reset_needed(struct hostapd_data *hapd,
++				   struct sta_info *sta)
++{
++	struct hostapd_data *other;
++
++	if (!hapd->conf->wpa || !ap_sta_is_mld(hapd, sta) ||
++	    !FULL_AP_CLIENT_STATE_SUPP(hapd->iface->drv_flags) ||
++	    (sta->auth_alg != WLAN_AUTH_OPEN && sta->auth_alg != WLAN_AUTH_SAE))
++		return false;
++
++	if ((sta->flags & WLAN_STA_ASSOC) ||
++	    ((sta->flags & WLAN_STA_MFP) && sta->sa_query_timed_out))
++		return true;
++
++	/* A successful response can be lost, or its TX status can time
++	 * out. The driver STA may be gone while hostapd still has the
++	 * provisional link entries. Require the earlier shared state, not
++	 * just a match by MAC address. */
++	if (sta->added_unassoc || !sta->aid || !sta->wpa_sm)
++		return false;
++
++	for_each_mld_link(other, hapd) {
++		struct sta_info *partner;
++
++		if (other == hapd)
++			continue;
++		partner = ap_get_sta(other, sta->addr);
++		if (ap_sta_is_mld(other, partner) &&
++		    partner->wpa_sm == sta->wpa_sm &&
++		    partner->aid == sta->aid &&
++		    partner->mld_assoc_link_id == sta->mld_assoc_link_id)
++			return true;
++	}
++
++	return false;
++}
++
++
+ static struct sta_info * handle_mlo_translate(struct hostapd_data *hapd,
+ 					      const struct ieee80211_mgmt *mgmt,
+ 					      size_t len, bool reassoc,
+@@ -5929,6 +5963,13 @@
+ 
+ 	wpa_printf(MSG_DEBUG, "MLD: assoc: mld=" MACSTR ", link=" MACSTR,
+ 		   MAC2STR(mld_addr), MAC2STR(mgmt->sa));
++
++	/* A translated frame is already looked up on its receiving link.
++	 * Keep that same BSS for an untranslated reassociation. */
++	if (mld_assoc_reset_needed(hapd, sta)) {
++		*assoc_hapd = hapd;
++		return sta;
++	}
+ 
+ 	return hostapd_ml_get_assoc_sta(hapd, sta, assoc_hapd);
+ }
+@@ -5952,6 +5993,13 @@
+ 	int omit_rsnxe = 0;
+ 	bool set_beacon = false;
+ 	bool mld_addrs_not_translated = false;
++#ifdef CONFIG_IEEE80211BE
++	bool reset_prev_assoc = false, restore_ml = false;
++	struct wpa_state_machine *prev_wpa_sm = NULL;
++	struct mld_info prev_mld_info;
++	u8 prev_assoc_link_id = 0;
++	u32 prev_assoc_flags = 0;
++#endif /* CONFIG_IEEE80211BE */
+ 
+ 	if (len < IEEE80211_HDRLEN + (reassoc ? sizeof(mgmt->u.reassoc_req) :
+ 				      sizeof(mgmt->u.assoc_req))) {
+@@ -6028,7 +6076,8 @@
+ 			hapd = assoc_hapd;
+ 			mld_addrs_not_translated = true;
+ 
+-			if (sta->sa_query_timed_out) {
++			if (sta->sa_query_timed_out &&
++			    !mld_assoc_reset_needed(hapd, sta)) {
+ 				u8 _link = hapd->mld_link_id;
+ 
+ 				os_memcpy(sta->mld_info.links[_link].peer_addr,
+@@ -6176,6 +6225,37 @@
+ 		goto fail;
+ 	}
+ 
++#ifdef CONFIG_IEEE80211BE
++	/*
++	 * IEEE Std 802.11be-2024, 11.3.5.3 l) and p): the states of the earlier
++	 * association of the non-AP MLD are deleted for a successful
++	 * association and kept otherwise. Validate the request with a new state
++	 * machine and keep the earlier one until both AID and ubus checks pass.
++	 * FT and FILS keep keys of the authentication in the state machine.
++	 */
++	if (mld_assoc_reset_needed(hapd, sta)) {
++		u8 id = hapd->mld_link_id;
++		struct mld_link_info *link = &sta->mld_info.links[id];
++
++		reset_prev_assoc = true;
++		prev_wpa_sm = sta->wpa_sm;
++		sta->wpa_sm = NULL;
++		ap_sta_mld_info_copy(&prev_mld_info, &sta->mld_info);
++		prev_assoc_flags = sta->flags;
++		prev_assoc_link_id = sta->mld_assoc_link_id;
++		sta->mld_assoc_link_id = id;
++
++		/* In this version the parser only sets valid bits. Do not
++		 * inherit links or NSTR fields absent from the new request. */
++		ap_sta_free_sta_profile(&sta->mld_info);
++		os_memset(sta->mld_info.links, 0, sizeof(sta->mld_info.links));
++		os_memcpy(link->local_addr, hapd->own_addr, ETH_ALEN);
++		os_memcpy(link->peer_addr, mld_addrs_not_translated ?
++			  mgmt->sa : prev_mld_info.links[id].peer_addr,
++			  ETH_ALEN);
++	}
++#endif /* CONFIG_IEEE80211BE */
++
+ 	/*
+ 	 * sta->capability is used in check_assoc_ies() for RRM enabled
+ 	 * capability element.
+@@ -6327,7 +6407,35 @@
+ 		resp = ubus_resp > 0 ? (u16) ubus_resp : WLAN_STATUS_UNSPECIFIED_FAILURE;
+ 		goto fail;
+ 	}
++#ifdef CONFIG_IEEE80211BE
++	if (reset_prev_assoc) {
++		reset_prev_assoc = false;
++		if (ap_sta_reset_prev_assoc(hapd, sta, prev_wpa_sm) < 0) {
++			resp = WLAN_STATUS_AP_UNABLE_TO_HANDLE_NEW_STA;
++			goto fail;
++		}
++		/* Include the AID and negotiated link profiles even when the
++		 * driver delivered a link address instead of the MLD address. */
++		mld_addrs_not_translated = false;
++	}
++#endif /* CONFIG_IEEE80211BE */
+  fail:
++#ifdef CONFIG_IEEE80211BE
++	if (reset_prev_assoc) {
++		ap_sta_restore_wpa_sm(hapd, sta, prev_wpa_sm);
++		sta->mld_assoc_link_id = prev_assoc_link_id;
++		sta->flags &= ~(WLAN_STA_MFP | WLAN_STA_ASSOC_REQ_OK);
++		sta->flags |= prev_assoc_flags &
++			(WLAN_STA_MFP | WLAN_STA_ASSOC_REQ_OK);
++		restore_ml = true;
++	} else if (resp != WLAN_STATUS_SUCCESS &&
++		   mld_assoc_reset_needed(hapd, sta)) {
++		/* A temporary rejection also builds per-link response
++		 * profiles. Do not store their status in the live links. */
++		ap_sta_mld_info_copy(&prev_mld_info, &sta->mld_info);
++		restore_ml = true;
++	}
++#endif /* CONFIG_IEEE80211BE */
+ 
+ 	/*
+ 	 * In case of a successful response, add the station to the driver.
+@@ -6401,6 +6509,15 @@
+ 					    !mld_addrs_not_translated);
+ 	if (sta)
+ 		assoc_resp_pending_set(sta, resp, reply_res);
++
++#ifdef CONFIG_IEEE80211BE
++	/* After the response, which carries the profiles of the request */
++	if (restore_ml) {
++		ap_sta_free_sta_profile(&sta->mld_info);
++		ap_sta_mld_info_copy(&sta->mld_info, &prev_mld_info);
++	}
++#endif /* CONFIG_IEEE80211BE */
++
+ 	os_free(tmp);
+ 
+ 	/*
+@@ -7260,6 +7377,12 @@
+ 	int new_assoc = 1;
+ 
+ 	sta = ap_get_sta(hapd, mgmt->da);
++#ifdef CONFIG_IEEE80211BE
++	/* A non-AP MLD is registered under its MLD MAC address, while the
++	 * response was addressed to the link address it associated from. */
++	if (!sta)
++		sta = ap_get_link_sta(hapd, mgmt->da);
++#endif /* CONFIG_IEEE80211BE */
+ 	if (!sta) {
+ 		wpa_printf(MSG_INFO, "handle_assoc_cb: STA " MACSTR " not found",
+ 			   MAC2STR(mgmt->da));
+@@ -7297,6 +7420,14 @@
+ 		status = le_to_host16(mgmt->u.assoc_resp.status_code);
+ 
+ 	assoc_resp_ack_set(sta, ok, status);
++
++#ifdef CONFIG_IEEE80211BE
++	/* The TX status of a refusal belongs to the new request, not
++	 * to the still associated links of the earlier connection. */
++	if (status != WLAN_STATUS_SUCCESS && ap_sta_is_mld(hapd, sta) &&
++	    (sta->flags & WLAN_STA_ASSOC))
++		return;
++#endif /* CONFIG_IEEE80211BE */
+ 
+ 	if (!ok) {
+ 		hostapd_logger(hapd, mgmt->da, HOSTAPD_MODULE_IEEE80211,
+--- a/src/ap/sta_info.c
++++ b/src/ap/sta_info.c
+@@ -77,6 +77,28 @@
+ }
+ 
+ 
++#ifdef CONFIG_IEEE80211BE
++struct sta_info * ap_get_link_sta(struct hostapd_data *hapd, const u8 *link_addr)
++{
++	struct sta_info *sta;
++	u8 id = hapd->mld_link_id;
++
++	if (!hapd->conf->mld_ap || id >= MAX_NUM_MLD_LINKS)
++		return NULL;
++
++	for (sta = hapd->sta_list; sta; sta = sta->next) {
++		if (ap_sta_is_mld(hapd, sta) &&
++		    sta->mld_info.links[id].valid &&
++		    ether_addr_equal(sta->mld_info.links[id].peer_addr,
++				     link_addr))
++			return sta;
++	}
++
++	return NULL;
++}
++#endif /* CONFIG_IEEE80211BE */
++
++
+ #ifdef CONFIG_P2P
+ struct sta_info * ap_get_sta_p2p(struct hostapd_data *hapd, const u8 *addr)
+ {
+@@ -220,6 +242,59 @@
+ 			lsta->wpa_sm = NULL;
+ 	}
+ }
++
++void ap_sta_free_wpa_sm(struct hostapd_data *hapd, struct sta_info *sta)
++{
++	struct wpa_state_machine *sm = sta->wpa_sm;
++	struct hostapd_data *other;
++
++	if (!sm)
++		return;
++
++	/* This tree shares the WPA state machine only after a partner
++	 * succeeds. Never clear the old references on a rejected attempt. */
++	if (ap_sta_is_mld(hapd, sta)) {
++		for_each_mld_link(other, hapd) {
++			struct sta_info *partner;
++
++			if (other == hapd)
++				continue;
++			partner = ap_get_sta(other, sta->addr);
++			if (partner && partner->wpa_sm == sm)
++				partner->wpa_sm = NULL;
++		}
++	}
++	wpa_auth_sta_deinit(sm);
++	sta->wpa_sm = NULL;
++}
++
++
++void ap_sta_restore_wpa_sm(struct hostapd_data *hapd, struct sta_info *sta,
++			   struct wpa_state_machine *prev_sm)
++{
++	ap_sta_free_wpa_sm(hapd, sta);
++	sta->wpa_sm = prev_sm;
++}
++
++
++int ap_sta_reset_prev_assoc(struct hostapd_data *hapd, struct sta_info *sta,
++			    struct wpa_state_machine *prev_sm)
++{
++	struct wpa_state_machine *sm = sta->wpa_sm;
++	int res;
++
++	sta->wpa_sm = prev_sm;
++	ap_sta_free_wpa_sm(hapd, sta);
++	/* ap_free_sta() of the earlier association link station clears the
++	 * state machine of all its partner link stations, this one included. */
++	res = ap_sta_re_add(hapd, sta);
++	sta->wpa_sm = sm;
++	if (res < 0)
++		return -1;
++	sta->flags |= WLAN_STA_AUTH;
++	return 0;
++}
++
+ #endif /* CONFIG_IEEE80211BE */
+ 
+ 
+@@ -2139,6 +2214,19 @@
+ 		info->links[i].resp_sta_profile = NULL;
+ 	}
+ }
++
++
++/* The copy holds no response profiles, so that the source keeps them. */
++void ap_sta_mld_info_copy(struct mld_info *dst, const struct mld_info *src)
++{
++	int i;
++
++	os_memcpy(dst, src, sizeof(*dst));
++	for (i = 0; i < MAX_NUM_MLD_LINKS; i++) {
++		dst->links[i].resp_sta_profile = NULL;
++		dst->links[i].resp_sta_profile_len = 0;
++	}
++}
+ #endif /* CONFIG_IEEE80211BE */
+ 
+ bool ap_sta_is_mld(struct hostapd_data *hapd,
+--- a/src/ap/sta_info.h
++++ b/src/ap/sta_info.h
+@@ -358,6 +358,9 @@
+ 			      void *ctx),
+ 		    void *ctx);
+ struct sta_info * ap_get_sta(struct hostapd_data *hapd, const u8 *sta);
++#ifdef CONFIG_IEEE80211BE
++struct sta_info * ap_get_link_sta(struct hostapd_data *hapd, const u8 *link_addr);
++#endif /* CONFIG_IEEE80211BE */
+ struct sta_info * ap_get_sta_p2p(struct hostapd_data *hapd, const u8 *addr);
+ void ap_sta_hash_add(struct hostapd_data *hapd, struct sta_info *sta);
+ void ap_free_sta(struct hostapd_data *hapd, struct sta_info *sta);
+@@ -430,9 +433,18 @@
+ void ap_sta_set_mld(struct sta_info *sta, bool mld);
+ 
+ void ap_sta_free_sta_profile(struct mld_info *info);
++void ap_sta_mld_info_copy(struct mld_info *dst, const struct mld_info *src);
+ 
+ void hostapd_free_link_stas(struct hostapd_data *hapd);
+ void clear_wpa_sm_for_each_partner_link(struct hostapd_data *hapd,
+ 					struct sta_info *psta);
+ 
++#ifdef CONFIG_IEEE80211BE
++void ap_sta_free_wpa_sm(struct hostapd_data *hapd, struct sta_info *sta);
++void ap_sta_restore_wpa_sm(struct hostapd_data *hapd, struct sta_info *sta,
++			   struct wpa_state_machine *prev_sm);
++int ap_sta_reset_prev_assoc(struct hostapd_data *hapd, struct sta_info *sta,
++			    struct wpa_state_machine *prev_sm);
++#endif /* CONFIG_IEEE80211BE */
++
+ #endif /* STA_INFO_H */

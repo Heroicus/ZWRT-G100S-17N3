@@ -382,6 +382,29 @@ pub(super) fn merge_ip6_ranges(extra: &[ZteNpuIp6Range]) -> Result<Vec<ZteNpuIp6
     }
 }
 
+fn parse_extra_ip4_ranges(raws: &[String]) -> Result<Vec<ZteNpuIp4Range>, String> {
+    let mut out = Vec::with_capacity(raws.len());
+    for raw in raws {
+        let (start_host, end_host, _, plen) = parse_cidr4(raw)
+            .filter(|x| x.3 >= 1)
+            .ok_or_else(|| format!("invalid direct CIDR '{raw}'"))?;
+        let _ = plen;
+        out.push(ZteNpuIp4Range { start_host, end_host });
+    }
+    Ok(out)
+}
+
+fn parse_extra_ip6_ranges(raws: &[String]) -> Result<Vec<ZteNpuIp6Range>, String> {
+    let mut out = Vec::with_capacity(raws.len());
+    for raw in raws {
+        let (start, end, _, _, _) = parse_cidr6(raw)
+            .filter(|x| x.4 >= 1)
+            .ok_or_else(|| format!("invalid direct CIDR '{raw}'"))?;
+        out.push(ip6_from_host(start, end));
+    }
+    Ok(out)
+}
+
 fn clear_port_both(bm: &mut [u32; ZTE_NPU_TUN_V2_PORT_WORDS], port: u16) {
     let bit = !(1u32 << (port & 31));
     let w = port as usize >> 5;
@@ -568,6 +591,15 @@ fn read_optional_nft_file(path: &str) -> Result<String, String> {
     }
 }
 
+/// Read the two optional CN GeoIP nft sources. Missing files are treated as empty
+/// (the packaged defaults are placeholders until `ipsec-gw-update` populates them).
+pub(super) fn read_cn_geoip_nft_texts() -> Result<(String, String), String> {
+    Ok((
+        read_optional_nft_file(CN_V4_NFT_PATH)?,
+        read_optional_nft_file(CN_V6_NFT_PATH)?,
+    ))
+}
+
 /// Arm ZFP4 (`0x0e`) NPU TUN offload with explicit `Result`, `ENOTTY`-only legacy `0x0a` fallback,
 /// and disarm cleanup on any partial-apply or inactive failure.
 pub(super) fn arm_npu_tun_offload(
@@ -576,6 +608,8 @@ pub(super) fn arm_npu_tun_offload(
     fakeip4: Option<&str>,
     fakeip6: Option<&str>,
     bypass_ports: &[u16],
+    direct_cidrs_v4: &[String],
+    direct_cidrs_v6: &[String],
 ) -> Result<NpuArmOutcome, String> {
     if !matches!(mode, "tun" | "mixed") {
         return Err(format!("NPU TUN offload is disabled for mode '{mode}'"));
@@ -596,8 +630,12 @@ pub(super) fn arm_npu_tun_offload(
 
     let cn4_text = read_optional_nft_file(CN_V4_NFT_PATH)?;
     let cn6_text = read_optional_nft_file(CN_V6_NFT_PATH)?;
-    let cn4 = parse_cn_v4_text(&cn4_text);
-    let cn6 = parse_cn_v6_text(&cn6_text);
+    let mut cn4 = parse_cn_v4_text(&cn4_text);
+    let mut cn6 = parse_cn_v6_text(&cn6_text);
+    let extra4 = parse_extra_ip4_ranges(direct_cidrs_v4)?;
+    let extra6 = parse_extra_ip6_ranges(direct_cidrs_v6)?;
+    cn4.extend(extra4);
+    cn6.extend(extra6);
     let has_cn_ranges = !cn4.is_empty() || !cn6.is_empty();
     let bypass_v4 = merge_ip4_ranges(&cn4)?;
     let bypass_v6 = merge_ip6_ranges(&cn6)?;
@@ -1095,5 +1133,22 @@ mod tests {
         assert_eq!(read_npu_tun_owner(Some(&dir)), None);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_extra_cidrs_merge_into_tun_bypass_ranges() {
+        let v4 = parse_extra_ip4_ranges(&["203.0.113.0/24".to_string(), "203.0.113.128/25".to_string()]).unwrap();
+        assert_eq!(v4.len(), 2);
+        assert_eq!(v4[0].start_host, u32::from(Ipv4Addr::new(203, 0, 113, 0)));
+        assert_eq!(v4[0].end_host, u32::from(Ipv4Addr::new(203, 0, 113, 255)));
+        let merged = merge_ip4_ranges(&v4).unwrap();
+        assert!(merged.iter().any(|r| r.start_host == u32::from(Ipv4Addr::new(203, 0, 113, 0)) &&
+                                     r.end_host == u32::from(Ipv4Addr::new(203, 0, 113, 255))));
+        let v6 = parse_extra_ip6_ranges(&["2001:db8::/48".to_string()]).unwrap();
+        assert_eq!(v6.len(), 1);
+        let merged6 = merge_ip6_ranges(&v6).unwrap();
+        assert!(merged6.iter().any(|r| r.start_hi == ((0x2001_0db8u64) << 32).to_be()));
+        assert!(parse_extra_ip4_ranges(&["0.0.0.0/0".to_string()]).is_err());
+        assert!(parse_extra_ip6_ranges(&["::/0".to_string()]).is_err());
     }
 }

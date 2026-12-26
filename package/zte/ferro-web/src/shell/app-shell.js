@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.3 Apple macOS 27 / iOS 27 Liquid Glass Shell (Zero Jargon, Safe Logout Dialog, Real-Time SSE)
+// FerroOS 6.1.0 Apple macOS 27 / iOS 27 Liquid Glass Shell (Zero Jargon, Safe Logout Dialog, Real-Time SSE)
 
-import { h, clearEl as clear, ponInfo, renderAlert, fmtDuration, fmtSpeedPair, fmtTimestamp, renderForgeField, isUserBusyIn, preserveUiState } from '../lib/ui-kit.js';
+import { overviewLink, optical } from '../views/overview/link.js';
+import { h, clearEl as clear, ponInfo, renderAlert, fmtDuration, fmtBitRate, fmtTimestamp, renderForgeField, isUserBusyIn, preserveUiState } from '../lib/ui-kit.js';
 import { normalizeTxPayload, isTxPending, isTxFailed, formatTxDomains } from '../lib/api.js';
 import {
   NAV_DOMAINS,
@@ -120,7 +121,7 @@ function extractBoardIdentity(state) {
   const ok = (...xs) => xs.map((v) => String(v || '').trim()).find((s) => s && s !== 'unknown') || '';
   const compatible = ok(ov.compatible, cap.compatible, hl.compatible);
   const boardId = ok(ov.board_id, cap.board_id, hl.board_id, compatible.replace(/^zte,(?:zxen-)?/i, ''));
-  const model = ok(ov.home?.device?.model, cap.model, hl.model, boardId.toUpperCase()) || 'G100S-17N3';
+  const model = ok(ov.home?.device?.model, cap.model, hl.model, boardId.toUpperCase()) || '设备型号待确认';
   return { board_id: boardId || 'unknown', compatible, model, capabilities: cap };
 }
 
@@ -504,7 +505,11 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
 
   function buildCtx() {
     const st = store.getState();
-    return { api, store, sse, viewState: routeViewState, board: extractBoardIdentity(st) };
+    const hasTxBanner = (id) => {
+      const tx = store.getState().txStatus;
+      return tx?.tx_id === id && isTxPending(tx);
+    };
+    return { api, store, sse, viewState: routeViewState, board: extractBoardIdentity(st), hasTxBanner };
   }
 
   // Lock-Screen Liquid Glass Login View (#26, #27 — Zero Jargon, Preserves #ferro-login-pass)
@@ -604,17 +609,19 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
           }
         },
       },
-      renderBrandLogoSvg({ size: 62, variant: 'hero' }),
+      h('div', { class: 'bench-brand' }, renderBrandLogoSvg({ size: 62, variant: 'hero' }),
       h(
         'div',
         { class: 'login-brand-head' },
         h('h1', { class: 'login-title' }, 'FerroOS'),
         (loginSubEl = h('p', { class: 'login-sub mono' }, board.model))
+      )
       ),
       errBox,
       h(
         'div',
         { class: 'login-form-fields' },
+        h('label', { for: 'ferro-login-pass', class: 'bench-login-label' }, '管理员登录'),
         passInput,
         emptyHintBox,
         submitBtn
@@ -644,7 +651,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     topbarHost = h('header', { class: 'wb-topbar liquid-pill stage-topbar' });
     bannerHost = h('div', { class: 'wb-banners' });
     subnavHost = h('nav', { class: 'wb-subnav-pills', 'aria-label': '子页面切换' });
-    viewHost = h('main', { class: 'view-host' });
+    viewHost = h('main', { class: 'view-host page-body' });
     const markViewDirty = (ev) => {
       const t = ev?.target;
       if (!t) return;
@@ -658,7 +665,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     viewHost.addEventListener?.('input', markViewDirty);
     viewHost.addEventListener?.('change', markViewDirty);
     viewHost.addEventListener?.('submit', () => { viewDirty = false; });
-    const mainCol = h('div', { class: 'wb-main-col stage-col' }, topbarHost, bannerHost, subnavHost, viewHost);
+    const mainCol = h('div', { class: 'wb-main-col stage-col page-wrapper' }, topbarHost, bannerHost, subnavHost, viewHost);
     dockHost = h('nav', { class: 'wb-bottom-dock mobile-tabbar', 'aria-label': '底部导航' });
     veilHost = h('div', null);
     moreSheetHost = h('div', null);
@@ -668,7 +675,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     cmdkHost = h('div', null);
     toastHost = h('div', { class: 'toast-stack', 'aria-live': 'polite' });
 
-    rootEl.appendChild(h('div', { class: 'wb-root' }, sidebarHost, mainCol));
+    rootEl.appendChild(h('div', { class: 'wb-root page' }, sidebarHost, mainCol));
     rootEl.appendChild(dockHost);
     rootEl.appendChild(veilHost);
     rootEl.appendChild(moreSheetHost);
@@ -756,7 +763,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       h(
         'div',
         { class: 'sb-brand-text' },
-        h('span', { class: 'sb-brand-title' }, 'FerroOS 6.0.3'),
+        h('span', { class: 'sb-brand-title' }, 'FerroOS 6.1.0'),
         sbBrandSubEl
       )
     );
@@ -803,7 +810,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
             },
           },
           renderNavIconSvg(dom.icon),
-          h('span', null, dom.title),
+          h('span', { class: 'nav-link-title' }, dom.title),
           badge,
           subItems.length ? renderNavIconSvg('chevron', 'sb-chevron') : null
         );
@@ -848,10 +855,10 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
           {
             type: 'button',
             class: 'sb-user sb-user-btn',
-            title: '系统信息与账号安全',
+            title: '账号与访问安全',
             onClick: () => {
               store.setMobileNav(false);
-              store.navigate('system/ota');
+              store.navigate('security/access');
             },
           },
           h('div', { class: 'sb-avatar' }, avatarInitial),
@@ -1050,7 +1057,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
               'div',
               { style: { minWidth: 0 } },
               h('strong', null, board.model),
-              h('small', { class: 'mono' }, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 6.0.3')
+              h('small', { class: 'mono' }, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 6.1.0')
             )
           ),
           h(
@@ -1112,19 +1119,13 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
   function patchTopbarLive(st) {
     if (!shellMounted || !tbStatusEl) return;
     const home = st.overview?.home || null;
-    const netUp = Boolean(home?.internet?.up ?? home?.wan?.up);
-    const pon = home?.pon || null;
-    const { online: ponUp, short: ponLbl } = ponInfo(pon);
-    const wanIf = String(home?.wan?.ifname || '').trim();
-    const ponState = ponUp
-      ? `${ponLbl} 在线`
-      : (!ponUp && (home?.wan?.up || netUp) && wanIf && !/^pon/i.test(wanIf) && wanIf !== 'eth0')
-        ? `WAN ${wanIf.toUpperCase()}`
-        : (pon?.state || '');
+    const link = overviewLink(home || {}, st.circuitVerdict);
+    const netUp = link.up;
+    const pon = home?.pon || {}, pi = ponInfo(pon), reg = optical(pon, pi);
+    const ponState = home ? pi.short + ' · ' + reg.title : '';
     const rtt = home?.wan?.rtt_ms;
-
-    const statusText = !home ? '实时连接' : netUp ? '已联网' : '外网未连接';
-    const nextCls = `tb-status live-sync-pill${home ? (netUp ? '' : ' is-err') : ' is-warn'}`;
+    const statusText = link.label;
+    const nextCls = 'tb-status live-sync-pill' + (link.tone === 'ok' ? '' : link.tone === 'danger' ? ' is-err' : ' is-warn');
     if (tbStatusEl.className !== nextCls) tbStatusEl.className = nextCls;
     if (tbStatusTextEl && tbStatusTextEl.textContent !== statusText) tbStatusTextEl.textContent = statusText;
     if (tbRttEl) {
@@ -1150,10 +1151,8 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       const wan = home?.wan || null;
       const hasRate = Boolean(wan && (wan.rx_bps != null || wan.tx_bps != null));
       if (hasRate) {
-        const dn = fmtSpeedPair(wan.rx_bps || 0);
-        const up = fmtSpeedPair(wan.tx_bps || 0);
-        const dnTxt = `↓ ${dn.val} ${dn.unit}`;
-        const upTxt = `↑ ${up.val} ${up.unit}`;
+        const dnTxt = '↓ ' + fmtBitRate(wan.rx_bps);
+        const upTxt = '↑ ' + fmtBitRate(wan.tx_bps);
         if (tbRateDnEl.textContent !== dnTxt) tbRateDnEl.textContent = dnTxt;
         if (tbRateUpEl.textContent !== upTxt) tbRateUpEl.textContent = upTxt;
         if (tbRateSepEl.style.display === 'none') tbRateSepEl.style.display = '';
@@ -1186,7 +1185,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       )
     );
     topbarHost.appendChild(h('span', { class: 'mobile-only-logo' }, renderBrandLogoSvg({ size: 28 })));
-    topbarHost.appendChild(h('h1', { class: 'tb-title stage-page-title' }, activeSub ? activeSub.title : dom.title));
+    topbarHost.appendChild(h('h1', { class: 'tb-title stage-page-title page-title' }, activeSub ? activeSub.title : dom.title));
     tbStatusTextEl = h('span', null, '');
     tbRttEl = h('span', { class: 'mono', style: { display: 'none' } }, '');
     tbStatusEl = h('span', { class: 'tb-status live-sync-pill is-warn' }, h('i', { class: 'tb-dot' }), tbStatusTextEl, tbRttEl);
@@ -1208,11 +1207,15 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       h('span', { class: 'tb-rate-dot' }, '·'),
       tbRateUpEl
     );
-    topbarHost.appendChild(tbStatusEl);
+    // The overview already shows live path and throughput, so don't repeat them.
+    const inOverview = st.route.domain === 'overview' && st.route.subRoute === 'overview';
+    if (!inOverview) {
+      topbarHost.appendChild(tbStatusEl);
     topbarHost.appendChild(tbSepEl);
     topbarHost.appendChild(tbUptimeEl);
     topbarHost.appendChild(tbRateSepEl);
-    topbarHost.appendChild(tbRateEl);
+      topbarHost.appendChild(tbRateEl);
+    }
     patchTopbarLive(st);
 
     const tools = h(
@@ -1678,7 +1681,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     drawerHost.appendChild(
       h(
         'aside',
-        { class: d.wide ? 'drawer drawer-wide' : 'drawer' },
+        { class: d.wide ? 'drawer drawer-wide' : 'drawer', role: 'dialog', 'aria-modal': 'true', 'aria-label': d.title },
         h(
           'div',
           { class: 'drawer-head' },
@@ -1702,7 +1705,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
         { class: 'modal-wrap', onClick: (ev) => { if (ev.target === ev.currentTarget) store.closeModal(); } },
         h(
           'div',
-          { class: 'modal-card liquid-card' },
+          { class: 'modal-card liquid-card', role: 'dialog', 'aria-modal': 'true', 'aria-label': m.title },
           h(
             'div',
             { class: 'modal-head' },
@@ -1959,7 +1962,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
               h('kbd', { class: 'kbd' }, 'ESC'),
               h('span', null, '关闭')
             ),
-            h('span', { class: 'mono' }, 'FerroOS 6.0.3 · ⌘K')
+            h('span', { class: 'mono' }, 'FerroOS 6.1.0 · ⌘K')
           )
         )
       )
@@ -1979,6 +1982,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     if (!viewHost) return;
     const st = store.getState();
     const key = `${st.route.domain}/${st.route.subRoute}`;
+    viewHost.setAttribute('data-view', key);
     if (!force && key === lastRenderRouteKey) return;
     const routeChanged = key !== lastRenderRouteKey;
     lastRenderRouteKey = key;
@@ -2160,7 +2164,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     }
     if (wasUnmounted || changed.some((k) => ['route', 'theme', 'mobileNavOpen', 'auth', 'viewMode'].includes(k))) {
       renderTopbar();
-    } else if (changed.includes('overview')) {
+    } else if (changed.includes('overview') || changed.includes('circuitVerdict')) {
       patchTopbarLive(st);
     }
     if (wasUnmounted || changed.some((k) => ['txStatus', 'viewMode', 'replayFrame'].includes(k))) renderBanners();

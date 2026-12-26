@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Wi-Fi 7/MRU generation guard, radio bands/MLD/AP bridge ports, and `nl80211` station telemetry.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use zte_sys::libc_ffi::monotonic_ms;
 use zwrt_netd::netlink::format_mac as format_mac_bytes;
@@ -14,7 +14,7 @@ use zwrt_netd::netlink::{NlAttrIter, NlMsgIter, NLMSG_DONE, NLMSG_ERROR};
 #[cfg(target_os = "linux")]
 use super::cache::read_u64_file;
 use super::cache::{
-    cached_string, extract_u64_field, is_valid_json_obj, parse_mac_hex, read_line_trimmed,
+    cached_probe, cached_string, extract_u64_field, is_valid_json_obj, parse_mac_hex, read_line_trimmed,
     TtlCache, CACHE_MRU_STATUS, CACHE_WIFI7_GEN, CACHE_WIFI7_STATUS, TTL_WIFI7_STATUS_MS,
 };
 use super::network::fetch_npu_status_json;
@@ -558,8 +558,7 @@ enum NlDumpStep {
     Error(i32),
 }
 
-/// Live per-client Wi-Fi telemetry collected 100% in-process via `nl80211` Generic Netlink
-/// and `zte-pon` SHM/debugfs/brforward (zero `iwinfo`/`ubus` forks).
+/// Kernel station telemetry enriched with associated BSS frequencies from hostapd.
 #[derive(Clone, Debug, Default)]
 pub struct WifiClientInfo {
     pub is_wireless: bool,
@@ -574,6 +573,9 @@ pub struct WifiClientInfo {
     pub tx_rate_mbps: Option<f64>,
     pub wifi_standard: String,
     pub mld_sta: bool,
+    /// Association bands from BSS frequencies or an unambiguous single-band AP.
+    pub bands: Vec<&'static str>,
+    pub ap_conflict: bool,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -676,6 +678,11 @@ fn merge_wifi_client_info(
 
     existing.is_wireless |= incoming.is_wireless;
     if incoming.associated {
+        // RSSI can choose the displayed telemetry, not a band during an AP handoff.
+        existing.ap_conflict |= existing.associated
+            && !existing.ifname.is_empty()
+            && !incoming.ifname.is_empty()
+            && existing.ifname != incoming.ifname;
         if !existing.associated || inc_mlo_upgrade || (inc_better_sig && existing.mld_sta == incoming.mld_sta) {
             if !incoming.ifname.is_empty() {
                 existing.ifname = incoming.ifname;
@@ -985,10 +992,7 @@ fn parse_nl80211_stations(
                 }
             }
         }
-        if mld_addr_opt.is_some()
-            || link_count >= 2
-            || (wifi_name_is_mld(ifname) && link_count >= 1)
-        {
+        if mld_addr_opt.is_some() || link_count >= 2 {
             entry.mld_sta = true;
         }
         if entry.mld_sta {
@@ -1303,7 +1307,107 @@ mod nl80211_linux {
     }
 }
 
-fn collect_wifi_clients_uncached() -> BTreeMap<String, WifiClientInfo> {
+/// Join only the current kernel STA on this AP. A hostapd row alone must not
+/// create a device, revive an FDB hint or supply a "primary" link.
+fn merge_hostapd_clients(map: &mut BTreeMap<String, WifiClientInfo>, ifname: &str, raw: &str) -> bool {
+    let Ok(ap) = zte_ota::json::parse_json(raw) else {
+        return false;
+    };
+    let band = match ap.get_u64("freq") {
+        Some(2400..=2500) => "2.4G",
+        Some(5000..=5900) => "5G",
+        Some(5925..=7125) => "6G",
+        _ => return false,
+    };
+    let Some(clients) = ap.get_obj("clients") else {
+        return false;
+    };
+    for (mac, sta) in clients {
+        let Some(info) = map.get_mut(&mac.to_ascii_lowercase()) else {
+            continue;
+        };
+        if !info.associated
+            || info.ap_conflict
+            || info.ifname != ifname
+            || sta.get_bool("assoc") != Some(true)
+        {
+            continue;
+        }
+        if !info.bands.contains(&band) {
+            info.bands.push(band);
+            info.bands.sort_unstable();
+        }
+        info.mld_sta |= sta.get_bool("mld_sta") == Some(true);
+        if info.mld_sta {
+            info.wifi_standard = "Wi-Fi 7 MLO".into();
+        } else if info.wifi_standard.is_empty() {
+            for (flag, label) in [("he", "Wi-Fi 6"), ("vht", "Wi-Fi 5"), ("ht", "Wi-Fi 4")] {
+                if sta.get_bool(flag) == Some(true) {
+                    info.wifi_standard = label.into();
+                    break;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn enrich_station_bands(
+    map: &mut BTreeMap<String, WifiClientInfo>,
+    mut ubus: impl FnMut(&[&str], u64) -> Option<String>,
+) {
+    if !map.values().any(|s| s.associated && !s.ifname.is_empty()) {
+        return;
+    }
+    // hostapd registers <iface> and <iface>.linkN. Discover actual BSS objects;
+    // link IDs identify objects, never frequencies. Bound the entire cold refresh.
+    let deadline = monotonic_ms() + 400;
+    let objects = ubus(&["list", "hostapd.*"], 150).unwrap_or_default();
+    let mut no_fallback = BTreeSet::new();
+    for obj in objects.lines() {
+        let Some(name) = obj.strip_prefix("hostapd.") else {
+            continue;
+        };
+        let ifname = match name.rsplit_once(".link") {
+            Some((base, id)) if id.parse::<u8>().is_ok() => {
+                no_fallback.insert(base); // A link object is not a single-band AP.
+                base
+            }
+            _ => name,
+        };
+        if !map.values().any(|s| s.associated && s.ifname == ifname) {
+            continue;
+        }
+        let remaining = deadline.saturating_sub(monotonic_ms());
+        if remaining < 100 {
+            continue; // Still discover any .linkN siblings after the deadline.
+        }
+        if let Some(raw) = ubus(&["-S", "call", obj, "get_clients"], remaining.min(180)) {
+            if merge_hostapd_clients(map, ifname, &raw) {
+                no_fallback.insert(ifname); // Respect a successful negative association too.
+            }
+        }
+    }
+
+    // Timeout, failed discovery or missing BSS: only an associated STA on an
+    // explicit single-band AP qualifies. Never infer a frequency from a link ID.
+    for sta in map.values_mut() {
+        if sta.associated
+            && !sta.ap_conflict
+            && !sta.mld_sta
+            && sta.bands.is_empty()
+            && !no_fallback.contains(sta.ifname.as_str())
+        {
+            match wifi_ifname_bands(&sta.ifname) {
+                1 => sta.bands.push("2.4G"),
+                2 => sta.bands.push("5G"),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn collect_kernel_stations() -> BTreeMap<String, WifiClientInfo> {
     let mut map: BTreeMap<String, WifiClientInfo> = BTreeMap::new();
 
     // 1. Seed local wireless MACs from mac80211/WOE debugfs (associated=true) and pure-AP
@@ -1331,38 +1435,170 @@ fn collect_wifi_clients_uncached() -> BTreeMap<String, WifiClientInfo> {
     ifaces.sort();
     #[cfg(target_os = "linux")]
     nl80211_linux::collect_into(&ifaces, &mut map);
-    #[cfg(not(target_os = "linux"))]
-    let _ = &ifaces;
-
     map
 }
 
-pub fn fetch_wifi_clients_map(sysroot: Option<&Path>) -> BTreeMap<String, WifiClientInfo> {
+type WifiClients = Arc<BTreeMap<String, WifiClientInfo>>;
+pub(super) static CACHE_WIFI_CLIENTS: OnceLock<Mutex<TtlCache<WifiClients>>> = OnceLock::new();
+
+pub fn fetch_wifi_clients_map(sysroot: Option<&Path>) -> WifiClients {
     if sysroot.is_some() {
-        return BTreeMap::new();
+        return Arc::default();
     }
-    static CACHE: OnceLock<Mutex<TtlCache<BTreeMap<String, WifiClientInfo>>>> = OnceLock::new();
-    let mtx = CACHE.get_or_init(|| Mutex::new(TtlCache::new()));
-    let now = monotonic_ms();
-    {
-        let g = mtx.lock().unwrap();
-        if let Some(ref val) = g.value {
-            if now.saturating_sub(g.fetched_ms) < 3000 {
-                return val.clone();
-            }
-        }
-    }
-    let fresh = collect_wifi_clients_uncached();
-    let mut g = mtx.lock().unwrap();
-    g.fetched_ms = monotonic_ms();
-    g.value = Some(fresh.clone());
-    fresh
+    cached_probe(&CACHE_WIFI_CLIENTS, 3_000, || {
+        let mut map = collect_kernel_stations();
+        enrich_station_bands(&mut map, |args, timeout| {
+            let (code, raw, _) = super::cache::run_cmd_capture_timeout("ubus", args, timeout).ok()?;
+            (code == 0).then_some(raw)
+        });
+        Some(Arc::new(map))
+    })
+    .unwrap_or_else(|| {
+        // A concurrent first load has no prior sample: retain current kernel
+        // associations without starting a second ubus probe or waiting for it.
+        let mut map = collect_kernel_stations();
+        enrich_station_bands(&mut map, |_, _| None);
+        Arc::new(map)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use zwrt_netd::netlink::NlMsgBuilder;
+
+    #[test]
+    fn associated_sta_falls_back_to_single_band_ap_when_ubus_fails() {
+        use crate::live_hw::client_access::ClientAccess;
+        let sta = |name: &str| WifiClientInfo {
+            associated: true,
+            is_wireless: true,
+            ifname: name.into(),
+            ..Default::default()
+        };
+        let mut input = BTreeMap::from([
+            ("two".into(), sta("phy0.0-ap0")),
+            ("five".into(), sta("phy0.1-ap0")),
+            ("mld".into(), sta("zte-mld0")),
+            ("plain".into(), sta("phy0-ap0")),
+            ("fdb".into(), WifiClientInfo { associated: false, ..sta("phy0.1-ap0") }),
+            ("roam".into(), WifiClientInfo { ap_conflict: true, ..sta("phy0.0-ap0") }),
+            ("multi".into(), WifiClientInfo { mld_sta: true, ..sta("phy0.1-ap0") }),
+        ]);
+        for list in [None, Some("hostapd.phy0.0-ap0\nhostapd.phy0.1-ap0")] {
+            let mut map = input.clone();
+            enrich_station_bands(&mut map, |args, _| match args {
+                ["list", _] => list.map(str::to_owned),
+                _ => None, // get_clients timed out
+            });
+            assert_eq!(ClientAccess::station(&map["two"]).band, "2.4G");
+            assert_eq!(ClientAccess::station(&map["five"]).band, "5G");
+            assert_eq!(map["five"].ifname, "phy0.1-ap0");
+            for name in ["mld", "plain", "fdb", "roam", "multi"] {
+                assert!(map[name].bands.is_empty(), "{name}");
+            }
+        }
+        enrich_station_bands(&mut input, |args, _| match args {
+            ["list", _] => Some("hostapd.phy0.0-ap0\nhostapd.phy0.1-ap0.link0".into()),
+            ["-S", "call", "hostapd.phy0.0-ap0", _] => Some(r#"{"freq":2437,"clients":{}}"#.into()),
+            _ => None,
+        });
+        assert!(input["two"].bands.is_empty()); // successful empty BSS
+        assert!(input["five"].bands.is_empty()); // explicit multi-link object
+    }
+
+    #[test]
+    fn hostapd_two_bss_join_seven_stations_without_guessing_a_primary_link() {
+        use crate::live_hw::client_access::ClientAccess;
+        let mut map = BTreeMap::new();
+        for id in 1..=7 {
+            map.insert(format!("02:aa:00:00:00:0{id}"), WifiClientInfo {
+                associated: true,
+                is_wireless: true,
+                ifname: "zte-mld0".into(),
+                ..Default::default()
+            });
+        }
+        // Link 1 comes first, so neither order nor link ID determines the band.
+        let mut calls = 0;
+        enrich_station_bands(&mut map, |args, _| {
+            calls += 1;
+            Some(match args {
+                ["list", "hostapd.*"] =>
+                    "hostapd.zte-mld0.link1\nhostapd.phy0-ap3\nhostapd.zte-mld0",
+                ["-S", "call", "hostapd.zte-mld0.link1", "get_clients"] => r#"{"freq":5745,"clients":{
+                    "02:aa:00:00:00:01":{"assoc":true,"mld_sta":true,"mld_assoc_link_id":1},
+                    "02:aa:00:00:00:02":{"assoc":true,"mld_sta":true},
+                    "02:aa:00:00:00:03":{"assoc":true,"mld_sta":true},
+                    "02:aa:00:00:00:04":{"assoc":true,"mld_sta":false,"vht":true,"ht":true},
+                    "02:aa:00:00:00:05":{"assoc":true,"mld_sta":false,"he":true}
+                }}"#,
+                ["-S", "call", "hostapd.zte-mld0", "get_clients"] => r#"{"freq":2462,"clients":{
+                    "02:AA:00:00:00:01":{"assoc":true,"mld_sta":true},
+                    "02:aa:00:00:00:02":{"assoc":true,"mld_sta":true},
+                    "02:aa:00:00:00:03":{"assoc":true,"mld_sta":true},
+                    "02:aa:00:00:00:06":{"assoc":true,"mld_sta":false,"he":true},
+                    "02:aa:00:00:00:07":{"assoc":true,"mld_sta":false,"ht":true}
+                }}"#,
+                _ => panic!("unexpected probe: {args:?}"),
+            }.into())
+        });
+        assert_eq!((calls, map.len()), (3, 7));
+        let access = |id| ClientAccess::station(&map[&format!("02:aa:00:00:00:0{id}")]);
+        for id in 1..=3 {
+            assert_eq!(access(id).band, "MLO");
+            assert_eq!(access(id).mld_bands, "2.4G+5G");
+            assert_eq!(access(id).wifi_standard, "Wi-Fi 7 MLO");
+        }
+        let mut w = zte_sys::json::JsonWriter::default();
+        w.begin_obj();
+        access(1).write_json(&mut w, true, false);
+        w.end_obj();
+        assert!(w.as_str().contains(r#""mld_bands":"2.4G+5G""#));
+        assert!(!w.as_str().contains("primary_band"));
+        assert_eq!(access(4).connection(true, false), "wifi_5g");
+        assert_eq!(access(4).wifi_standard, "Wi-Fi 5");
+        assert_eq!(access(5).band, "5G");
+        assert_eq!(access(6).connection(true, false), "wifi_2g");
+        assert_eq!(access(6).wifi_standard, "Wi-Fi 6");
+        assert_eq!(access(7).band, "2.4G");
+        assert_eq!(access(7).wifi_standard, "Wi-Fi 4");
+    }
+
+    #[test]
+    fn hostapd_requires_current_same_ap_association_and_unambiguous_bands() {
+        use crate::live_hw::client_access::ClientAccess;
+        let mac = "02:bb:00:00:00:01";
+        let ap = "phy0.0-ap0";
+        let mut map = BTreeMap::from([(mac.to_string(), WifiClientInfo {
+            ifname: ap.into(),
+            wifi_standard: "Wi-Fi 7".into(),
+            ..Default::default()
+        })]);
+        let five = r#"{"freq":5745,"clients":{"02:bb:00:00:00:01":{"assoc":true,"he":true}}}"#;
+        merge_hostapd_clients(&mut map, ap, five); // FDB only
+        assert!(map[mac].bands.is_empty());
+        map.get_mut(mac).unwrap().associated = true;
+        merge_hostapd_clients(&mut map, "other", five);
+        merge_hostapd_clients(&mut map, ap, "{bad");
+        merge_hostapd_clients(&mut map, ap, &five.replace("5745", "0"));
+        merge_hostapd_clients(&mut map, ap, &five.replace("true", "false"));
+        merge_hostapd_clients(&mut map, ap, &five.replace("assoc", "authorized"));
+        assert!(ClientAccess::from_interface(ap).band.is_empty());
+        assert!(ClientAccess::station(&map[mac]).band.is_empty());
+        merge_hostapd_clients(&mut map, ap, five);
+        merge_hostapd_clients(&mut map, ap, five);
+        assert_eq!(ClientAccess::station(&map[mac]).band, "5G");
+        assert_eq!(map[mac].wifi_standard, "Wi-Fi 7");
+        let mut one_link = map.clone();
+        merge_hostapd_clients(&mut one_link, ap, &five.replace("he", "mld_sta"));
+        let mlo = ClientAccess::station(&one_link[mac]);
+        assert_eq!(mlo.band, "MLO");
+        assert_eq!(mlo.mld_bands, "5G");
+        merge_hostapd_clients(&mut map, ap, &five.replace("5745", "2462"));
+        assert!(ClientAccess::station(&map[mac]).band.is_empty());
+        assert!(!map[mac].mld_sta);
+    }
 
     #[test]
     fn merge_wifi_client_info_preserves_stronger_mlo_telemetry() {
@@ -1382,6 +1618,7 @@ mod tests {
                 tx_rate_mbps: Some(4323.5),
                 wifi_standard: "Wi-Fi 7 MLO".to_string(),
                 mld_sta: true,
+                ..Default::default()
             },
         );
         // Second AP interface reports weaker legacy/non-MLO view -> must NOT downgrade!
@@ -1399,6 +1636,7 @@ mod tests {
                 tx_rate_mbps: Some(5100.0),
                 wifi_standard: "Wi-Fi 6".to_string(),
                 mld_sta: false,
+                ..Default::default()
             },
         );
         let merged = map.get(&mac).unwrap();
@@ -1410,6 +1648,13 @@ mod tests {
         assert_eq!(merged.tx_rate_mbps, Some(5100.0));
         assert_eq!(merged.wifi_standard, "Wi-Fi 7 MLO");
         assert!(merged.mld_sta);
+        assert!(merged.ap_conflict);
+        merge_hostapd_clients(
+            &mut map,
+            "phy0-ap0",
+            r#"{"freq":2462,"clients":{"aa:bb:cc:dd:ee:01":{"assoc":true,"mld_sta":true}}}"#,
+        );
+        assert!(map[&mac].bands.is_empty());
     }
 
     #[test]

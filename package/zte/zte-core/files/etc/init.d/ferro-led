@@ -1,0 +1,65 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# One-shot after S96led. Keep the native LEDs-off switch authoritative for
+# later OpenWrt LED reloads and network hotplug as well.
+START=99
+
+read_attr() {
+	value=
+	IFS= read -r value < "$1" || [ -n "$value" ]
+}
+
+apply_panel() {
+	local root=/sys/class/leds led value off
+	read_attr /tmp/sysinfo/board_name
+	case "$value" in
+		zte,g100s-17n3|zte,zxen-g100s-17n3|zte,g100p-17n3-256m|zte,zxen-g100p-17n3-256m) ;;
+		*) [ "$1" = boot ]; return ;;
+	esac
+	[ -e "$root/green:power/brightness" ] || return 1
+	off="$(uci -q get 'system.@system[-1].leds_off')"
+	if [ "$off" = 1 ]; then
+		: > /var/run/ferro-led.off || return 1
+		for led in "$root"/*; do
+			echo none > "$led/trigger" && echo 0 > "$led/brightness" || return 1
+		done
+		for led in "$root"/*; do
+			read_attr "$led/brightness" && [ "$value" = 0 ] || return 1
+			read_attr "$led/trigger" || return 1
+			case "$value" in *'[none]'*) ;; *) return 1 ;; esac
+		done
+		return 0
+	fi
+
+	# S96 already restored UCI at boot. On a live toggle, rebind netdev,
+	# timers and custom triggers without rewriting any individual LED section.
+	[ "$1" = boot ] || /etc/init.d/led restart || return 1
+	# Older configurations pin power/WLAN to "none, 0" even after restart.
+	led="$root/green:power"
+	read_attr "$led/trigger" || return 1
+	case "$value" in
+		*'[none]'*)
+			read_attr "$led/max_brightness" || return 1
+			printf '%s\n' "$value" > "$led/brightness" || return 1
+			read_attr "$led/brightness" && [ "$value" -gt 0 ] || return 1 ;;
+	esac
+	led="$root/green:wlan"
+	read_attr "$led/trigger" || return 1
+	case "$value" in
+		*'[none]'*) case " $value " in
+			*' phy0radio '*) echo phy0radio > "$led/trigger" || return 1 ;;
+		esac ;;
+	esac
+	# Ask the existing PON owner to repaint from live link state, even if
+	# the whole off/on cycle took less than one PON status poll.
+	: > /var/run/ferro-led.refresh || return 1
+	rm -f /var/run/ferro-led.off
+}
+
+boot() {
+	apply_panel boot
+}
+
+start() {
+	apply_panel live
+}

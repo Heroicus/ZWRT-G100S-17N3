@@ -1,0 +1,18 @@
+Subject: [PATCH] mt76: do not schedule the primary twice per TX worker turn
+
+Keep the explicit primary service even when the slot is empty. Other
+PHYs retain their own pending lists, including shared mac80211 devices.
+Exhausted WOE budgets still request worker continuation.
+
+--- a/tx.c
++++ b/tx.c
+@@ -1038,7 +1038,8 @@
+ 	mt76_txq_schedule_all(&dev->phy);
+ 	for (i = 0; i < ARRAY_SIZE(dev->phys); i++) {
+ 		phy = dev->phys[i];
+-		if (!phy)
++		/* phys[MT_BAND0] normally aliases the primary just serviced. */
++		if (!phy || phy == &dev->phy)
+ 			continue;
+ 
+ 		mt76_txq_schedule_all(phy);

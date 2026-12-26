@@ -21,6 +21,7 @@ pub(super) struct TtlCache<T> {
     pub(super) fetched_ms: u64,
     pub(super) generation: u64,
     pub(super) value: Option<T>,
+    refreshing: bool,
 }
 
 impl<T> TtlCache<T> {
@@ -29,6 +30,7 @@ impl<T> TtlCache<T> {
             fetched_ms: 0,
             generation: 0,
             value: None,
+            refreshing: false,
         }
     }
 }
@@ -442,6 +444,40 @@ pub(super) fn cached_string(
     None
 }
 
+/// Probes that can call ubus (including the enclosing home snapshot) must not
+/// hold a cache mutex during I/O. One reader refreshes, the others take a
+/// bounded previous sample, or None if there is no usable sample yet.
+pub(super) fn cached_probe<T: Clone>(
+    cell: &OnceLock<Mutex<TtlCache<T>>>,
+    ttl_ms: u64,
+    probe: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    let cache = cell.get_or_init(|| Mutex::new(TtlCache::new()));
+    let mut slot = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let age = monotonic_ms().saturating_sub(slot.fetched_ms);
+    let grace_ms = ttl_ms.saturating_mul(3);
+    if slot.refreshing || (slot.value.is_some() && age < ttl_ms) {
+        return slot.value.as_ref().filter(|_| age < grace_ms).cloned();
+    }
+    let generation = slot.generation;
+    slot.refreshing = true;
+    drop(slot);
+
+    let fresh = probe();
+    let mut slot = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.generation == generation {
+        slot.refreshing = false;
+        let now = monotonic_ms();
+        if fresh.is_some() {
+            slot.fetched_ms = now;
+            slot.value = fresh;
+        } else if now.saturating_sub(slot.fetched_ms) >= grace_ms {
+            slot.value = None;
+        }
+    }
+    slot.value.clone()
+}
+
 pub(super) fn is_valid_json_obj(s: &str) -> bool {
     let t = s.trim();
     t.starts_with('{') && t.ends_with('}')
@@ -463,15 +499,18 @@ pub(super) static CACHE_MRU_STATUS: OnceLock<Mutex<TtlCache<String>>> = OnceLock
 pub(super) static CACHE_LOWLAT_STATUS: OnceLock<Mutex<TtlCache<String>>> = OnceLock::new();
 pub(super) static CACHE_SQM_STATUS: OnceLock<Mutex<TtlCache<String>>> = OnceLock::new();
 
-fn clear_string_cache(cell: &OnceLock<Mutex<TtlCache<String>>>) {
+fn clear_cache<T>(cell: &OnceLock<Mutex<TtlCache<T>>>) {
     if let Some(mtx) = cell.get() {
         let mut g = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        g.generation = g.generation.wrapping_add(1);
+        g.refreshing = false;
         g.fetched_ms = 0;
         g.value = None;
     }
 }
 
 fn clear_wifi7_cache() {
+    clear_cache(&super::wireless::CACHE_WIFI_CLIENTS);
     let gen = CACHE_WIFI7_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     if let Some(mtx) = CACHE_WIFI7_STATUS.get() {
         let mut g = mtx.lock().unwrap_or_else(|e| e.into_inner());
@@ -485,19 +524,19 @@ fn clear_wifi7_cache() {
 pub fn invalidate_live_caches_for_pkg(pkg: &str) {
     match pkg {
         "sqm-npu" | "zte_sqm" | "zte_lowlat" => {
-            clear_string_cache(&CACHE_SQM_STATUS);
-            clear_string_cache(&CACHE_LOWLAT_STATUS);
-            clear_string_cache(&CACHE_NPU_STATUS);
+            clear_cache(&CACHE_SQM_STATUS);
+            clear_cache(&CACHE_LOWLAT_STATUS);
+            clear_cache(&CACHE_NPU_STATUS);
         }
         "wireless" | "zte_mesh" | "zmesh" | "prplmesh" | "zte_roam" => {
             clear_wifi7_cache();
-            clear_string_cache(&CACHE_MRU_STATUS);
-            clear_string_cache(&CACHE_NPU_STATUS);
-            clear_string_cache(&CACHE_PON_HOME);
+            clear_cache(&CACHE_MRU_STATUS);
+            clear_cache(&CACHE_NPU_STATUS);
+            clear_cache(&CACHE_PON_HOME);
         }
         "pon" | "zte_pon" | "network" => {
-            clear_string_cache(&CACHE_PON_HOME);
-            clear_string_cache(&CACHE_NPU_STATUS);
+            clear_cache(&CACHE_PON_HOME);
+            clear_cache(&CACHE_NPU_STATUS);
             super::network::invalidate_wan_selection_cache();
         }
         _ => {}
@@ -506,12 +545,12 @@ pub fn invalidate_live_caches_for_pkg(pkg: &str) {
 
 /// Immediately invalidate all live hardware string caches (e.g. after explicit state mutations).
 pub fn invalidate_all_live_caches() {
-    clear_string_cache(&CACHE_PON_HOME);
-    clear_string_cache(&CACHE_NPU_STATUS);
+    clear_cache(&CACHE_PON_HOME);
+    clear_cache(&CACHE_NPU_STATUS);
     clear_wifi7_cache();
-    clear_string_cache(&CACHE_MRU_STATUS);
-    clear_string_cache(&CACHE_LOWLAT_STATUS);
-    clear_string_cache(&CACHE_SQM_STATUS);
+    clear_cache(&CACHE_MRU_STATUS);
+    clear_cache(&CACHE_LOWLAT_STATUS);
+    clear_cache(&CACHE_SQM_STATUS);
     super::network::invalidate_wan_selection_cache();
     crate::domains_ops::invalidate_system_services_cache();
 }
@@ -656,6 +695,38 @@ mod tests {
     }
 
     #[test]
+    fn probe_does_not_lock_readers_or_publish_after_invalidation() {
+        use std::sync::{mpsc, Arc};
+        let cell = OnceLock::new();
+        let old = Arc::new("old");
+        let ttl = 3_000;
+        cached_probe(&cell, ttl, || Some(old.clone()));
+        let slot = cell.get().unwrap();
+        slot.lock().unwrap().fetched_ms = monotonic_ms().saturating_sub(ttl + 1);
+        let (started, ready) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let shared = &cell;
+            let slow = scope.spawn(move || {
+                cached_probe(shared, ttl, || {
+                    started.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(3)).unwrap();
+                    Some(Arc::new("invalidated"))
+                })
+            });
+            ready.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(slot.try_lock().is_ok(), "probe is running under the cache lock");
+            let hit = cached_probe(&cell, ttl, || panic!("duplicate probe")).unwrap();
+            assert!(Arc::ptr_eq(&old, &hit));
+            clear_cache(&cell);
+            let new = cached_probe(&cell, ttl, || Some(Arc::new("new"))).unwrap();
+            resume.send(()).unwrap();
+            assert!(Arc::ptr_eq(&new, &slow.join().unwrap().unwrap()));
+            assert!(Arc::ptr_eq(&new, &cached_probe(&cell, ttl, || None).unwrap()));
+        });
+    }
+
+    #[test]
     fn live_hw_cache_ttls_and_explicit_invalidation_reduce_overhead() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -682,7 +753,7 @@ mod tests {
         }
         assert_eq!(CALLS.load(Ordering::SeqCst), 1);
 
-        clear_string_cache(&TEST_CELL);
+        clear_cache(&TEST_CELL);
         let v3 = cached_string(&TEST_CELL, 60_000, mock_fetch).unwrap();
         assert_eq!(v3, "{\"seq\":2}");
         assert_eq!(CALLS.load(Ordering::SeqCst), 2);

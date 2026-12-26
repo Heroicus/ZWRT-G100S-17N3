@@ -33,6 +33,78 @@ use crate::snapshot::BoardCapabilities;
 use crate::wan_mode::{abort_net_tx, begin_net_tx};
 
 #[test]
+fn system_and_overview_keep_visible_ram_separate_from_dt_carveouts() {
+    use crate::snapshot::TruthSnapshot;
+    let root = tmp_dir("dt_memory");
+    let dt = root.join("sys/firmware/devicetree/base");
+    let pools = dt.join("reserved-memory");
+    fs::create_dir_all(root.join("proc")).unwrap();
+    fs::write(root.join("proc/meminfo"), "MemTotal: 398332 kB\nMemAvailable: 250864 kB\n").unwrap();
+    let snapshot = || TruthSnapshot::collect(Some(&root), 1, 5000, 1).to_json(0, 1);
+    let missing = snapshot();
+    assert!(missing.contains(r#""physical_kb":null"#));
+    assert!(missing.contains(r#""hw_reserved_kb":null"#));
+
+    let reg = |node: &Path, addr: u64, bytes: u64| {
+        fs::create_dir_all(node).unwrap();
+        fs::write(node.join("reg"), [addr.to_be_bytes(), bytes.to_be_bytes()].concat()).unwrap();
+    };
+    reg(&dt.join("memory@80000000"), 0x80000000, 512 << 20);
+    for (addr, bytes) in [(0x8f800000, 2 << 20), (0x93000000, 32 << 20),
+                          (0x95000000, 18 << 20), (0x9ff70000, 0x90000)] {
+        reg(&pools.join(format!("buffer@{addr:x}")), addr, bytes);
+    }
+    for (name, mib) in [("bmu", 19u64), ("se", 16), ("idm", 3)] {
+        fs::create_dir_all(pools.join(name)).unwrap();
+        fs::write(pools.join(name).join("size"), (mib << 20).to_be_bytes()).unwrap();
+    }
+    for dir in [&dt, &pools] {
+        for key in ["#address-cells", "#size-cells"] {
+            fs::write(dir.join(key), 2u32.to_be_bytes()).unwrap();
+        }
+    }
+    let json = snapshot();
+    for field in [r#""total_kb":398332"#, r#""available_kb":250864"#,
+                  r#""physical_kb":524288"#, r#""hw_reserved_kb":92736"#] {
+        assert!(json.contains(field), "{field}");
+    }
+    let general = resp_body(&handle_system_general_get(Some(&root), &BoardCapabilities::g100s_17n3()));
+    assert!(general.contains(r#""mem_physical_kib":524288"#));
+    assert!(general.contains(r#""mem_hw_reserved_kib":92736"#));
+    fs::remove_file(pools.join("buffer@95000000/reg")).unwrap();
+    assert!(snapshot().contains(r#""hw_reserved_kb":null"#));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn memory_layout_reads_proc_fallback_and_excludes_disabled_or_reusable_pools() {
+    use crate::live_hw::MemoryLayout;
+    let root = tmp_dir("dt_memory32");
+    let dt = root.join("proc/device-tree");
+    let pools = dt.join("reserved-memory");
+    for path in ["memory", "reserved-memory/woe", "reserved-memory/unused", "reserved-memory/cma"] {
+        fs::create_dir_all(dt.join(path)).unwrap();
+    }
+    for key in ["#address-cells", "#size-cells"] {
+        fs::write(dt.join(key), 1u32.to_be_bytes()).unwrap();
+    }
+    let cells = |vals: &[u32]| vals.iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<_>>();
+    fs::write(dt.join("memory/reg"), cells(&[0, 128 << 20, 0x10000000, 128 << 20])).unwrap();
+    fs::write(pools.join("woe/reg"), cells(&[0x10000000, 32 << 20])).unwrap();
+    fs::write(pools.join("woe/size"), cells(&[4 << 20])).unwrap();
+    fs::write(pools.join("unused/status"), b"disabled\0").unwrap();
+    fs::write(pools.join("cma/reusable"), []).unwrap();
+    let layout = MemoryLayout::detect(Some(&root), 200 << 10);
+    assert_eq!(layout.physical_kb, Some(256 << 10));
+    assert_eq!(layout.hw_reserved_kb, Some(32 << 10));
+    assert_eq!(MemoryLayout::detect(Some(&root), 240 << 10).hw_reserved_kb, None);
+    assert_eq!(MemoryLayout::detect(Some(&root), 300 << 10), MemoryLayout::default());
+    fs::write(pools.join("woe/reg"), [0; 7]).unwrap();
+    assert_eq!(MemoryLayout::detect(Some(&root), 0).hw_reserved_kb, None);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn system_services_rc_d_general_and_reset_work_in_isolated_sysroot() {
     let dir = tmp_dir("system_mutators");
     let sysroot = dir.join("sys");
@@ -75,6 +147,46 @@ fn system_services_rc_d_general_and_reset_work_in_isolated_sysroot() {
     assert_eq!(reset_ok.status, 202);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn panel_switch_roundtrips_native_uci_without_touching_individual_leds() {
+    let root = tmp_dir("panel_led");
+    fs::create_dir_all(root.join("etc/config")).unwrap();
+    let path = root.join("etc/config/system");
+    fs::write(&path, "config system\n\toption hostname 'G100'\n\nconfig led 'lan1'\n\toption sysfs 'green:lan1'\n\toption trigger 'netdev'\n\toption dev 'lan1'\n\toption mode 'link'\n").unwrap();
+    let board = BoardCapabilities::g100s_17n3();
+    let get = || resp_body(&handle_system_general_get(Some(&root), &board));
+    let post = |body, b: &BoardCapabilities| {
+        handle_system_general_post(&make_post("/api/system/general", body), &root, b, "led")
+    };
+    assert!(get().contains(r#""led_enabled":true"#));
+    let before = fs::read(&path).unwrap();
+    for body in [r#"{"action":"set_led"}"#, r#"{"action":"set_led","enabled":"false"}"#,
+        r#"{"action":"set_led","enabled":3}"#] {
+        assert_eq!(post(body, &board).status, 400);
+    }
+    let off = r#"{"action":"set_led","enabled":false,"hostname":"ignored"}"#;
+    assert_eq!(post(off, &BoardCapabilities::unknown_board()).status, 503);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    for _ in 0..2 {
+        let result = post(off, &board);
+        assert_eq!(result.status, 200, "{}", resp_body(&result));
+        assert!(resp_body(&result).contains(r#""applied_live":false"#));
+        assert!(get().contains(r#""led_enabled":false"#));
+        assert!(get().contains(r#""hostname":"G100""#));
+    }
+    assert_eq!(post(r#"{"hostname":"Saved"}"#, &board).status, 200);
+    assert!(get().contains(r#""led_enabled":false"#));
+    let on = post(r#"{"action":"set_led","enabled":true}"#, &BoardCapabilities::g100p_17n3_256m());
+    assert_eq!(on.status, 200);
+    assert!(get().contains(r#""led_enabled":true"#));
+    let doc = crate::infra::uci::UciDoc::parse(&fs::read_to_string(path).unwrap());
+    assert_eq!(doc.sections[0].get_option("leds_off"), Some("0"));
+    assert_eq!(doc.sections[0].get_option("hostname"), Some("Saved"));
+    assert_eq!(doc.sections[1].get_option("trigger"), Some("netdev"));
+    assert_eq!(doc.sections[1].get_option("mode"), Some("link"));
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

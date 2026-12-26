@@ -27,9 +27,9 @@ BOARD_REQUESTS = {
 }
 
 
-def make_paramtag(mac0: bytes, mac1: bytes) -> bytes:
+def make_paramtag(*tags: tuple[int, bytes]) -> bytes:
     body = bytearray(b"TAGH0201" + b"\x00" * 12)
-    for tag, mac in ((257, mac0), (258, mac1)):
+    for tag, mac in tags:
         body += struct.pack("<HHH", tag, len(mac), len(mac)) + mac
     return bytes(body)
 
@@ -141,7 +141,7 @@ logger() {{ echo "$*"; }}
             raw[0x04:0x0A] = bytes.fromhex("000c43000001")
             raw[0x0A:0x10] = bytes.fromhex("000c43000002")
             (root / "userspace.bin").write_bytes(raw)
-            (root / "ptag_paramtag").write_bytes(make_paramtag(mac0, mac1))
+            (root / "ptag_paramtag").write_bytes(make_paramtag((257, mac0), (258, mac1)))
 
             fake_core = root / "fake-zte-core"
             fake_core.write_text(
@@ -192,6 +192,23 @@ logger() {{ echo "$*"; }}
             mounts = (root / "mount.log").read_text().splitlines()
             self.assertTrue(any(" wlan " in m for m in mounts), mounts)
 
+    def test_alternate_5g_batch_and_primary_precedence(self):
+        base, band0, primary, alt = (bytes([2, 1, 2, 3, 4, n]) for n in (0, 1, 2, 4))
+        for tags, expected in (
+            ([(260, alt)], alt),
+            ([(260, alt), (258, primary)], primary),
+            ([(258, primary), (260, alt)], primary),
+            ([(260, b"\x01" * 6)], b"Z" * 6),
+            ([(260, bytes.fromhex("000c43000001"))], b"Z" * 6),
+        ):
+            with self.subTest(tags=tags), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "caldata").write_bytes(b"\x93\x79" + b"Z" * 7678)
+                (root / "wlan_paramtag").write_bytes(make_paramtag((256, base), (257, band0), *tags))
+                self._run_hotplug(root, "zte,g100s-17n3", REQ_17N3)
+                out = (root / "lib/firmware" / REQ_17N3).read_bytes()
+                self.assertEqual(out[4:16], band0 + expected)
+
     def test_short_legacy_caldata_bin_falls_through_to_zte_core(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -220,7 +237,15 @@ logger() {{ echo "$*"; }}
                     "ZTE_WLAN_CALDATA_BIN": str(legacy_bin),
                     "ZTE_CORE_BIN": str(fake_core),
                 },
+                mount_shim="""
+wc() { echo wc >> counts; command wc "$@"; }
+hexdump() { echo hexdump >> counts; command hexdump "$@"; }
+dirname() { echo dirname >> counts; command dirname "$@"; }
+mount() { echo "$*" >> mount.log; return 1; }
+""",
             )
+            # One length check per extractor; only the full image needs magic + MAC reads.
+            self.assertEqual((root / "counts").read_text().splitlines(), ["wc", "wc", "hexdump", "hexdump"])
             dst = root / "lib/firmware" / REQ_17N6
             self.assertEqual(dst.read_bytes(), full_7680)
             self.assertIn("userspace", result)

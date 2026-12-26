@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.3 Network Interfaces, Devices/Ports & IPv6 Console — Top 3 Tabs & Compact Aligned Tables
+// FerroOS 6.1.0 Dual-stack network interfaces and device ports
 
+import { readout } from '../../lib/readout.js';
+import { createCircuitPanel } from '../../lib/workbench.js';
 import {
   h, createAutoRefresh, isUserBusyIn, preserveUiState, fmtBytes, fmtDuration, renderAlert, renderBadge, renderButton, renderCard,
   renderDataTable, renderField, renderPasswordToggle, renderSelect, renderStatTile, renderSwitchRow,
@@ -8,12 +10,12 @@ import {
 import { normalizeTxPayload, isTxPending } from '../../lib/api.js';
 import {
   ALL_SFP_MODES, IPV4_RE, SFP_CORE_MODES, SFP_EXPERT_MODES, WAN_WRITE_TIMEOUT_MS,
-  clearEl, fmtIpv4, fmtList, inRange, mkActionFoot, mkChoice, mkHead, mkIn,
+  clearEl, fmtIpv4, inRange, isDialWanLine, mkActionFoot, mkChoice, mkHead, mkIn,
   normMac, openConfirmModal, openDialLogModal, parseErrors, parseList,
   renderErrorBox, validUnicastMac,
 } from './common.js';
 
-const SUB_TABS = [['interfaces', '逻辑接口'], ['devices', '设备与端口'], ['ipv6', 'IPv6 与全局']];
+const SUB_TABS = [['interfaces', '逻辑接口'], ['devices', '设备与端口']];
 const PROTOS = [['static', '静态地址'], ['dhcp', 'DHCP 客户端'], ['pppoe', 'PPPoE 拨号'], ['dhcpv6', 'DHCPv6 客户端'], ['none', '不配置协议']];
 const PROTO_LBL = { static: '静态地址', dhcp: '动态 DHCP', pppoe: 'PPPoE 拨号', dhcpv6: 'DHCPv6', none: '二层直通', wireguard: 'WireGuard', gre: 'GRE', vxlan: 'VXLAN' };
 const KNOWN_ZONES = [
@@ -33,6 +35,9 @@ const DYNAMIC_WIFI_RE = /^(phy\d+-ap\d+|wlan\d+)/i;
 const EXCLUDED_PORT_RE = /^(lo|pppoe-|phy\d+-ap|wlan\d+|zte_pon_|zte_iptv_|br-pon-|br-wan-bridge|br-iptv|pon(?:$|\.)|fttr|zx201_conduit)/i;
 const MANAGED_IFACE_RE = /^zte_pon_|^zx201_conduit$|^wan_bridge$/i;
 const isManagedIface = (iface) => Boolean(iface && (iface.managed === true || MANAGED_IFACE_RE.test(String(iface.name || ''))));
+// Mirror the configured lines in handle_wan_multiwan; unrelated VPNs and runtime companions stay here.
+const isLine = (iface) => String(iface?.name || '').startsWith('wan') && !iface.dynamic && !isManagedIface(iface)
+  && isDialWanLine(iface) && ['pppoe', 'dhcp', 'static'].includes(iface.proto);
 const isProtectedIface = (iface) => Boolean(iface && (iface.protected === true || iface.name === 'lan' || iface.name === 'loopback'));
 const utf8Len = (s) => (typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(String(s)).length : String(s).length);
 const asBool = (v) => v === true || v === '1' || v === 1;
@@ -179,6 +184,7 @@ export function normalizeDevices(data) {
       section: d.section || '', type: dtype,
       ports: runPorts.length ? runPorts : cfgPorts,
       configured_ports: cfgPorts,
+      explicitBridgePorts: dtype === 'bridge' && d.configured_ports != null ? cfgPorts : [],
       runtime_ports: runPorts,
       ifname: String(d.ifname || '').trim(),
       vid: d.vid != null && d.vid !== '' ? Number(d.vid) : null,
@@ -268,23 +274,23 @@ function mkDraft(i, isCreate) {
   };
 }
 
-function renderProtoFields(d, dis) {
+function renderProtoFields(d, dis, line = false) {
   const box = h('div', { class: 'stack', style: { gap: '12px' } });
   if (d.proto === 'static') {
     box.appendChild(h('div', { class: 'form-grid' },
-      renderField('IPv4 地址', mkBindIn(d.ipaddr, '192.168.100.1', dis, (v) => { d.ipaddr = v.trim(); })),
-      renderField('子网掩码', mkBindIn(d.netmask, '255.255.255.0', dis, (v) => { d.netmask = v.trim(); })),
-      renderField('IPv4 网关', mkBindIn(d.gateway, '可选', dis, (v) => { d.gateway = v.trim(); })),
+      line ? null : renderField('IPv4 地址', mkBindIn(d.ipaddr, '192.168.100.1', dis, (v) => { d.ipaddr = v.trim(); })),
+      line ? null : renderField('子网掩码', mkBindIn(d.netmask, '255.255.255.0', dis, (v) => { d.netmask = v.trim(); })),
+      line ? null : renderField('IPv4 网关', mkBindIn(d.gateway, '可选', dis, (v) => { d.gateway = v.trim(); })),
       renderField('IPv6 前缀分配长度', mkBindIn(d.ip6assign, '60', dis, (v) => { d.ip6assign = v.trim(); }))));
   } else if (d.proto === 'pppoe') {
-    const pw = h('input', { type: 'password', class: 'input mono', value: d.password, placeholder: d.isCreate ? '宽带密码' : '留空不变', disabled: dis, onInput: () => { d.password = pw.value; } });
+    const pw = line ? null : h('input', { type: 'password', class: 'input mono', value: d.password, placeholder: d.isCreate ? '宽带密码' : '留空不变', disabled: dis, onInput: () => { d.password = pw.value; } });
     box.appendChild(h('div', { class: 'form-grid' },
-      renderField('宽带账号', mkBindIn(d.username, '宽带账号', dis, (v) => { d.username = v.trim(); })),
-      renderField('宽带密码', h('div', { class: 'input-action-row' }, pw, renderPasswordToggle(pw, 'btn btn-sm'))),
+      line ? null : renderField('宽带账号', mkBindIn(d.username, '宽带账号', dis, (v) => { d.username = v.trim(); })),
+      line ? null : renderField('宽带密码', h('div', { class: 'input-action-row' }, pw, renderPasswordToggle(pw, 'btn btn-sm'))),
       renderField('服务名 (Service)', mkBindIn(d.service, '可选', dis, (v) => { d.service = v.trim(); })),
       renderField('集中器名 (AC)', mkBindIn(d.ac, '可选', dis, (v) => { d.ac = v.trim(); })),
-      renderField('IPv6 双栈获取', mkSel(PPPOE_V6, d.ipv6 || 'auto', dis, (v) => { d.ipv6 = v; })),
-      renderField('链路保活', mkBindIn(d.keepalive, '6 30', dis, (v) => { d.keepalive = v.trim(); })),
+      line ? null : renderField('IPv6 双栈获取', mkSel(PPPOE_V6, d.ipv6 || 'auto', dis, (v) => { d.ipv6 = v; })),
+      line ? null : renderField('链路保活', mkBindIn(d.keepalive, '6 30', dis, (v) => { d.keepalive = v.trim(); })),
       renderField('拨号扩展参数', mkBindIn(d.pppd_options, '如 mru 1492', dis, (v) => { d.pppd_options = v.trim(); }))));
     box.appendChild(mkSw('设为默认外网网关', '自动加入系统主默认路由表', d.defaultroute, (v) => { d.defaultroute = v; }, dis));
   } else if (d.proto === 'dhcp') {
@@ -300,20 +306,21 @@ function renderProtoFields(d, dis) {
   return box;
 }
 
-function validateDraft(d, existing) {
+function validateDraft(d, existing, line = false) {
   if (d.isCreate) {
     if (!d.name || !NAME_RE.test(d.name)) return '接口名须以字母开头，仅含字母/数字/下划线（≤15 字符）';
     if (existing.includes(d.name.toLowerCase())) return `接口「${d.name}」已存在`;
+    if (isLine(d)) return '请在「多线与分流 → 上网模式与拨号」中新增宽带线路';
   }
-  if (d.proto === 'static') {
+  if (!line && d.proto === 'static') {
     if (!IPV4_RE.test(d.ipaddr)) return '静态模式须填写有效 IPv4 地址';
     if (d.netmask && !IPV4_RE.test(d.netmask)) return '子网掩码无效';
     if (d.gateway && !IPV4_RE.test(d.gateway)) return '网关无效';
   }
-  if (d.proto === 'pppoe' && !d.username) return 'PPPoE 拨号须填写宽带账号';
-  if (d.proto === 'pppoe' && d.keepalive && !KA_RE.test(d.keepalive)) return '保活格式无效（如 "6 30"）';
+  if (!line && d.proto === 'pppoe' && !d.username) return 'PPPoE 拨号须填写宽带账号';
+  if (!line && d.proto === 'pppoe' && d.keepalive && !KA_RE.test(d.keepalive)) return '保活格式无效（如 "6 30"）';
   if (d.mtu !== '' && !inRange(d.mtu, 576, 9000)) return 'MTU 须为 576–9000';
-  if (d.metric !== '' && !inRange(d.metric, 0, 65535)) return '跃点数须为 0–65535';
+  if (!line && d.metric !== '' && !inRange(d.metric, 0, 65535)) return '跃点数须为 0–65535';
   if (d.macaddr && !validUnicastMac(normMac(d.macaddr))) return 'MAC 须为非零单播地址';
   if (d.useCustomDns) for (const t of parseList(d.dns)) if (!IPV4_RE.test(t) && !t.includes(':')) return `DNS 无效：${t}`;
   return null;
@@ -330,6 +337,17 @@ function buildPayload(action, d) {
   else if (d.proto === 'dhcp') Object.assign(p, { hostname: d.hostname || '', defaultroute: Boolean(d.defaultroute) });
   else if (d.proto === 'dhcpv6') Object.assign(p, { reqaddress: d.reqaddress || 'try', reqprefix: d.reqprefix || 'auto' });
   return p;
+}
+
+// Both endpoints use interfaces_set.rs: absent fields are preserved, empty strings clear options.
+function lineAdvancedPayload(d, initial) {
+  const now = buildPayload('save', d), before = buildPayload('save', initial);
+  const patch = { action: 'save', name: d.name };
+  for (const key of ['auto', 'disabled', 'zone', 'mtu', 'macaddr', 'dns', 'peerdns', 'ip6assign',
+    'defaultroute', 'hostname', 'service', 'ac', 'pppd_options']) {
+    if (key in now && JSON.stringify(now[key]) !== JSON.stringify(before[key])) patch[key] = now[key];
+  }
+  return patch;
 }
 
 const devOptsOf = (devs, ifaces, cur) => [...new Set([...devs.map((d) => d.name), ...candidatePhysicalPorts(devs), '@wan', ...(ifaces || []).flatMap((i) => [i.config_device, i.device]), cur])].filter((x) => x && x !== 'lo');
@@ -359,17 +377,21 @@ function notifyDeviceTxResult(ctx, res, okMsg) {
 
 function openEditModal(ctx, iface, data, devices, onReload) {
   const dis = ctx.api.isReplayMode(), d = mkDraft(iface, false), zones = buildZones(data.zones, d.zone);
+  const line = isLine(iface);
+  const initial = { ...d };
   const oldIp = String(iface.ipaddr || '').trim();
-  let tab = 'general';
+  let tab = line ? 'advanced' : 'general';
   const tabBar = h('div', { class: 'subtabs' }), errHost = h('div', null), bodyHost = h('div', { class: 'stack', style: { gap: '14px' } });
-  const tabs = [['general', '常规设置'], ['advanced', '高级与 DNS'], ['firewall', '防火墙区域']];
+  const tabs = line
+    ? [['advanced', 'MTU 与 DNS'], ['general', `${d.proto.toUpperCase()} 高级`], ['firewall', '防火墙区域']]
+    : [['general', '常规设置'], ['advanced', '高级与 DNS'], ['firewall', '防火墙区域']];
 
   const drawTabs = () => { clearEl(tabBar); for (const [id, l] of tabs) tabBar.appendChild(h('button', { type: 'button', class: `subtab${tab === id ? ' active' : ''}`, onClick: () => { tab = id; drawTabs(); drawBody(); } }, l)); };
   const drawBody = () => {
     clearEl(bodyHost);
     if (tab === 'general') {
-      const pb = h('div', null), drawP = () => { clearEl(pb); pb.appendChild(renderProtoFields(d, dis)); };
-      bodyHost.appendChild(h('div', { class: 'form-grid' },
+      const pb = h('div', null), drawP = () => { clearEl(pb); pb.appendChild(renderProtoFields(d, dis, line)); };
+      if (!line) bodyHost.appendChild(h('div', { class: 'form-grid' },
         renderField('连接协议', mkSel(PROTOS, d.proto, dis, (v) => { d.proto = v; if (v === 'static' && !d.netmask) d.netmask = '255.255.255.0'; drawP(); })),
         renderField('绑定设备', mkDevPicker(devOptsOf(devices, data.interfaces, d.device), d.device, (v) => { d.device = v; }, dis))));
       drawP();
@@ -388,7 +410,7 @@ function openEditModal(ctx, iface, data, devices, onReload) {
       };
       bodyHost.appendChild(h('div', { class: 'form-grid' },
         renderField('最大传输单元 (MTU)', mkBindIn(d.mtu, d.proto === 'pppoe' ? '1492' : '1500', dis, (v) => { d.mtu = v.trim(); }, { type: 'number', min: 576, max: 9000 }), '576–9000，留空使用默认'),
-        renderField('路由跃点 (Metric)', mkBindIn(d.metric, '默认 0', dis, (v) => { d.metric = v.trim(); }, { type: 'number', min: 0, max: 65535 })),
+        line ? null : renderField('路由跃点 (Metric)', mkBindIn(d.metric, '默认 0', dis, (v) => { d.metric = v.trim(); }, { type: 'number', min: 0, max: 65535 })),
         renderField('自定义克隆 MAC', mkBindIn(d.macaddr, '留空使用出厂 MAC', dis, (v) => { d.macaddr = v.trim().toUpperCase(); }))));
       bodyHost.appendChild(mkSw('使用自定义静态 DNS', '默认自动采用上游下发 DNS', d.useCustomDns, (v) => { d.useCustomDns = v; if (!v) d.peerdns = true; else if (!d.hadCustomDns) d.peerdns = false; drawDns(); }, dis));
       drawDns();
@@ -404,15 +426,20 @@ function openEditModal(ctx, iface, data, devices, onReload) {
   };
   drawTabs(); drawBody();
 
-  ctx.store.openModal(`编辑接口 · ${iface.name.toUpperCase()}`, h('div', { class: 'stack', style: { gap: '14px' } }, tabBar, errHost, bodyHost),
+  ctx.store.openModal(`${line ? '高级配置' : '编辑接口'} · ${iface.name.toUpperCase()}`, h('div', { class: 'stack', style: { gap: '14px' } }, tabBar, errHost, bodyHost),
     mkActionFoot(ctx, {
       label: '保存并应用', dis, errHost, errTitle: '保存接口失败',
       run: async () => {
-        const ve = validateDraft(d, []);
+        const ve = validateDraft(d, [], line);
         if (ve) { errHost.appendChild(renderAlert('warn', '校验未通过', ve)); return false; }
         const zoneConfirm = confirmLanZoneEscalation(d);
         if (zoneConfirm === false) return false;
-        const payload = buildPayload('save', d);
+        const payload = line ? lineAdvancedPayload(d, initial) : buildPayload('save', d);
+        if (line && Object.keys(payload).length === 2) {
+          ctx.store.closeModal();
+          await onReload();
+          return;
+        }
         if (zoneConfirm === true) payload.confirm_zone_change = true;
         const res = await ctx.api.post('/api/wan/interfaces', payload, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
         if (res?.ok === false || res?.error) throw new Error(res.message || res.error || '保存接口失败');
@@ -451,12 +478,21 @@ function openCreateModal(ctx, data, devices, onReload) {
   const dis = ctx.api.isReplayMode(), d = mkDraft(null, true), zones = buildZones(data.zones, d.zone);
   const existing = (data.interfaces || []).map((i) => String(i.name || '').toLowerCase());
   const errHost = h('div', null), pb = h('div', null);
-  const drawP = () => { clearEl(pb); pb.appendChild(renderProtoFields(d, dis)); };
+  const drawP = () => {
+    clearEl(pb);
+    pb.appendChild(isLine(d)
+      ? renderAlert('info', '宽带线路', '请在「多线与分流 → 上网模式与拨号」中新增宽带线路。')
+      : renderProtoFields(d, dis));
+  };
   drawP();
 
   ctx.store.openModal('添加新逻辑接口', h('div', { class: 'stack', style: { gap: '14px' } }, errHost,
     h('div', { class: 'form-grid' },
-      renderField('接口名称', mkBindIn('', 'wan2 / iptv / guest', dis, (v) => { d.name = v.trim(); })),
+      renderField('接口名称', mkBindIn('', 'iptv / guest', dis, (v) => {
+        const wasLine = isLine(d);
+        d.name = v.trim();
+        if (wasLine !== isLine(d)) drawP();
+      })),
       renderField('连接协议', mkSel(PROTOS, d.proto, dis, (v) => { d.proto = v; drawP(); })),
       renderField('绑定设备', mkDevPicker(devOptsOf(devices, data.interfaces, ''), d.device, (v) => { d.device = v; }, dis)),
       renderField('防火墙区域', mkSel(zones.map((z) => [z.id, z.title]), d.zone, dis, (v) => { d.zone = v; }))),
@@ -487,6 +523,14 @@ function openDeviceModal(ctx, { mode = 'edit', dev = null, allDevs = [], onReloa
   const lockVlanFilter = isMgmtBridge && !dev.vlan_filtering;
   const initCfgPorts = isCreate ? [] : (Array.isArray(dev.configured_ports) ? dev.configured_ports : []).filter((p) => !DYNAMIC_WIFI_RE.test(p));
   const selP = new Set(initCfgPorts);
+  const otherBridges = new Map();
+  for (const bridge of allDevs) {
+    if (bridge.type !== 'bridge' || bridge.name === dev?.name) continue;
+    for (const port of bridge.explicitBridgePorts || []) {
+      if (!otherBridges.has(port)) otherBridges.set(port, []);
+      otherBridges.get(port).push(bridge.name);
+    }
+  }
   const getParentCands = (t = d.type) => parentDeviceCandidates(allDevs, isCreate ? '' : dev.name, t);
   const initParent = isCreate ? (getParentCands(baseType)[0] || '') : (dev.ifname || '');
   const initMtu = !isCreate && dev.mtu != null ? String(dev.mtu) : '';
@@ -537,6 +581,12 @@ function openDeviceModal(ctx, { mode = 'edit', dev = null, allDevs = [], onReloa
 
   const checkSafe = () => {
     clearEl(warnHost);
+    if (d.type === 'bridge') {
+      const selected = [...new Set([...selP, ...parseList(d.extra)])];
+      const conflicts = selected.filter(port => otherBridges.has(port));
+      if (conflicts.length) warnHost.appendChild(renderAlert('warn', '端口已有网桥归属',
+        conflicts.map(port => port + ' → ' + otherBridges.get(port).join('、')).join('；') + '。同一端口不能同时加入两个网桥。'));
+    }
     if (isMgmtBridge) {
       const m = [...new Set([...selP, ...parseList(d.extra)])];
       if (!m.length) warnHost.appendChild(renderAlert('danger', `禁止清空 ${dev.name}`, '至少须保留 1 个有效端口以防管理后台失联。'));
@@ -562,6 +612,9 @@ function openDeviceModal(ctx, { mode = 'edit', dev = null, allDevs = [], onReloa
             }))
           : h('div', { class: 'empty-box' }, '未检测到可用物理网卡，可在下方手动补充或启用空网桥。')
       ));
+      const owners = cands.filter(p => otherBridges.has(p));
+      if (owners.length) dynHost.appendChild(h('div', { class: 'hint wan-bridge-owners' },
+        '已配置的网桥成员：' + owners.map(p => p + ' → ' + otherBridges.get(p).join('、')).join('；')));
       dynHost.appendChild(renderField('附加成员端口', mkBindIn(d.extra, '可选，空格分隔如 eth1.10', dis, (v) => { d.extra = v; checkSafe(); })));
       dynHost.appendChild(mkSw('启用生成树防环路 (STP)', '防止多交换机互联二层环路风暴', d.stp, (v) => { d.stp = v; }, dis));
       dynHost.appendChild(mkSw('IGMP 组播侦听', '优化局域网组播流媒体转发', d.igmp_snooping, (v) => { d.igmp_snooping = v; }, dis));
@@ -740,16 +793,53 @@ function openDeleteDeviceModal(ctx, dev, onReload) {
 const portStrip = (ports, devMap) => h('div', { class: 'iface-port-strip' },
   ...ports.map((p) => { const d = devMap.get(p), u = d && (d.carrier === true || String(d.operstate || '').toLowerCase() === 'up'); return h('span', { class: `iface-mini-port mono t-micro${u ? ' up' : ''}`, title: p }, fmtPort(p)); }));
 
-function renderIfaceRow(ctx, iface, data, devs, devMap, onReload) {
+// A prefix assignment on a LAN is not proof of upstream prefix delegation.
+// Both endpoints combine ipv6-prefix and ipv6-prefix-assignment into ipv6_pd.
+function validV6(value, prefix) {
+  const m = /^([\da-f:]+)(?:\/(\d{1,3}))?$/i.exec(value);
+  if (!m || !m[1].includes(':') || (prefix && !m[2]) || (m[2] && !inRange(m[2], prefix ? 1 : 0, 128))) return false;
+  try {
+    const literal = new URL('http://[' + m[1] + ']/').hostname;
+    return literal !== '[::]' && literal !== '[::1]' && !/^\[ff/i.test(literal) && !(prefix && /^\[fe[89ab]/i.test(literal));
+  } catch { return false; }
+}
+
+function dualStackRows(data, v6) {
+  const live = new Map(), supplement = new Map();
+  for (const row of data.interfaces || []) if (row?.name && row.name !== 'loopback') live.set(row.name, row);
+  for (const row of v6?.interfaces || []) if (row?.name && row.name !== 'loopback') supplement.set(row.name, row);
+  return [...new Set([...live.keys(), ...supplement.keys()])].map(name => {
+    const current = live.get(name), extra = supplement.get(name);
+    const row = current || extra;
+    // An explicit empty value in the live snapshot clears stale secondary data.
+    const address = parseList(row.ipv6addr ?? extra?.ipv6addr).filter(a => validV6(a, false));
+    const source = row.ipv6_pd != null || row.ipv6_prefixes != null ? row : extra;
+    const prefixes = [...new Set([...parseList(source?.ipv6_prefixes), ...parseList(source?.ipv6_pd)])]
+      .filter(p => validV6(p, true));
+    const lan = name === 'lan' || row.zone === 'lan';
+    const client = (row.proto || extra?.proto) === 'dhcpv6';
+    const upstream = !lan && (client || row.zone === 'wan' || name === 'wan');
+    const pd = upstream && prefixes.length > 0 && row.up !== false && !asBool(row.disabled);
+    const req = String(row.reqprefix ?? extra?.reqprefix ?? '');
+    const assign = String(row.ip6assign ?? extra?.ip6assign ?? '');
+    const policy = [];
+    if (req && upstream) policy.push('请求 ' + (req === 'auto' ? '自动' : req === 'no' ? '关闭' : /^\d+$/.test(req) ? '/' + req : req));
+    if (assign && !upstream) policy.push('内网分配 /' + assign);
+    const status = { address, prefixes, pd, lan, upstream, policy: policy.join(' · ') };
+    return { ...row, v6Status: status, v6Only: !current };
+  });
+}
+
+function renderIfaceRow(ctx, iface, data, devs, devMap, onReload, legacyV6) {
   const dis = ctx.api.isReplayMode(), up = isUp(iface), off = iface.disabled === true || iface.disabled === '1';
   const pend = iface.pending === true || iface.pending === '1', errs = parseErrors(iface.errors), zm = zoneMeta(iface.zone);
   const protoLow = String(iface.proto || '').toLowerCase(), isPpp = protoLow === 'pppoe', core = iface.name === 'lan' || iface.name === 'wan';
-  const managedIface = isManagedIface(iface);
+  const managedIface = isManagedIface(iface), line = isLine(iface);
   const protectedIface = isProtectedIface(iface);
   const isCritical = managedIface || protectedIface || ['lan', 'loopback', 'wan_bridge', 'zx201_conduit'].includes(iface.name) || /^zte_pon_/i.test(String(iface.name || ''));
   const bp = parseList(iface.bridge_ports).length ? parseList(iface.bridge_ports) : (devMap.get(iface.config_device || iface.device)?.ports || []);
   const devLbl = iface.device || iface.config_device || iface.name, cfgLbl = iface.config_device && iface.config_device !== devLbl ? iface.config_device : '';
-  const [stTone, stTxt] = off ? ['warn', '已停用'] : up ? ['ok', '已连接'] : errs.length ? ['danger', isPpp ? '拨号异常' : '异常'] : pend ? ['info', isPpp ? '拨号中…' : '连接中…'] : iface.carrier === true ? ['warn', '物理连通 · 待拨号'] : ['muted', '未连接'];
+  const [stTone, stTxt] = iface.v6Only && iface.up == null ? ['muted', '状态未上报'] : off ? ['warn', '已停用'] : up ? ['ok', '已连接'] : errs.length ? ['danger', isPpp ? '拨号异常' : '异常'] : pend ? ['info', isPpp ? '拨号中…' : '连接中…'] : iface.carrier === true ? ['warn', '物理连通 · 待拨号'] : ['muted', '未连接'];
 
   let busy = false, rowEl = null;
   const pAct = isPpp ? 'redial' : 'restart', tAct = up && !off ? 'stop' : 'start';
@@ -788,21 +878,32 @@ function renderIfaceRow(ctx, iface, data, devs, devMap, onReload) {
     } catch (e) { ctx.store.toast(`失败：${e?.message || e}`, 'danger'); b.textContent = old; pBtn.disabled = tBtn.disabled = dis; busy = false; }
   }
 
-  const v4 = fmtIpv4(iface.ipaddr, iface.netmask), v6 = fmtList(iface.ipv6addr), pd = fmtList(iface.ipv6_pd);
+  const v4 = fmtIpv4(iface.ipaddr, iface.netmask);
+  const { address, prefixes, pd, lan, upstream, policy } = iface.v6Status;
   const addrLines = [];
-  if (v4) addrLines.push(h('div', { class: 'mono', style: { fontWeight: '600' } }, `${v4}${iface.gateway ? ` · 网关 ${iface.gateway}` : ''}`));
-  if (v6) addrLines.push(h('div', { class: 'mono t-caption t-muted wan-break' }, v6));
-  if (pd) addrLines.push(h('div', { class: 'row', style: { gap: '4px' } }, renderBadge('info', `PD ${pd}`)));
-  if (!addrLines.length) addrLines.push(h('span', { class: 'hint' }, protoLow === 'none' ? '二层桥接 / 无地址' : '等待分配地址'));
+  const addr = (label, value, tone = '') => addrLines.push(h('div', { class: 'wan-addr-line ' + tone },
+    h('span', { class: 't-caption t-muted' }, label), h('span', { class: 'mono wan-break' }, value)));
+  if (v4) addr('IPv4', v4);
+  if (iface.gateway) addr('网关', iface.gateway);
+  if (address.length) addr('IPv6', address.join(', '));
+  if (prefixes.length) addr(pd ? 'PD' : lan ? '内网前缀' : '前缀', prefixes.join(', '), pd ? 'wan-pd' : '');
+  if (!addrLines.length) addrLines.push(h('span', { class: 'hint' }, protoLow === 'none' ? '二层桥接 / 无地址' : '地址未上报'));
+  const note = [upstream && !pd && (address.length || policy || protoLow === 'dhcpv6') ? 'PD 未确认' : '', policy].filter(Boolean);
+  if (note.length) addrLines.push(h('span', { class: 'hint wan-break' }, note.join(' · ')));
   if (errs.length) addrLines.push(h('div', { class: 't-caption t-danger' }, errs.map((e) => e.label || e.text).join(' · ')));
 
-  const ops = h('div', { class: 'row', style: { justifyContent: 'flex-end', gap: '6px', flexWrap: 'wrap' } },
+  const traffic = iface.rx_bytes == null && iface.tx_bytes == null ? '--' : `↓${fmtBytes(iface.rx_bytes)} / ↑${fmtBytes(iface.tx_bytes)}`;
+  const ops = iface.v6Only ? renderBadge('muted', '仅 IPv6 状态')
+    : legacyV6 ? (managedIface ? renderBadge('muted', '受托管') : line ? h('span', { class: 'hint' }, '由宽带线路管理')
+      : renderButton('编辑', 'btn-primary', () => openEditModal(ctx, iface, data, devs, onReload), { disabled: dis }))
+    : h('div', { class: 'row', style: { justifyContent: 'flex-end', gap: '6px', flexWrap: 'wrap' } },
     iface.name === 'lan' ? renderButton('局域网设置 →', '', () => ctx.store.navigate('services/lan')) : null,
-    !isCritical ? pBtn : null,
-    managedIface ? renderBadge('muted', '受托管') : !(protectedIface && tAct === 'stop') ? tBtn : null,
-    isPpp ? renderButton('拨号日志', '', () => openDialLogModal(ctx, iface.name)) : null,
-    !managedIface ? renderButton('编辑', 'btn-primary', () => openEditModal(ctx, iface, data, devs, onReload), { disabled: dis }) : null,
-    !managedIface && !core && !protectedIface ? renderButton('删除', 'btn-danger', () => openConfirmModal(ctx, {
+    !isCritical && !line ? pBtn : null,
+    managedIface ? renderBadge('muted', '受托管') : !line && !(protectedIface && tAct === 'stop') ? tBtn : null,
+    isPpp && !line ? renderButton('拨号日志', '', () => openDialLogModal(ctx, iface.name)) : null,
+    !managedIface ? renderButton('编辑', 'btn-primary', () => openEditModal(ctx, iface, data, devs, onReload),
+      { disabled: dis, title: line ? '高级配置：MTU、DNS、协议扩展与防火墙' : null }) : null,
+    !line && !managedIface && !core && !protectedIface ? renderButton('删除', 'btn-danger', () => openConfirmModal(ctx, {
       title: `删除接口 · ${iface.name.toUpperCase()}`, summary: `确认删除「${iface.name.toUpperCase()}」？`, detail: '删除后将重载网络服务。', confirmLabel: '确认删除', danger: true,
       onConfirm: async () => { try { await ctx.api.post('/api/wan/interfaces', { action: 'delete', name: iface.name }, { timeoutMs: WAN_WRITE_TIMEOUT_MS }); ctx.store.toast(`已删除 ${iface.name.toUpperCase()}`, 'ok'); await onReload(); } catch (e) { ctx.store.toast(`删除失败：${e?.message || e}`, 'danger'); } },
     }), { disabled: dis }) : null);
@@ -813,7 +914,8 @@ function renderIfaceRow(ctx, iface, data, devs, devMap, onReload) {
         h('div', { class: 'row', style: { gap: '6px', flexWrap: 'wrap' } },
           h('strong', { class: 'mono t-sub' }, iface.name.toUpperCase()),
           renderBadge(zm.tone, zm.short)),
-        h('span', { class: 't-caption t-muted' }, PROTO_LBL[iface.proto] || iface.proto || '无协议'))),
+        h('span', { class: 't-caption t-muted' }, PROTO_LBL[iface.proto] || iface.proto || '无协议'),
+        line ? h('span', { class: 'hint' }, '仅高级配置') : null)),
     h('td', { 'data-label': '设备与网口' },
       h('div', { class: 'stack', style: { gap: '4px' } },
         h('span', { class: 'mono t-body' }, cfgLbl ? `${devLbl} (${cfgLbl})` : devLbl),
@@ -822,14 +924,14 @@ function renderIfaceRow(ctx, iface, data, devs, devMap, onReload) {
     h('td', { 'data-label': '状态' },
       h('div', { class: 'stack', style: { gap: '3px', alignItems: 'flex-start' } },
         renderBadge(stTone, stTxt, true),
-        Number(iface.uptime || 0) > 0 ? h('span', { class: 'mono t-micro t-muted' }, fmtDuration(iface.uptime)) : null)),
-    h('td', { class: 'mono', 'data-label': '收发流量' },
-      iface.rx_bytes == null && iface.tx_bytes == null ? '--' : `↓${fmtBytes(iface.rx_bytes)} / ↑${fmtBytes(iface.tx_bytes)}`),
+        Number(iface.uptime || 0) > 0 ? h('span', { class: 'mono t-micro t-muted' }, fmtDuration(iface.uptime)) : null,
+        legacyV6 ? h('span', { class: 'mono t-micro t-muted' }, traffic) : null)),
+    legacyV6 ? null : h('td', { class: 'mono', 'data-label': '收发流量' }, traffic),
     h('td', { class: 'ta-right', 'data-label': '操作' }, ops));
   return rowEl;
 }
 
-function renderLogicalInterfacesSection(ctx, ifaces, data, devs, devMap, onReload) {
+function renderLogicalInterfacesSection(ctx, ifaces, data, devs, devMap, onReload, legacyV6) {
   const dis = ctx.api.isReplayMode();
   const upCnt = ifaces.filter(isUp).length;
   const lanIf = ifaces.find((i) => i.name === 'lan');
@@ -838,7 +940,7 @@ function renderLogicalInterfacesSection(ctx, ifaces, data, devs, devMap, onReloa
 
   const summary = h('div', { class: 'flat-metrics-4 stat-grid' },
     renderStatTile('逻辑接口在线', `${upCnt} / ${ifaces.length}`, '含内外网接口与系统专网通道', upCnt > 0 ? 'ok' : 'neutral'),
-    renderStatTile('局域网网关 (LAN)', lanIf?.ipaddr || '192.168.10.1', lanIf?.device ? `绑定网桥 ${lanIf.device}` : '内网管理与终端接入', 'ok'),
+    renderStatTile('局域网网关 (LAN)', lanIf?.ipaddr || '--', lanIf?.device ? `绑定网桥 ${lanIf.device}` : '内网管理与终端接入', lanIf?.ipaddr && isUp(lanIf) ? 'ok' : 'neutral'),
     renderStatTile('主广域网出口 (WAN)', wanIf?.ipaddr || (wanIf ? (PROTO_LBL[wanIf.proto] || wanIf.proto) : '--'), wanIf?.device ? `上联设备 ${wanIf.device}` : '支持双栈与多拨', wanIf && isUp(wanIf) ? 'info' : 'neutral'),
     renderStatTile('底层设备与网桥', `${devs.length} 个`, `${brCnt} 个二层网桥已配置`, 'info'));
 
@@ -848,11 +950,11 @@ function renderLogicalInterfacesSection(ctx, ifaces, data, devs, devMap, onReloa
           h('thead', null, h('tr', null,
             h('th', null, '逻辑接口'),
             h('th', null, '设备与网口'),
-            h('th', null, 'IPv4 / IPv6 地址'),
-            h('th', null, '状态'),
-            h('th', null, '收发流量'),
+            h('th', null, 'IPv4 / IPv6 与前缀'),
+            h('th', null, legacyV6 ? '状态与流量' : '状态'),
+            legacyV6 ? null : h('th', null, '收发流量'),
             h('th', { class: 'ta-right' }, '操作'))),
-          h('tbody', null, ...ifaces.map((i) => renderIfaceRow(ctx, i, data, devs, devMap, onReload)))))
+          h('tbody', null, ...ifaces.map((i) => renderIfaceRow(ctx, i, data, devs, devMap, onReload, legacyV6)))))
     : h('div', { class: 'empty-box' }, '暂无网络逻辑接口');
 
   return h('div', { class: 'stack' },
@@ -967,37 +1069,31 @@ function renderDevicesTab(ctx, data, devs, wm, onReload) {
   return box;
 }
 
-function renderIpv6Tab(ctx, data, devs, v6, v6Err, onReload) {
-  const dis = ctx.api.isReplayMode(), box = h('div', { class: 'stack' });
-  const ifaces = (data.interfaces || []).filter((i) => i && i.name !== 'loopback'), byName = new Map(ifaces.map((i) => [i.name, i]));
+function renderIpv6Access(ctx, ifaces, v6, error, reload) {
+  const pd = ifaces.some(i => i.v6Status.pd);
+  const address = ifaces.some(i => i.v6Status.address.length);
+  const prefix = ifaces.some(i => i.v6Status.prefixes.length);
+  const status = pd ? '已获得 PD' : address ? '有 IPv6 地址 · PD 未确认' : prefix ? '有前缀记录 · PD 未确认' : 'IPv6 状态未确认';
+  const mode = key => V6_LBL[v6?.[key]] || v6?.[key] || '—';
+  const active = key => v6?.[key] && v6[key] !== 'disabled' ? 'info' : 'neutral';
+  return renderCard(
+    mkHead('IPv6 接入与内网服务', renderBadge(pd ? 'ok' : 'muted', status),
+      renderButton('内网 DHCPv6 服务 →', '', () => ctx.store.navigate('services/dhcp'))),
+    error ? renderErrorBox('无法读取 IPv6 服务状态', error, reload)
+      : h('div', { class: 'flat-metrics-3 grid-3' },
+        renderStatTile('路由通告 (RA)', mode('ra_mode'), '内网无状态 SLAAC 地址下发', active('ra_mode')),
+        renderStatTile('DHCPv6 地址服务', mode('dhcpv6_mode'), '有状态 IPv6 地址与 DNS 分发', active('dhcpv6_mode')),
+        renderStatTile('NDP 邻居发现代理', mode('ndp_mode'), '跨网段邻居发现代理', active('ndp_mode'))),
+    null, 'wan-v6-access');
+}
 
-  if (v6Err) box.appendChild(renderErrorBox('无法读取 IPv6 状态', v6Err, onReload));
-  else {
-    const rows = (v6?.interfaces || []).map((r) => { const l = byName.get(r.name); return { ...r, live: l, ipv6addr: fmtList(l?.ipv6addr), ipv6_pd: fmtList(l?.ipv6_pd) }; });
-    const hasV6 = rows.some((r) => r.ipv6addr || r.ipv6_pd) || ifaces.some((i) => fmtList(i.ipv6_pd));
-    box.appendChild(renderCard(
-      mkHead('IPv6 接入与公网前缀委派 (PD)', renderBadge(hasV6 ? 'ok' : 'muted', hasV6 ? '已获取 IPv6 前缀' : '等待上游分配'), renderButton('内网 DHCPv6 服务 →', '', () => ctx.store.navigate('services/dhcp'))),
-      h('div', { class: 'stack', style: { gap: '14px' } },
-        h('div', { class: 'flat-metrics-3 grid-3', style: { gap: '10px' } },
-          renderStatTile('路由通告 (RA)', V6_LBL[v6?.ra_mode] || v6?.ra_mode || '--', '内网无状态 SLAAC 地址下发', v6?.ra_mode && v6.ra_mode !== 'disabled' ? 'ok' : 'neutral'),
-          renderStatTile('DHCPv6 地址服务', V6_LBL[v6?.dhcpv6_mode] || v6?.dhcpv6_mode || '--', '有状态 IPv6 地址与 DNS 分发', v6?.dhcpv6_mode && v6.dhcpv6_mode !== 'disabled' ? 'info' : 'neutral'),
-          renderStatTile('NDP 邻居发现代理', V6_LBL[v6?.ndp_mode] || v6?.ndp_mode || '--', '跨网段单 /64 前缀中继代理', 'neutral')),
-        renderDataTable([
-          { key: 'name', label: '接口', mono: true, render: (r) => h('strong', null, r.name.toUpperCase()) },
-          { key: 'proto', label: '协议', render: (r) => renderBadge('info', PROTO_LBL[r.proto] || r.proto || '--') },
-          { key: 'ipv6addr', label: 'IPv6 地址', mono: true, render: (r) => r.ipv6addr || '--' },
-          { key: 'ipv6_pd', label: '前缀委派 (PD)', mono: true, render: (r) => (r.ipv6_pd ? renderBadge('ok', r.ipv6_pd) : `请求 /${r.reqprefix || 'auto'} · 内网分配 /${r.ip6assign || '60'}`) },
-          {
-            key: 'ops', label: '操作', align: 'right',
-            render: (r) => (isManagedIface(r) || isManagedIface(r.live)
-              ? renderBadge('muted', '受托管')
-              : r.live
-                ? h('div', { class: 'row', style: { justifyContent: 'flex-end' } }, renderButton('编辑', 'btn-primary', () => openEditModal(ctx, r.live, data, devs, onReload), { disabled: dis }))
-                : '--'),
-          },
-        ], rows, '暂无独立 IPv6 接口'))));
-  }
-
+function renderNetworkGlobals(ctx, data, onReload) {
+  const dis = ctx.api.isReplayMode(), box = h('div', { class: 'stack wan-globals' });
+  let revision = 0, saved = 0, saving = false;
+  const changed = () => { revision++; };
+  box.addEventListener('input', changed);
+  box.addEventListener('change', changed);
+  box.hasDraft = () => saving || revision !== saved;
   const g = data.globals || {};
   const d = { ula_prefix: g.ula_prefix || '', packet_steering: String(g.packet_steering === true ? '1' : g.packet_steering === false ? '0' : (g.packet_steering ?? '0')), steering_flows: g.steering_flows != null ? String(g.steering_flows) : '', dhcp_default_duid: g.dhcp_default_duid || '' };
   const errHost = h('div', null), ulaIn = mkBindIn(d.ula_prefix, 'fd00:1234:5678::/48', dis, (v) => { d.ula_prefix = v.trim(); });
@@ -1005,18 +1101,25 @@ function renderIpv6Tab(ctx, data, devs, v6, v6Err, onReload) {
     clearEl(errHost);
     if (d.ula_prefix && !d.ula_prefix.includes(':')) { errHost.appendChild(renderAlert('warn', 'ULA 前缀无效', '请输入合法的 IPv6 内网前缀')); return; }
     if (d.steering_flows !== '' && !inRange(d.steering_flows, 0, 65536)) { errHost.appendChild(renderAlert('warn', '流表参数无效', '须为 0–65536 整数')); return; }
+    const submitted = revision;
+    saving = true;
     saveB.disabled = true; saveB.textContent = '保存中…';
     try {
-      await ctx.api.post('/api/wan/interfaces', { action: 'save_globals', ula_prefix: d.ula_prefix, packet_steering: d.packet_steering, steering_flows: d.steering_flows === '' ? '' : Number(d.steering_flows), dhcp_default_duid: d.dhcp_default_duid }, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
-      ctx.store.toast('全局网络参数已保存生效', 'ok'); await onReload();
-    } catch (e) { errHost.appendChild(renderErrorBox('保存失败', e)); saveB.disabled = dis; saveB.textContent = '保存并应用'; }
+      const result = await ctx.api.post('/api/wan/interfaces', { action: 'save_globals', ula_prefix: d.ula_prefix, packet_steering: d.packet_steering, steering_flows: d.steering_flows === '' ? '' : Number(d.steering_flows), dhcp_default_duid: d.dhcp_default_duid }, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
+      if (result?.ok === false || result?.error) throw new Error(result.message || result.error || '保存失败');
+      saved = submitted;
+      saving = false;
+      ctx.store.toast('全局网络参数已保存', 'ok');
+      await onReload();
+    } catch (e) { errHost.appendChild(renderErrorBox('保存失败', e)); }
+    finally { saving = false; saveB.disabled = dis; saveB.textContent = '保存并应用'; }
   }, { disabled: dis });
 
   box.appendChild(renderCard(
     mkHead('全局网络参数与多核包调度', renderBadge('muted', '全栈生效'), saveB),
     h('div', { class: 'stack', style: { gap: '14px' } }, errHost,
       h('div', { class: 'form-grid' },
-        renderField('IPv6 ULA 局域网固定前缀', h('div', { class: 'input-action-row' }, ulaIn, renderButton('随机生成', 'btn-sm', () => { d.ula_prefix = genUla(); ulaIn.value = d.ula_prefix; }, { disabled: dis }))),
+        renderField('IPv6 ULA 局域网固定前缀', h('div', { class: 'input-action-row' }, ulaIn, renderButton('随机生成', 'btn-sm', () => { d.ula_prefix = genUla(); ulaIn.value = d.ula_prefix; changed(); }, { disabled: dis }))),
         renderField('多核数据包软件引导', mkSel([['0', '关闭（硬件加速直通推荐）'], ['1', '双核均衡引导'], ['2', '全核心并发引导']], d.packet_steering, dis, (v) => { d.packet_steering = v; })),
         renderField('软件引导流表槽位数', mkBindIn(d.steering_flows, '留空采用系统默认', dis, (v) => { d.steering_flows = v.trim(); }, { type: 'number', min: 0, max: 65536 })),
         renderField('DHCPv6 客户端默认 DUID', mkBindIn(d.dhcp_default_duid, '留空按网卡 MAC 自动派生', dis, (v) => { d.dhcp_default_duid = v.trim(); }))))));
@@ -1025,48 +1128,114 @@ function renderIpv6Tab(ctx, data, devs, v6, v6Err, onReload) {
 
 export async function renderInterfacesTab(ctx, subRoute = '') {
   const wrap = h('div', { class: 'stack' }), dis = ctx.api.isReplayMode();
-  let tab = subRoute === 'ipv6' ? 'ipv6' : subRoute === 'devices' ? 'devices' : 'interfaces';
+  const circuits = subRoute === 'interfaces' || subRoute === 'ipv6' ? createCircuitPanel(ctx, 'interfaces') : null;
+  let frame;
+  const content = circuits ? h('div', { class: 'stack' }) : wrap;
+  if (circuits) { wrap.appendChild(circuits.el); wrap.appendChild(content); }
+  let tab = subRoute === 'devices' ? 'devices' : 'interfaces';
   let data = null, wm = null, v6 = null, v6Err = null;
+  const tunnels = readout(ctx, '隧道接口与承载关系', async () => {
+    const data = await ctx.api.get('/api/wan/tunnels');
+    if (!Array.isArray(data?.tunnels)) return h('p', { class: 'hint' }, '隧道绑定信息未上报');
+    return renderDataTable([
+      { label: '逻辑接口', key: 'name', mono: true },
+      { label: '隧道协议', key: 'proto', mono: true },
+      { label: '承载接口', render: t => t.tunlink || '—', mono: true },
+      { label: '对端地址', render: t => t.peeraddr || '—', mono: true },
+    ], data.tunnels, '未配置隧道接口');
+  });
 
-  async function load(prefetched = null) {
-    clearEl(wrap);
-    if (prefetched) data = prefetched;
-    else {
-      const [iR, mR, vR] = await Promise.allSettled([ctx.api.get('/api/wan/interfaces'), ctx.api.get('/api/wan/mode'), ctx.api.get('/api/wan/ipv6')]);
-      if (iR.status === 'rejected') { wrap.appendChild(renderErrorBox('无法获取网络接口', iR.reason, () => load())); return; }
-      data = iR.value;
-      wm = mR.status === 'fulfilled' && mR.value?.mode ? mR.value : null;
-      v6 = vR.status === 'fulfilled' ? vR.value : null; v6Err = vR.status === 'rejected' ? vR.reason : null;
+  // Keep form and disclosure nodes mounted while status snapshots change.
+  const logical = h('div', { class: 'stack' }), devices = h('div', { class: 'stack' });
+  const globalsHost = h('div'), access = h('div'), warning = h('div'), count = renderBadge('muted', '—');
+  const main = h('div', { class: 'stack' }, logical, access, tunnels, globalsHost);
+  let globals = null, globalKey = '', generation = 0, liveRevision = 0, sfpDraft = '';
+  let devs = [], ifaces = [], devMap = new Map();
+  const btns = SUB_TABS.map(([id, label]) => h('button', {
+    type: 'button', role: 'tab', onClick: () => {
+      if (tab === id) return;
+      if (tab === 'interfaces') tunnels.open = false;
+      tab = id;
+      draw();
+    },
+  }, label));
+  const tabs = h('div', { class: 'spread', style: { gap: '10px', flexWrap: 'wrap' } },
+    h('div', { class: 'sym-subtabs subtabs', role: 'tablist' }, ...btns),
+    h('div', { class: 'row', style: { gap: '8px' } }, dis ? renderBadge('info', '只读回放') : null, count));
+  const pane = h('div');
+  const place = (host, node) => { clearEl(host); host.appendChild(node); };
+  content.appendChild(warning);
+  content.appendChild(tabs);
+  content.appendChild(pane);
+  devices.addEventListener('change', e => {
+    if (e.target.matches?.('.sfp-select')) sfpDraft = e.target.value;
+  });
+
+  function draw() {
+    SUB_TABS.forEach(([id], i) => {
+      btns[i].className = 'subtab' + (tab === id ? ' active' : '');
+      btns[i].setAttribute('aria-selected', String(tab === id));
+    });
+    if (!data) return;
+    const current = tab === 'interfaces' ? main : devices;
+    if (pane.firstChild !== current) place(pane, current);
+    if (tab === 'devices') {
+      place(devices, renderDevicesTab(ctx, data, devs, wm, () => load()));
+      const select = devices.querySelector?.('.sfp-select');
+      if (select && sfpDraft && Array.from(select.options).some(o => o.value === sfpDraft)) {
+        if (select.value === sfpDraft) sfpDraft = '';
+        else select.value = sfpDraft;
+      }
+      return;
     }
+    place(logical, renderLogicalInterfacesSection(ctx, ifaces, data, devs, devMap, load, subRoute === 'ipv6'));
+    place(access, renderIpv6Access(ctx, ifaces, v6, v6Err, () => load()));
+    const key = JSON.stringify(data.globals || {});
+    if (!globals || (!globals.hasDraft() && key !== globalKey)) {
+      globalKey = key;
+      globals = renderNetworkGlobals(ctx, data, () => load());
+      place(globalsHost, globals);
+    }
+  }
 
-    const devs = normalizeDevices(data), devMap = new Map(devs.map((d) => [d.name, d]));
-    const ifaces = (data.interfaces || []).filter((i) => i && i.name !== 'loopback');
-    const slot = h('div', { class: 'stack' });
-    const btns = SUB_TABS.map(([id, l]) => h('button', {
-      type: 'button',
-      role: 'tab',
-      class: `subtab${tab === id ? ' active' : ''}`,
-      'aria-selected': String(tab === id),
-      onClick: () => { if (tab !== id) { tab = id; draw(); } },
-    }, l));
-
-    const draw = () => {
-      SUB_TABS.forEach(([id], idx) => {
-        btns[idx].className = `subtab${tab === id ? ' active' : ''}`;
-        btns[idx].setAttribute('aria-selected', String(tab === id));
-      });
-      clearEl(slot);
-      if (tab === 'interfaces') slot.appendChild(renderLogicalInterfacesSection(ctx, ifaces, data, devs, devMap, load));
-      else if (tab === 'devices') slot.appendChild(renderDevicesTab(ctx, data, devs, wm, () => load()));
-      else slot.appendChild(renderIpv6Tab(ctx, data, devs, v6, v6Err, () => load()));
-    };
-
-    wrap.appendChild(h('div', { class: 'spread', style: { gap: '10px', flexWrap: 'wrap' } },
-      h('div', { class: 'sym-subtabs subtabs', role: 'tablist' }, ...btns),
-      h('div', { class: 'row', style: { gap: '8px' } },
-        dis ? renderBadge('info', '只读回放') : null,
-        renderBadge('muted', `逻辑接口 ${ifaces.length} · 网络设备 ${devs.length}`))));
-    wrap.appendChild(slot);
+  async function load(prefetched = null, background = false) {
+    if (Array.isArray(prefetched?.interfaces)) {
+      liveRevision++;
+      // interfaces.delta is a full live snapshot; remove stale IPv6-only shadows of deleted names.
+      if (Array.isArray(v6?.interfaces)) {
+        const oldNames = new Set((data?.interfaces || []).map(i => i?.name));
+        const names = new Set(prefetched.interfaces.map(i => i?.name));
+        v6 = { ...v6, interfaces: v6.interfaces.filter(row => !oldNames.has(row?.name) || names.has(row?.name)) };
+      }
+      data = { ...data, ...prefetched };
+    } else {
+      const request = ++generation;
+      const snapshot = liveRevision;
+      const [iR, mR, vR] = await Promise.allSettled([ctx.api.get('/api/wan/interfaces'), ctx.api.get('/api/wan/mode'), ctx.api.get('/api/wan/ipv6')]);
+      if (request !== generation || (background && isUserBusyIn(wrap, ctx))) return;
+      const newerLive = snapshot !== liveRevision;
+      if (!newerLive && (iR.status === 'rejected' || !Array.isArray(iR.value?.interfaces))) {
+        warning.hidden = false;
+        place(warning, renderErrorBox('无法获取网络接口', iR.reason || '接口状态未上报', () => load()));
+        return;
+      }
+      if (!newerLive) data = iR.value;
+      wm = mR.status === 'fulfilled' && mR.value?.mode ? mR.value : null;
+      v6 = vR.status === 'fulfilled' ? vR.value : null;
+      if (newerLive && Array.isArray(v6?.interfaces)) {
+        const seen = new Set((iR.value?.interfaces || []).map(i => i?.name));
+        const latest = new Set(data.interfaces.map(i => i?.name));
+        v6 = { ...v6, interfaces: v6.interfaces.filter(r => !seen.has(r?.name) || latest.has(r?.name)) };
+      }
+      v6Err = vR.status === 'rejected' ? vR.reason || '服务状态未上报' : null;
+    }
+    warning.hidden = true;
+    clearEl(warning);
+    circuits?.update({ interfaces: data });
+    devs = normalizeDevices(data);
+    devMap = new Map(devs.map(d => [d.name, d]));
+    ifaces = dualStackRows(data, v6);
+    count.textContent = '逻辑接口 ' + ifaces.length + ' · 网络设备 ' + devs.length;
     draw();
   }
 
@@ -1079,6 +1248,9 @@ export async function renderInterfacesTab(ctx, subRoute = '') {
     window.addEventListener('ferro:tx-reverted', onTxReverted);
   }
   wrap._cleanup = () => {
+    generation++;
+    if (frame != null) cancelAnimationFrame(frame);
+    circuits?.stop();
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
       window.removeEventListener('ferro:tx-reverted', onTxReverted);
     }
@@ -1087,12 +1259,14 @@ export async function renderInterfacesTab(ctx, subRoute = '') {
     root: wrap,
     ctx,
     event: 'interfaces.delta',
-    onData: (d) => { if (d && typeof d === 'object') preserveUiState(wrap, () => load(d)); },
+    onData: d => { if (Array.isArray(d?.interfaces)) preserveUiState(wrap, () => load(d, true)); },
     intervalMs: 8000,
-    shouldPause: () => tab === 'ipv6',
-    onTick: () => load(),
+    onTick: () => load(null, true),
   });
 
   await load();
+  if (circuits && typeof requestAnimationFrame === 'function') frame = requestAnimationFrame(() => {
+    if (wrap.isConnected) circuits.start();
+  });
   return wrap;
 }

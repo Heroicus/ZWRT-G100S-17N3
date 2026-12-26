@@ -1018,10 +1018,10 @@ pub(super) fn collect_clients(
     let mut local_wifi_macs: BTreeSet<String> = BTreeSet::new();
     if !wifi_map.is_empty() {
         any_source = true;
-        for (mac, winfo) in wifi_map {
-            let norm_mac = parse_mac_str(&mac)
+        for (mac, winfo) in wifi_map.iter() {
+            let norm_mac = parse_mac_str(mac)
                 .map(|mb| format_mac_str(&mb))
-                .unwrap_or(mac);
+                .unwrap_or_else(|| mac.clone());
             if !winfo.is_wireless {
                 continue;
             }
@@ -1029,8 +1029,8 @@ pub(super) fn collect_clients(
                 // A forwarding hint alone must not create a client or override a physical LAN port.
                 if let Some(e) = by_mac.get_mut(&norm_mac) {
                     if e.online && e.access.kind == AccessKind::Unknown {
-                        e.access = ClientAccess::station(&winfo);
-                        e.interface = winfo.ifname;
+                        e.access = ClientAccess::station(winfo);
+                        e.interface.clone_from(&winfo.ifname);
                     }
                 }
                 continue;
@@ -1046,8 +1046,8 @@ pub(super) fn collect_clients(
                 )
             });
             local_wifi_macs.insert(norm_mac);
-            e.access = ClientAccess::station(&winfo);
-            e.interface = winfo.ifname;
+            e.access = ClientAccess::station(winfo);
+            e.interface.clone_from(&winfo.ifname);
             e.online = true;
             e.signal_dbm = winfo.signal_dbm;
             e.noise_dbm = winfo.noise_dbm;

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.3 Apple Precision Hardware & Multi-Layer Vector Icon System (Pure DOM SVG, Zero Raster)
+// FerroOS 6.1.0 Apple Precision Hardware & Multi-Layer Vector Icon System (Pure DOM SVG, Zero Raster)
 
 import { h, svgEl } from './dom.js';
-import { APP_GLYPHS, BRAND_ICON_SPECS, MONOGRAM_SPEC_MAP, matchAppIdentity } from './app-icons-map.js';
+import { renderOverviewAppIcon } from '../views/overview/brands.js';
+import { BRAND_ICON_SPECS, MONOGRAM_SPEC_MAP, matchAppIdentity } from './app-icons-map.js';
 
 const on = (v) => /^(1|true|up|on)$/i.test(String(v ?? ''));
 const fiberRe = /pon|fiber|光|sc\/apc/i;
@@ -40,80 +41,12 @@ export function renderBrandLogoSvg({ size = 28, variant = 'brand', state = 'ok' 
     variant && variant !== 'brand' ? `is-${variant}` : '',
     state && state !== 'ok' ? `is-${state}` : '',
   ].filter(Boolean).join(' ');
-  const id = `fp-${++_uidSeq}`;
-  const isDanger = state === 'danger';
-  const isWarn = state === 'warn';
-  const core0 = isDanger ? '#FEE2E2' : isWarn ? '#FEF3C7' : '#A7F3D0';
-  const core1 = isDanger ? '#F87171' : isWarn ? '#FBBF24' : '#34D399';
-  const core2 = isDanger ? '#DC2626' : isWarn ? '#D97706' : '#059669';
-
   return svgEl('svg', { width: size, height: size, viewBox: '0 0 40 40', class: cls, 'aria-hidden': 'true' },
-    svgEl('defs', {},
-      svgEl('linearGradient', { id: `${id}-bk`, x1: 0, y1: 0, x2: 1, y2: 1 },
-        svgEl('stop', { offset: '0%', 'stop-color': '#E0F2FE', 'stop-opacity': 0.88 }),
-        svgEl('stop', { offset: '55%', 'stop-color': '#BAE6FD', 'stop-opacity': 0.68 }),
-        svgEl('stop', { offset: '100%', 'stop-color': '#38BDF8', 'stop-opacity': 0.48 }),
-      ),
-      svgEl('linearGradient', { id: `${id}-bt`, x1: 0.08, y1: 0, x2: 0.92, y2: 1 },
-        svgEl('stop', { offset: '0%', 'stop-color': '#38BDF8' }),
-        svgEl('stop', { offset: '50%', 'stop-color': '#007AFF' }),
-        svgEl('stop', { offset: '100%', 'stop-color': '#0055D4' }),
-      ),
-      svgEl('linearGradient', { id: `${id}-gl`, x1: 0, y1: 0, x2: 0.4, y2: 1 },
-        svgEl('stop', { offset: '0%', 'stop-color': '#FFFFFF', 'stop-opacity': 0.56 }),
-        svgEl('stop', { offset: '100%', 'stop-color': '#FFFFFF', 'stop-opacity': 0.03 }),
-      ),
-      svgEl('linearGradient', { id: `${id}-rm`, x1: 0, y1: 0, x2: 1, y2: 1 },
-        svgEl('stop', { offset: '0%', 'stop-color': '#FFFFFF', 'stop-opacity': 0.82 }),
-        svgEl('stop', { offset: '50%', 'stop-color': '#BAE6FD', 'stop-opacity': 0.36 }),
-        svgEl('stop', { offset: '100%', 'stop-color': '#FFFFFF', 'stop-opacity': 0.28 }),
-      ),
-      svgEl('linearGradient', { id: `${id}-bm`, x1: 0, y1: 0, x2: 1, y2: 0.85 },
-        svgEl('stop', { offset: '0%', 'stop-color': '#7DD3FC' }),
-        svgEl('stop', { offset: '52%', 'stop-color': '#0EA5E9' }),
-        svgEl('stop', { offset: '100%', 'stop-color': '#0066E6' }),
-      ),
-      svgEl('radialGradient', { id: `${id}-hl`, cx: '36%', cy: '32%', r: '70%' },
-        svgEl('stop', { offset: '0%', 'stop-color': '#FFFFFF', 'stop-opacity': 0.95 }),
-        svgEl('stop', { offset: '64%', 'stop-color': '#E0F2FE', 'stop-opacity': 0.78 }),
-        svgEl('stop', { offset: '100%', 'stop-color': '#BAE6FD', 'stop-opacity': 0.46 }),
-      ),
-      svgEl('radialGradient', { id: `${id}-oc`, cx: '36%', cy: '34%', r: '66%' },
-        svgEl('stop', { offset: '0%', 'stop-color': core0 }),
-        svgEl('stop', { offset: '54%', 'stop-color': core1 }),
-        svgEl('stop', { offset: '100%', 'stop-color': core2 }),
-      ),
-    ),
-    svgEl('path', {
-      class: 'fm-back',
-      d: 'M14.2 3.8h17.8c1.9 0 3.2 1.9 2.4 3.7l-1.9 4.3c-.5 1-1.5 1.7-2.6 1.7H19.4v13.2c0 1.7-1.4 3.1-3.1 3.1h-2.1c-1.7 0-3.1-1.4-3.1-3.1V6.9c0-1.7 1.4-3.1 3.1-3.1Z',
-      fill: `url(#${id}-bk)`,
-      stroke: '#FFFFFF',
-      'stroke-opacity': 0.78,
-      'stroke-width': 0.9,
-    }),
-    svgEl('path', {
-      class: 'fm-top',
-      d: 'M9.4 7.2h19c1.9 0 3.1 1.9 2.3 3.6l-1.5 3.2c-.4.9-1.4 1.5-2.4 1.5H14.4v17.1c0 1.7-1.4 3.1-3.1 3.1H9.3c-1.7 0-3.1-1.4-3.1-3.1V10.4c0-1.8 1.4-3.2 3.2-3.2Z',
-      fill: `url(#${id}-bt)`,
-      stroke: `url(#${id}-rm)`,
-      'stroke-width': 0.85,
-    }),
-    svgEl('path', {
-      d: 'M9.7 8.1h18.1c1 0 1.6 1 1.2 1.9l-.6 1.3c-.3.6-.9 1-1.5 1H12c-1.6 0-2.9 1.3-2.9 2.9v4.8c0 .5-.7.8-1.1.4-.3-.3-.5-.7-.5-1.2V10.3c0-1.2 1-2.2 2.2-2.2Z',
-      fill: `url(#${id}-gl)`,
-    }),
-    svgEl('path', {
-      class: 'fm-bar',
-      d: 'M18.1 18h8.6c1.5 0 2.5 1.5 1.9 2.9l-.9 2c-.4.7-1.1 1.2-1.9 1.2h-7.7c-1 0-1.8-.8-1.8-1.8v-2.5c0-1 .8-1.8 1.8-1.8Z',
-      fill: `url(#${id}-bm)`,
-      stroke: '#FFFFFF',
-      'stroke-opacity': 0.72,
-      'stroke-width': 0.75,
-    }),
-    svgEl('circle', { cx: 28.8, cy: 30.6, r: 5.2, fill: `url(#${id}-hl)`, stroke: '#FFFFFF', 'stroke-opacity': 0.88, 'stroke-width': 0.9 }),
-    svgEl('circle', { class: 'fm-core', cx: 28.8, cy: 30.6, r: 3.4, fill: `url(#${id}-oc)` }),
-    svgEl('circle', { cx: 27.6, cy: 29.4, r: 1.05, fill: '#FFFFFF', 'fill-opacity': 0.92 }),
+    svgEl('path', { d: 'M4 12L13 3H39L32 11H16L11 16V30L4 37Z', fill: '#1476ec' }),
+    svgEl('path', { d: 'M15 16H32L25 24H15Z', fill: '#24adf0' }),
+    svgEl('path', { d: 'M15 28H23L15 36Z', fill: '#10b7a3' }),
+    svgEl('path', { d: 'M4 12L13 3H39L35 7H15L8 14V33L4 37Z', fill: '#61c9ff' }),
+    svgEl('path', { d: 'M11 16L16 11H32L30 13H17L11 19Z', fill: '#0251b9' }),
   );
 }
 
@@ -594,17 +527,5 @@ export function renderMonogramBadgeSvg(abbr, accent = '#0071E3', size = 40) {
 }
 
 export function renderAppIconSvg(appName, catId, size = 28) {
-  const id = matchAppIdentity(appName);
-  if (id) {
-    if (id.glyph && Object.hasOwn(BRAND_ICON_SPECS, id.glyph)) {
-      return renderVectorSpecBadge(BRAND_ICON_SPECS[id.glyph], size);
-    }
-    if (id.glyph && Object.hasOwn(APP_GLYPHS, id.glyph)) {
-      return renderSolidCategoryBadge(id.accent, APP_GLYPHS[id.glyph], size);
-    }
-    return renderMonogramBadgeSvg(id.code, id.accent, size);
-  }
-  const name = String(appName || '');
-  const hit = CAT_SPECS.find(([re]) => re.test(name)) || CAT_SPECS[Number(catId) - 1] || CAT_SPECS[5];
-  return renderSolidCategoryBadge(hit[1], hit[2], size);
+  return renderOverviewAppIcon(appName, catId, size);
 }

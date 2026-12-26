@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.3 WAN & Optical Access Hub (Per-Subroute Lazy Imports)
+// FerroOS 6.1.0 WAN & Optical Access Hub (Per-Subroute Lazy Imports)
 
 const SUB_ALIAS = {
   ipv6: 'interfaces',
@@ -10,7 +10,8 @@ export async function renderView(ctx, subRoute) {
   const active = SUB_ALIAS[subRoute] || subRoute;
   if (active === 'multiwan') {
     const { renderMultiwanTab } = await import('./multiwan.js');
-    return renderMultiwanTab(ctx, subRoute);
+    const tab = ctx.store?.getState?.()?.route?.initialTab;
+    return renderMultiwanTab(ctx, tab === 'routes' ? 'routes' : subRoute);
   }
   if (active === 'interfaces') {
     const { renderInterfacesTab } = await import('./interfaces.js');

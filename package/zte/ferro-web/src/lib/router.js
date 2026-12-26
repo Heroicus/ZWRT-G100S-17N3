@@ -216,7 +216,7 @@ export const SIDEBAR_SUBMENUS = {
 const CROSS_DOMAIN_REDIRECTS = {
   'overview/timemachine': { domain: 'lab', subRoute: 'blackbox', hash: '#lab/blackbox' },
   'traffic/limits': { domain: 'clients', subRoute: 'list', hash: '#clients/list' },
-  'traffic/routing': { domain: 'wan', subRoute: 'multiwan', hash: '#wan/multiwan' },
+  'traffic/routing': { domain: 'wan', subRoute: 'multiwan', hash: '#wan/multiwan', initialTab: 'routes' },
   'security/portal': { domain: 'services', subRoute: 'access', hash: '#services/access' },
   'security/pppoe': { domain: 'services', subRoute: 'access-pppoe', hash: '#services/access-pppoe' },
 };
@@ -320,7 +320,7 @@ const EXTRA_SEARCH_ENTRIES = [
   { domain: 'system', domainTitle: '系统设置', route: 'system/services', title: '系统服务与计划任务 (Cron)', keywords: '服务 启动项 计划任务 cron 定时重启' },
   { domain: 'system', domainTitle: '系统设置', route: 'system/logs', title: '系统日志与运行进程', keywords: '日志 内核 进程 内存 排查' },
   { domain: 'system', domainTitle: '系统设置', route: 'system/backup', title: '配置备份、恢复与重启维护', keywords: '备份 恢复 重启 恢复出厂 维护' },
-  { domain: 'system', domainTitle: '系统设置', route: 'system/ledger', title: '事务账本与配置回滚 (FerroOS 6.0)', keywords: '事务 账本 回滚 保护 8域 tx ledger rollback' },
+  { domain: 'system', domainTitle: '系统设置', route: 'system/ledger', title: '事务账本与配置回滚', keywords: '事务 账本 回滚 保护 8域 tx ledger rollback' },
   { domain: 'lab', domainTitle: '硬件诊断', route: 'lab/hwdiag', title: '硬件引擎与 SEC 硬解诊断', keywords: 'npu 硬件加速 zcam sec 加密 引擎 诊断 链路' },
   { domain: 'lab', domainTitle: '硬件诊断', route: 'lab/blackbox', title: '17 分钟运行黑匣子与回放', keywords: '黑匣子 回放 时间轴 冻结 故障 导出' },
 ];

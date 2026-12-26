@@ -246,6 +246,47 @@ fn test_jffs2_rtime_and_multifragment_extraction() {
 }
 
 #[test]
+fn paramtag_alternate_5g_is_validated_and_never_overrides_primary() {
+    fn tag(buf: &mut Vec<u8>, id: u16, mac: [u8; 6]) {
+        buf.extend_from_slice(&id.to_le_bytes());
+        buf.extend_from_slice(&[6, 0, 6, 0]);
+        buf.extend_from_slice(&mac);
+    }
+    let mut batch = b"TAGH0201".to_vec();
+    batch.resize(20, 0);
+    let band0 = [2, 1, 2, 3, 4, 1];
+    let primary = [2, 1, 2, 3, 4, 2];
+    let alt = [2, 1, 2, 3, 4, 4];
+    tag(&mut batch, 0x0100, [2, 1, 2, 3, 4, 0]);
+    tag(&mut batch, 0x0101, band0);
+    for bad in [[0; 6], [0xff; 6], [1, 2, 3, 4, 5, 6], [0, 12, 67, 1, 2, 3]] {
+        let mut buf = batch.clone();
+        tag(&mut buf, 0x0104, bad);
+        assert_eq!(parse_tagh0201_wifi_macs(&buf), (Some(band0), None));
+    }
+    tag(&mut batch, 0x0104, alt);
+    let mut eeprom = [0xff; 16];
+    apply_paramtag_wifi_macs(&mut eeprom, &batch);
+    assert_eq!(eeprom[4..10], band0);
+    assert_eq!(eeprom[10..16], alt);
+    tag(&mut batch, 0x0102, primary);
+    assert_eq!(parse_tagh0201_wifi_macs(&batch).1, Some(primary));
+    tag(&mut batch, 0x0104, alt);
+    assert_eq!(parse_tagh0201_wifi_macs(&batch).1, Some(primary));
+}
+
+#[test]
+fn caldata_read_stops_at_partition_limit() {
+    use zte_hw_utils::caldata::sys::{slurp_readonly, MAX_WLAN_PART_BYTES};
+    let path = std::env::temp_dir().join(format!("zte-cal-limit-{}", std::process::id()));
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(MAX_WLAN_PART_BYTES as u64 + 1).unwrap();
+    let buf = slurp_readonly(path.to_str().unwrap()).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(buf.len(), MAX_WLAN_PART_BYTES);
+}
+
+#[test]
 fn test_jffs2_wlan_paramtag_wifi_macs_override_placeholder() {
     let mut img = Vec::new();
     push_jffs2_dirent(&mut img, 1, 3, "caldata");

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.3 Seamless Roaming & Band Steering View — Full Flat Dual-Panel Layout & MLO 802.11r Guard
+// FerroOS 6.1.0 Seamless Roaming & Band Steering View — Full Flat Dual-Panel Layout & MLO 802.11r Guard
 
 import {
   h,
@@ -159,7 +159,7 @@ export async function renderRoamingTab(ctx) {
 
     const presetDesc = h('div', { class: 'hint' });
     const pillNodes = [];
-    const summaryStrip = h('div', { class: 'flat-metrics-4 stat-grid' });
+    const summaryStrip = h('div', { class: 'flat-metrics-4 stat-grid air-preview' });
 
     const mkRuler = (initVal) => {
       const fill = h('i', { class: 'roam-ruler-fill' });
@@ -189,7 +189,7 @@ export async function renderRoamingTab(ctx) {
       const modeName = matched ? matched.shortLabel : '自定义策略';
       const c5 = clamp(rssi5gIn.value, -95, -40, rssi5gInit);
       const c2 = clamp(rssi2gIn.value, -95, -40, rssi2gInit);
-      summaryStrip.appendChild(renderStatTile('漫游引导服务', isOn ? '已启用' : '未启用', `当前档位：${modeName}`, isOn ? 'ok' : 'neutral'));
+      summaryStrip.appendChild(renderStatTile('漫游引导服务', isOn ? '开启' : '关闭', `所选档位：${modeName}`, isOn ? 'ok' : 'neutral'));
       summaryStrip.appendChild(renderStatTile('协同协议组合', protos.length ? protos.join(' / ') : '基础信号引导', mloActive ? 'Wi-Fi 7 MLO 兼容保护已生效' : '支持多节点与双频段无感切换', protos.length ? 'info' : 'neutral'));
       summaryStrip.appendChild(renderStatTile('5G 切换阈值', `${c5} dBm`, '低于该强度主动引导至更优节点或频段', 'info'));
       summaryStrip.appendChild(renderStatTile('2.4G 切换阈值', `${c2} dBm`, '远距边缘覆盖门限，防止弱信号粘滞', 'ok'));
@@ -203,6 +203,7 @@ export async function renderRoamingTab(ctx) {
       let matched = null;
       for (const { btn, preset } of pillNodes) {
         const hit = c5 === preset.rssi5g && c2 === preset.rssi2g && kChk.checked === preset.k && vChk.checked === preset.v && rChk.checked === preset.r;
+        btn.setAttribute('aria-pressed', String(hit));
         btn.className = `scenario-pill ${hit ? 'active' : ''}`.trim();
         if (hit) matched = preset;
       }
@@ -269,7 +270,7 @@ export async function renderRoamingTab(ctx) {
     const form = h(
       'form',
       {
-        class: 'stack',
+        class: 'stack air-desk',
         onInput: () => { localDirty = true; },
         onChange: () => { localDirty = true; },
         onSubmit: async (ev) => {
@@ -317,6 +318,10 @@ export async function renderRoamingTab(ctx) {
           }
         },
       },
+      h('div', { class: 'air-summary' },
+        h('div', { class: 'spread' }, h('strong', { class: 'sub-head' }, '策略预览'),
+          h('span', { class: 't-caption t-muted' }, '随选择更新 · 保存后生效')),
+        summaryStrip),
       mloActive
         ? renderAlert('info', 'Wi-Fi 7 MLO 双频漫游保护已生效', '当前无线网络已开启 Wi-Fi 7 MLO 双频合一，系统自动保持 802.11k 邻居发现与 802.11v 平滑漫游引导，并锁定关闭互斥的 802.11r。')
         : null,
@@ -382,13 +387,13 @@ export async function renderRoamingTab(ctx) {
               ctx.store?.navigate
                 ? h('button', { type: 'button', class: 'btn btn-sm', onClick: () => ctx.store.navigate('wireless/mesh') }, '查看 Mesh 节点拓扑 →')
                 : null),
-            h('div', { class: 'hint' }, '修改漫游门限不会打断当前活跃的语音通话与视频连接，保存后即时同步至全屋在线无线节点。')
+            h('div', { class: 'hint' }, '调整门限后，可在 Mesh 拓扑查看各节点的终端关联情况。')
           )
         )
       ),
       h(
         'div',
-        { class: 'spread', style: { flexWrap: 'wrap', gap: '10px' } },
+        { class: 'spread air-save', style: { flexWrap: 'wrap', gap: '10px' } },
         h('span', { class: 'hint' }, isReplay ? '当前处于只读回放模式' : '支持与主网关、有线子路由及 FTTR 从光猫统一漫游协同'),
         h('div', { class: 'row', style: { gap: '8px' } },
           h('button', { type: 'button', class: 'btn', disabled: isReplay, onClick: loadAndRender }, '恢复已存配置'),
@@ -403,7 +408,6 @@ export async function renderRoamingTab(ctx) {
       h('label', { class: 'row t-body rf-sw-lbl', style: { cursor: isReplay ? 'not-allowed' : 'pointer' } }, enLabel, enChk)
     );
 
-    host.appendChild(summaryStrip);
     host.appendChild(renderCard(head, form));
   }
 

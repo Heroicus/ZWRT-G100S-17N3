@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.3 Persistent Traffic Analytics & Tightly-Aligned Client Leaderboard
+// FerroOS 6.1.0 Persistent Traffic Analytics & Tightly-Aligned Client Leaderboard
 
 import {
   h, clearEl, createAutoRefresh, preserveUiState, fmtBytes, fmtBitRate, fmtTimestamp,
@@ -34,7 +34,7 @@ function renderChart(series, summaryText) {
   }
   const W = 720, H = 168, pT = 8, pB = 4, pH = H - pT - pB, bY = pT + pH;
   const maxB = Math.max(1024, ...series.map((s) => Math.max(Number(s.rx_bytes || 0), Number(s.tx_bytes || 0)) * 1.15));
-  const n = series.length, slotW = W / n, bW = Math.max(3, Math.min(18, slotW * 0.34)), gap = Math.max(1.5, Math.min(3.5, slotW * 0.08));
+  const n = series.length, slotW = W / n, bW = Math.min(18, slotW * 0.34), gap = Math.min(3.5, slotW * 0.08);
   const gradId = `fhGrad${++chartUid}`;
   const nodes = [
     svgEl('defs', {}, svgEl('linearGradient', { id: gradId, x1: 0, y1: 0, x2: 0, y2: 1 },
@@ -110,7 +110,7 @@ function renderChart(series, summaryText) {
 
 export async function renderHistoryTab(ctx, _reload, readOnly = false) {
   const host = h('div', { class: 'stack' });
-  let range = '24h', reqSeq = 0;
+  let range = '24h', rankBy = 'total', reqSeq = 0;
   createAutoRefresh({
     root: host,
     ctx,
@@ -191,40 +191,21 @@ export async function renderHistoryTab(ctx, _reload, readOnly = false) {
     const ifaces = Array.isArray(data?.interfaces) ? data.interfaces : [];
     const clients = [...(Array.isArray(data?.clients) ? data.clients : [])].sort((a, b) => (Number(b.rx_bytes || 0) + Number(b.tx_bytes || 0)) - (Number(a.rx_bytes || 0) + Number(a.tx_bytes || 0)));
     const totCli = clients.reduce((s, c) => s + Number(c.rx_bytes || 0) + Number(c.tx_bytes || 0), 0);
-    const peakCli = Math.max(1, ...clients.map((c) => Number(c.rx_bytes || 0) + Number(c.tx_bytes || 0)));
+    const rankHost = h('div', { class: 'traffic-rank' });
+    const rankSelect = renderSelect([['total', '按合计排名'], ['rx_bytes', '按下载排名'], ['tx_bytes', '按上传排名']], rankBy, {
+      'aria-label': '终端排名依据', onChange: () => { rankBy = rankSelect.value; drawRank(); },
+    });
+    const rankValue = (c) => rankBy === 'total' ? Number(c.rx_bytes || 0) + Number(c.tx_bytes || 0) : Number(c[rankBy] || 0);
+    const speed = (v) => v == null ? '—' : fmtBitRate(v);
     const flushSec = Number(data?.flush_interval_sec || 900);
     const rObj = RANGES.find((r) => r.id === reqRange) || RANGES[0];
     const rxTot = Number(sum.total_rx_bytes ?? series.reduce((s, b) => s + Number(b?.rx_bytes || 0), 0));
     const txTot = Number(sum.total_tx_bytes ?? series.reduce((s, b) => s + Number(b?.tx_bytes || 0), 0));
 
-    const nodes = [
-      h('div', { class: 'spread', style: { gap: '12px' } },
-        symTabs(RANGES, reqRange, (id) => { if (id !== range) { range = id; load(); } }),
-        h('div', { class: 'row', style: { gap: '8px' } },
-          renderButton('导出 CSV', 'btn-sm btn-primary', () => exportFile('csv')),
-          renderButton('统计设置', 'btn-sm', () => openSettings(data, flushSec))
-        )
-      ),
-      h('div', { class: 'stat-grid' },
-        renderStatTile('周期总下载', fmtBytes(rxTot), `${rObj.label} 累计下行流量`, 'info'),
-        renderStatTile('周期总上传', fmtBytes(txTot), `${rObj.label} 累计上行流量`, 'ok'),
-        renderStatTile('峰值瞬时速率', `↓${fmtBitRate(sum.peak_rx_bps ?? 0)} / ↑${fmtBitRate(sum.peak_tx_bps ?? 0)}`, `统计终端 ${sum.client_count ?? clients.length} 台 · 每 ${Math.max(1, Math.round(flushSec / 60))} 分钟自动存档`, 'neutral')
-      ),
-      renderCard(
-        headRow('分时段流量趋势', renderBadge('muted', rObj.label), h('span', { class: 'mono t-caption t-muted' }, '每 10 秒自动采样')),
-        h('div', { class: 'stack wan-tight-stack' },
-          h('div', { class: 'spread t-caption' },
-            h('div', { class: 'res-legend' },
-              h('span', null, h('i', { class: 'res-dot', style: { background: 'var(--chart-down)' } }), '下载流量'),
-              h('span', null, h('i', { class: 'res-dot', style: { background: 'var(--chart-up)' } }), '上传流量')),
-            h('span', { class: 'mono hint' }, '移动指针或点按查看分时段明细')
-          ),
-          renderChart(series, `${rObj.label} 合计 ${fmtBytes(rxTot + txTot)} · ↓ ${fmtBytes(rxTot)} · ↑ ${fmtBytes(txTot)}`)
-        )
-      ),
-      renderCard(
-        headRow(`终端流量排行 (${clients.length})`, renderBadge('muted', `${rObj.label} 累计`), renderButton('管理在线终端 →', 'btn-sm btn-ghost', () => ctx.store.navigate('clients/list'))),
-        renderDataTable([
+    function drawRank() {
+      clients.sort((a, b) => rankValue(b) - rankValue(a));
+      clearEl(rankHost);
+      rankHost.appendChild(renderDataTable([
           {
             key: 'hostname', label: '排名与终端设备',
             render: (r) => {
@@ -244,12 +225,12 @@ export async function renderHistoryTab(ctx, _reload, readOnly = false) {
               h('div', { class: 'mono hint' }, r.mac ? String(r.mac).toUpperCase() : '--')),
           },
           {
-            key: 'share', label: '流量占比与分布',
+            key: 'share', label: '收发总量占比',
             render: (r) => {
               const k = clients.indexOf(r) + 1;
               const sumB = Number(r.rx_bytes || 0) + Number(r.tx_bytes || 0);
               const sharePct = totCli > 0 ? Math.min(100, (sumB / totCli) * 100) : 0;
-              const barPct = sumB > 0 ? Math.max(4, Math.min(100, (sumB / peakCli) * 100)) : 0;
+              const barPct = sharePct;
               return h('div', { class: 'share-bar-cell', style: { width: '100%' } },
                 h('div', { class: 'meter-track', style: { flex: '1 1 240px', minWidth: 'min(240px, 42vw)', height: '7px' } },
                   h('i', { class: k === 1 ? 'is-info' : k <= 3 ? 'is-ok' : '', style: { width: `${barPct.toFixed(1)}%` } })),
@@ -259,7 +240,38 @@ export async function renderHistoryTab(ctx, _reload, readOnly = false) {
           { key: 'rx_bytes', label: '下载', align: 'right', render: (r) => monoR(fmtBytes(r.rx_bytes)) },
           { key: 'tx_bytes', label: '上传', align: 'right', render: (r) => monoR(fmtBytes(r.tx_bytes)) },
           { key: 'tot', label: '合计', align: 'right', render: (r) => monoR(fmtBytes(Number(r.rx_bytes || 0) + Number(r.tx_bytes || 0)), true) },
-        ], clients, '暂无终端流量排行数据')
+        ], clients, '暂无终端流量排行数据'));
+    }
+    drawRank();
+    const nodes = [
+      h('div', { class: 'spread', style: { gap: '12px' } },
+        symTabs(RANGES, reqRange, (id) => { if (id !== range) { range = id; load(); } }),
+        h('div', { class: 'row', style: { gap: '8px' } },
+          renderButton('导出 CSV', 'btn-sm btn-primary', () => exportFile('csv')),
+          renderButton('统计设置', 'btn-sm', () => openSettings(data, flushSec))
+        )
+      ),
+      h('div', { class: 'stat-grid traffic-strip' },
+        renderStatTile('周期总下载', fmtBytes(rxTot), `${rObj.label} 累计下行流量`, 'info'),
+        renderStatTile('周期总上传', fmtBytes(txTot), `${rObj.label} 累计上行流量`, 'ok'),
+        renderStatTile('峰值瞬时速率', `↓${speed(sum.peak_rx_bps)} / ↑${speed(sum.peak_tx_bps)}`, `统计终端 ${sum.client_count ?? clients.length} 台 · 每 ${Math.max(1, Math.round(flushSec / 60))} 分钟自动存档`, 'neutral')
+      ),
+      renderCard(
+        headRow('分时段流量趋势', renderBadge('muted', rObj.label), h('span', { class: 'mono t-caption t-muted' }, '每 10 秒自动采样')),
+        h('div', { class: 'stack wan-tight-stack' },
+          h('div', { class: 'spread t-caption' },
+            h('div', { class: 'res-legend' },
+              h('span', null, h('i', { class: 'res-dot', style: { background: 'var(--chart-down)' } }), '下载流量'),
+              h('span', null, h('i', { class: 'res-dot', style: { background: 'var(--chart-up)' } }), '上传流量')),
+            h('span', { class: 'mono hint' }, '移动指针或点按查看分时段明细')
+          ),
+          renderChart(series, `${rObj.label} 合计 ${fmtBytes(rxTot + txTot)} · ↓ ${fmtBytes(rxTot)} · ↑ ${fmtBytes(txTot)}`)
+        )
+      ),
+      renderCard(
+        headRow(`终端流量排行 (${clients.length})`, renderBadge('muted', `${rObj.label} 累计`), renderButton('管理在线终端 →', 'btn-sm btn-ghost', () => ctx.store.navigate('clients/list'))),
+        h('div', { class: 'stack' },
+          h('div', { class: 'traffic-filters' }, rankSelect, h('span', { class: 'mono hint' }, `终端合计 · ${fmtBytes(totCli)}`)), rankHost)
       ),
       renderCard(
         headRow(`网络接口流量明细 (${ifaces.length})`, renderBadge('muted', '开机累计与实时吞吐'), null),
@@ -268,7 +280,7 @@ export async function renderHistoryTab(ctx, _reload, readOnly = false) {
           { key: 'rx_bytes', label: '累计下载', align: 'right', render: (r) => monoR(fmtBytes(r.rx_bytes)) },
           { key: 'tx_bytes', label: '累计上传', align: 'right', render: (r) => monoR(fmtBytes(r.tx_bytes)) },
           { key: 'tot', label: '收发合计', align: 'right', render: (r) => monoR(fmtBytes(Number(r.rx_bytes || 0) + Number(r.tx_bytes || 0)), true) },
-          { key: 'bps', label: '当前实时速率', align: 'right', render: (r) => monoR(`↓${fmtBitRate(r.rx_bps ?? 0)} / ↑${fmtBitRate(r.tx_bps ?? 0)}`) },
+          { key: 'bps', label: '当前实时速率', align: 'right', render: (r) => monoR(`↓${speed(r.rx_bps)} / ↑${speed(r.tx_bps)}`) },
         ], ifaces, '暂无接口流量记录')
       ),
     ];

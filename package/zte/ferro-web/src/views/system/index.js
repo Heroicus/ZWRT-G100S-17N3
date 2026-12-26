@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.3 System Settings: General & Security, Firmware Partitions & OTA, Services & Cron, Graded Logs, Backup & Change Ledger
+// FerroOS 6.1.0 System Settings: General, Processor & Logging, Firmware Partitions & OTA, Services & Cron, Graded Logs, Backup & Change Ledger
 
 import {
   h,
@@ -29,7 +29,6 @@ import { renderAppStoreTab } from './app-store.js';
 const PLUGS = [
   ['ddnsto', 'DDNSTO 远程访问'],
   ['swanctl', 'IPsec 加密网关'],
-  ['ttyd', '网页命令行终端'],
   ['ksmbd', '局域网文件共享 (SMB)'],
   ['miniupnpd', 'UPnP 自动端口映射'],
   ['ddns', '动态域名解析'],
@@ -138,14 +137,14 @@ const clock = () => new Date().toTimeString().slice(0, 8);
 const fmtVer = (r) => String(r || '').trim().replace(/^v/i, '').replace(/^(\d+\.\d+)\.0(?=$|-)/, '$1');
 const fVer = (r) => {
   const v = fmtVer(r);
-  return !v || v.toLowerCase() === 'n/a' ? '6.0.3' : v;
+  return !v || v.toLowerCase() === 'n/a' ? '--' : v;
 };
 const fTopo = (t) =>
   t === 'single_ubi_no_rescue'
     ? '单主分区闪存布局（含升级前自动防损预检）'
     : t === 'single_ubi_with_rescue'
       ? '主分区 + 独立救援分区布局'
-      : '标准双槽位安全闪存布局';
+      : t || '闪存布局未上报';
 const fProc = (r) =>
   ({
     R: ['ok', '运行中'],
@@ -454,7 +453,41 @@ function mountProbe(ctx, host, getCard, { waitSec = 60, title, detail, prevBootI
 // View 1: Comprehensive Apple-Style System Settings & Firmware Partitions (#17, #21)
 // ---------------------------------------------------------------------------
 
-function genCard(ctx, g, genErr, ota, reload) {
+function panelLedSwitch(ctx, initial) {
+  if (typeof initial !== 'boolean') return null;
+  let enabled = initial;
+  let busy = false;
+  const status = h('span', { 'aria-live': 'polite' });
+  const input = h('input', { type: 'checkbox', class: 'apple-switch', role: 'switch', 'aria-label': '面板指示灯', disabled: isRo(ctx) });
+  const paint = (next) => {
+    if (busy || typeof next !== 'boolean') return;
+    enabled = next;
+    input.checked = enabled;
+    status.textContent = enabled ? '开启' : '已熄灯';
+  };
+  paint(initial);
+  input.addEventListener('change', async () => {
+    if (busy || isRo(ctx)) return;
+    const next = input.checked;
+    busy = input.disabled = true;
+    status.textContent = '正在切换…';
+    try {
+      const result = await ctx.api.post('/api/system/general', { action: 'set_led', enabled: next }, T15);
+      if (!result?.applied_live || result.led_enabled !== next) throw new Error('设备未确认灯光状态');
+      enabled = next;
+      ctx.store.toast(enabled ? '面板指示灯已开启' : '面板指示灯已熄灭', 'ok');
+    } catch (e) {
+      ctx.store.toast('灯光切换失败：' + errS(e), 'danger');
+    } finally {
+      busy = false;
+      input.disabled = isRo(ctx);
+      paint(enabled);
+    }
+  });
+  return { el: swRow('面板指示灯', status, input), paint };
+}
+
+function genCard(ctx, g, genErr, ota, reload, ledRow, onSaved) {
   const dis = isRo(ctx) || Boolean(genErr);
   const hIn = h('input', { class: 'input mono', type: 'text', value: g.hostname, disabled: dis, placeholder: '如 FerroOS-G100S' });
   hIn.value = g.hostname;
@@ -509,9 +542,10 @@ function genCard(ctx, g, genErr, ota, reload) {
       try {
         await ctx.api.post('/api/system/general', { hostname, timezone, zonename, ntp_enabled, ntp_server_enabled, ntp_servers }, T15);
         ctx.store.toast(`常规与时间设置已保存 (${hostname})`, 'ok');
-        if (reload) await reload();
+        onSaved(hostname, zonename);
       } catch (e) {
         errBox.appendChild(A('danger', '保存失败', errS(e)));
+      } finally {
         svBtn.disabled = dis;
         svBtn.textContent = '保存常规设置';
       }
@@ -526,6 +560,7 @@ function genCard(ctx, g, genErr, ota, reload) {
       genErr ? errRetry('读取常规设置失败', genErr, reload) : null,
       errBox,
       fld('路由器主机名', hIn, hint('显示于局域网设备发现与系统标识中')),
+      ledRow,
       h('div', { class: 'form-grid' }, fld('所在地区与时区', zSel), fld('时区编码', tIn)),
       swRow('自动同步网络时间 (NTP)', g.current_time_utc ? `当前标准时 UTC ${g.current_time_utc}` : '连接互联网后自动校准系统时钟', ntpChk),
       swRow('局域网内网 NTP 授时服务', '为内网摄像头、智能家居与局域网主机提供本地高精度时间同步', lanNtpChk),
@@ -551,7 +586,7 @@ function genCard(ctx, g, genErr, ota, reload) {
   );
 }
 
-function cpuCard(ctx, g, genErr, reload) {
+function cpuCard(ctx, g, genErr) {
   const cf = g.cpufreq && typeof g.cpufreq === 'object' ? g.cpufreq : {};
   const safeMax = Math.min(CPU_MAX, Number(cf.safe_max_khz || (g.cpu_opp_max_mhz || 1200) * 1000) || CPU_MAX);
   const fSet = new Set();
@@ -663,11 +698,12 @@ function cpuCard(ctx, g, genErr, reload) {
       try {
         const r = await ctx.api.post('/api/system/general', { action: 'set_cpufreq', governor: selG, min_freq_khz: mn, max_freq_khz: mx }, T15);
         ctx.store.toast(`处理器策略已更新：${fGov(r?.cpufreq?.governor || selG)} (${fMhz(mn)} ~ ${fMhz(mx)})`, 'ok');
-        if (reload) await reload();
+        if (r?.cpufreq) patchLive(r);
       } catch (e) {
         const m = errS(e);
         errBox.appendChild(A('danger', '应用失败', m));
         ctx.store.toast(`调频失败：${m}`, 'danger');
+      } finally {
         apBtn.disabled = dis;
         apBtn.textContent = '应用调频策略';
       }
@@ -724,112 +760,27 @@ function cpuCard(ctx, g, genErr, reload) {
   return { el, patchLive };
 }
 
-function sshAccessQuickCard(ctx, accData, reload) {
-  const dis = isRo(ctx);
-  const db = accData?.dropbear && typeof accData.dropbear === 'object' ? accData.dropbear : {};
-  const uh = accData?.uhttpd && typeof accData.uhttpd === 'object' ? accData.uhttpd : {};
-  const sshKeys = Array.isArray(accData?.ssh_keys) ? accData.ssh_keys : [];
-  const sshOn = db.enabled !== false;
-  const initIface = db.interface === '' || db.interface === 'all' ? 'all' : 'lan';
-  const initPort = +(db.port || 22);
-  const initPwdAuth = db.password_auth !== false;
-  const initHttps = Boolean(uh.redirect_https);
-
-  const scopeSel = sel(
-    [
-      ['lan', '已启用 · 仅限局域网访问 (推荐)'],
-      ['all', '已启用 · 允许全网口访问'],
-      ['off', '关闭 SSH 终端服务'],
-    ],
-    !sshOn ? 'off' : initIface,
-    'select',
-    { disabled: dis }
-  );
-  const portIn = h('input', { class: 'input mono', type: 'number', min: '1', max: '65535', value: String(initPort), disabled: dis });
-  portIn.value = String(initPort);
-  const pwdAuthChk = h('input', { type: 'checkbox', class: 'apple-switch', checked: initPwdAuth, disabled: dis });
-  pwdAuthChk.checked = initPwdAuth;
-  const httpsChk = h('input', { type: 'checkbox', class: 'apple-switch', checked: initHttps, disabled: dis });
-  httpsChk.checked = initHttps;
-
-  const errBox = h('div', null);
-  const saveB = mkB(
-    '保存访问安全',
-    'btn-sm btn-primary',
-    async () => {
-      if (dis) return;
-      clr(errBox);
-      const p = +(portIn.value || 22);
-      if (!Number.isInteger(p) || p < 1 || p > 65535) {
-        errBox.appendChild(A('warn', 'SSH 端口无效', '监听端口须在 1–65535 之间。'));
-        return;
-      }
-      const sc = scopeSel.value;
-      saveB.disabled = true;
-      saveB.textContent = '保存中…';
-      try {
-        await ctx.api.post(
-          '/api/security/access',
-          {
-            enabled: sc !== 'off',
-            interface: sc === 'all' ? '' : 'lan',
-            port: p,
-            password_auth: Boolean(pwdAuthChk.checked),
-            root_password_auth: Boolean(pwdAuthChk.checked),
-            redirect_https: Boolean(httpsChk.checked),
-          },
-          T30
-        );
-        ctx.store.toast('SSH 与管理访问安全策略已更新', 'ok');
-        if (reload) await reload();
-      } catch (e) {
-        errBox.appendChild(A('danger', '保存访问策略失败', errS(e)));
-        saveB.disabled = dis;
-        saveB.textContent = '保存访问安全';
-      }
-    },
-    { disabled: dis }
-  );
-
-  return C(
-    hd(
-      row(8, h('h3', null, 'SSH 与后台访问安全'), B(sshOn ? 'ok' : 'muted', sshOn ? `端口 ${initPort} · 局域网保护` : 'SSH 已关闭')),
-      row(6, mkB('密码与公钥管理', 'btn-sm', () => ctx.store.navigate('security/access')), saveB)
-    ),
-    stk(
-      12,
-      errBox,
-      h('div', { class: 'form-grid' }, fld('SSH 终端访问范围', scopeSel), fld('SSH 监听端口', portIn)),
-      swRow('允许 SSH 密码登录', sshKeys.length ? `已导入 ${sshKeys.length} 把公钥，可按需关闭密码仅保留密钥登录` : '关闭前请先在「密码与公钥管理」中导入 SSH 公钥', pwdAuthChk),
-      swRow('强制跳转 HTTPS 安全访问', initHttps ? '当前已开启 HTTPS 443 加密跳转' : '当前同时支持 HTTP 80 与 HTTPS 443 访问管理后台', httpsChk),
-      h(
-        'div',
-        { class: 'soft-panel spread' },
-        row(6, dot('ok'), h('span', { class: 't-caption' }, `已导入授权公钥：${sshKeys.length} 把 · 登录会话防暴力破解保护已开启`)),
-        mkB('会话与密钥详情', 'btn-sm btn-ghost', () => ctx.store.navigate('security/access'))
-      )
-    )
-  );
-}
-
-function syslogConfigCard(ctx, g, genErr, reload) {
+function syslogConfigCard(ctx, g, genErr) {
   const dis = isRo(ctx) || Boolean(genErr);
   const initSize = String(g.log_size_kb || 512);
   const initIp = String(g.log_ip || '');
   const initPort = String(g.log_port || 514);
   const initProto = String(g.log_proto || 'udp').toLowerCase() === 'tcp' ? 'tcp' : 'udp';
 
-  const sizeSel = sel(
-    [
-      ['128', '128 KB（轻量设备）'],
-      ['256', '256 KB（标准缓冲）'],
-      ['512', '512 KB（推荐容量）'],
-      ['1024', '1024 KB（长周期排障）'],
-    ],
-    ['128', '256', '512', '1024'].includes(initSize) ? initSize : '512',
-    'select',
-    { disabled: dis }
-  );
+  const sizes = [
+    ['128', '128 KB（轻量设备）'],
+    ['256', '256 KB（标准缓冲）'],
+    ['512', '512 KB（推荐容量）'],
+    ['1024', '1024 KB（长周期排障）'],
+  ];
+  if (!sizes.some(([size]) => size === initSize)) sizes.push([initSize, `${initSize} KB（当前容量）`]);
+  const sizeSel = sel(sizes, initSize, 'select', { disabled: dis });
+  const status = B('muted', '读取异常');
+  function showLogConfig(ip, port, size) {
+    status.className = `badge badge-${ip ? 'info' : 'muted'}`;
+    status.textContent = ip ? `转发目标 ${ip.includes(':') ? '[' + ip + ']' : ip}:${port}` : `本机缓冲 ${size} KB`;
+  }
+  if (!genErr) showLogConfig(initIp, initPort, initSize);
   const ipIn = h('input', { class: 'input mono', type: 'text', value: initIp, disabled: dis, placeholder: '留空仅保存在本机内存，如 192.168.10.10' });
   ipIn.value = initIp;
   const portIn = h('input', { class: 'input mono', type: 'number', min: '1', max: '65535', value: initPort, disabled: dis });
@@ -863,26 +814,15 @@ function syslogConfigCard(ctx, g, genErr, reload) {
       }
       saveB.disabled = true;
       saveB.textContent = '保存中…';
+      const size = +sizeSel.value;
       try {
-        await ctx.api.post(
-          '/api/system/general',
-          {
-            hostname: g.hostname,
-            timezone: g.timezone,
-            zonename: g.zonename,
-            ntp_enabled: g.ntp_enabled,
-            ntp_servers: g.ntp_servers,
-            log_size_kb: +sizeSel.value,
-            log_ip: remoteIp,
-            log_port: remotePort,
-            log_proto: protoSel.value,
-          },
-          T15
-        );
+        // The endpoint accepts partial updates. Do not replay stale hostname or NTP settings.
+        await ctx.api.post('/api/system/general', { log_size_kb: size, log_ip: remoteIp, log_port: remotePort, log_proto: protoSel.value }, T15);
+        showLogConfig(remoteIp, remotePort, size);
         ctx.store.toast('系统日志缓冲与远程转发设置已保存', 'ok');
-        if (reload) await reload();
       } catch (e) {
         errBox.appendChild(A('danger', '保存失败', errS(e)));
+      } finally {
         saveB.disabled = dis;
         saveB.textContent = '保存日志设置';
       }
@@ -891,10 +831,7 @@ function syslogConfigCard(ctx, g, genErr, reload) {
   );
 
   return C(
-    hd(
-      row(8, h('h3', null, '日志缓冲区与远程 Syslog 转发'), B(initIp ? 'ok' : 'info', initIp ? `已转发 ${initIp}:${initPort}` : `环形内存 ${initSize} KB`)),
-      row(6, mkB('查看系统日志', 'btn-sm', () => ctx.store.navigate('system/logs')), saveB)
-    ),
+    hd(row(8, h('h3', null, '日志缓冲区与远程 Syslog 转发'), status), saveB),
     stk(
       12,
       errBox,
@@ -924,7 +861,7 @@ function localFlashCard(ctx, ota, g) {
   let note = '';
   let wrap = null;
 
-  const bdg = B(dis ? 'muted' : 'ok', locked ? '回放只读' : nandRo ? '只读保护' : ota.boot_confirmed ? '分区状态正常' : '启动待确认');
+  const bdg = B(dis || ota.boot_confirmed == null ? 'muted' : ota.boot_confirmed ? 'ok' : 'warn', locked ? '回放只读' : nandRo ? '只读保护' : ota.boot_confirmed == null ? '启动状态未知' : ota.boot_confirmed ? '分区状态正常' : '启动待确认');
   const setB = (t, s) => {
     bdg.className = `badge badge-${t}`;
     bdg.textContent = s;
@@ -1135,7 +1072,7 @@ function localFlashCard(ctx, ota, g) {
       );
       return;
     }
-    setB(dis ? 'muted' : 'ok', locked ? '回放只读' : nandRo ? '只读保护' : ota.boot_confirmed ? '分区正常' : '启动待确认');
+    setB(dis || ota.boot_confirmed == null ? 'muted' : ota.boot_confirmed ? 'ok' : 'warn', locked ? '回放只读' : nandRo ? '只读保护' : ota.boot_confirmed == null ? '启动状态未知' : ota.boot_confirmed ? '分区正常' : '启动待确认');
     if (err) host.appendChild(A('danger', '本地固件校验未通过', err));
     if (nandRo) host.appendChild(A('warn', '闪存只读保护已开启', '当前硬件闪存处于只读保护模式，已锁定刷写操作。'));
     const dz = h(
@@ -1183,23 +1120,23 @@ function localFlashCard(ctx, ota, g) {
     h(
       'div',
       { class: 'metric-cell' },
-      hd(h('span', { class: 't-caption t-muted' }, '分区 A（当前运行系统）'), dot('ok')),
+      hd(h('span', { class: 't-caption t-muted' }, '当前运行系统'), dot(ota.boot_confirmed == null ? 'muted' : ota.boot_confirmed ? 'ok' : 'warn')),
       h('strong', { class: 'mono t-title' }, `FerroOS ${ver}`),
-      hint(ota.boot_confirmed ? '启动正常 · 已确认持久化运行' : '启动验证中 · 待确认稳定运行')
+      hint(ota.boot_confirmed == null ? '启动状态未上报' : ota.boot_confirmed ? '启动正常 · 已确认持久化运行' : '启动验证中 · 待确认稳定运行')
     ),
     h(
       'div',
       { class: 'metric-cell' },
       hd(
-        h('span', { class: 't-caption t-muted' }, hasDualSlot ? '分区 B（备用回退分区）' : '闪存分区与升级防损保护'),
+        h('span', { class: 't-caption t-muted' }, hasDualSlot ? '备用回退分区' : '闪存分区与升级防损保护'),
         dot(hasDualSlot ? 'info' : 'ok')
       ),
       h(
         'strong',
         { class: 'mono t-sub' },
-        hasDualSlot ? `FerroOS ${fVer(ota.backup_slot_version || '6.0.1')}` : ota.layout_description || fTopo(ota.flash_topology)
+        hasDualSlot ? `FerroOS ${fVer(ota.backup_slot_version)}` : ota.layout_description || fTopo(ota.flash_topology)
       ),
-      hint(`内核分区上限 ${fmtBytes(ota.kernel_partition_bytes || 16777216)} · 升级预检已启用`)
+      hint(ota.kernel_partition_bytes ? `内核分区上限 ${fmtBytes(ota.kernel_partition_bytes)}` : '内核分区上限未上报')
     )
   );
 
@@ -1214,7 +1151,7 @@ function localFlashCard(ctx, ota, g) {
   return wrap;
 }
 
-function maintCard(ctx, nandRo, showShortcuts = false) {
+function maintCard(ctx, nandRo) {
   const locked = isRo(ctx);
   const host = stk(10);
   let card = null;
@@ -1303,24 +1240,6 @@ function maintCard(ctx, nandRo, showShortcuts = false) {
     );
   };
 
-  if (showShortcuts) {
-    host.appendChild(
-      h(
-        'div',
-        { class: 'switch-row' },
-        h('div', null, h('div', { class: 'switch-title' }, '系统配置备份与恢复'), hint('导出包含宽带、无线、防火墙与插件配置的完整 .tar.gz 归档')),
-        mkB('前往备份管理', 'btn-sm', () => ctx.store.navigate('system/backup'))
-      )
-    );
-    host.appendChild(
-      h(
-        'div',
-        { class: 'switch-row' },
-        h('div', null, h('div', { class: 'switch-title' }, '后台守护服务与定时维护'), hint('管理开机自启服务、每日定时重启与自定义 Crontab 计划')),
-        mkB('管理服务与计划', 'btn-sm', () => ctx.store.navigate('system/services'))
-      )
-    );
-  }
   host.appendChild(
     h(
       'div',
@@ -1337,7 +1256,7 @@ function maintCard(ctx, nandRo, showShortcuts = false) {
       mkB('恢复出厂设置', 'btn-sm btn-danger', openReset, { disabled: locked || nandRo })
     )
   );
-  card = C(hd(h('h3', null, showShortcuts ? '备份快捷入口与电源维护' : '设备电源与恢复出厂维护'), B('muted', '系统维护')), host);
+  card = C(hd(h('h3', null, '设备电源与恢复出厂维护'), B('muted', '系统维护')), host);
   card._busy = () => busyOps > 0 || probing;
   card._cleanup = () => {
     if (stopProbe) {
@@ -1349,12 +1268,11 @@ function maintCard(ctx, nandRo, showShortcuts = false) {
 }
 
 async function otaTab(ctx, reload) {
-  const [oS, gS, aS] = await Promise.allSettled([ctx.api.get('/api/system/ota', T15), ctx.api.get('/api/system/general', T15), ctx.api.get('/api/security/access', T15)]);
+  const [oS, gS] = await Promise.allSettled([ctx.api.get('/api/system/ota', T15), ctx.api.get('/api/system/general', T15)]);
   const oErr = oS.status === 'rejected' ? errS(oS.reason) : '';
   const gErr = gS.status === 'rejected' ? errS(gS.reason) : '';
   const ota = oS.status === 'fulfilled' && oS.value ? oS.value : {};
   const gr = gS.status === 'fulfilled' && gS.value ? gS.value : {};
-  const acc = aS.status === 'fulfilled' && aS.value ? aS.value : {};
   const g = {
     hostname: gr.hostname || 'FerroOS',
     timezone: gr.timezone || 'CST-8',
@@ -1668,8 +1586,8 @@ async function otaTab(ctx, reload) {
     { disabled: locked }
   );
 
-  let liveHost = g.hostname;
-  let liveZone = g.zonename;
+  let liveHost = gr.hostname;
+  let liveZone = gr.zonename;
   let liveUp = g.uptime_sec;
   let liveMemT = memT;
   let liveMemA = memA;
@@ -1703,7 +1621,7 @@ async function otaTab(ctx, reload) {
               8,
               h('h2', { class: 'section-title' }, ota.board_label || ota.board_id || ctx.board?.model || 'FerroOS 智能网关'),
               B('info', `FerroOS ${ver}`),
-              h('span', { class: 'ota-boot-chip' }, dot(ota.boot_confirmed ? 'ok' : 'warn'), ota.boot_confirmed ? '系统分区稳定' : '启动待确认')
+              h('span', { class: 'ota-boot-chip' }, dot(ota.boot_confirmed == null ? 'muted' : ota.boot_confirmed ? 'ok' : 'warn'), ota.boot_confirmed == null ? '启动状态未知' : ota.boot_confirmed ? '系统分区稳定' : '启动待确认')
             ),
             metaEl
           )
@@ -1718,16 +1636,21 @@ async function otaTab(ctx, reload) {
     if (busyP(st.phase)) startPoll();
   }
 
-  const cpuLive = cpuCard(ctx, g, gErr, reload);
+  // Keep forms mounted across saves, live data patches and firmware checks.
+  const led = !gErr ? panelLedSwitch(ctx, gr.led_enabled) : null;
+  const general = genCard(ctx, g, gErr, ota, reload, led?.el, (hostname, zonename) => {
+    liveHost = hostname;
+    liveZone = zonename;
+    metaEl.textContent = fmtMeta();
+  });
+  const cpuLive = cpuCard(ctx, g, gErr);
+  const logs = syslogConfigCard(ctx, g, gErr);
   const flashCard = localFlashCard(ctx, ota, g);
-  const maintQuick = maintCard(ctx, nandRo, true);
-
   const wrap = stk(
     16,
     hero,
-    h('div', { class: 'dual-panel-grid grid-2' }, genCard(ctx, g, gErr, ota, reload), cpuLive.el),
-    h('div', { class: 'dual-panel-grid grid-2' }, sshAccessQuickCard(ctx, acc, reload), syslogConfigCard(ctx, g, gErr, reload)),
-    h('div', { class: 'dual-panel-grid grid-2' }, flashCard, maintQuick)
+    h('div', { class: 'dual-panel-grid grid-2' }, general, cpuLive.el),
+    h('div', { class: 'dual-panel-grid grid-2' }, logs, flashCard)
   );
   wrap._handlesSse = true;
   let unsubGen = ctx.sse?.onTopic?.('sys_general.delta', (nextG) => {
@@ -1739,8 +1662,9 @@ async function otaTab(ctx, reload) {
     if (nextG.mem_available_kib != null && +nextG.mem_available_kib > 0) liveMemA = +nextG.mem_available_kib * 1024;
     metaEl.textContent = fmtMeta();
     cpuLive.patchLive(nextG);
+    led?.paint(nextG.led_enabled);
   });
-  wrap._sseBusy = () => chkBusy || busyP(st.phase) || st.phase === 'flashing' || Boolean(flashCard._uploadBusy?.()) || Boolean(maintQuick._busy?.());
+  wrap._sseBusy = () => chkBusy || busyP(st.phase) || st.phase === 'flashing' || Boolean(flashCard._uploadBusy?.());
   wrap._cleanup = () => {
     if (unsubGen) {
       const fn = unsubGen;
@@ -1753,7 +1677,6 @@ async function otaTab(ctx, reload) {
       stopRb = null;
     }
     flashCard._cleanup?.();
-    maintQuick._cleanup?.();
   };
   return wrap;
 }
@@ -1774,10 +1697,11 @@ async function svcPanel(ctx, reload, stateRef) {
   const coreN = list.filter((s) => s.protected_core).length;
   const hasRun = list.some((s) => s.running !== undefined && s.running !== null);
   const runN = list.filter((s) => s.running === true).length;
+  const stopped = list.filter((s) => s.running === false).length;
   const locked = isRo(ctx);
   let kw = stateRef.serviceKeyword || '';
   let scope = stateRef.serviceScope || 'all';
-  if (scope === 'running' && !hasRun) scope = 'all';
+  if ((scope === 'running' || scope === 'stopped') && !hasRun) scope = 'all';
   const cBdg = B(hasRun && runN > 0 ? 'ok' : 'info', hasRun ? `运行中 ${runN} / ${list.length}` : `共 ${list.length} 项`);
   const tHost = h('div', null);
   const byN = new Map(list.map((s) => [s.name, s]));
@@ -1887,9 +1811,11 @@ async function svcPanel(ctx, reload, stateRef) {
     const q = kw.trim().toLowerCase();
     const rows = list.filter(
       (s) =>
-        (scope === 'core' ? s.protected_core : scope === 'normal' ? !s.protected_core : scope === 'running' ? s.running === true : true) &&
+        (scope === 'core' ? s.protected_core : scope === 'normal' ? !s.protected_core : scope === 'running' ? s.running === true : scope === 'stopped' ? s.running === false : true) &&
         (!q || String(s.name || '').toLowerCase().includes(q))
     );
+    if (stateRef.serviceSort === 'rss') rows.sort((a, b) => Number(b.rss_kb ?? -1) - Number(a.rss_kb ?? -1));
+    if (stateRef.serviceSort === 'name') rows.sort((a, b) => String(a.name).localeCompare(String(b.name)));
     cBdg.textContent = rows.length === list.length ? (hasRun ? `运行中 ${runN} / ${list.length}` : `共 ${list.length} 项`) : `${rows.length} / ${list.length}`;
     clr(tHost);
     tHost.appendChild(
@@ -1914,6 +1840,8 @@ async function svcPanel(ctx, reload, stateRef) {
             label: '操作',
             align: 'right',
             render: (r) => {
+              // Terminal lifecycle is owned by the toolbox.
+              if (r.name === 'ttyd') return h('span', { class: 'hint' }, '由网络工具箱管理');
               const xs = [];
               if (r.running === false) {
                 const b = mkB('启动', 'btn-sm btn-primary', () => act(b, r.name, 'start', '已启动'), { disabled: locked, 'data-mutates-hw': 'true' });
@@ -1951,22 +1879,19 @@ async function svcPanel(ctx, reload, stateRef) {
   sIn.value = kw;
   paintTbl();
 
+  const serviceSort = mkSel([['default', '默认顺序'], ['rss', '按内存降序'], ['name', '按名称排序']], stateRef.serviceSort || 'default', {
+    'aria-label': '服务排序', onChange: () => { stateRef.serviceSort = serviceSort.value; paintTbl(); },
+  });
   const node = stk(
     16,
-    plugs.length
-      ? C(
-          hd(h('h3', null, '常用可选功能开关'), B(pOn ? 'ok' : 'muted', `已启用 ${pOn} / ${plugs.length} · 内存占用 ${fMb(pRss)}`)),
-          stk(10, hint('按需一键启停可选服务并同步更新开机自启，关闭闲置服务可释放物理内存。'), h('div', { class: 'form-grid' }, ...pRows))
-        )
-      : null,
     C(
-      hd(row(8, h('h3', null, '系统守护服务列表 (init.d)'), cBdg), sIn),
+      hd(row(8, h('h3', null, '系统守护服务列表 (init.d)'), cBdg), h('div', { class: 'sys-tools' }, sIn, serviceSort)),
       stk(
         12,
         mkPills(
           [
             ['all', `全部 (${list.length})`],
-            ...(hasRun ? [['running', `运行中 (${runN})`]] : []),
+            ...(hasRun ? [['running', `运行中 (${runN})`], ['stopped', `未运行 (${stopped})`]] : []),
             ['core', `系统核心 (${coreN})`],
             ['normal', `可选扩展 (${list.length - coreN})`],
           ],
@@ -1979,8 +1904,15 @@ async function svcPanel(ctx, reload, stateRef) {
         ),
         tHost
       )
-    )
+    ),
+    plugs.length
+      ? C(
+          hd(h('h3', null, '常用可选功能开关'), B(pOn ? 'ok' : 'muted', `已启用 ${pOn} / ${plugs.length} · 内存占用 ${fMb(pRss)}`)),
+          stk(10, hint('按需一键启停可选服务并同步更新开机自启，关闭闲置服务可释放物理内存。'), h('div', { class: 'form-grid' }, ...pRows))
+        )
+      : null
   );
+  node._cleanup = () => clearTimeout(sTm);
   node._sseBusy = () => busyOps > 0;
   return node;
 }
@@ -2095,18 +2027,6 @@ async function cronPanel(ctx, reload) {
   // Flat dual-panel layout + active cron table (0 <details>!)
   return stk(
     16,
-    h(
-      'div',
-      { class: 'dual-panel-grid grid-2' },
-      C(
-        hd(row(8, h('h3', null, '定时自动重启'), B(rb ? 'ok' : 'muted', fRbDesc(rb))), svRb),
-        stk(12, rbE, h('div', { class: 'form-grid' }, fld('重启周期', mS), dF, hF, nF), hint('建议设置在凌晨空闲时段执行，仅管理自动重启条目，绝不覆盖自定义任务。'))
-      ),
-      C(
-        hd(row(8, h('h3', null, '自定义计划任务 (Crontab)'), B('muted', '/etc/crontabs/root')), svRaw),
-        stk(10, rE, fld('标准 5 字段时间表达式 + 执行命令（每行一条）', ta))
-      )
-    ),
     C(
       hd(row(8, h('h3', null, '当前生效计划列表'), B('info', `${rows.length} 条生效中`)), null),
       T(
@@ -2117,6 +2037,18 @@ async function cronPanel(ctx, reload) {
         ],
         rows,
         '当前暂无已启用的计划任务'
+      )
+    ),
+    h(
+      'div',
+      { class: 'dual-panel-grid grid-2' },
+      C(
+        hd(row(8, h('h3', null, '定时自动重启'), B(rb ? 'ok' : 'muted', fRbDesc(rb))), svRb),
+        stk(12, rbE, h('div', { class: 'form-grid' }, fld('重启周期', mS), dF, hF, nF), hint('建议设置在凌晨空闲时段执行，仅管理自动重启条目，绝不覆盖自定义任务。'))
+      ),
+      C(
+        hd(row(8, h('h3', null, '自定义计划任务 (Crontab)'), B('muted', '/etc/crontabs/root')), svRaw),
+        stk(10, rE, fld('标准 5 字段时间表达式 + 执行命令（每行一条）', ta))
       )
     )
   );
@@ -2139,7 +2071,13 @@ async function svcCronTab(ctx, stateRef, initTab = 'services') {
     (id) => paint(id)
   );
 
-  async function paint(t) {
+  let generation = 0;
+  let cronDraft = null;
+  root._cleanup = () => { ++generation; body.firstChild?._cleanup?.(); };
+  async function paint(t, reset = false) {
+    const current = ++generation;
+    if (reset) cronDraft = null;
+    body.firstChild?._cleanup?.();
     tab = t;
     stateRef.svcTab = t;
     tabs.sync(tab);
@@ -2148,7 +2086,9 @@ async function svcCronTab(ctx, stateRef, initTab = 'services') {
     try {
       clr(body);
       body.appendChild(h('div', { class: 'empty-box' }, '正在读取配置…'));
-      const node = tab === 'cron' ? await cronPanel(ctx, () => paint('cron')) : await svcPanel(ctx, () => paint('services'), stateRef);
+      const node = t === 'cron' ? (cronDraft || await cronPanel(ctx, () => paint('cron', true))) : await svcPanel(ctx, () => paint('services'), stateRef);
+      if (current !== generation) { node?._cleanup?.(); return; }
+      if (t === 'cron') cronDraft = node;
       clr(body);
       body.appendChild(node);
     } finally {
@@ -2178,7 +2118,7 @@ async function logsTab(ctx, initMode = 'syslog') {
   const titleEl = h('h3', null, '系统日志');
   const cBdg = B('info', '0 条');
   const metaEl = hint('');
-  const summaryHost = h('div', null);
+  const summaryHost = h('div', { class: 'sys-telemetry' });
   const fHost = h('div', { class: 'scenario-pills' });
   const bHost = stk(8);
   let sTm = null;
@@ -2200,7 +2140,7 @@ async function logsTab(ctx, initMode = 'syslog') {
       const text = String(ls[i] ?? '');
       if (!text.trim() && ls.length > 1) continue;
       const l = logLvl(text);
-      if ((lvl === 'all' || l === lvl) && (!q || text.toLowerCase().includes(q))) out.push({ idx: i + 1, text, l });
+      if ((lvl === 'all' || l === lvl || (lvl === 'issues' && (l === 'warn' || l === 'error'))) && (!q || text.toLowerCase().includes(q))) out.push({ idx: i + 1, text, l });
     }
     return out;
   };
@@ -2330,6 +2270,7 @@ async function logsTab(ctx, initMode = 'syslog') {
 
     for (const [id, l] of [
       ['all', `全部 (${totalValid})`],
+      ['issues', `错误与警告 (${wN + eN})`],
       ['error', `仅错误 (${eN})`],
       ['warn', `仅警告 (${wN})`],
       ['info', `信息 (${iN})`],
@@ -2405,7 +2346,14 @@ async function logsTab(ctx, initMode = 'syslog') {
     (id) => load(id, false)
   );
 
+  const searches = new Map();
   async function load(t, force, silent = false) {
+    if (mode !== t) {
+      searches.set(mode, kw);
+      kw = searches.get(t) || '';
+      sIn.value = kw;
+      clearTimeout(sTm);
+    }
     mode = t;
     tabs.sync(mode);
     ctx.sse?.setTopics?.([mode === 'syslog' ? 'logs' : mode]);
@@ -2425,8 +2373,10 @@ async function logsTab(ctx, initMode = 'syslog') {
           const r = await ctx.api.get('/api/system/processes', T15);
           cache.processes = Array.isArray(r?.processes) ? r.processes : [];
         }
-        stamp[mode] = clock();
+        stamp[t] = clock();
+        if (mode !== t) return;
       } catch (e) {
+        if (mode !== t) return;
         if (!silent) {
           clr(bHost);
           bHost.appendChild(errRetry('读取日志失败', errS(e), () => load(mode, true)));
@@ -2752,7 +2702,8 @@ function netTxLedgerCard(ctx, led, lE, reload) {
 
   let busyOps = 0;
   const acts = [];
-  if (pend && !locked) {
+  const inBanner = txId && ctx.hasTxBanner?.(txId);
+  if (pend && !locked && !inBanner) {
     let cfBtn;
     let rbBtn;
     const setActionBusy = (busy) => {
@@ -2845,7 +2796,7 @@ function netTxLedgerCard(ctx, led, lE, reload) {
           'div',
           { class: 'spread' },
           hint(pend.detail ? `${pend.detail} · 若超时未确认将自动恢复修改前配置以防断网失联` : '如当前网络连接正常请点击「确认保留改动」，倒计时结束未确认将自动还原旧配置'),
-          acts.length ? row(8, ...acts) : null
+          acts.length ? h('div', { class: 'row ledger-fallback-actions' }, ...acts) : null
         )
       )
     : null;
@@ -2874,13 +2825,28 @@ function netTxLedgerCard(ctx, led, lE, reload) {
           h(
             'div',
             { class: 'ledger-entry-main' },
-            row(6, B('ok', '稳定运行', true), h('span', { class: 't-body' }, '当前无待确认改动或异常回滚记录')),
+            row(6, B('muted', '暂无历史', true), h('span', { class: 't-body' }, lE ? '未获取账本数据' : '当前无历史变更记录')),
             h('span', { class: 't-caption t-muted' }, '修改关键网络、无线或防火墙设置时，系统将自动开启 90 秒防失联确认保护，误配断网可自动恢复。')
           ),
           sha ? h('span', { class: 't-micro t-sub-ink mono' }, sha.slice(0, 12)) : null
         ),
       ];
 
+  const ledgerFilter = mkSel([['all', '全部记录'], ['issues', '回滚与异常'], ['confirmed', '已确认']], 'all', {
+    'aria-label': '配置变更筛选',
+    onChange: () => {
+      let shown = 0;
+      entries.forEach((entry, i) => {
+        const phase = String(entry?.phase || '').toLowerCase();
+        const hit = ledgerFilter.value === 'all' || (ledgerFilter.value === 'confirmed' ? phase === 'confirmed'
+          : ['rolled_back', 'reverted', 'expired', 'rollback_failed', 'reload_failed'].includes(phase));
+        timelineRows[i].hidden = !hit;
+        if (hit) shown++;
+      });
+      ledgerCount.textContent = `${shown} / ${entries.length} 条记录`;
+    },
+  });
+  const ledgerCount = h('span', { class: 't-micro t-muted mono' }, `共 ${entries.length} 条记录`);
   const body = stk(
     12,
     lE ? A('warn', '读取配置变更记录失败', lE) : null,
@@ -2888,12 +2854,12 @@ function netTxLedgerCard(ctx, led, lE, reload) {
     pendingCard,
     stk(
       8,
-      h('div', { class: 'spread' }, h('span', { class: 'sub-head' }, '历史配置变更与回滚记录'), h('span', { class: 't-micro t-muted mono' }, `共 ${entries.length} 条记录`)),
+      h('div', { class: 'spread' }, h('span', { class: 'sub-head' }, '历史配置变更与回滚记录'), h('div', { class: 'sys-tools' }, ledgerCount, entries.length ? ledgerFilter : null)),
       h('div', { class: 'ledger-timeline' }, ...timelineRows)
     )
   );
   const card = C(
-    hd(row(8, h('h3', null, '配置变更与自动回滚记录'), B(pend ? 'warn' : isErrPhase ? 'danger' : 'ok', pend ? '等待确认' : isErrPhase ? '状态异常' : '运行稳定', true)), null),
+    hd(row(8, h('h3', null, '配置变更与自动回滚记录'), B(lE ? 'muted' : pend ? 'warn' : isErrPhase ? 'danger' : 'ok', lE ? '未获取状态' : pend ? '等待确认' : isErrPhase ? '状态异常' : '运行稳定', true)), null),
     body
   );
   card._busy = () => busyOps > 0;
@@ -2908,8 +2874,9 @@ async function backupPanel(ctx, reload) {
   const archiveUrl = typeof bk?.archive_endpoint === 'string' && bk.archive_endpoint.startsWith('/api/') ? bk.archive_endpoint : '/api/system/backup/archive';
   const restoreUrl = typeof bk?.restore_endpoint === 'string' && bk.restore_endpoint.startsWith('/api/') ? bk.restore_endpoint : '/api/system/backup/restore';
   const archive = archiveCard(ctx, nandRo, archiveUrl, restoreUrl);
-  const maint = maintCard(ctx, nandRo, false);
-  const wrap = stk(16, h('div', { class: 'dual-panel-grid grid-2' }, archive, maint), uciSummaryCard(ctx, bk, bE, reload));
+  const maint = maintCard(ctx, nandRo);
+  const summary = uciSummaryCard(ctx, bk, bE, reload);
+  const wrap = stk(16, h('div', { class: 'dual-panel-grid grid-2' }, archive, maint), summary);
   wrap._sseBusy = () => Boolean(archive._busy?.() || maint._busy?.());
   wrap._cleanup = () => {
     archive._cleanup?.();
@@ -2985,6 +2952,7 @@ async function backupTab(ctx, stateRef, initTab = 'backup') {
 
 export async function renderView(ctx, subRoute) {
   const host = stk(16);
+  host.className = 'stack system-bench';
   const initBackupTab = subRoute === 'ledger' || subRoute === 'transactions' ? 'ledger' : 'backup';
   const defSt = {
     svcTab: subRoute === 'cron' ? 'cron' : 'services',

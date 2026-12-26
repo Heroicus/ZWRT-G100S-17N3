@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.3 Pure-Vector Brand & Plugin Identity Registry (Zero Text-Block Placeholders, Infinite DPI)
+// FerroOS 6.1.0 Pure-Vector Brand & Plugin Identity Registry (Zero Text-Block Placeholders, Infinite DPI)
 
 // Legacy single-path silhouettes preserved for external callers (viewBox="0 0 24 24")
 export const APP_GLYPHS = {

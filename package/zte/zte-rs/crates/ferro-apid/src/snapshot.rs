@@ -428,6 +428,7 @@ pub struct TruthSnapshot {
     pub board: BoardCapabilities,
     pub mem_total_kb: Option<u64>,
     pub mem_avail_kb: Option<u64>,
+    pub memory_layout: crate::live_hw::MemoryLayout,
     pub zram_used_kb: Option<u64>,
     pub zcam_ready: Option<bool>,
     pub zcam_used: Option<u32>,
@@ -642,6 +643,7 @@ impl TruthSnapshot {
             board,
             mem_total_kb,
             mem_avail_kb,
+            memory_layout: crate::live_hw::MemoryLayout::detect(sysroot, mem_total_kb.unwrap_or(0)),
             zram_used_kb,
             zcam_ready,
             zcam_used,
@@ -699,6 +701,7 @@ impl TruthSnapshot {
             Some(v) => w.kv_u64("available_kb", v),
             None => w.kv_null("available_kb"),
         }
+        self.memory_layout.write_json(&mut w);
         match self.zram_used_kb {
             Some(v) => w.kv_u64("zram_used_kb", v),
             None => w.kv_null("zram_used_kb"),

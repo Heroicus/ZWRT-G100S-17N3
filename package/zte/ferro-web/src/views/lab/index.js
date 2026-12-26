@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.3 Precision Hardware Engine Instrument & 17-Minute RAM Blackbox Console
+// FerroOS 6.1.0 Precision Hardware Engine Instrument & 17-Minute RAM Blackbox Console
 
 import {
   h,
@@ -305,7 +305,7 @@ function buildSecCard(ctx, sec, err, diagPre) {
         metricTile('加密引擎状态', drv, caps.length ? caps.join(' · ') : '芯片级加解密协处理器', p.kat === 'FAILED' ? 'danger' : p.kat === 'PASSED' || pre ? 'ok' : 'muted'),
         metricTile('活跃加密隧道', sec ? `${sa} / ${tuns.length} 条` : '--', sec?.forwarding_path === 'cpu_kernel_xfrm' ? '硬件协处理与内核协同' : '支持点对点加密组网', sa > 0 ? 'ok' : 'muted'),
         metricTile('硬件加解密吞吐', p.has ? fp(p.pkts) : '--', p.has ? `累计流量 ${fmtBytes(p.bytes)}` : '隧道连接后自动统计', p.pkts > 0 ? 'info' : 'muted'),
-        metricTile('校验错误与回退', p.has ? `${fi(p.err)} / ${fi(p.fbk)}` : '0 / 0', p.has ? `硬件真随机熵 ${fmtBytes(p.trng)}` : '零校验错误', p.err > 0 ? 'danger' : 'ok')
+        metricTile('校验错误与回退', p.has ? `${fi(p.err)} / ${fi(p.fbk)}` : '— / —', p.has ? `硬件真随机熵 ${fmtBytes(p.trng)}` : '零校验错误', p.err > 0 ? 'danger' : 'ok')
       )
     );
     if (p.algs.length) {
@@ -444,7 +444,7 @@ function buildHwDiag(ctx, st, act) {
                 : errs.length
                   ? ['warn', '部分数据同步中']
                   : hasEv
-                    ? ['ok', '全链路硬件加速正常']
+                    ? ['ok', '已检测到硬件加速活动']
                     : ['muted', '实时采集中'];
 
   root.appendChild(renderSectionHeader('硬件引擎', `${model} · ${wChip}${upd ? ` · 实时更新 ${fclk(upd)}` : ''}`, rb(tt, tl)));
@@ -508,7 +508,7 @@ function buildHwDiag(ctx, st, act) {
       buildThermalCell('光收发模块', tOpt)
     )
   );
-  root.appendChild(D('dual-panel-grid grid-2', coreCard, thermalCard));
+  const compute = D('dual-panel-grid grid-2', coreCard, thermalCard);
 
   // Row 2: Hardware Forwarding Engine & Flow Tables (100% flat, zero <details>)
   const tCol = (t, title, tag, val, cap, pct, pTxt, col, cells) =>
@@ -537,7 +537,7 @@ function buildHwDiag(ctx, st, act) {
         ? '10G 内部总线已锁定'
         : zxR
           ? '高速交换芯片在线'
-          : '标准千兆交换就绪';
+          : '交换链路待确认';
   const fcK = fca != null || fc0 != null || hn.fullcone != null;
   const fc = fca === true || +fc0 > 0 || +hn.fullcone > 0;
   const cc = tcc ? String(tcc).toUpperCase() : '--';
@@ -545,8 +545,7 @@ function buildHwDiag(ctx, st, act) {
   const sw = (v, a, b) => (v === true ? a : v === false ? b : '--');
   const l2Val = l2Unmapped > 0 ? '软件桥接回退' : l2Healthy ? `硬件桥接 (${l2PonBr} 路 · ${l2FdbHw} 表项)` : l2Armed ? '硬件桥就绪' : '路由转发模式';
 
-  root.appendChild(
-    renderCard(
+  const forwarding = renderCard(
       cHead('硬件转发引擎与流表容量', rb(npuT, npuL), navB(ctx, 'overview/connections', '活跃连接')),
       D(
         'stack',
@@ -579,23 +578,23 @@ function buildHwDiag(ctx, st, act) {
             [
               ['无线直通槽', wl.zcam != null ? fi(wl.zcam) : '--'],
               ['硬件限速槽', num(diag?.hw_rate_slots_used) !== null ? `${fi(diag.hw_rate_slots_used)} / ${fi(pos(diag?.hw_rate_slots_max) ?? 32)}` : '--'],
-              ['异常 / 待同步', npuErr !== null || npuPend !== null ? `${fi(npuErr)} / ${fi(npuPend)}` : '0 / 0'],
+              ['异常 / 待同步', npuErr !== null || npuPend !== null ? `${fi(npuErr)} / ${fi(npuPend)}` : '— / —'],
             ]
           )
         ),
         D(
           'flat-metrics-4 grid-4',
-          metricTile(hasZx ? '高速交换与 2.5G 链路' : '物理交换通道', phyT, hasZx && zx10 ? '10G 背板通道正常' : '全端口线速转发', sfp || zxP || zx10 ? 'ok' : 'info'),
+          metricTile(hasZx ? '高速交换与 2.5G 链路' : '物理交换通道', phyT, hasZx && zx10 ? '10G 背板通道正常' : '物理端口状态', sfp || zxP || zx10 ? 'ok' : 'info'),
           metricTile(
             '加速开关与 NAT 类型',
             fHw === null && fSw === null ? '--' : `${sw(fHw, '硬件开', '硬件关')} / ${sw(fSw, '快转开', '快转关')}`,
-            !fcK ? '标准地址转换' : fc ? 'FullCone 全锥形 (游戏联机优选)' : '对称安全 NAT',
+            !fcK ? 'NAT 类型未上报' : fc ? 'FullCone 全锥形' : 'FullCone 未开启',
             fHw ? 'ok' : 'muted'
           ),
           metricTile(
             'TCP 拥塞与加密分流',
             cc,
-            er == null && e6 == null ? '双栈传输加速' : `多核队列 ${sw(er, '已启用', '关闭')} · IPv6 隧道 ${sw(e6, '已启用', '关闭')}`,
+            er == null && e6 == null ? '分流状态未上报' : `多核队列 ${sw(er, '已启用', '关闭')} · IPv6 隧道 ${sw(e6, '已启用', '关闭')}`,
             /^BBR$/i.test(cc) ? 'ok' : 'info'
           ),
           metricTile(
@@ -606,8 +605,7 @@ function buildHwDiag(ctx, st, act) {
           )
         )
       )
-    )
-  );
+    );
 
   // Row 3: Wireless Hardware Direct Acceleration + Hardware Crypto Engine
   const bRow = (l, b, col) =>
@@ -644,10 +642,11 @@ function buildHwDiag(ctx, st, act) {
         : null
     )
   );
-  root.appendChild(D('dual-panel-grid grid-2', woeCard, buildSecCard(ctx, sec, errs.find((e) => e.key === 'sec')?.message || '', diag?.sec_debugfs_present)));
+  const wireless = D('dual-panel-grid grid-2', woeCard, buildSecCard(ctx, sec, errs.find((e) => e.key === 'sec')?.message || '', diag?.sec_debugfs_present));
 
   // Row 4: Multi-Target Latency Probe
-  root.appendChild(buildProbeCard(ctx, prb, act.onRunProbe));
+  const probes = buildProbeCard(ctx, prb, act.onRunProbe);
+  for (const panel of [forwarding, wireless, compute, probes]) root.appendChild(panel);
   return root;
 }
 
@@ -1043,9 +1042,10 @@ function buildBlackbox(ctx, bb, act) {
     '捕获当前现场'
   );
 
-  const rKb = Math.round((pos(data?.ring_ram_bytes) ?? 131072) / 1024);
-  const fKb = Math.round((pos(data?.freeze_ram_bytes) ?? 65536) / 1024);
-  const nand = num(data?.nand_writes) ?? 0;
+  const ramKb = (v) => num(v) == null ? '—' : Math.round(Number(v) / 1024);
+  const rKb = ramKb(data?.ring_ram_bytes);
+  const fKb = ramKb(data?.freeze_ram_bytes);
+  const nand = num(data?.nand_writes);
 
   // Hero Header Card
   const heroTop = D(
@@ -1055,10 +1055,10 @@ function buildBlackbox(ctx, bb, act) {
       D(
         'row',
         h('h2', { class: 'section-title' }, '17 分钟内存环形黑盒子'),
-        rb('ok', '每秒无损录制 · 零闪存磨损'),
-        rb('muted', `${rKb + fKb} KB 纯内存驻留 · 闪存写入 ${fi(nand)} 次`)
+        rb(n ? 'info' : 'muted', n ? `${fi(n)} 帧 · ${fspan(axis.span)}` : '暂无采样帧'),
+        rb('muted', `环形缓冲 ${rKb} KB · 闪存写入 ${nand == null ? '—' : fi(nand)} 次`)
       ),
-      h('p', { class: 'section-sub' }, '持续记录最近 1,024 秒全链路吞吐、光路功率、无线状态与硬件转发指标，网络波动瞬间一键定格现场。')
+      h('p', { class: 'section-sub' }, '记录窗口内的全链路吞吐、光路功率、无线状态与硬件转发指标，网络波动瞬间一键定格现场。')
     ),
     D(
       'row',
@@ -1306,7 +1306,7 @@ function buildBlackbox(ctx, bb, act) {
               'bb-transport',
               playBtn,
               ...(aIdx.length ? [B('上一异常', () => jumpA(-1)), B('下一异常', () => jumpA(1))] : []),
-              ...[-10, -1, 1, 10].map((d) => B(`${d > 0 ? '+' : ''}${d}秒`, () => pickIdx(sIdx + d, true, true, true)))
+              ...[-10, -1, 1, 10].map((d) => B(`${d > 0 ? '+' : ''}${d}帧`, () => pickIdx(sIdx + d, true, true, true)))
             ),
             liveResumeBtn
           )
@@ -1334,8 +1334,16 @@ function buildBlackbox(ctx, bb, act) {
 
   // Section 2: Level-1 Flat Bento Row — Window Health Summary + Saved Snapshots & Diagnostic Exports (0 <details>)
   const wh = summarizeWindowHealth(frames);
+  // Section 4: 4-Channel Interactive Trend Waveforms
+  root.appendChild(
+    renderCard(
+      cHead('全链路多维趋势回放', rb('muted', '在波形上点击或拖动即可逐秒回溯'), subtabs([['wan', 'WAN 吞吐'], ['optical', '收光功率'], ['flow', '流表槽位']], m4, act.onM4)),
+      D('grid-2', ...charts.map((c) => c.el))
+    )
+  );
+
   const healthSummaryCard = renderCard(
-    cHead('硬件引擎实时健康摘要', rb(wh.errTone === 'ok' && !aIdx.length ? 'ok' : 'warn', !aIdx.length ? '全指标平稳' : '存在波动记录')),
+    cHead('硬件引擎实时健康摘要', rb(wh.errTone === 'ok' && !aIdx.length ? 'ok' : 'warn', !aIdx.length ? '未见异常标记' : '存在波动记录')),
     D(
       'grid-2',
       metricTile('硬件流表命中率', wh.hwText, wh.hwSub, wh.hwTone),
@@ -1399,12 +1407,14 @@ function buildBlackbox(ctx, bb, act) {
     renderCard(
       cHead(
         '10 项底层异常实时监测哨兵',
-        rb(aIdx.length === 0 ? 'ok' : 'warn', aIdx.length === 0 ? '全部正常 · 零异常触发' : `累计触发 ${aIdx.length} 帧`),
+        rb(aIdx.length === 0 ? 'ok' : 'warn', aIdx.length === 0 ? '当前窗口未见异常标记' : `累计触发 ${aIdx.length} 帧`),
         S('hint', '一旦发生底层异常将在时间轴高亮标记并支持一键跳转定位')
       ),
       D(
         'sentinel-grid-10 grid-4',
-        ...SENTINELS.map(([fullLbl, , sevTone], idx) => {
+        ...SENTINELS.map((item, idx) => ({ item, idx }))
+          .sort((a, b) => sentinelHits[b.idx].count - sentinelHits[a.idx].count)
+          .map(({ item: [fullLbl, , sevTone], idx }) => {
           const hit = sentinelHits[idx];
           const triggered = hit.count > 0;
           const cellTone = triggered ? sevTone : 'ok';
@@ -1427,14 +1437,6 @@ function buildBlackbox(ctx, bb, act) {
             : D('soft-panel spread', ...content);
         })
       )
-    )
-  );
-
-  // Section 4: 4-Channel Interactive Trend Waveforms
-  root.appendChild(
-    renderCard(
-      cHead('全链路多维趋势回放', rb('muted', '在波形上点击或拖动即可逐秒回溯'), subtabs([['wan', 'WAN 吞吐'], ['optical', '收光功率'], ['flow', '流表槽位']], m4, act.onM4)),
-      D('grid-2', ...charts.map((c) => c.el))
     )
   );
 
@@ -1733,7 +1735,7 @@ async function renderBlackboxTab(ctx) {
 }
 
 export async function renderView(ctx, sub) {
-  const host = D('stack');
+  const host = D('stack lab-bench');
   host._handlesSse = true;
   host._cleanup = () => {
     for (const ch of host.children || []) ch?._cleanup?.();

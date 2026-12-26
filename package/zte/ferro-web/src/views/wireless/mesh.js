@@ -635,11 +635,16 @@ function nodeTbl(ctx, topo, arch, aCfg, ro, reload, localIsAgent = false, ctrlIp
 }
 
 export async function renderMeshTab(ctx) {
-  const wrap = cls('stack'), host = cls('stack');
+  const wrap = cls('stack'), host = cls('stack air-desk');
   wrap.appendChild(host);
   const mobileDefault = typeof window !== 'undefined' && window.innerWidth > 0 && window.innerWidth <= 768;
   let pairTick = null, pollTick = null, topoView = mobileDefault ? 'list' : 'graph', formDirty = false, loadSeq = 0;
   const expCli = new Set();
+  const expanded = new Map();
+  const section = (key, initial) => ({
+    class: 'details-card', open: (expanded.get(key) ?? initial) || undefined,
+    onToggle: ev => { if (ev.currentTarget.isConnected) expanded.set(key, ev.currentTarget.open); },
+  });
   const clearTimers = () => { if (pairTick) clearInterval(pairTick); if (pollTick) clearTimeout(pollTick); pairTick = pollTick = null; };
   wrap._cleanup = clearTimers;
   createAutoRefresh({
@@ -699,21 +704,21 @@ export async function renderMeshTab(ctx) {
     const fttrCnt = managed.filter((n) => bhOf(n, false).k === 'fttr').length;
     const wiredCnt = managed.filter((n) => bhOf(n, false).k === 'wired').length;
     const wlCnt = managed.filter((n) => bhOf(n, false).k === 'wireless').length;
-    const bhSummary = [fttrCnt ? `光纤 ${fttrCnt}` : '', wiredCnt ? `有线 ${wiredCnt}` : '', wlCnt ? `无线 ${wlCnt}` : ''].filter(Boolean).join(' · ') || '单机运行';
+    const bhSummary = [fttrCnt ? `光纤 ${fttrCnt}` : '', wiredCnt ? `有线 ${wiredCnt}` : '', wlCnt ? `无线 ${wlCnt}` : ''].filter(Boolean).join(' · ') || (managed.length ? '回程类型未知' : '单机运行');
     const totalCli = [topo.root, ...topo.kids].reduce((acc, e) => acc + Math.max(e.clis.length, cliOf(e.node) ?? 0), 0);
     host.appendChild(h('div', { class: 'stat-grid' },
-      tile('Mesh 节点', `${onN}/${Math.max(1, totN)}`, disc.length ? `待纳管 ${disc.length} 台` : localIsAgent ? '本机 Agent' : '主控运行中', run ? 'ok' : 'neutral'),
+      tile('Mesh 节点', `${onN}/${totN}`, disc.length ? `待纳管 ${disc.length} 台` : localIsAgent ? '本机 Agent' : '主控运行中', run ? 'ok' : 'neutral'),
       tile('回程构成', String(managed.length), bhSummary, fttrCnt || wiredCnt ? 'info' : wlCnt ? 'warn' : 'neutral'),
-      tile('拓扑终端', String(totalCli), cliErr ? '终端采集异常' : '全网实时关联', 'info'),
+      tile('拓扑终端', cliErr ? '—' : String(totalCli), cliErr ? '终端采集异常' : '全网实时关联', 'info'),
       tile('组网引擎', isPrpl ? 'prplMesh' : 'ZMesh', run ? '守护进程运行中' : d.enabled ? '待启动' : '已待机', run ? 'ok' : d.enabled ? 'warn' : 'neutral')
     ));
-    const topoSlot = cls('stack');
+    const topoSlot = cls('stack air-topology');
     const openPair = () => pairDlg(ctx, { running: run, pairRem: rem, arch }, ro, load);
     const pLbl = (s) => (s > 0 ? `配对扫描中 (${s}s)` : '开启配对 / 扫描');
     const pairBtn = btn(pLbl(rem), 'btn-sm btn-primary', ro, openPair);
     const tabs = [['graph', '拓扑图'], ['list', '节点列表']].map(([id, l]) => [id, h('button', { type: 'button', class: `scenario-chip${topoView === id ? ' active' : ''}`, onClick: () => { if (topoView !== id) { topoView = id; paintTopo(); } } }, l)]);
     const paintTopo = () => {
-      tabs.forEach(([id, b]) => { b.className = `scenario-chip${topoView === id ? ' active' : ''}`; });
+      tabs.forEach(([id, b]) => { b.setAttribute('aria-pressed', String(topoView === id)); b.className = `scenario-chip${topoView === id ? ' active' : ''}`; });
       clearEl(topoSlot);
       topoSlot.appendChild(topoView === 'graph'
         ? svgTopo(ctx, topo, expCli, (k) => { expCli.has(k) ? expCli.delete(k) : expCli.add(k); paintTopo(); }, d, arch, aCfg, ro, load, cliErr, openPair)
@@ -728,7 +733,7 @@ export async function renderMeshTab(ctx) {
 
     const topoHead = spr(10,
       row(8, h('h3', null, 'Mesh 组网拓扑'), bdg(run ? 'ok' : d.enabled ? 'warn' : 'muted', h('span', { class: 'row', style: { gap: '6px' } }, dot(run ? 'ok' : d.enabled ? 'warn' : ''), run ? `${eng} · ${onN}/${totN} 在线` : d.enabled ? `${eng} · 待运行` : '未启用'))),
-      row(8, h('div', { class: 'scenario-inline', role: 'tablist' }, ...tabs.map(([, b]) => b)), pairBtn)
+      row(8, h('div', { class: 'scenario-inline', role: 'group', 'aria-label': '拓扑显示方式' }, ...tabs.map(([, b]) => b)), pairBtn)
     );
     const syncDis = ro || localIsAgent;
     const syncB = !isPrpl ? btn('同步主路由 Wi-Fi 到节点', 'btn-sm', syncDis, () => mPost(ctx, { action: 'sync_all' }, (r) => `已下发全网同步${r?.dispatched != null ? `（${r.dispatched} 台节点）` : ''}`, load, syncB, '同步中…', syncDis)) : null;
@@ -781,11 +786,11 @@ export async function renderMeshTab(ctx) {
         )
       : null;
 
-    host.appendChild(crd(topoHead, cls('stack', topoSlot,
-      h('div', { class: 'spread', style: { gap: '8px', flexWrap: 'wrap', paddingTop: '8px', borderTop: '1px solid var(--line)' } },
+    host.appendChild(crd(topoHead, cls('stack',
+      h('div', { class: 'spread air-toolbar' },
         bandBar || h('span', { class: 'hint' }, localIsAgent ? '当前本机为子节点 (Agent)，上游主控为只读视图。' : '点击节点可设置房间标签、查看回程速率/终端或执行定位与解绑。'),
         row(8, syncB, !isPrpl && !localIsAgent ? btn('+ 手动纳管', 'btn-sm', ro, () => adoptDlg(ctx, null, aCfg, ro, load)) : null)
-      )
+      ), topoSlot
     )));
 
     const noPrpl = d.prplmesh_installed === false;
@@ -911,7 +916,7 @@ export async function renderMeshTab(ctx) {
       cls('spread', h('span', { class: 'hint mono' }, d.al_mac ? `本机 AL ${d.al_mac}` : eng), saveB)
     );
 
-    host.appendChild(h('details', { class: 'details-card', open: !d.enabled ? true : undefined },
+    host.appendChild(h('details', section('engine', !d.enabled),
       h('summary', null, h('span', { class: 'row', style: { gap: '8px' } }, h('span', null, 'Mesh 引擎与同步配置'), bdg(d.enabled ? 'info' : 'muted', eng))),
       cls('details-body', cfgForm)
     ));
@@ -1034,7 +1039,7 @@ export async function renderMeshTab(ctx) {
         spr(8, h('span', { class: 'hint' }, localIsAgent ? '当前本机为 Agent 模式，仅主路由可修改高级同步策略。' : '保存后将重载 zmeshd 并通过 1905.1 / ZTE 0x0B 自动推送至在线从猫。'), acdSaveB)
       );
 
-      host.appendChild(h('details', { class: 'details-card', open: d.zte_acd ? true : undefined },
+      host.appendChild(h('details', section('sync', !!d.zte_acd),
         h('summary', null, h('span', { class: 'row', style: { gap: '8px' } }, h('span', null, 'ZTE OEM 高级同步 (zte_acd)'), bdg(d.zte_acd ? 'ok' : 'muted', d.zte_acd ? '已开启' : '未开启'))),
         cls('details-body', acdBody)
       ));

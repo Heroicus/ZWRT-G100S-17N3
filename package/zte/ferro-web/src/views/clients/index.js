@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.3 Client Manager — Compact Finder/UniFi Table, Explicit Band/MLO Pills, 540px Inspector & Policies
+// FerroOS 6.1.0 Client Manager — Compact Finder/UniFi Table, Explicit Band/MLO Pills, 540px Inspector & Policies
 
 import {
   h,
@@ -23,12 +23,14 @@ import {
   renderSwitchRow as swRow,
   renderTabs as tabs,
 } from '../../lib/ui-kit.js';
+import { instrument } from '../../lib/workbench.js';
 import { svgEl } from '../../lib/dom.js';
 import {
-  accessLabel, clientAccess, hasSignal, isBand2g, isBand5g, isMlo, isWifi, isWired, offlineHint, resolveBandMeta,
+  accessLabel, clientAccess, clientBand, clientStandard, hasSignal, isBand2g, isBand5g, isMlo, isWifi, isWired, offlineHint, resolveBandMeta,
 } from '../../lib/client-access.js';
-import { renderAppIconSvg, renderDeviceIconSvg as devIcon, renderTopoNodeSvg } from '../../lib/icons.js';
-import { createAppMultiPicker } from '../../lib/app-picker.js';
+import { renderOverviewAppIcon } from '../overview/brands.js';
+import { renderDeviceIconSvg as devIcon, renderTopoNodeSvg } from '../../lib/icons.js';
+import { openClientPolicy, setAppPolicyEnabled, deleteAppPolicy } from '../traffic/ikuai.js';
 
 const RATE_PRESETS = [2, 5, 10, 20, 50, 100];
 const CONN_PRESETS = [100, 200, 500, 1000];
@@ -41,7 +43,6 @@ const nMac = (m) => String(m || '').trim().replace(/-/g, ':').toUpperCase();
 const lMac = (m) => nMac(m).toLowerCase();
 const okMac = (m) => { const u = nMac(m); return MAC_RE.test(u) && u !== '00:00:00:00:00:00' && u !== 'FF:FF:FF:FF:FF:FF'; };
 const okIp4 = (ip) => { const p = String(ip || '').trim().split('.'); return p.length === 4 && p.every((x) => /^\d+$/.test(x) && +x <= 255); };
-const safeHost = (s) => String(s || '').trim().replace(/[^A-Za-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'host';
 const errTxt = (e) => (!e ? '未知错误' : `${e.message || e.code || String(e)}${e.request_id ? ` [${e.request_id}]` : ''}`);
 const slotFull = (e) => Boolean(e && (e.isSlotExhausted?.() || (e.status === 409 && e.code === 'HARDWARE_SLOTS_EXHAUSTED')));
 const isRep = (ctx) => Boolean(ctx.api?.isReplayMode?.() || ctx.store?.getState?.()?.viewMode === 'replay');
@@ -119,16 +120,12 @@ const renderLiveRate = (c) => {
 };
 
 // Explicit wireless real-time band / MLO / wired port pill (#8) while keeping offline badge contract
-function renderBandPill(c, ov) {
-  if (c.online === false) return bdg('muted', '已离线');
-  const bm = resolveBandMeta(c, ov);
-  if (bm.variant === 'unknown') return bdg('muted', bm.pillText);
-  if (bm.variant === 'mlo') {
-    return h('span', { class: `${bm.pillClass} cli-mlo-chip mono` },
-      h('span', { class: 'cli-mlo-dots', 'aria-hidden': 'true' }, h('i', { class: 'is-2g' }), h('i', { class: 'is-5g' })),
-      bm.pillText);
-  }
-  return h('span', { class: `${bm.pillClass} mono` }, bm.pillText);
+function renderBandPill(meta) {
+  if (meta.variant === 'offline' || meta.variant === 'unknown') return bdg('muted', meta.pillText);
+  const title = [meta.pillText, meta.band && meta.protocol, meta.detailText].filter(Boolean).join(' · ');
+  return h('span', { class: 'cli-link-fields', title },
+    h('span', { class: meta.pillClass + ' mono' }, meta.variant === 'mlo' ? meta.pillText : meta.band || meta.pillText),
+    meta.band && meta.protocol ? el('span', 'cli-protocol', ' ' + meta.protocol) : null);
 }
 
 function resolveClientLiveAppsMap(ov) {
@@ -233,7 +230,6 @@ function renderClientSparkline(hist, c) {
 function renderMloLinkCard(ctx, c) {
   if (c.online === false || !isWifi(c)) return null;
   const ov = ctx.store?.getState?.()?.overview || {};
-  const mlo = ov?.wifi7_live?.mlo || {};
   const mloClient = isMlo(c);
   const bm = resolveBandMeta(c, ov);
   const rv = c.rx_rate_mbps != null && c.rx_rate_mbps !== '' ? +c.rx_rate_mbps : NaN;
@@ -247,27 +243,16 @@ function renderMloLinkCard(ctx, c) {
     c.noise_dbm != null && Number.isFinite(+c.noise_dbm) ? `底噪 ${c.noise_dbm} dBm` : '',
     c.snr != null && Number.isFinite(+c.snr) ? `SNR ${c.snr} dB` : '',
   ].filter(Boolean);
-  const linksUp = mlo.links != null ? +mlo.links : (mlo.active ? 2 : 2);
   return h('div', { class: 'cli-mlo-card' },
     el('div', 'spread',
-      h('span', { class: 't-micro t-muted' }, mloClient ? 'Wi-Fi 7 MLO 双频链路状态' : '无线射频链路状态'),
+      h('span', { class: 't-micro t-muted' }, mloClient ? 'MLO 接入' : '无线射频链路状态'),
       el('div', 'row',
         h('span', { class: `${bm.pillClass} mono` }, bm.pillText),
+        bm.band && bm.protocol ? el('span', 'cli-protocol', bm.protocol) : null,
         hasSignal(c) ? bdg(...sigQual(c.signal_dbm)) : null
       )
     ),
-    mloClient ? h('div', { class: 'cli-mlo-links' },
-      h('div', { class: 'cli-link-pill is-5g' },
-        dot(linksUp >= 1 ? 'info' : 'warn'),
-        h('span', { class: 'mono t-caption' }, '5 GHz'),
-        h('span', { class: 't-micro t-muted' }, linksUp >= 1 ? '高速主链' : '待同步')
-      ),
-      h('div', { class: 'cli-link-pill is-2g' },
-        dot(linksUp >= 2 ? 'ok' : 'warn'),
-        h('span', { class: 'mono t-caption' }, '2.4 GHz'),
-        h('span', { class: 't-micro t-muted' }, linksUp >= 2 ? '覆盖协同副链' : '待同步')
-      )
-    ) : null,
+    mloClient ? h('span', { class: 't-caption t-muted' }, bm.detailText) : null,
     el('div', 'spread',
       h('span', { class: 'mono t-caption t-muted' }, rfParts.join(' · ') || '已关联无线链路'),
       h('span', { class: 'mono t-caption' }, `PHY ${phyTxt}`)
@@ -356,7 +341,7 @@ function mergeClients(raws, lims, notes, groups, conns, scheds, appPolicies = []
   for (const cl of arr(conns)) {
     if (cl.enabled === false) continue;
     if (cl.mac) cMac.set(nMac(cl.mac), cl);
-    if (cl.ip) cIp.set(String(cl.ip).trim(), cl);
+    else if (cl.ip) cIp.set(String(cl.ip).trim(), cl);
   }
   for (const g of arr(groups)) for (const m of g.members) (gMac.get(m) || gMac.set(m, []).get(m)).push(g);
   for (const sc of arr(scheds)) {
@@ -448,6 +433,7 @@ async function submitLimit(ctx, mac, uk, dk, online) {
   const r = await ctx.api.post('/api/traffic/limits', {
     mac: lMac(mac), up_kbps: u, down_kbps: d, upload_bit_s: u * 1000, download_bit_s: d * 1000, online: Boolean(online),
   });
+  if (r?.ok === false || r?.error) throw new Error(r.message || r.error || '限速提交失败');
   return r?.hw_applied !== false && r?.receipt?.hw_programmed !== false && r?.receipt?.hw_programmed !== 'false';
 }
 
@@ -486,16 +472,17 @@ async function runAct(ctx, fn, okMsg, onDone, elBtn, onErr) {
 
 const postIkuai = (ctx, body, okMsg, onDone, elBtn) => runAct(ctx, async () => {
   const r = await ctx.api.post('/api/traffic/ikuai', body);
+  if (r?.ok === false || r?.error) throw new Error(r.message || r.error || '提交失败');
   ctx.store.toast(r?.applied === false ? `${okMsg}（待同步）` : okMsg, r?.applied === false ? 'warn' : 'ok');
 }, null, onDone, elBtn);
 
 const swCol = (en, rep, fn, badge) => el('div', 'row', h('input', { type: 'checkbox', class: 'apple-switch', checked: en, disabled: rep, onChange: async (ev) => { if (!(await fn(ev.target.checked))) ev.target.checked = !ev.target.checked; } }), badge);
 const editDel = (onEd, onDel, rep, isRepFn, delLbl = '删除', onDisarm = null) => rOps(B('编辑', 'btn-sm', onEd, rep), confirmBtn(delLbl, '确认?', onDel, isRepFn, 'btn btn-sm btn-danger', onDisarm));
 
-function rateEditor(u0, d0, rep) {
+function rateEditor(u0, d0, rep, draft) {
   const mx = Math.max(+u0 || 0, +d0 || 0);
   let u = mx > 0 && mx < 1000 ? 'kbps' : 'mbps';
-  const fV = (k, x) => { const v = +k || 0; if (v <= 0) return ''; if (x === 'kbps') return String(Math.round(v)); const m = v / 1000; return Math.abs(m - Math.round(m)) < 0.001 ? String(Math.round(m)) : String(+m.toFixed(2)); };
+  const fV = (k, x) => { const v = +k || 0; if (v <= 0) return ''; if (x === 'kbps') return String(Math.round(v)); return String(Math.round(v) / 1000); };
   const rK = (raw, x = u) => { const s = String(raw ?? '').trim(); if (!s) return 0; const n = Number(s); return !Number.isFinite(n) || n < 0 ? NaN : Math.round(n * (x === 'kbps' ? 1 : 1000)); };
 
   const dIn = mkIn(fV(d0, u), rep, '0 不限', { type: 'number', min: 0, step: 'any' });
@@ -517,11 +504,23 @@ function rateEditor(u0, d0, rep) {
       }, rep));
     }
   };
+  if (draft?.rate) {
+    ({ u, act } = draft.rate);
+    dIn.value = draft.rate.down;
+    uIn.value = draft.rate.up;
+    syncP();
+  }
   setL(); paintU();
   [dIn, uIn].forEach((e) => e.addEventListener('input', () => { act = null; syncP(); }));
 
+  const ui = el('div', 'stack', el('div', 'spread', el('span', 'hint', '快捷限速预设（支持 Kbps）'), uBox), el('div', 'row', ...pBtns.map((p) => p.el)), el('div', 'form-grid', el('div', 'field', dL, dIn), el('div', 'field', uL, uIn)));
+  if (draft) {
+    const remember = () => { draft.rate = { u, act, up: uIn.value, down: dIn.value }; };
+    ui.addEventListener('input', remember);
+    ui.addEventListener('click', ev => { if (ev.target?.tagName === 'BUTTON') remember(); });
+  }
   return {
-    ui: el('div', 'stack', el('div', 'spread', el('span', 'hint', '快捷限速预设（支持 Kbps）'), uBox), el('div', 'row', ...pBtns.map((p) => p.el)), el('div', 'form-grid', el('div', 'field', dL, dIn), el('div', 'field', uL, uIn))),
+    ui,
     val() {
       const dk = rK(dIn.value, u), uk = rK(uIn.value, u);
       return Number.isNaN(dk) || Number.isNaN(uk) ? { error: '请输入非负速率' } : dk > 1e7 || uk > 1e7 ? { error: '上限 10000 Mbps' } : { upKbps: uk, downKbps: dk };
@@ -555,7 +554,7 @@ function openGroupModal(ctx, clients, g0, onDone) {
   ctx.store.openModal(g0 ? '编辑终端分组' : '新建终端分组', el('div', 'stack', errH, el('div', 'form-grid', fld('分组名称', nmIn), fld('说明', ntIn)), fld('成员设备', listEl), fld('手动补充 MAC', mnIn)), mActs(ctx, go));
 }
 
-function openLimitModal(ctx, clients, ex, onDone, grp, cliMap) {
+function openLimitModal(ctx, clients, ex, onDone, { grp, cliMap, draft } = {}) {
   const rep = isRep(ctx), isBatch = Boolean(grp), isEd = Boolean(ex), errH = el('div');
   const sorted = [...arr(clients)].sort((a, b) => (b.online !== false) - (a.online !== false)), mIn = !isBatch ? mkIn(ex?.mac || '', rep || isEd, 'AA:BB:CC:DD:EE:FF') : null;
   let selOn = ex ? ex.online !== false : false;
@@ -563,7 +562,7 @@ function openLimitModal(ctx, clients, ex, onDone, grp, cliMap) {
     disabled: rep,
     onChange: () => { const c = sorted.find((x) => nMac(x.mac) === pick.value); if (c) { mIn.value = nMac(c.mac); selOn = c.online !== false; } },
   }) : null;
-  const ed = rateEditor(ex ? ex.up_kbps : 20000, ex ? ex.down_kbps : 50000, rep);
+  const ed = rateEditor(ex ? ex.up_kbps : 20000, ex ? ex.down_kbps : 50000, rep, draft);
 
   const go = B(isBatch ? '批量应用限速' : isEd ? '保存限速' : '确认添加', 'btn-primary', async () => {
     clearEl(errH);
@@ -589,20 +588,52 @@ function openLimitModal(ctx, clients, ex, onDone, grp, cliMap) {
   }, rep || (isBatch && !arr(grp.members).length));
 
   ctx.store.openModal(
-    isBatch ? `批量限速 · ${grp.name}` : isEd ? `编辑限速 · ${ex.mac}` : '添加单机硬件限速',
+    isBatch ? `批量限速 · ${grp.name}` : isEd && isLim(ex) ? '编辑单机硬件限速' : '添加单机硬件限速',
     el('div', 'stack', errH, isBatch ? alrt('info', `作用于 ${grp.members.length} 台终端`, '每台占 1 槽位（上限 32）') : null, pick ? fld('选择终端', pick) : null, mIn ? fld('终端 MAC', mIn) : null, ed.ui),
     mActs(ctx, go)
   );
 }
 
-function openConnLimitModal(ctx, clients, ex, onDone) {
+function saveConnLimit(ctx, rule, onDone, button, message = '连接数限制已保存') {
+  return postIkuai(ctx, {
+    action: 'save_conn_limit', ...(rule.id ? { id: rule.id } : {}),
+    mac: lMac(rule.mac), ip: rule.ip || '', hostname: rule.hostname || '',
+    max_conns: Number(rule.max_conns), enabled: rule.enabled !== false,
+  }, message, onDone, button);
+}
+
+const removeConnLimit = (ctx, id, onDone, button) =>
+  postIkuai(ctx, { action: 'delete_conn_limit', id }, '已取消限制', onDone, button);
+
+function openConnLimitModal(ctx, clients, ex, onDone, client, draft) {
   const rep = isRep(ctx), errH = el('div');
-  const mIn = mkIn(ex?.mac ? nMac(ex.mac) : '', rep, 'AA:BB:CC:DD:EE:FF'), ipIn = mkIn(ex?.ip || '', rep, '可选 IPv4');
-  const hIn = mkIn(ex?.hostname || '', rep, '可选', { class: 'input' }), maxIn = mkIn(ex?.max_conns || 200, rep, '', { type: 'number', min: 10, max: 65535 });
-  const enC = mkChk(ex ? ex.enabled !== false : true, rep);
-  const pick = selEl(cliOpts(clients, '从终端列表选择…'), ex?.mac ? nMac(ex.mac) : '', {
+  const target = ex || client;
+  // A stored IP-only rule must stay IP-only. Do not overwrite its identity
+  // with the currently connected MAC or a newly assigned address.
+  const fixed = Boolean(client);
+  const saved = draft?.conn?.id === ex?.id ? draft?.conn : null;
+  const mIn = mkIn(nMac(target?.mac), rep || fixed, 'AA:BB:CC:DD:EE:FF');
+  const ipIn = mkIn(ex ? ex.ip : okIp4(client?.ip) ? client.ip : '', rep || fixed, '可选 IPv4');
+  const hIn = mkIn(saved?.hostname ?? ex?.hostname ?? client?.display_name ?? '', rep, '可选', { class: 'input' });
+  const maxIn = mkIn(saved?.max ?? ex?.max_conns ?? 200, rep, '', { type: 'number', min: 10, max: 65535 });
+  const enC = mkChk(saved?.enabled ?? (ex?.enabled !== false), rep);
+  const remember = () => {
+    if (draft) draft.conn = { id: ex?.id, max: maxIn.value, enabled: enC.checked, hostname: hIn.value };
+  };
+  if (draft) {
+    maxIn.addEventListener('input', remember);
+    hIn.addEventListener('input', remember);
+    enC.addEventListener('change', remember);
+  }
+  const pick = fixed ? null : selEl(cliOpts(clients, '从终端列表选择…'), nMac(ex?.mac), {
     disabled: rep,
-    onChange: () => { const c = arr(clients).find((x) => nMac(x.mac) === pick.value); if (c) { mIn.value = nMac(c.mac); if (c.ip) ipIn.value = c.ip; if (c.display_name) hIn.value = c.display_name; } },
+    onChange: () => {
+      const c = arr(clients).find(x => nMac(x.mac) === pick.value);
+      if (!c) return;
+      mIn.value = nMac(c.mac);
+      ipIn.value = okIp4(c.ip) ? c.ip : '';
+      hIn.value = c.display_name || '';
+    },
   });
 
   const go = B(ex ? '保存' : '添加', 'btn-primary', async () => {
@@ -612,13 +643,16 @@ function openConnLimitModal(ctx, clients, ex, onDone) {
     if (ip && !okIp4(ip)) return setAlrt(errH, 'warn', 'IPv4 无效');
     if (!rm && !ip) return setAlrt(errH, 'warn', '请填写 MAC 或 IP');
     if (!(max >= 10 && max <= 65535)) return setAlrt(errH, 'warn', '范围 10–65535');
-    if (await postIkuai(ctx, { action: 'save_conn_limit', ...(ex?.id ? { id: ex.id } : {}), mac: rm ? lMac(rm) : '', ip, hostname: hIn.value.trim(), max_conns: max, enabled: enC.checked }, '连接数限制已保存', onDone, go)) {
-      ctx.store.closeModal();
-    }
+    const rule = { id: ex?.id, mac: rm, ip, hostname: hIn.value.trim(), max_conns: max, enabled: enC.checked };
+    if (await saveConnLimit(ctx, rule, onDone, go)) ctx.store.closeModal();
   }, rep);
 
   ctx.store.openModal(ex ? '编辑连接数限制' : '添加连接数限制',
-    el('div', 'stack', errH, fld('选择终端', pick), el('div', 'form-grid', fld('MAC', mIn), fld('IP', ipIn)), el('div', 'form-grid', fld('备注', hIn), fld('最大连接数', maxIn)), el('div', 'row', ...CONN_PRESETS.map((n) => B(String(n), 'btn-sm', () => { maxIn.value = String(n); }, rep))), swRow('启用', '防止单机突发连接占满转发流表', enC)),
+    el('div', 'stack', errH, pick ? fld('选择终端', pick) : null,
+      el('div', 'form-grid', fld('MAC', mIn), fld('IP', ipIn)),
+      el('div', 'form-grid', fld('备注', hIn), fld('最大连接数', maxIn)),
+      el('div', 'row', ...CONN_PRESETS.map(n => B(String(n), 'btn-sm', () => { maxIn.value = String(n); remember(); }, rep))),
+      swRow('启用', '防止单机突发连接占满转发流表', enC)),
     mActs(ctx, go)
   );
 }
@@ -703,146 +737,35 @@ function openScheduleModal(ctx, clients, groups, ex, onDone, preset) {
 
 const appPolAct = (p) => (p.action === 'block' ? bdg('danger', '阻断') : p.action === 'limit' ? bdg('warn', `限速 ${p.rate_mbps || 0} Mbps`) : bdg('info', `指定 ${String(p.wan_iface || 'WAN').toUpperCase()}`));
 
-function extractWans(mw) {
-  const seen = new Set(), out = [];
-  for (const l of arr(mw?.lines)) {
-    const id = String(l.logical_wan_id || l.name || '').trim(), low = id.toLowerCase();
-    if (!id || seen.has(low) || low === 'wan6' || low === 'wan_bridge' || low.endsWith('_6')) continue;
-    seen.add(low);
-    out.push({ id, label: `${id.toUpperCase()}${l.proto ? ` · ${String(l.proto).toUpperCase()}` : ''}${l.link_up ? '（在线）' : '（未连）'}` });
-  }
-  return out;
-}
-
-function buildPickerApps(builtinApps, customApps) {
-  return [
-    ...arr(builtinApps).map((a) => ({ id: String(a.id), name: String(a.name || a.id), category: String(a.category || '内置应用') })),
-    ...arr(customApps).filter((a) => a.enabled !== false).map((a) => ({ id: String(a.id), name: String(a.name || a.id), category: String(a.category || '自定义'), isCustom: true })),
-  ];
-}
-
-function openClientAppsModal(ctx, s, c, onDone) {
-  const rep = isRep(ctx), errH = el('div');
-  const apps = buildPickerApps(s.builtinApps, s.customApps);
-  if (!apps.length) {
-    ctx.store.openModal('暂无可用应用特征',
-      alrt('warn', '未载入内置或已启用的自定义应用特征', '请先前往「应用管控」确认内置特征库或新增自定义协议。'),
-      mActs(ctx, B('前往应用管控 →', 'btn-primary', () => { ctx.store.closeModal(); ctx.store.closeDrawer(); ctx.store.navigate('traffic/apps'); })));
-    return;
-  }
-  const existingMap = new Map(arr(c.app_policies).map((p) => [String(p.app_id), p]));
-  const actSel = selEl([['block', '阻断'], ['limit', '限速'], ['route_wan', '指定 WAN 出口']], 'block', { disabled: rep });
-  const rateIn = mkIn(10, rep, '1 ~ 10000', { type: 'number', min: 1, max: 10000 });
-  const rateFld = fld('限速上限 (Mbps)', rateIn, '范围 1 ~ 10000 Mbps');
-  const wanSel = selEl([['', '加载可用 WAN 出口…']], '', { disabled: true });
-  const wanHint = el('div');
-  const wanFld = el('div', 'stack', fld('指定 WAN 出口', wanSel), wanHint);
-  const enChk = mkChk(true, rep);
-  let go = null;
-
-  const syncGo = (ids) => {
-    if (!go) return;
-    const n = Array.isArray(ids) ? ids.length : 0;
-    go.textContent = `批量生效 (${n} 个应用)`;
-    go.disabled = rep || n === 0;
-  };
-  const picker = createAppMultiPicker({ apps, existingMap, disabled: rep, onChange: syncGo });
-
-  const syncVis = () => {
-    rateFld.style.display = actSel.value === 'limit' ? 'flex' : 'none';
-    wanFld.style.display = actSel.value === 'route_wan' ? 'flex' : 'none';
-  };
-  actSel.addEventListener('change', syncVis);
-  syncVis();
-
-  ctx.api.get('/api/wan/multiwan').then((mw) => {
-    const lines = extractWans(mw);
-    clearEl(wanSel);
-    clearEl(wanHint);
-    if (lines.length) {
-      for (const w of lines) wanSel.appendChild(h('option', { value: w.id }, w.label));
-      wanSel.value = lines[0].id;
-      wanSel.disabled = rep;
-    } else {
-      wanSel.appendChild(h('option', { value: '' }, '暂无可用 WAN 出口'));
-      wanSel.value = '';
-      wanSel.disabled = true;
-      wanHint.appendChild(alrt('warn', '暂无可用 WAN 出口', '请先在「多线与分流」配置可用线路'));
-    }
-  }).catch(() => {
-    clearEl(wanSel);
-    wanSel.appendChild(h('option', { value: '' }, '暂无可用 WAN 出口'));
-    wanSel.value = '';
-    wanSel.disabled = true;
-  });
-
-  go = B('批量生效 (0 个应用)', 'btn-primary', async () => {
-    clearEl(errH);
-    const appIds = picker.getSelected();
-    if (!appIds.length) return setAlrt(errH, 'warn', '请至少选择一个应用');
-    const pa = actSel.value;
-    let rate = 0;
-    if (pa === 'limit') {
-      rate = Math.round(+rateIn.value || 0);
-      if (!(rate >= 1 && rate <= 10000)) return setAlrt(errH, 'warn', '限速需在 1 ~ 10000 Mbps');
-    }
-    if (pa === 'route_wan' && !wanSel.value) return setAlrt(errH, 'warn', '请选择有效 WAN 出口');
-    go.disabled = true;
-    try {
-      const r = await ctx.api.post('/api/traffic/ikuai', {
-        action: 'save_app_policies',
-        target_mac: lMac(c.mac),
-        app_ids: appIds,
-        policy_action: pa,
-        rate_mbps: rate,
-        wan_iface: pa === 'route_wan' ? wanSel.value : '',
-        enabled: enChk.checked,
-      });
-      const n = r?.saved_count || appIds.length;
-      const warn = r?.applied === false || r?.kernel_dpi_synced === false;
-      ctx.store.toast(warn ? `已保存 ${n} 个应用策略（内核同步待确认）` : `已对「${c.display_name}」生效 ${n} 个应用策略`, warn ? 'warn' : 'ok');
-      ctx.store.closeModal();
-      if (onDone) await onDone();
-    } catch (err) {
-      setAlrt(errH, 'danger', '下发失败', errTxt(err));
-      syncGo(picker.getSelected());
-    }
-  }, true);
-
-  ctx.store.openModal(
-    `${c.display_name} · 多选添加应用管控`,
-    el('div', 'stack',
-      errH,
-      picker.el,
-      fld('管控动作', actSel),
-      rateFld,
-      wanFld,
-      swRow('立即生效', '应用特征识别与分流限速同步下发', enChk)
-    ),
-    mActs(ctx, go)
-  );
-}
-
 function openClientDrawer(ctx, s, mac, initTab, onRef, onClose) {
   const tMac = nMac(mac);
+  // Local to this drawer only. Live updates redraw telemetry, never the editors.
+  const draft = {};
+  const edit = (key, initial, ...opts) => {
+    const input = mkIn(draft[key] ?? initial, ...opts);
+    input.addEventListener('input', () => { draft[key] = input.value; });
+    return input;
+  };
+  const afterSave = key => async () => { delete draft[key]; await refAll(); };
   let tab = initTab || 'info', closed = false, cf = 'all';
   let conns = { loading: false, loaded: false, error: null, complete: true, rows: [] };
   const getC = () => s.clients.find((c) => c.mac === tMac) || s.lastByMac.get(tMac) || null;
   const repFn = () => isRep(ctx);
+  const charts = el('div', 'cli-inspector-charts');
   const hHost = el('div'), tHost = el('div'), mHost = el('div'), bHost = el('div', 'stack');
   const note = (tone, t, m) => setAlrt(mHost, tone, t, m);
   const refAll = async () => { await onRef(); if (!closed) { paintH(); paintP(); } };
-  const dAct = (fn, okT, errT, elBtn, tone = 'ok', subT = '') => runAct(ctx, fn, okT, async () => { note(tone, okT, subT); await refAll(); }, elBtn, (e) => note('danger', errT, errTxt(e)));
+  const dAct = (fn, okT, errT, elBtn, tone = 'ok', subT = '', key) => runAct(ctx, fn, okT, async () => { note(tone, okT, subT); await afterSave(key)(); }, elBtn, (e) => note('danger', errT, errTxt(e)));
   const cp = (v) => btn(v, 'btn-ghost btn-sm mono', () => copyText(ctx, v, `已复制 ${v}`));
 
   function paintH() {
-    clearEl(hHost);
+    clearEl(hHost); clearEl(charts);
     const c = getC();
     if (!c) return;
     const ov = ctx.store?.getState?.()?.overview || {};
-    const hint = accessHint(c, ov);
     const bm = resolveBandMeta(c, ov);
-    hHost.appendChild(el('div', 'stack soft-panel',
+    const hint = [bm.band && bm.protocol, accessHint(c, ov)].filter(Boolean).join(' · ');
+    hHost.appendChild(el('div', 'stack cli-inspector-summary',
       el('div', 'spread',
         el('div', 'row',
           cliIco(c),
@@ -854,7 +777,9 @@ function openClientDrawer(ctx, s, mac, initTab, onRef, onClose) {
         el('div', 'metric-cell', el('span', 't-micro t-muted', '接入频段'), el('strong', 't-sub', c.online === false ? accLbl(c) : bm.pillText), hint ? el('div', 'mono t-micro t-muted', hint) : null),
         el('div', 'metric-cell', el('span', 't-micro t-muted', '实时流量'), el('strong', 'mono t-sub', fmtLive(c)), hasSignal(c) ? el('div', 'row', renderSignalBars(c.signal_dbm)) : null),
         el('div', 'metric-cell', el('span', 't-micro t-muted', '连接 / 加速'), el('strong', 'mono t-sub', `${c.active_conns || 0} / ${c.hw_offload_conns || 0}`), c.conn_limit_rule ? el('div', 'mono t-micro t-muted', `上限 ${c.conn_limit_rule.max_conns}`) : null)
-      ),
+      )
+    ));
+    charts.appendChild(el('div', 'stack',
       renderMloLinkCard(ctx, c),
       renderClientSparkline(s.rateHist?.get(c.mac), c),
       renderOffloadBar(c)
@@ -884,11 +809,24 @@ function openClientDrawer(ctx, s, mac, initTab, onRef, onClose) {
     if (rep) bHost.appendChild(alrt('warn', '只读回放模式', '修改已锁定'));
 
     if (tab === 'info') {
-      const nIn = mkIn(c.nickname || '', rep, '支持中文，留空恢复主机名', { class: 'input' });
-      const sNick = B('保存昵称', 'btn-primary', () => { const v = nIn.value.trim(); dAct(() => postGrp(ctx, { action: 'set_note', mac: lMac(c.mac), name: v, note: v }), v ? '备注已保存' : '已恢复主机名', '保存失败', sNick, 'ok', '不影响 DHCP/DNS'); }, rep);
-      const ipIn = mkIn(c.static_ip || c.ip || '', rep, '192.168.10.20');
-      const bBtn = B(c.static_bound ? '更新静态 IP' : '绑定静态 IP', '', () => { const ip = ipIn.value.trim(); if (!okIp4(ip)) return note('warn', 'IPv4 无效'); dAct(() => cliAct(ctx, c.mac, { action: 'static_bind', ip, hostname: safeHost(c.dhcp_hostname || c.raw_hostname) }), `已绑定 ${ip}`, '绑定失败', bBtn); }, rep);
-      const uBtn = c.static_bound ? B('解绑', 'btn-ghost', () => dAct(() => cliAct(ctx, c.mac, { action: 'unbind_static' }), '已解除静态绑定', '解绑失败', uBtn), rep) : null;
+      const nIn = edit('nickname', c.nickname || '', rep, '支持中文，留空恢复主机名', { class: 'input' });
+      const sNick = B('保存昵称', 'btn-primary', () => { const v = nIn.value.trim(); dAct(() => postGrp(ctx, { action: 'set_note', mac: lMac(c.mac), name: v, note: v }), v ? '备注已保存' : '已恢复主机名', '保存失败', sNick, 'ok', '不影响 DHCP/DNS', 'nickname'); }, rep);
+      const bindLabel = c.static_bound ? '更新静态 IP' : '绑定静态 IP';
+      const bind = B(bindLabel, '', async () => {
+        if (bind.disabled || repFn()) return;
+        const active = () => !closed && tab === 'info' && bind.isConnected !== false && !ctx.store.getState().modal?.open;
+        bind.disabled = true;
+        bind.textContent = '读取绑定…';
+        try {
+          const { openClientBinding } = await import('../services/index.js');
+          await openClientBinding(ctx, c, { draft, onDone: afterSave('lease'), active });
+        } catch (e) {
+          if (active()) note('danger', '读取 DHCP 绑定失败', errTxt(e));
+        } finally {
+          bind.disabled = repFn();
+          bind.textContent = bindLabel;
+        }
+      }, rep || !okMac(c.mac));
 
       const grpEl = s.groups.length
         ? el('div', 'row', ...s.groups.map((g) => {
@@ -909,7 +847,8 @@ function openClientDrawer(ctx, s, mac, initTab, onRef, onClose) {
         ...(srcLbl ? [['识别来源', `${srcLbl}${c.randomized_mac ? ' · 随机 MAC' : ''}`, 0]] : (c.randomized_mac ? [['MAC 类型', '随机隐私 MAC', 0]] : [])),
         ...(isMeshNode(c) ? [['节点类型', isFttrNode(c) ? 'FTTR 从光猫' : 'Mesh 子节点', 0]] : []),
         ...(cleanPort ? [['端口 / 链路', cleanPort, 1]] : []),
-        ...(c.band ? [[c.online === false ? '上次频段' : '频段', c.band, 1]] : []),
+        ...(clientBand(c) ? [[c.online === false ? '上次频段' : '频段', clientBand(c), 1]] : []),
+        ...(clientStandard(c) ? [[c.online === false ? '上次无线协议' : '无线协议', clientStandard(c), 1]] : []),
         ...(c.via_mesh && c.mesh_node ? [['所属 Mesh 节点', c.mesh_node, 1]] : []),
         ['无线信号', c.online === false ? '已离线' : hasSignal(c) ? `${c.signal_dbm} dBm${c.noise_dbm != null ? ` · 底噪 ${c.noise_dbm} dBm` : ''}${c.snr != null ? ` · SNR ${c.snr} dB` : ''}` : isWifi(c) ? '已关联' : isWired(c) ? '有线直连' : '--', 0],
         ['限速槽位', c.hw_slot_index != null ? `#${c.hw_slot_index}` : isLim(c) ? '待同步' : '未占用', 1],
@@ -918,7 +857,8 @@ function openClientDrawer(ctx, s, mac, initTab, onRef, onClose) {
       // Flat panel instead of <details> folding box (#2)
       bHost.appendChild(el('div', 'stack',
         fld('设备备注昵称', el('div', 'row', nIn, sNick)),
-        fld('DHCP 静态 IP 绑定', el('div', 'row', ipIn, bBtn, uBtn), c.static_bound ? `已固定：${c.static_ip || c.ip}` : ''),
+        fld('DHCP 静态 IP 绑定', el('div', 'spread',
+          el('span', 'mono', c.static_bound ? c.static_ip || '已固定' : c.static_bound === false ? '未固定' : '待确认'), bind)),
         fld('所属终端分组（点击切换）', grpEl),
         el('div', 'stack soft-panel',
           el('strong', 't-sub', '链路与网络信息'),
@@ -928,30 +868,35 @@ function openClientDrawer(ctx, s, mac, initTab, onRef, onClose) {
     }
 
     if (tab === 'limit') {
-      const lim = isLim(c), ed = rateEditor(c.up_kbps, c.down_kbps, rep);
-      const apBtn = B('应用硬件限速', 'btn-primary', () => {
-        note();
-        applyLimit(ctx, c.mac, ed, c.online !== false, apBtn, async (hw, msg, p) => { note(hw ? 'ok' : 'warn', msg, fmtPair(p.upKbps * 1000, p.downKbps * 1000)); await refAll(); }, note);
-      }, rep);
+      const lim = isLim(c);
+      const apBtn = B(lim ? '编辑限速' : '设置限速', 'btn-primary',
+        () => openLimitModal(ctx, s.clients, c, afterSave('rate'), { draft }), rep);
       const clrBtn = lim ? B('解除限速', 'btn-danger', () => runAct(ctx, () => clearLimit(ctx, c.mac), null, async (r) => {
         const hw = isHwCleared(r), msg = hw ? '已解除限速' : '限速已移除（硬件待同步）';
         ctx.store.toast(msg, hw ? 'ok' : 'warn');
         note(hw ? 'ok' : 'warn', msg);
-        await refAll();
+        await afterSave('rate')();
       }, clrBtn, (e) => note('danger', '解除失败', errTxt(e))), rep) : null;
-      const cl = c.conn_limit_rule, maxIn = mkIn(cl ? cl.max_conns : '', rep, '如 200', { type: 'number', min: 10, max: 65535 });
-      const sCl = B(cl ? '更新上限' : '保存上限', '', () => {
-        const v = Math.round(+maxIn.value || 0);
-        if (!(v >= 10 && v <= 65535)) return note('warn', '范围 10–65535');
-        postIkuai(ctx, { action: 'save_conn_limit', ...(cl?.id ? { id: cl.id } : {}), mac: lMac(c.mac), ...(c.ip && !String(c.ip).includes(':') ? { ip: c.ip } : {}), hostname: c.display_name, max_conns: v, enabled: true }, `上限设为 ${v}`, refAll, sCl);
-      }, rep);
-      const dCl = cl ? B('取消限制', 'btn-danger btn-sm', () => postIkuai(ctx, { action: 'delete_conn_limit', id: cl.id }, '已取消限制', refAll, dCl), rep) : null;
-
+      const cl = c.conn_limit_rule || s.connLimits.find(r => r.enabled === false &&
+        (r.mac ? nMac(r.mac) === c.mac : c.ip && r.ip === c.ip));
+      const connBadge = !cl ? bdg('muted', '未限制') : cl.enabled === false
+        ? bdg('muted', `已停用 · ${cl.max_conns}`) : bdg(s.kmodReady ? 'ok' : 'warn', `上限 ${cl.max_conns}`);
+      const sCl = B(cl ? '编辑上限' : '设置上限', '',
+        () => openConnLimitModal(ctx, s.clients, cl, afterSave('conn'), c, draft), rep);
+      const dCl = cl ? B('取消限制', 'btn-danger btn-sm',
+        () => removeConnLimit(ctx, cl.id, afterSave('conn'), dCl), rep) : null;
+      const slots = s.hasLimits ? `已用 ${s.limitsUsed}/${s.limitsMax} 槽位` : '槽位待确认';
+      const rate = c.limit_error ? `限速异常 (${c.limit_error})` : lim
+        ? `${c.hw_slot_index != null ? '槽位 #' + c.hw_slot_index : '已限速'} · ${fmtPair(c.upload_bit_s, c.download_bit_s)}`
+        : `未限速 · ${slots}`;
       bHost.appendChild(el('div', 'stack',
-        alrt(c.limit_error ? 'danger' : lim && c.limit_programmed === false ? 'warn' : 'info',
-          c.limit_error ? `限速异常 (${c.limit_error})` : lim ? `${c.hw_slot_index != null ? `槽位 #${c.hw_slot_index}` : '已限速'} · ${fmtPair(c.upload_bit_s, c.download_bit_s)}` : `未限速（已用 ${s.limitsUsed}/${s.limitsMax} 槽位）`, '32 路硬件精准限速'),
-        ed.ui, rOps(clrBtn, apBtn),
-        el('div', 'stack soft-panel', el('div', 'spread', el('strong', 0, '单机最大连接数限制'), cl ? bdg(s.kmodReady ? 'ok' : 'warn', `上限 ${cl.max_conns}`) : bdg('muted', '未限制')), el('div', 'row', maxIn, sCl), el('div', 'spread', el('div', 'row', ...CONN_PRESETS.map((n) => B(String(n), 'btn-sm', () => { maxIn.value = String(n); }, rep))), dCl))
+        el('div', 'stack soft-panel',
+          el('div', 'spread', el('strong', 0, '单机硬件限速'),
+            bdg(c.limit_error ? 'danger' : lim && c.limit_programmed === false ? 'warn' : 'info', rate)),
+          rOps(clrBtn, apBtn)),
+        el('div', 'stack soft-panel',
+          el('div', 'spread', el('strong', 0, '单机最大连接数限制'), connBadge),
+          rOps(dCl, sCl))
       ));
       return;
     }
@@ -975,28 +920,24 @@ function openClientDrawer(ctx, s, mac, initTab, onRef, onClose) {
     }
 
     const blk = Boolean(c.blocked);
-    const appNameMap = new Map(buildPickerApps(s.builtinApps, s.customApps).map((a) => [a.id, a.name]));
+    const appNameMap = new Map([...s.builtinApps, ...s.customApps].map(a => [String(a.id), a.name]));
     const devApps = arr(c.app_policies);
     const globApps = arr(c.global_app_policies);
     const blkBtn = confirmBtn(blk ? '解除拉黑' : '拉黑该设备', blk ? '确认恢复?' : '确认断网?', () => dAct(() => cliAct(ctx, c.mac, { action: blk ? 'unblock' : 'block' }), blk ? '已解除拉黑' : '已加入黑名单', '操作失败', null, blk ? 'ok' : 'warn'), repFn, `btn ${blk ? 'btn-primary' : 'btn-danger'}`);
     bHost.appendChild(el('div', 'stack',
       el('div', 'stack',
-        el('div', 'spread', el('strong', 0, `应用管控 (${devApps.length})`), B('+ 多选添加应用', 'btn-sm btn-primary', () => openClientAppsModal(ctx, s, c, refAll), rep)),
+        el('div', 'spread', el('strong', 0, `应用管控 (${devApps.length})`), B('+ 多选添加应用', 'btn-sm btn-primary', () => openClientPolicy(ctx, s, c, rep, refAll), rep)),
         tbl([
           col('app', '应用', (r) => {
             const nm = r.app_name || appNameMap.get(String(r.app_id)) || String(r.app_id || '--');
-            return el('div', 'row app-tbl-cell', renderAppIconSvg(nm, 0, 22), two(nm, String(r.app_id || '')));
+            return el('div', 'row app-tbl-cell', renderOverviewAppIcon(nm, 0, 22), two(nm, String(r.app_id || '')));
           }),
           col('act', '动作', appPolAct),
           col('en', '启用', (r) => {
             const nm = r.app_name || appNameMap.get(String(r.app_id)) || String(r.app_id || '');
-            return swCol(r.enabled !== false, rep, (chk) => postIkuai(ctx, {
-              action: 'save_app_policy', id: r.id, app_id: r.app_id, app_name: nm,
-              target_mac: lMac(c.mac), policy_action: r.action || 'block',
-              rate_mbps: +r.rate_mbps || 0, wan_iface: r.wan_iface || '', enabled: chk,
-            }, chk ? '应用策略已启用' : '应用策略已暂停', refAll), null);
+            return swCol(r.enabled !== false, rep, chk => setAppPolicyEnabled(ctx, { ...r, app_name: nm, target_mac: lMac(c.mac) }, chk, refAll), null);
           }),
-          col('ops', '操作', (r) => B('删除', 'btn-sm btn-danger', () => postIkuai(ctx, { action: 'delete_app_policy', id: r.id }, '已删除应用策略', refAll), rep), { align: 'right' }),
+          col('ops', '操作', (r) => B('删除', 'btn-sm btn-danger', () => deleteAppPolicy(ctx, r.id, refAll), rep), { align: 'right' }),
         ], devApps, '暂无专属应用规则，点击「+ 多选添加应用」批量管控'),
         globApps.length
           ? el('div', 'spread soft-panel',
@@ -1015,23 +956,23 @@ function openClientDrawer(ctx, s, mac, initTab, onRef, onClose) {
 
   paintH(); paintT(); paintP();
   const c0 = getC();
-  ctx.store.openDrawer(c0?.display_name || tMac, el('div', 'stack', hHost, tHost, mHost, bHost), { subtitle: `${c0?.ip || '--'} · ${tMac}`, wide: true, onClose: () => { closed = true; onClose?.(); } });
+  ctx.store.openDrawer(c0?.display_name || tMac, el('div', 'stack cli-inspector', hHost, tHost, mHost, bHost, charts), { subtitle: `${c0?.ip || '--'} · ${tMac}`, wide: true, onClose: () => { closed = true; onClose?.(); } });
   return { refreshH: () => { if (!closed) paintH(); }, refreshMode: () => { if (!closed) { paintH(); paintP(); } } };
 }
 
 export async function renderView(ctx, subRoute) {
   const cleanSub = String(subRoute || '').split('?')[0];
-  const isPol = cleanSub === 'policy', wrap = el('div', 'stack'), repFn = () => isRep(ctx);
+  const isPol = cleanSub === 'policy', wrap = el('div', 'stack cli-desk'), repFn = () => isRep(ctx);
   wrap._handlesSse = true;
   const s = {
     raw: [], counts: {}, clients: [], lastByMac: new Map(), rateHist: new Map(),
-    limits: [], limitsUsed: 0, limitsMax: 32, limitsOff: 0, limitsProg: 0,
+    hasLimits: false, limits: [], limitsUsed: 0, limitsMax: 32, limitsOff: 0, limitsProg: 0,
     groups: [], notes: new Map(), connLimits: [], schedules: [], policies: [],
     appPolicies: [], builtinApps: [], customApps: [],
     kmodReady: false, nftActive: false, ikuaiReady: false, loadErr: '', seq: 0,
   };
   let drawer = null, paint, applySearch = null, pendingPaint = false;
-  const eHost = el('div'), stHost = el('div', 'stat-grid');
+  const eHost = el('div'), stHost = el('div', isPol ? 'cli-policy-meters' : 'stat-grid cli-summary');
   const isArmed = () => hasArmedConfirm(wrap);
   const flushPendingPaint = () => {
     if (!pendingPaint || isArmed()) return;
@@ -1077,6 +1018,7 @@ export async function renderView(ctx, subRoute) {
     s.loadErr = err;
     if (cli) { s.raw = arr(cli.clients); s.counts = cli.counts || {}; }
     if (lim) {
+      s.hasLimits = true;
       s.limits = extractLimits(lim);
       s.limitsUsed = lim.used != null ? +lim.used : s.limits.length;
       s.limitsMax = lim.max != null ? +lim.max : 32;
@@ -1102,7 +1044,11 @@ export async function renderView(ctx, subRoute) {
   if (isPol) {
     let tab = 'schedules';
     const nHost = el('div'), pHost = el('div', 'stack');
-    [eHost, stHost, nHost, pHost].forEach((x) => wrap.appendChild(x));
+    let policyQuery = '';
+    const find = h('input', { type: 'search', class: 'input cli-policy-search',
+      'aria-label': '搜索当前管控列表', placeholder: '搜索规则、分组、设备或地址',
+      onInput: ev => { policyQuery = ev.target.value; paint(); } });
+    [eHost, stHost, el('div', 'cli-policy-tools', nHost, find), pHost].forEach((x) => wrap.appendChild(x));
 
     const getBl = () => {
       const m = new Map();
@@ -1117,15 +1063,32 @@ export async function renderView(ctx, subRoute) {
 
     paint = () => {
       const rep = repFn(), cMap = new Map(s.clients.map((c) => [c.mac, c])), bl = getBl();
+      const q = policyQuery.trim().toLowerCase();
+      const matches = (rows) => !q ? rows : rows.filter(r => {
+        const group = (r.group_id || r.group_name) && findGrp(s.groups, r.group_id, r.group_name);
+        const devices = [r.mac, r.target_mac, ...arr(r.target_macs), ...arr(r.members), ...arr(group?.members)];
+        const fields = [r.name, r.note, r.hostname, r.ip, r.group_name, group?.name, r.start, r.end];
+        for (const mac of devices) {
+          if (!mac) continue;
+          const c = cMap.get(nMac(mac));
+          fields.push(mac, c?.display_name, c?.ip);
+        }
+        return fields.join(' ').toLowerCase().includes(q);
+      });
+      const empty = title => q ? '没有匹配项，清空搜索查看全部' : title;
       const act = s.schedules.filter((x) => x.enabled !== false && x.active_now).length;
 
       setAlrt(eHost, 'warn', s.loadErr ? '加载失败' : '', s.loadErr);
-      putTiles([
-        ['分时段规则', String(s.schedules.length), `生效 ${act} 条`, act ? 'ok' : 'neutral'],
-        ['终端分组', String(s.groups.length), '跨重启自动保存', 'info'],
-        ['连接数限制', String(s.connLimits.length), s.ikuaiReady ? (s.kmodReady ? '运行正常' : '组件待装') : '待机', s.kmodReady ? 'ok' : 'warn'],
-        ['硬件限速 / 拉黑', `${s.limitsUsed}/${s.limitsMax}`, `拉黑 ${bl.length} · 硬件生效 ${s.limitsProg}`, s.limitsUsed >= 28 ? 'warn' : 'neutral'],
-      ]);
+      clearEl(stHost);
+      const groupMembers = new Set(s.groups.flatMap(g => g.members)).size;
+      stHost.appendChild(instrument('activity', '管控状态', [
+        { label: s.nftActive ? '生效时段 / 总数' : '命中时段 / 总数', value: s.ikuaiReady ? `${act} / ${s.schedules.length}` : '--', tone: act && s.nftActive ? 'ok' : 'muted' },
+        { label: '分组 / 涉及终端', value: `${s.groups.length} / ${groupMembers}` },
+        { label: '连接限制', value: s.ikuaiReady ? `${s.connLimits.length} 条 · ${s.kmodReady ? '就绪' : '组件待装'}` : '--', tone: s.ikuaiReady && !s.kmodReady ? 'warn' : 'muted' },
+        { label: '限速槽位', value: s.hasLimits ? `${s.limitsUsed} / ${s.limitsMax}` : '--', tone: s.hasLimits && s.limitsUsed >= s.limitsMax ? 'warn' : 'muted' },
+        { label: '硬件生效', value: s.hasLimits ? String(s.limitsProg) : '--' },
+        { label: '拉黑终端', value: String(bl.length), tone: bl.length ? 'warn' : 'muted' },
+      ]));
 
       clearEl(nHost);
       nHost.appendChild(tabs([
@@ -1170,7 +1133,7 @@ export async function renderView(ctx, subRoute) {
               }, !en ? bdg('muted', '停用') : r.active_now ? bdg(s.nftActive ? 'ok' : 'warn', s.nftActive ? '生效中' : '待同步') : bdg('muted', '等待'));
             }),
             col('ops', '操作', (r) => editDel(() => openScheduleModal(ctx, s.clients, s.groups, r, reload), () => postIkuai(ctx, { action: 'delete_schedule', id: r.id }, '已删除', reload), rep, repFn, '删除', flushPendingPaint), { align: 'right' }),
-          ], s.schedules, '暂无时段规则')
+          ], matches(s.schedules), empty('暂无时段规则'))
         ));
       } else if (tab === 'groups') {
         pHost.appendChild(crd(
@@ -1179,11 +1142,11 @@ export async function renderView(ctx, subRoute) {
             col('name', '分组', (g) => two(g.name, g.note)),
             col('members', '成员', (g) => !g.members.length ? bdg('muted', '暂无成员') : el('span', 'hint', `${g.members.slice(0, 3).map((m) => cMap.get(m)?.display_name || m).join('、')}${g.members.length > 3 ? ` 等 ${g.members.length} 台` : ` (${g.members.length} 台)`}`)),
             col('ops', '操作', (g) => rOps(
-              B('批量限速', 'btn-sm', () => openLimitModal(ctx, s.clients, null, reload, g, cMap), rep || !g.members.length),
+              B('批量限速', 'btn-sm', () => openLimitModal(ctx, s.clients, null, reload, { grp: g, cliMap: cMap }), rep || !g.members.length),
               B('编辑', 'btn-sm', () => openGroupModal(ctx, s.clients, g, reload), rep),
               confirmBtn('删除', '确认?', () => runAct(ctx, () => postGrp(ctx, { action: 'delete', id: g.id, name: g.name }), `已删除「${g.name}」`, reload), repFn, 'btn btn-sm btn-danger', flushPendingPaint)
             ), { align: 'right' }),
-          ], s.groups, '暂无分组')
+          ], matches(s.groups), empty('暂无分组'))
         ));
       } else if (tab === 'connlimit') {
         if (s.ikuaiReady && !s.kmodReady) {
@@ -1205,10 +1168,10 @@ export async function renderView(ctx, subRoute) {
             col('max', '上限', (r) => `${r.max_conns || 0} 条`, { mono: true }),
             col('en', '状态', (r) => {
               const en = r.enabled !== false;
-              return swCol(en, rep, (chk) => postIkuai(ctx, { action: 'save_conn_limit', id: r.id, mac: r.mac || '', ip: r.ip || '', hostname: r.hostname || '', max_conns: +r.max_conns || 200, enabled: chk }, chk ? '已启用' : '已停用', reload), !en ? bdg('muted', '停用') : !s.kmodReady ? bdg('warn', '待安装') : s.nftActive ? bdg('ok', '生效') : bdg('info', '待同步'));
+              return swCol(en, rep, chk => saveConnLimit(ctx, { ...r, enabled: chk }, reload, null, chk ? '已启用' : '已停用'), !en ? bdg('muted', '停用') : !s.kmodReady ? bdg('warn', '待安装') : s.nftActive ? bdg('ok', '生效') : bdg('info', '待同步'));
             }),
-            col('ops', '操作', (r) => editDel(() => openConnLimitModal(ctx, s.clients, r, reload), () => postIkuai(ctx, { action: 'delete_conn_limit', id: r.id }, '已删除', reload), rep, repFn, '删除', flushPendingPaint), { align: 'right' }),
-          ], s.connLimits, '暂无连接数限制')
+            col('ops', '操作', (r) => editDel(() => openConnLimitModal(ctx, s.clients, r, reload), () => removeConnLimit(ctx, r.id, reload), rep, repFn, '删除', flushPendingPaint), { align: 'right' }),
+          ], matches(s.connLimits), empty('暂无连接数限制'))
         ));
       } else {
         pHost.appendChild(crd(
@@ -1224,7 +1187,7 @@ export async function renderView(ctx, subRoute) {
             col('name', '终端', (r) => two(r.name, `${r.ip} · ${r.mac}`)),
             col('st', '状态', () => bdg('danger', '已拉黑')),
             col('ops', '操作', (r) => { const b = B('解除拉黑', 'btn-sm', () => runAct(ctx, () => cliAct(ctx, r.mac, { action: 'unblock' }), '已解除拉黑', reload, b), rep); return b; }, { align: 'right' }),
-          ], bl, '暂无拉黑终端')
+          ], matches(bl), empty('暂无拉黑终端'))
         ));
         pHost.appendChild(crd(
           head('单机硬件限速总览', bdg(s.limitsUsed >= s.limitsMax ? 'danger' : 'info', `${s.limitsUsed}/${s.limitsMax} 槽位`), B('+ 添加限速', 'btn-sm btn-primary', () => openLimitModal(ctx, s.clients, null, reload), rep || s.limitsUsed >= s.limitsMax)),
@@ -1238,20 +1201,26 @@ export async function renderView(ctx, subRoute) {
               ctx.store.toast(hw ? '已释放槽位' : '记录已移除（硬件槽位待同步）', hw ? 'ok' : 'warn');
               await reload();
             }), rep, repFn, '释放', flushPendingPaint), { align: 'right' }),
-          ], s.limits, '暂无硬件限速')
+          ], matches(s.limits), empty('暂无硬件限速'))
         ));
       }
     };
   } else {
     let flt = 'all', sort = 'smart', kw = readClientQuery(ctx, subRoute);
     const fHost = el('div', 'cli-filter-strip'), tHost = el('div');
-    const sIn = h('input', { class: 'input filter-input cli-search', type: 'search', placeholder: '搜索设备名称、IP、MAC…', value: kw, onInput: (ev) => { kw = ev.target.value; paintTbl(); } });
+    const scope = selEl([['all', '全部状态'], ['online', '仅在线'], ['offline', '仅离线'], ['blocked', '已拉黑']], 'all',
+      { class: 'select cli-scope-select', 'aria-label': '筛选终端状态', onChange: () => paintTbl() });
+    const summary = el('div', 'cli-selection mono');
+    const reset = B('清空筛选', 'btn-sm btn-ghost', () => {
+      scope.value = flt = 'all'; sIn.value = kw = ''; paint();
+    });
+    const sIn = h('input', { class: 'input filter-input cli-search', type: 'search', 'aria-label': '搜索终端', placeholder: '搜索名称、分组、IP、MAC…', value: kw, onInput: (ev) => { kw = ev.target.value; paintTbl(); } });
     sIn.value = kw;
-    const sortSel = selEl([['smart', '在线与速率'], ['conns', '连接数'], ['name', '名称'], ['ip', 'IP'], ['signal', '信号']], sort, { class: 'select cli-sort-sel', onChange: (ev) => { sort = ev.target.value; paintTbl(); } });
+    const sortSel = selEl([['smart', '在线与速率'], ['conns', '连接数'], ['name', '名称'], ['ip', 'IP'], ['signal', '信号']], sort, { class: 'select cli-sort-sel', 'aria-label': '终端排序', onChange: (ev) => { sort = ev.target.value; paintTbl(); } });
     createAutoRefresh({ root: wrap, ctx, event: 'clients.delta', onData: () => {}, intervalMs: 5000, onTick: reload, shouldPause: isArmed });
 
     // Zero manual refresh buttons (#1)
-    [eHost, stHost, crd(el('div', 'cli-toolbar', fHost, el('div', 'cli-toolbar-tools', sIn, sortSel)), tHost)].forEach((x) => wrap.appendChild(x));
+    [eHost, stHost, crd(el('div', 'cli-toolbar', fHost, el('div', 'cli-toolbar-tools', sIn, scope, sortSel)), el('div', 'stack', el('div', 'spread cli-selection-bar', summary, reset), tHost))].forEach((x) => wrap.appendChild(x));
     const openIns = (c, tab = 'info') => { drawer = openClientDrawer(ctx, s, c.mac, tab, reload, () => { drawer = null; }); };
     const toggleVip = (r, vipBtn) => {
       const vg = s.groups.find(isVipGrp);
@@ -1268,7 +1237,7 @@ export async function renderView(ctx, subRoute) {
     applySearch = (nextQ) => {
       const q = String(nextQ || '').trim();
       if (!q) return;
-      if (flt !== 'all') { flt = 'all'; kw = q; sIn.value = kw; paint(); return; }
+      if (flt !== 'all' || scope.value !== 'all') { scope.value = flt = 'all'; kw = q; sIn.value = kw; paint(); return; }
       if (q === kw) return;
       kw = q;
       sIn.value = kw;
@@ -1302,6 +1271,9 @@ export async function renderView(ctx, subRoute) {
       }[sort] || ((a, b) => (b.online !== false) - (a.online !== false) || ((+b.rx_bit_s || 0) + (+b.tx_bit_s || 0)) - ((+a.rx_bit_s || 0) + (+a.tx_bit_s || 0)) || (+b.active_conns || 0) - (+a.active_conns || 0));
 
       const list = s.clients.filter((c) => {
+        if (scope.value === 'online' && c.online === false) return false;
+        if (scope.value === 'offline' && c.online !== false) return false;
+        if (scope.value === 'blocked' && !c.blocked) return false;
         if (flt === 'wifi' && !isWifi(c)) return false;
         if (flt === 'mlo' && !isMlo(c)) return false;
         if (flt === '5g' && !isBand5g(c)) return false;
@@ -1314,6 +1286,14 @@ export async function renderView(ctx, subRoute) {
       }).sort(cmp);
 
       clearEl(tHost);
+      const live = list.filter(c => c.online !== false);
+      const rate = key => live.length && live.every(c => c[key] != null && Number.isFinite(+c[key]) && +c[key] >= 0)
+        ? fmtBitRate(live.reduce((sum, c) => sum + Number(c[key]), 0)) : '--';
+      clearEl(summary);
+      summary.appendChild(el('span', '', `匹配 ${list.length} / ${s.clients.length} · 在线 ${live.length}`));
+      summary.appendChild(el('span', 'cli-rate-dn', '↓ ' + rate('rx_bit_s')));
+      summary.appendChild(el('span', 'cli-rate-up', '↑ ' + rate('tx_bit_s')));
+      reset.disabled = !q && flt === 'all' && scope.value === 'all';
       // Compact aligned 6-col table (#4, #8, #15): 终端设备 | IP / MAC | 实时频段与信号 | 当前应用 | 实时速率 | 操作
       tHost.appendChild(tbl([
         col('name', '终端设备', (r) => {
@@ -1337,10 +1317,12 @@ export async function renderView(ctx, subRoute) {
           el('div', 't-body', r.ip || '--'),
           el('div', 't-micro t-muted', r.mac || '--')
         )),
-        col('access', '实时频段与信号', (r) => {
-          const sub = accessHint(r, ov);
-          return el('div', 'cli-cell-stack',
-            el('div', 'row', renderBandPill(r, ov), hasSignal(r) ? renderSignalBars(r.signal_dbm) : null),
+        col('access', '频段 / 协议与信号', (r) => {
+          const meta = resolveBandMeta(r, ov);
+          const extra = meta.variant !== 'mlo' && meta.band && meta.pillText.startsWith(meta.band + ' · ') ? meta.pillText.slice(meta.band.length + 3) : '';
+          const sub = [extra, isMeshNode(r) ? nodeMeta(r) : meta.detailText].filter(Boolean).join(' · ');
+          return el('div', 'cli-cell-stack cli-link-cell',
+            el('div', 'row', renderBandPill(meta), hasSignal(r) ? renderSignalBars(r.signal_dbm) : null),
             sub ? el('div', 'mono hint', sub) : null);
         }),
         col('app', '当前应用', (r) => {
@@ -1359,7 +1341,7 @@ export async function renderView(ctx, subRoute) {
               : 'control';
           return h('div', { class: 'cli-click-cell cli-cell-stack', onClick: () => openIns(r, nextTab) },
             liveApp
-              ? el('div', 'row', renderAppIconSvg(liveApp.name, liveApp.catId, 20), el('span', 't-caption', liveApp.name))
+              ? el('div', 'row', renderOverviewAppIcon(liveApp.name, liveApp.catId, 20), el('span', 't-caption', liveApp.name))
               : (!ps.length ? el('span', 'hint', r.online === false ? '--' : (+r.active_conns > 0 ? '常规数据' : '空闲')) : null),
             ps.length ? el('div', 'row', ...ps) : null);
         }),
@@ -1417,9 +1399,9 @@ export async function renderView(ctx, subRoute) {
       const onSub = [off ? `总记录 ${all.length}（离线 ${off}）` : `共 ${all.length} 台`, blk ? `拉黑 ${blk}` : ''].filter(Boolean).join(' · ');
       putTiles([
         ['在线终端', String(on), onSub, 'ok'],
-        ['无线接入', String(wfOn), mlo ? `MLO ${mlo} 台` : wfAll > wfOn ? `含离线共 ${wfAll} 台` : 'Wi-Fi 7 / 6', 'info'],
-        ['有线接入', String(wdOn), wdAll > wdOn ? `含离线共 ${wdAll} 台` : '2.5G / 千兆', 'neutral'],
-        ['硬件限速槽位', `${s.limitsUsed}/${s.limitsMax}`, s.limitsUsed ? `硬件生效 ${s.limitsProg} · 离线 ${s.limitsOff}` : '32 路硬件限速', s.limitsUsed >= 28 ? 'warn' : 'neutral'],
+        ['无线接入', String(wfOn), mlo ? `MLO ${mlo} 台` : wfAll > wfOn ? `含离线共 ${wfAll} 台` : '当前在线', 'neutral'],
+        ['有线接入', String(wdOn), wdAll > wdOn ? `含离线共 ${wdAll} 台` : '当前在线', 'neutral'],
+        ['硬件限速槽位', s.hasLimits ? `${s.limitsUsed}/${s.limitsMax}` : '--', !s.hasLimits ? '未采集' : s.limitsUsed ? `硬件生效 ${s.limitsProg} · 离线 ${s.limitsOff}` : '暂无限速', s.limitsUsed >= 28 ? 'warn' : 'neutral'],
       ]);
       const mloAll = all.filter(isMlo).length;
       const b5All = all.filter(isBand5g).length;

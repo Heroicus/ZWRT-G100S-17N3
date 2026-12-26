@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.3 Global Proxy Workbench, Captive Portal, PPPoE Server & Shared Security Helpers
+// FerroOS 6.1.0 Global Proxy Workbench, Captive Portal, PPPoE Server & Shared Security Helpers
 
 import {
   h, copyText, clearEl, renderButton as mkBtn, renderModalActions as mkFoot,
@@ -330,13 +330,13 @@ function renderIpsecGwSection(ctx, gw, reload, activeProxy, track = null) {
     ),
     stk(
       !inst ? renderAlert('warn', '未检测到 IPsec 网关组件', '请先在软件商店安装 strongSwan 与 IPsec 分流网关组件。') : null,
-      epStrip,
       telGrid([
         ['隧道连接状态', !inst ? '未安装' : up ? '已建立连接' : en ? '等待握手' : '已关闭', [gw.xfrm0_v4, gw.xfrm0_v6].filter(Boolean).join(' · ') || '虚拟隧道接口', tone === 'muted' ? 'neutral' : tone],
-        ['硬件加解密吞吐', hwActive ? fmtBytes(gw.hw_bytes || 0) : gw.hw_enabled ? '硬件就绪' : '未启用', hwActive ? `${fmtNum(hwPkts)} 包 · ${fmtNum(hwErr)} 错误 · ${fmtNum(hwFbk)} 回退` : '产生隧道流量后实时统计', hwActive ? (hwErr || hwFbk ? 'warn' : 'ok') : 'neutral'],
-        ['隧道分流流量', inst && en ? fmtBytes(gw.routed_bytes || 0) : '--', inst && en ? `${fmtNum(rtPkts)} 包 · ${isG ? '全局模式' : '智能分流'}` : '开启隧道后统计', en && rtPkts > 0 ? 'info' : 'neutral'],
+        ['硬件加解密吞吐', hwActive ? (gw.hw_bytes != null ? fmtBytes(gw.hw_bytes) : '—') : gw.hw_enabled ? '硬件就绪' : '未启用', hwActive ? `${fmtNum(hwPkts)} 包 · ${fmtNum(hwErr)} 错误 · ${fmtNum(hwFbk)} 回退` : '产生隧道流量后实时统计', hwActive ? (hwErr || hwFbk ? 'warn' : 'ok') : 'neutral'],
+        ['隧道分流流量', inst && en && gw.routed_bytes != null ? fmtBytes(gw.routed_bytes) : '--', inst && en ? `${fmtNum(rtPkts)} 包 · ${isG ? '全局模式' : '智能分流'}` : '开启隧道后统计', en && rtPkts > 0 ? 'info' : 'neutral'],
         ['国内分流规则库', `${ready} / 3 就绪`, `IPv4 ${rf[0] ? '正常' : '缺失'} · IPv6 ${rf[1] ? '正常' : '缺失'} · 域名 ${rf[2] ? '正常' : '缺失'}${rSz ? ` (${fmtBytes(rSz)})` : ''}`, ready === 3 ? 'ok' : ready ? 'warn' : 'neutral'],
       ]),
+      epStrip,
       spread(
         muted(gw.custom_swanctl ? `自定义连接配置：${(gw.custom_swanctl_files || []).join(', ') || 'custom.conf'}` : (remoteEp ? `IKEv2 PSK · 远端 ${remoteEp}` : '点击右上角「节点配置」填写远端服务器与密钥'), Boolean(remoteEp || gw.custom_swanctl)),
         rowBox(8, rcB, rlB)
@@ -358,7 +358,7 @@ const PROXY_CORES = [
 const PROXY_MODES = [{ value: 'tproxy', label: 'TPROXY 透明代理' }, { value: 'tun', label: 'TUN 虚拟网卡' }, { value: 'mixed', label: 'Mixed 本地端口' }];
 const validSubUrl = (u) => { const s = String(u || '').trim(); const l = s.toLowerCase(); return s.length > 0 && s.length <= 1024 && !/[\x00-\x20\x7f'"`$;|\\<>(){}]/.test(s) && (l.startsWith(P_HTTP) || l.startsWith(P_HTTPS)); };
 
-async function installMihomo(ctx, btn, reload) {
+export async function installMihomo(ctx, btn, reload) {
   if (isReplay(ctx)) return;
   const o = btn.textContent; btn.disabled = true; btn.textContent = '安装中…';
   try {
@@ -539,7 +539,8 @@ function buildEnginesCard(ctx, apps, reload, ipsecOn = false, track = null) {
     : null;
   const wrap = (fn) => (track ? track(fn) : fn());
 
-  const cards = PROXY_CORES.map((c) => {
+  const priority = c => c === running ? 0 : c === savedUninst ? 1 : map.get(c.id)?.installed ? 2 : 3;
+  const cards = [...PROXY_CORES].sort((a, b) => priority(a) - priority(b)).map((c) => {
     const a = map.get(c.id) || {};
     const inst = Boolean(a.installed);
     const run = inst && Boolean(a.running);
@@ -601,7 +602,9 @@ function buildEnginesCard(ctx, apps, reload, ipsecOn = false, track = null) {
 
 export async function renderGlobalProxyView(ctx) {
   const vs = ctx?.viewState || {};
-  let tab = ['ipsec', 'proxy'].includes(vs.proxyTab) ? vs.proxyTab : null;
+  const requested = new URLSearchParams((ctx.store.getState?.().route?.hash || '').split('?')[1] || '').get('core');
+  const selected = PROXY_CORES.find(c => c.id === requested);
+  let tab = selected && !vs.proxyOpened ? 'proxy' : ['ipsec', 'proxy'].includes(vs.proxyTab) ? vs.proxyTab : null;
   const { busy, track } = mkBusy();
   const { host, refresh } = createRevMount(async (reload) => {
     const [gwRes, appRes] = await Promise.allSettled([ctx.api.get(`${SEC_API}ipsec-gw`), ctx.api.get(`${APP_API}?app=all`)]);
@@ -622,12 +625,15 @@ export async function renderGlobalProxyView(ctx) {
     const gwNode = gwOk ? renderIpsecGwSection(ctx, gw, reload, activeProxy || null, track) : renderLoadError('硬件加密加速 IPsec 分流网关', gwRes.reason, reload);
     const engNode = appRes.status === 'rejected' ? renderLoadError('订阅分流代理内核', appRes.reason, reload) : buildEnginesCard(ctx, apps, reload, ipsecEn, track);
     const ipB = !gwOk ? ['warn', '异常'] : !gw.installed ? ['warn', '未安装'] : hwOn ? ['ok', '运行中 · 硬件加速'] : ipsecUp ? ['ok', '已连接'] : ipsecEn ? ['warn', '待建连'] : ['muted', '未开启'];
-    const pxB = anyRun ? ['ok', `运行中 · ${anyRun.t}`] : anySavedProxy ? ['warn', `待恢复 · ${anySavedProxy.t}`] : ['muted', '未启用'];
+    const pxB = appRes.status === 'rejected' ? ['warn', '读取异常'] : anyRun ? ['ok', `运行中 · ${anyRun.t}`] : anySavedProxy ? ['warn', `待恢复 · ${anySavedProxy.t}`] : ['muted', '未启用'];
 
     const panel = h('div');
     const btns = [];
     const sync = () => {
-      for (const b of btns) b.el.className = `sec-plan-btn${b.id === tab ? ' is-active' : ''}`;
+      for (const b of btns) {
+        b.el.className = `sec-plan-btn${b.id === tab ? ' is-active' : ''}`;
+        b.el.setAttribute('aria-pressed', String(b.id === tab));
+      }
       clearEl(panel); panel.appendChild(tab === 'proxy' ? engNode : gwNode);
     };
     const mkScen = (id, title, [t, l], spec) => {
@@ -642,7 +648,16 @@ export async function renderGlobalProxyView(ctx) {
       mkScen('proxy', '方案二 · 订阅规则代理（Mihomo / Sing-box / Xray）', pxB, '支持 Clash YAML / VLESS / Reality · 透明代理与虚拟网卡模式')
     );
     sync();
-    return stk(sw, panel);
+    if (selected && !vs.proxyOpened && gwOk && appRes.status === 'fulfilled'
+        && ctx.store.getState().route?.domain === 'security' && !ctx.store.getState().drawer?.open) {
+      vs.proxyOpened = true;
+      vs.proxyTab = 'proxy';
+      openProxyDrawer(ctx, selected, reload, ipsecEn, false, track);
+    }
+    return h('div', { class: 'stack sec-desk sec-proxy-bench' },
+      h('div', { class: 'sec-chooser' },
+        h('div', { class: 'spread' }, h('strong', { class: 'sub-head' }, '分流方案'), muted('切换查看，不会启动或停止服务')),
+        sw), panel);
   });
   host._sseBusy = busy;
   await refresh();

@@ -10,6 +10,7 @@ pub mod cpupin;
 pub mod fttr;
 pub mod lowlat;
 pub mod npu_ctl;
+pub mod npu_flow;
 pub mod npu_qos;
 pub mod wan_ports;
 

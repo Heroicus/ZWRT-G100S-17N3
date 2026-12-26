@@ -7,6 +7,7 @@
 mod cache;
 pub(crate) mod client_access;
 mod home;
+mod memory;
 mod network;
 mod pon;
 mod sqm;
@@ -23,6 +24,7 @@ pub use home::{
     enrich_blackbox_raw_o1, fetch_pon_home_json, read_conntrack_total,
     read_flowtable_summary_with_fallback, FlowtableSummary,
 };
+pub use memory::MemoryLayout;
 pub use network::{
     export_wan_history_json, fetch_ip_neighbors, fetch_latency_radar_json, fetch_live_iface_addrs,
     fetch_npu_offload_summary, fetch_npu_status_json, is_valid_sfp_combo_mode,

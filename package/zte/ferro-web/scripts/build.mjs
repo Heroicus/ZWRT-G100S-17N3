@@ -82,7 +82,9 @@ function minifyCss(css) {
   return out
     .replace(/\r?\n+/g, ' ')
     .replace(/\s{2,}/g, ' ')
-    .replace(/\s*([{}:;,>~])\s*/g, '$1')
+    .replace(/\s*([{};,>~])\s*/g, '$1')
+    // Keep the descendant combinator in '.parent :is(...)' and '.parent :where(...)'.
+    .replace(/:\s+/g, ':')
     .replace(/\(\s+/g, '(')
     .replace(/\s+\)/g, ')')
     .replace(/([:,\s])0px\b/g, '$10')

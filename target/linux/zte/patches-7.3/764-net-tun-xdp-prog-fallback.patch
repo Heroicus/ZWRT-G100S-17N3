@@ -1,0 +1,45 @@
+From: FerroOS NPU Fastpath RFC <ferroos@zwrt.local>
+Subject: [PATCH] net: tun: keep IDM direct RX off when a TUN xdp_prog is attached
+
+tun_xdp_xmit() returns 0 when tun->xdp_prog is present.  IDM takes that
+as ring pressure and recycles the frames, silently dropping the fast-path
+packets.  Clear NETDEV_XDP_ACT_NDO_XMIT while a prog is attached (and
+restore it on detach / when the TUN is configured), so
+zx279133_idm_tun_dev_ok() fails and RX falls back to the normal skb stack.
+
+--- a/drivers/net/tun.c
++++ b/drivers/net/tun.c	2026-12-27 00:46:37
+@@ -996,7 +996,14 @@
+ 	tun->flags = (tun->flags & ~TUN_FEATURES) |
+ 		      (ifr->ifr_flags & TUN_FEATURES);
+ 	if ((tun->flags & TUN_TYPE_MASK) == IFF_TUN)
+-		dev->xdp_features = NETDEV_XDP_ACT_NDO_XMIT;
++		/* While a program owns this TUN's generic XDP path, the
++		 * IDM direct path must fall back to the normal skb stack.
++		 * Clearing the advertised xmit feature makes
++		 * zx279133_idm_tun_dev_ok() return false before it commits
++		 * a frame to ndo_xdp_xmit (which would otherwise drop it).
++		 */
++		dev->xdp_features = rcu_access_pointer(tun->xdp_prog) ? 0 :
++				    NETDEV_XDP_ACT_NDO_XMIT;
+ 
+ 	INIT_LIST_HEAD(&tun->disabled);
+ 	err = tun_attach(tun, tun->file, false, ifr->ifr_flags & IFF_NAPI,
+@@ -1254,6 +1261,17 @@
+ 
+ 	old_prog = rtnl_dereference(tun->xdp_prog);
+ 	rcu_assign_pointer(tun->xdp_prog, prog);
++	if ((READ_ONCE(tun->flags) & TUN_TYPE_MASK) == IFF_TUN) {
++		/* Advertise ndo_xdp_xmit only when it can actually deliver.
++		 * With an attached tun->xdp_prog the xmit handler returns 0
++		 * and IDM would recycle every frame as a drop; fail the
++		 * capability check instead so RX falls back to the skb path.
++		 */
++		if (prog)
++			dev->xdp_features &= ~NETDEV_XDP_ACT_NDO_XMIT;
++		else
++			dev->xdp_features |= NETDEV_XDP_ACT_NDO_XMIT;
++	}
+ 	if (old_prog)
+ 		bpf_prog_put(old_prog);
+ 

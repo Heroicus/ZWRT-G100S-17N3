@@ -631,7 +631,7 @@ export function openSubOntConsole(ctx, opts = {}) {
     frameFilter: 'all',
   };
 
-  const root = cls('stack subont-console');
+  const root = cls('stack subont-console air-node');
   root.style.gap = '14px';
   const heroSlot = cls('stack');
   heroSlot.style.gap = '10px';
@@ -972,7 +972,7 @@ export function openSubOntConsole(ctx, opts = {}) {
         hasActs
           ? h('div', { class: 'subont-actions-bar' },
               h('div', { class: 'subont-quick-actions' }, ...normalBtns),
-              dangerBtns.length ? h('div', { class: 'subont-quick-actions' }, ...dangerBtns) : null
+              dangerBtns.length ? h('div', { class: 'subont-quick-actions air-critical', role: 'group', 'aria-label': '节点维护操作' }, ...dangerBtns) : null
             )
           : null
       )

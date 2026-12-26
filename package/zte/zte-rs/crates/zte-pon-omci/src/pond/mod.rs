@@ -253,6 +253,21 @@ fn pon_leds_init(ctx: &mut PondCtx) {
 }
 
 fn pon_leds_apply(ctx: &mut PondCtx, pon_mode: i8, los_mode: i8) {
+    pon_leds_apply_at(ctx, pon_mode, los_mode, &resolve_path("/var/run"));
+}
+
+fn pon_leds_apply_at(ctx: &mut PondCtx, pon_mode: i8, los_mode: i8, run: &Path) {
+    // The panel switch owns darkness, not PON state. Never restart the
+    // optical service or pretend the link is registered to light a LED.
+    if run.join("ferro-led.off").exists() {
+        return;
+    }
+    let refresh = run.join("ferro-led.refresh");
+    if refresh.exists() {
+        let _ = fs::remove_file(refresh);
+        ctx.led_pon_mode = -1;
+        ctx.led_los_mode = -1;
+    }
     if !ctx.led_los_dir.is_empty() && los_mode != ctx.led_los_mode {
         write_sysfs_str(&ctx.led_los_dir, "trigger", "none");
         write_sysfs_str(
@@ -1692,6 +1707,31 @@ pub fn main_zte_pond(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panel_mute_blocks_link_changes_and_refresh_repaints_cached_state() {
+        let dir = std::env::temp_dir().join(format!("pond-led-{}", std::process::id()));
+        let mut ctx = PondCtx::new_boxed();
+        for name in ["pon", "los"] {
+            let led = dir.join(name);
+            fs::create_dir_all(&led).unwrap();
+            fs::write(led.join("brightness"), "0").unwrap();
+            fs::write(led.join("trigger"), "none").unwrap();
+        }
+        ctx.led_pon_dir = dir.join("pon").to_string_lossy().into_owned();
+        ctx.led_los_dir = dir.join("los").to_string_lossy().into_owned();
+        ctx.led_pon_mode = 2;
+        ctx.led_los_mode = 0;
+        fs::write(dir.join("ferro-led.off"), "").unwrap();
+        pon_leds_apply_at(&mut ctx, 0, 1, &dir);
+        assert_eq!(fs::read_to_string(dir.join("los/brightness")).unwrap(), "0");
+        fs::write(dir.join("ferro-led.refresh"), "").unwrap();
+        fs::remove_file(dir.join("ferro-led.off")).unwrap();
+        pon_leds_apply_at(&mut ctx, 2, 0, &dir);
+        assert_eq!(fs::read_to_string(dir.join("pon/brightness")).unwrap(), "1");
+        assert!(!dir.join("ferro-led.refresh").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn carrier_watchdog_brings_up_admin_down_after_debounce() {

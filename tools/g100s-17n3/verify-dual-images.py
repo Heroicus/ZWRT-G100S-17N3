@@ -22,9 +22,9 @@ LIMIT = 15 * 1024 * 1024
 KEY = "etc/apk/keys/public-key.pem"
 OTA_KEY = "usr/share/zte-ota/keys/release-current.pub"
 SOURCE_KEY = Path(__file__).resolve().parents[2] / "package/zte/zte-core/files" / OTA_KEY
-VERSION = "6.0.3"
-WIRE_VERSION = "6.0.3"
-SEQUENCE = 603
+VERSION = "6.1.0"
+WIRE_VERSION = "6.1.0"
+SEQUENCE = 610
 FEED_COMPAT_PACKAGES = frozenset({
     "libxtables12", "libip4tc2", "libip6tc2",
     "libiptext0", "libiptext6-0", "libiptext-nft0",
@@ -511,7 +511,7 @@ def manifest(path):
     require("kmod-tun" not in packages, "kmod-tun conflicts with kmod-npu-tun")
     for pkg_name in packages:
         require(not pkg_name.startswith(("luci", "istoreos-", "liblua", "liblucihttp")),
-                f"Forbidden legacy LuCI/iStoreOS/Lua package in pure FerroOS 6.0.3 manifest: {pkg_name}")
+                f"Forbidden legacy LuCI/iStoreOS/Lua package in pure FerroOS 6.1.0 manifest: {pkg_name}")
     for forbidden in ("quickstart", "taskd", "lua", "libuci-lua", "luabitop", "libubus-lua",
                       "cgi-io", "uhttpd-mod-ubus", "rpcd-mod-luci", "rpcd-mod-rrdns",
                       "rpcd-mod-file", "rpcd-mod-iwinfo", "rpcd-mod-ucode",
@@ -528,11 +528,11 @@ def manifest(path):
                           ("kmod-fs-ksmbd", 31),
                           ("kmod-fs-cifs", 31), ("kmod-fs-netfs", 31),
                           ("kmod-fs-ntfs3", 31),
-                          ("kmod-mt7996e", 33), ("kmod-cfg80211", 14), ("kmod-mac80211", 14),
-                          ("wpad-openssl", 17),
-                          ("hostapd-common", 17), ("wifi-scripts", 8),
+                          ("kmod-mt7996e", 33), ("kmod-cfg80211", 16), ("kmod-mac80211", 16),
+                          ("wpad-openssl", 21),
+                          ("hostapd-common", 21), ("wifi-scripts", 8),
                           ("usteer", 5), ("zte-core", 1), ("ferro-web", 1), ("zte-miniolt", 6),
-                          ("netifd", 3), ("firewall4", 6), ("zte-pon-core", 19), ("zte-pon-tools", 19),
+                          ("netifd", 3), ("firewall4", 7), ("zte-pon-core", 19), ("zte-pon-tools", 19),
                           ("zte-pon-runtime", 16), ("zte-sqm-runtime", 22),
                           ("zte-wifi7-runtime", 22), ("zte-roam-runtime", 5),
                           ("zte-iptv-runtime", 15), ("zte-iptv-omcproxy", 7),
@@ -545,7 +545,7 @@ def manifest(path):
         require(suffix and int(suffix[1]) >= minimum, f"Stale package {name}: {packages[name]}")
     require(packages["zte-core"].startswith(VERSION + "-r") and
             packages["ferro-web"].startswith(VERSION + "-r"),
-            "zte-core and ferro-web are not from the FerroOS 6.0.3 release")
+            "zte-core and ferro-web are not from the FerroOS 6.1.0 release")
     return packages
 
 
@@ -723,7 +723,7 @@ def check_ui_helpers(listing, read):
     require(b"/base/packages.adb" in distfeeds and b"/targets/zte/zx279133/" not in distfeeds,
             "ROM distfeeds.list contains 404 targets/zte/zx279133 entry or lacks base feed")
     require(read("etc/zwrt_version").strip() == VERSION.encode(),
-            "Missing or unexpected etc/zwrt_version (expected 6.0.3)")
+            "Missing or unexpected etc/zwrt_version (expected 6.1.0)")
     version_code = f"FerroOS-{VERSION}"
     openwrt_rel = read("etc/openwrt_release").decode("utf-8", errors="replace")
     require(re.search(rf"^DISTRIB_DESCRIPTION=.*{re.escape(version_code)}'?\s*$", openwrt_rel, re.M),
@@ -743,8 +743,8 @@ def check_ui_helpers(listing, read):
     require(b"/ferro/" in root_idx and b"location.replace" in root_idx,
             "Missing / -> /ferro/ instant redirect in www/index.html")
     ferro_idx = read("www/ferro/index.html")
-    require(b"FerroOS 6.0.3" in ferro_idx and b"./main.js" in ferro_idx,
-            "Missing FerroOS 6.0.3 cockpit www/ferro/index.html")
+    require(b"FerroOS 6.1.0" in ferro_idx and b"./main.js" in ferro_idx,
+            "Missing FerroOS 6.1.0 cockpit www/ferro/index.html")
     require(any(row.endswith(" squashfs-root/usr/lib/rpcd/zte-pon.so") for row in listing.splitlines()),
             "Missing usr/lib/rpcd/zte-pon.so required by ferro-apid ubus zte.pon home")
     require(not any(x in listing for x in (
@@ -752,7 +752,7 @@ def check_ui_helpers(listing, read):
                     "squashfs-root/usr/lib/lua/", "squashfs-root/usr/share/ucode/luci/",
                     "squashfs-root/usr/share/luci/", "squashfs-root/usr/share/quickstart/",
                     "squashfs-root/etc/init.d/quickstart", "squashfs-root/usr/libexec/rpcd/luci.")),
-            "Forbidden legacy LuCI/iStoreOS runtime artifact present in pure FerroOS 6.0.3 ROM")
+            "Forbidden legacy LuCI/iStoreOS runtime artifact present in pure FerroOS 6.1.0 ROM")
     for mod in sorted(FORBIDDEN_AUTOLOAD_MODULES):
         pattern = mod.replace("_", "[-_]")
         require(not re.search(rf"squashfs-root/etc/modules(?:-boot)?\.d/\S*{pattern}\b", listing),

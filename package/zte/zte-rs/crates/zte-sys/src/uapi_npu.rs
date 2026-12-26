@@ -636,3 +636,85 @@ const _: () = assert!(std::mem::size_of::<ZteNpuTunV2Req>() == 216);
 pub const ZTE_NPU_CTL_IOC_TUN_CFG_V2: c_ulong =
     iowr::<ZteNpuTunV2Req>(ZTE_NPU_CTL_IOC_MAGIC, 0x0e);
 const _: () = assert!(ZTE_NPU_CTL_IOC_TUN_CFG_V2 == 0xc0d8_4e0e);
+
+/* ---- generic 5-tuple CTL flow (ioctl 0x0f, UAPI version 1) ---- */
+pub const ZTE_NPU_FLOW_API_VERSION: u32 = 1;
+pub const ZTE_NPU_FLOW_OP_ADD: u32 = 1;
+pub const ZTE_NPU_FLOW_OP_DEL: u32 = 2;
+pub const ZTE_NPU_FLOW_OP_GET: u32 = 3;
+pub const ZTE_NPU_FLOW_OP_FLUSH: u32 = 4;
+pub const ZTE_NPU_FLOW_OP_REFRESH: u32 = 5;
+pub const ZTE_NPU_FLOW_LEASE_DEFAULT_MS: u32 = 300_000;
+pub const ZTE_NPU_FLOW_LEASE_MAX_MS: u32 = 3_600_000;
+
+pub const ZTE_NPU_FLOW_F_SNAT4: u32 = 1 << 0;
+pub const ZTE_NPU_FLOW_F_DNAT4: u32 = 1 << 1;
+pub const ZTE_NPU_FLOW_F_SNAT6: u32 = 1 << 2;
+pub const ZTE_NPU_FLOW_F_DNAT6: u32 = 1 << 3;
+pub const ZTE_NPU_FLOW_F_PORT_XLATE: u32 = 1 << 4;
+pub const ZTE_NPU_FLOW_F_QUEUE: u32 = 1 << 5;
+pub const ZTE_NPU_FLOW_F_SUPPORTED_MASK: u32 = ZTE_NPU_FLOW_F_SNAT4
+    | ZTE_NPU_FLOW_F_DNAT4
+    | ZTE_NPU_FLOW_F_SNAT6
+    | ZTE_NPU_FLOW_F_DNAT6
+    | ZTE_NPU_FLOW_F_PORT_XLATE
+    | ZTE_NPU_FLOW_F_QUEUE;
+
+pub const ZTE_NPU_FLOW_S_ACTIVE: u32 = 1 << 0;
+pub const ZTE_NPU_FLOW_S_PARTIAL: u32 = 1 << 1;
+pub const ZTE_NPU_FLOW_S_STALE: u32 = 1 << 2;
+pub const ZTE_NPU_FLOW_S_COUNTER_ERR: u32 = 1 << 3;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ZteNpuFlowDir {
+    pub ingress_ifindex: u32,
+    pub egress_ifindex: u32,
+    pub family: u8,
+    pub proto: u8,
+    pub sport: u16,
+    pub dport: u16,
+    pub xsport: u16,
+    pub xdport: u16,
+    pub src: [u8; 16],
+    pub dst: [u8; 16],
+    pub xsrc: [u8; 16],
+    pub xdst: [u8; 16],
+    pub eth_src: [u8; 6],
+    pub eth_dst: [u8; 6],
+    pub queue: u8,
+    pub pad0: u8,
+    pub reserved0: u16,
+    pub flags: u32,
+    pub reserved: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ZteNpuFlowOpReq {
+    pub version: u32,
+    pub op: u32,
+    pub flags: u32,
+    pub lease_ms: u32,
+    pub handle: u64,
+    pub status: u32,
+    pub count: u32,
+    pub owner_pid: u32,
+    pub owner_uid: u32,
+    pub packets: u64,
+    pub bytes: u64,
+    pub fwd: ZteNpuFlowDir,
+    pub rev: ZteNpuFlowDir,
+}
+
+impl Default for ZteNpuFlowOpReq {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<ZteNpuFlowDir>() == 112);
+const _: () = assert!(std::mem::size_of::<ZteNpuFlowOpReq>() == 280);
+pub const ZTE_NPU_CTL_IOC_FLOW_OP: c_ulong =
+    iowr::<ZteNpuFlowOpReq>(ZTE_NPU_CTL_IOC_MAGIC, 0x0f);
+const _: () = assert!(ZTE_NPU_CTL_IOC_FLOW_OP == 0xc118_4e0f);

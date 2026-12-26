@@ -21,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zte_ota::config::{join_mirror_prefix, validate_url, OtaConfig, BUILTIN_MIRROR_PREFIXES};
 use zte_ota::sha256::{is_valid_sha256_hex, sha256_file, sha256_hex_eq};
 use zte_sys::json::JsonWriter;
+use zte_sys::uapi_npu::ZteNpuIp6Range;
 
 use crate::crypto::random_hex_token;
 use crate::http::HttpResponse;
@@ -53,6 +54,13 @@ const MIHOMO_API_LATEST: &str = "https://api.github.com/repos/MetaCubeX/mihomo/r
 const MIHOMO_API_TAGS: &str = "https://api.github.com/repos/MetaCubeX/mihomo/releases/tags";
 const MIHOMO_INIT_SCRIPT: &str = "/etc/init.d/mihomo";
 const TPROXY_OWNER_FILE: &str = "/var/run/ferro-tproxy-owner";
+/// Mihomo/sing-box Fake-IP default; protected ahead of DIRECT so a custom
+/// DIRECT CIDR can never divert a Fake-IP destination before the proxy sees it.
+const TPROXY_DEFAULT_FAKEIP4: &str = "198.18.0.0/15";
+/// Upper bound for user-supplied DIRECT CIDRs in one metadata file (each family).
+const TPROXY_DIRECT_MAX_CUSTOM_CIDRS: usize = 4096;
+/// Hard bound for the generated `direct_v4` / `direct_v6` nft sets (CN + custom).
+const TPROXY_DIRECT_MAX_TOTAL_ELEMENTS: usize = 32768;
 pub(super) const APP_RECONCILE_TRIGGER_PATH: &str = "/run/ferro/reconcile-apps.trigger";
 /// Adaptive cold-boot TUN discovery wait schedule totaling 8,000 ms (`250ms -> 500ms -> 1s`).
 const TUN_POLL_BACKOFF_MS: &[u64] = &[250, 250, 500, 500, 500, 1000, 1000, 1000, 1000, 1000, 1000];
@@ -75,6 +83,13 @@ pub(super) struct ProxyEngineMeta {
     pub(super) sub_url: String,
     pub(super) sub_updated_at: u64,
     pub(super) npu_offload: bool,
+    /// Opt-in L1-A: mark DIRECT CIDR traffic `0x0200` before TPROXY and let the
+    /// existing fw4 `flow offload @ft` path hand established flows to ZCAM.
+    pub(super) direct_offload: bool,
+    /// Extra DIRECT CIDRs (in addition to `/etc/ipsec-gw/geoip*_cn.nft`) used by
+    /// the opt-in `direct_offload` path. Entries are validated CIDR strings.
+    pub(super) direct_cidrs_v4: Vec<String>,
+    pub(super) direct_cidrs_v6: Vec<String>,
     pub(super) fakeip4: Option<String>,
     pub(super) fakeip6: Option<String>,
 }
@@ -1232,6 +1247,9 @@ pub(super) fn load_proxy_meta(sysroot: Option<&Path>, app: &str) -> ProxyEngineM
         sub_url: String::new(),
         sub_updated_at: 0,
         npu_offload: true,
+        direct_offload: false,
+        direct_cidrs_v4: Vec::new(),
+        direct_cidrs_v6: Vec::new(),
         fakeip4: None,
         fakeip6: None,
     };
@@ -1272,6 +1290,27 @@ pub(super) fn load_proxy_meta(sysroot: Option<&Path>, app: &str) -> ProxyEngineM
     if let Some(b) = root.get("npu_offload").and_then(|v| v.as_bool_flex()) {
         meta.npu_offload = b;
     }
+    if let Some(b) = root.get("direct_offload").and_then(|v| v.as_bool_flex()) {
+        meta.direct_offload = b;
+    }
+    if let Some(arr) = root.get("direct_cidrs_v4").and_then(|v| v.as_arr()) {
+        meta.direct_cidrs_v4 = arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| npu_tun::parse_cidr4(s).is_some_and(|x| x.3 >= 1))
+            .map(str::to_string)
+            .collect();
+    }
+    if let Some(arr) = root.get("direct_cidrs_v6").and_then(|v| v.as_arr()) {
+        meta.direct_cidrs_v6 = arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| npu_tun::parse_cidr6(s).is_some_and(|x| x.4 >= 1))
+            .map(str::to_string)
+            .collect();
+    }
     if let Some(s) = root.get("fakeip4").and_then(|v| v.as_str()) {
         let t = s.trim();
         if npu_tun::parse_cidr4(t).is_some_and(|x| x.3 >= 1) {
@@ -1295,6 +1334,23 @@ fn render_proxy_meta_json(meta: &ProxyEngineMeta) -> String {
     w.kv_u64("webui_port", meta.webui_port as u64);
     w.kv_u64("tproxy_port", meta.tproxy_port as u64);
     w.kv_bool("npu_offload", meta.npu_offload);
+    if meta.direct_offload || !meta.direct_cidrs_v4.is_empty() || !meta.direct_cidrs_v6.is_empty() {
+        w.kv_bool("direct_offload", meta.direct_offload);
+        if !meta.direct_cidrs_v4.is_empty() {
+            w.key_arr("direct_cidrs_v4");
+            for c in &meta.direct_cidrs_v4 {
+                w.val_str(c);
+            }
+            w.end_arr();
+        }
+        if !meta.direct_cidrs_v6.is_empty() {
+            w.key_arr("direct_cidrs_v6");
+            for c in &meta.direct_cidrs_v6 {
+                w.val_str(c);
+            }
+            w.end_arr();
+        }
+    }
     if let Some(ref f4) = meta.fakeip4 {
         w.kv_str("fakeip4", f4);
     }
@@ -1389,20 +1445,189 @@ fn stage_proxy_uci_changes(
     out
 }
 
+#[derive(Clone, Debug, Default)]
+struct TproxyDirectSet {
+    /// Inclusive host-order IPv4 ranges.
+    v4: Vec<(u32, u32)>,
+    /// Inclusive IPv6 numeric ranges.
+    v6: Vec<(u128, u128)>,
+}
+
+fn ipv6_range_bounds(r: &ZteNpuIp6Range) -> (u128, u128) {
+    let start = ((u64::from_be(r.start_hi) as u128) << 64) | u64::from_be(r.start_lo) as u128;
+    let end = ((u64::from_be(r.end_hi) as u128) << 64) | u64::from_be(r.end_lo) as u128;
+    if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    }
+}
+
+fn ipv4_nft_range((start, end): (u32, u32)) -> String {
+    let a = Ipv4Addr::from(start);
+    let b = Ipv4Addr::from(end);
+    if a == b {
+        a.to_string()
+    } else {
+        format!("{a}-{b}")
+    }
+}
+
+fn ipv6_nft_range((start, end): (u128, u128)) -> String {
+    let a = Ipv6Addr::from(start);
+    let b = Ipv6Addr::from(end);
+    if a == b {
+        a.to_string()
+    } else {
+        format!("{a}-{b}")
+    }
+}
+
+fn merge_host_ranges_u32(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    for (start, end) in &mut ranges {
+        if start > end {
+            std::mem::swap(start, end);
+        }
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1.saturating_add(1) {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+fn merge_host_ranges_u128(mut ranges: Vec<(u128, u128)>) -> Vec<(u128, u128)> {
+    for (start, end) in &mut ranges {
+        if start > end {
+            std::mem::swap(start, end);
+        }
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(u128, u128)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1.saturating_add(1) {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+impl TproxyDirectSet {
+    fn from_meta(meta: &ProxyEngineMeta) -> Result<Self, String> {
+        let (cn4_text, cn6_text) = npu_tun::read_cn_geoip_nft_texts()?;
+        Self::from_sources(meta, &cn4_text, &cn6_text)
+    }
+
+    fn from_sources(
+        meta: &ProxyEngineMeta,
+        cn4_text: &str,
+        cn6_text: &str,
+    ) -> Result<Self, String> {
+        let mut set = TproxyDirectSet::default();
+        for r in npu_tun::parse_cn_v4_text(cn4_text) {
+            set.v4.push((r.start_host, r.end_host));
+        }
+        for r in npu_tun::parse_cn_v6_text(cn6_text) {
+            set.v6.push(ipv6_range_bounds(&r));
+        }
+        for raw in &meta.direct_cidrs_v4 {
+            let (start, end, _, _) = npu_tun::parse_cidr4(raw)
+                .filter(|x| x.3 >= 1)
+                .ok_or_else(|| format!("invalid direct_cidrs_v4 entry: {raw}"))?;
+            set.v4.push((start, end));
+        }
+        for raw in &meta.direct_cidrs_v6 {
+            let (start, end, _, _, _) = npu_tun::parse_cidr6(raw)
+                .filter(|x| x.4 >= 1)
+                .ok_or_else(|| format!("invalid direct_cidrs_v6 entry: {raw}"))?;
+            set.v6.push((start, end));
+        }
+        set.v4 = merge_host_ranges_u32(set.v4);
+        set.v6 = merge_host_ranges_u128(set.v6);
+        if set.v4.len() > TPROXY_DIRECT_MAX_TOTAL_ELEMENTS
+            || set.v6.len() > TPROXY_DIRECT_MAX_TOTAL_ELEMENTS
+        {
+            return Err(format!(
+                "tproxy direct set exceeds {TPROXY_DIRECT_MAX_TOTAL_ELEMENTS} elements"
+            ));
+        }
+        Ok(set)
+    }
+
+    fn render_sets_and_rules(&self) -> (String, String) {
+        let v4_elements = if self.v4.is_empty() {
+            String::new()
+        } else {
+            let elems: Vec<String> = self.v4.iter().map(|r| ipv4_nft_range(*r)).collect();
+            format!("        elements = {{\n            {}\n        }}\n", elems.join(",\n            "))
+        };
+        let v6_elements = if self.v6.is_empty() {
+            String::new()
+        } else {
+            let elems: Vec<String> = self.v6.iter().map(|r| ipv6_nft_range(*r)).collect();
+            format!("        elements = {{\n            {}\n        }}\n", elems.join(",\n            "))
+        };
+        let sets = format!(
+            "    set direct_v4 {{\n\
+        type ipv4_addr\n\
+        flags interval\n\
+        auto-merge\n\
+{v4_elements}\
+    }}\n\
+    set direct_v6 {{\n\
+        type ipv6_addr\n\
+        flags interval\n\
+        auto-merge\n\
+{v6_elements}\
+    }}\n"
+        );
+        // ProxyBypass plane [15:8] = 0x0200 (DIRECT); clear only that byte so
+        // Multi-WAN low bits and VPN/flowtable bits are preserved.
+        let rules = "        ip daddr @direct_v4 meta l4proto { tcp, udp } meta mark set meta mark & 0xffff00ff | 0x00000200 counter accept comment \"ferro:tproxy-direct-v4\"\n\
+        ip6 daddr @direct_v6 meta l4proto { tcp, udp } meta mark set meta mark & 0xffff00ff | 0x00000200 counter accept comment \"ferro:tproxy-direct-v6\"\n"
+            .to_string();
+        (sets, rules)
+    }
+}
+
 /// Render optional `table inet ferro_tproxy` nftables ruleset for transparent proxy engines
 /// (`mode == "tproxy"`), matching IPv6 Fake-IP before `reserved_v6` bypass and skipping IPv6
-/// TPROXY redirect when `enable_v6` is false.
-fn render_tproxy_nft_ex(
+/// TPROXY redirect when `enable_v6` is false. `direct` adds the opt-in L1-A DIRECT bypass
+/// sets/rules before the TPROXY redirect.
+fn render_tproxy_nft_with_direct(
     tproxy_port: u16,
     fwmark: u32,
+    fakeip4: Option<&str>,
     fakeip6: Option<&str>,
     enable_v6: bool,
+    direct: Option<&TproxyDirectSet>,
 ) -> String {
+    let f4 = fakeip4
+        .filter(|s| npu_tun::parse_cidr4(s).is_some_and(|x| x.3 >= 1))
+        .unwrap_or(TPROXY_DEFAULT_FAKEIP4);
     let f6 = fakeip6
         .filter(|s| npu_tun::parse_cidr6(s).is_some_and(|x| x.4 >= 1))
         .unwrap_or("fc00::/18");
     let mark_byte = fwmark & 0xff;
     let mark_rmw = format!("meta mark set meta mark & 0xffffff00 | 0x{mark_byte:x}");
+    let v4_fakeip_rule = if direct.is_some() {
+        format!(
+            "        ip daddr {f4} meta l4proto {{ tcp, udp }} tproxy ip to :{tproxy_port} {mark_rmw} accept\n"
+        )
+    } else {
+        String::new()
+    };
     let v6_fakeip_rule = if enable_v6 {
         format!(
             "        ip6 daddr {f6} meta l4proto {{ tcp, udp }} tproxy ip6 to :{tproxy_port} {mark_rmw} accept\n"
@@ -1416,6 +1641,10 @@ fn render_tproxy_nft_ex(
         )
     } else {
         String::new()
+    };
+    let (direct_sets, direct_rules) = match direct {
+        Some(set) => set.render_sets_and_rules(),
+        None => (String::new(), String::new()),
     };
     format!(
         "table inet ferro_tproxy\n\
@@ -1434,18 +1663,69 @@ table inet ferro_tproxy {{\n\
         flags interval\n\
         elements = {{ ::/128, ::1/128, fc00::/7, fe80::/10, ff00::/8 }}\n\
     }}\n\
+{direct_sets}\
     chain prerouting {{\n\
         type filter hook prerouting priority mangle; policy accept;\n\
         iifname != \"br-lan\" return\n\
         meta mark 0xff return\n\
         ip daddr @reserved_v4 return\n\
+{v4_fakeip_rule}\
 {v6_fakeip_rule}\
         ip6 daddr @reserved_v6 return\n\
+{direct_rules}\
         meta nfproto ipv4 meta l4proto {{ tcp, udp }} tproxy ip to :{tproxy_port} {mark_rmw} accept\n\
 {v6_tproxy_rule}\
     }}\n\
 }}\n"
     )
+}
+
+/// Backwards-compatible renderer used by existing tests/boot paths (no DIRECT bypass).
+fn render_tproxy_nft_ex(
+    tproxy_port: u16,
+    fwmark: u32,
+    fakeip6: Option<&str>,
+    enable_v6: bool,
+) -> String {
+    render_tproxy_nft_with_direct(tproxy_port, fwmark, None, fakeip6, enable_v6, None)
+}
+
+fn parse_direct_cidr_array(
+    root: &JVal,
+    key: &str,
+    ipv6: bool,
+) -> Result<Vec<String>, String> {
+    let Some(arr) = root.get(key).and_then(|v| v.as_arr()) else {
+        return Err(format!("{key} must be an array of CIDR strings"));
+    };
+    if arr.len() > TPROXY_DIRECT_MAX_CUSTOM_CIDRS {
+        return Err(format!(
+            "{key} has too many entries (max {TPROXY_DIRECT_MAX_CUSTOM_CIDRS})"
+        ));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(raw) = item.as_str() else {
+            return Err(format!("{key}[{idx}] must be a CIDR string"));
+        };
+        let text = raw.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let valid = if ipv6 {
+            npu_tun::parse_cidr6(text).is_some_and(|x| x.4 >= 1)
+        } else {
+            npu_tun::parse_cidr4(text).is_some_and(|x| x.3 >= 1)
+        };
+        if !valid {
+            return Err(format!(
+                "{key}[{idx}] must be an {} CIDR with prefix length >= 1",
+                if ipv6 { "IPv6" } else { "IPv4" }
+            ));
+        }
+        out.push(text.to_string());
+    }
+    Ok(out)
 }
 
 /// Render optional `table inet ferro_tproxy` nftables ruleset for transparent proxy engines
@@ -1569,6 +1849,7 @@ fn apply_tproxy_hooks_live(
     tproxy_port: u16,
     fakeip6: Option<&str>,
     owner: Option<&str>,
+    direct_meta: Option<&ProxyEngineMeta>,
 ) -> Result<(), String> {
     if !enable {
         let _ = run_clean_status_timeout(
@@ -1591,6 +1872,14 @@ fn apply_tproxy_hooks_live(
         let _ = fs::remove_file(TPROXY_OWNER_FILE);
         return Ok(());
     }
+    // Prepare the opt-in DIRECT set before touching ip rules / nft, so a bad
+    // configuration or oversized CN list leaves the previously working TPROXY
+    // table untouched.
+    let direct_set = match direct_meta {
+        Some(meta) if meta.direct_offload => Some(TproxyDirectSet::from_meta(meta)?),
+        _ => None,
+    };
+    let direct_fakeip4 = direct_meta.and_then(|meta| meta.fakeip4.as_deref());
     for mark_spec in ["0x1/0xff", "0x1"] {
         let _ = run_clean_status_timeout(
             "ip",
@@ -1608,7 +1897,7 @@ fn apply_tproxy_hooks_live(
         &["route", "replace", "local", "0.0.0.0/0", "dev", "lo", "table", "100"],
         5_000,
     ) {
-        let _ = apply_tproxy_hooks_live(false, tproxy_port, None, None);
+        let _ = apply_tproxy_hooks_live(false, tproxy_port, None, None, None);
         return Err(e);
     }
     for mark_spec in ["0x1/0xff", "0x1"] {
@@ -1643,9 +1932,16 @@ fn apply_tproxy_hooks_live(
         }
         Err(_) => false,
     };
-    let script = render_tproxy_nft_ex(tproxy_port, 1, fakeip6, v6_ok);
+    let script = render_tproxy_nft_with_direct(
+        tproxy_port,
+        1,
+        direct_fakeip4,
+        fakeip6,
+        v6_ok,
+        direct_set.as_ref(),
+    );
     if let Err(e) = run_nft_stdin(&script) {
-        let _ = apply_tproxy_hooks_live(false, tproxy_port, None, None);
+        let _ = apply_tproxy_hooks_live(false, tproxy_port, None, None, None);
         return Err(e);
     }
     if let Some(own) = owner {
@@ -2002,8 +2298,18 @@ fn activate_and_record_npu_offload(
     fakeip4: Option<&str>,
     fakeip6: Option<&str>,
     bypass_ports: &[u16],
+    direct_cidrs_v4: &[String],
+    direct_cidrs_v6: &[String],
 ) -> Result<npu_tun::NpuArmOutcome, String> {
-    let outcome = npu_tun::arm_npu_tun_offload(mode, Some(dev), fakeip4, fakeip6, bypass_ports)?;
+    let outcome = npu_tun::arm_npu_tun_offload(
+        mode,
+        Some(dev),
+        fakeip4,
+        fakeip6,
+        bypass_ports,
+        direct_cidrs_v4,
+        direct_cidrs_v6,
+    )?;
     if !outcome.active {
         return match npu_tun::disarm_npu_tun_offload() {
             Ok(()) => Err(format!("NPU TUN 卸载未激活（{dev}），已保持软件转发")),
@@ -2096,6 +2402,8 @@ pub(crate) fn reconcile_proxy_npu_offload_locked() -> Result<(), String> {
         meta.fakeip4.as_deref(),
         meta.fakeip6.as_deref(),
         &[],
+        if meta.direct_offload { &meta.direct_cidrs_v4 } else { &[] },
+        if meta.direct_offload { &meta.direct_cidrs_v6 } else { &[] },
     )?;
     npu_tun::apply_proxy_sys_tuning(Some(dev));
     Ok(())
@@ -2132,6 +2440,8 @@ pub(crate) fn refresh_proxy_npu_cn_ranges_locked() -> Result<(), String> {
         meta.fakeip4.as_deref(),
         meta.fakeip6.as_deref(),
         &[],
+        if meta.direct_offload { &meta.direct_cidrs_v4 } else { &[] },
+        if meta.direct_offload { &meta.direct_cidrs_v6 } else { &[] },
     )?;
     Ok(())
 }
@@ -2422,6 +2732,7 @@ pub fn restore_on_boot(sysroot: Option<&Path>) {
                         meta.tproxy_port,
                         meta.fakeip6.as_deref(),
                         Some(core),
+                        Some(&meta),
                     ) {
                         Ok(()) => {
                             npu_tun::apply_proxy_sys_tuning(None);
@@ -2465,6 +2776,8 @@ pub fn restore_on_boot(sysroot: Option<&Path>) {
                             meta.fakeip4.as_deref(),
                             meta.fakeip6.as_deref(),
                             &[],
+                            if meta.direct_offload { &meta.direct_cidrs_v4 } else { &[] },
+                            if meta.direct_offload { &meta.direct_cidrs_v6 } else { &[] },
                         ) {
                             Ok(outcome) => {
                                 npu_tun::apply_proxy_sys_tuning(Some(&dev));
@@ -2545,7 +2858,7 @@ fn control_proxy_engine_locked(
             let npu_note = disarm_if_npu_owner(app);
             stop_single_proxy_process_live(app);
             if should_teardown_tproxy(None, app) {
-                let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None, None);
+                let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None, None, None);
             }
             Ok(npu_note)
         }
@@ -2562,7 +2875,7 @@ fn control_proxy_engine_locked(
             // Verify config exists & is non-empty BEFORE touching processes or mounting TPROXY!
             if let Err(e) = ensure_proxy_config_nonempty(None, app) {
                 if should_teardown_tproxy(None, app) {
-                    let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None, None);
+                    let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None, None, None);
                 }
                 if action == "restart" {
                     if let Some(note) = disarm_if_npu_owner(app) {
@@ -2649,7 +2962,7 @@ fn control_proxy_engine_locked(
                         .map(|n| format!("（{n}）"))
                         .unwrap_or_default();
                     if should_teardown_tproxy(None, app) {
-                        let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None, None);
+                        let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None, None, None);
                     }
                     if action == "start" {
                         stop_single_proxy_process_live(app);
@@ -2664,7 +2977,7 @@ fn control_proxy_engine_locked(
                     .map(|n| format!("（{n}）"))
                     .unwrap_or_default();
                 if should_teardown_tproxy(None, app) {
-                    let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None, None);
+                    let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None, None, None);
                 }
                 if action == "start" {
                     stop_single_proxy_process_live(app);
@@ -2695,6 +3008,7 @@ fn control_proxy_engine_locked(
                     meta.tproxy_port,
                     meta.fakeip6.as_deref(),
                     Some(app),
+                    Some(&meta),
                 ) {
                     let note = disarm_if_npu_owner(app)
                         .map(|n| format!("（{n}）"))
@@ -2703,7 +3017,7 @@ fn control_proxy_engine_locked(
                     return Err(format!("{e}{note}"));
                 }
             } else if should_teardown_tproxy(None, app) {
-                let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None, None);
+                let _ = apply_tproxy_hooks_live(false, meta.tproxy_port, None, None, None);
             }
 
             let mut npu_note: Option<String> = None;
@@ -2724,6 +3038,8 @@ fn control_proxy_engine_locked(
                             meta.fakeip4.as_deref(),
                             meta.fakeip6.as_deref(),
                             &[],
+                            if meta.direct_offload { &meta.direct_cidrs_v4 } else { &[] },
+                            if meta.direct_offload { &meta.direct_cidrs_v6 } else { &[] },
                         ) {
                             Ok(outcome) => {
                                 npu_tun::apply_proxy_sys_tuning(Some(&dev));
@@ -3129,6 +3445,45 @@ pub(super) fn handle_proxy_engine_post(
                             400,
                             "VALIDATION_ERROR",
                             "invalid npu_offload value",
+                            req_id,
+                        ));
+                    }
+                }
+            }
+            if root.has_key("direct_offload") {
+                match root.get("direct_offload").and_then(|v| v.as_bool_flex()) {
+                    Some(b) => meta.direct_offload = b,
+                    None => {
+                        return Err(HttpResponse::error_json(
+                            400,
+                            "VALIDATION_ERROR",
+                            "invalid direct_offload value",
+                            req_id,
+                        ));
+                    }
+                }
+            }
+            if root.has_key("direct_cidrs_v4") {
+                match parse_direct_cidr_array(root, "direct_cidrs_v4", false) {
+                    Ok(v) => meta.direct_cidrs_v4 = v,
+                    Err(e) => {
+                        return Err(HttpResponse::error_json(
+                            400,
+                            "VALIDATION_ERROR",
+                            &e,
+                            req_id,
+                        ));
+                    }
+                }
+            }
+            if root.has_key("direct_cidrs_v6") {
+                match parse_direct_cidr_array(root, "direct_cidrs_v6", true) {
+                    Ok(v) => meta.direct_cidrs_v6 = v,
+                    Err(e) => {
+                        return Err(HttpResponse::error_json(
+                            400,
+                            "VALIDATION_ERROR",
+                            &e,
                             req_id,
                         ));
                     }
@@ -3696,6 +4051,9 @@ mod tests {
             sub_url: String::new(),
             sub_updated_at: 0,
             npu_offload: true,
+            direct_offload: false,
+            direct_cidrs_v4: Vec::new(),
+            direct_cidrs_v6: Vec::new(),
             fakeip4: None,
             fakeip6: None,
         };
@@ -3766,6 +4124,9 @@ mod tests {
             sub_url: String::new(),
             sub_updated_at: 0,
             npu_offload: true,
+            direct_offload: false,
+            direct_cidrs_v4: Vec::new(),
+            direct_cidrs_v6: Vec::new(),
             fakeip4: None,
             fakeip6: None,
         };
@@ -3826,6 +4187,9 @@ mod tests {
             sub_url: "https://sub.example.com/clash?token=abc".to_string(),
             sub_updated_at: 1770000000,
             npu_offload: true,
+            direct_offload: false,
+            direct_cidrs_v4: Vec::new(),
+            direct_cidrs_v6: Vec::new(),
             fakeip4: None,
             fakeip6: None,
         };
@@ -4169,6 +4533,112 @@ mod tests {
         assert_eq!(r_empty.status, 400, "{}", String::from_utf8_lossy(&r_empty.body));
         assert!(!tx_manifest.exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tproxy_direct_offload_renders_only_when_requested() {
+        let plain = render_tproxy_nft_ex(7893, 1, None, true);
+        assert!(!plain.contains("direct_v4"));
+        assert!(!plain.contains("direct_v6"));
+        assert!(!plain.contains("0x00000200"));
+
+        let meta = ProxyEngineMeta {
+            enabled: true,
+            mode: "tproxy".to_string(),
+            webui_port: 9090,
+            tproxy_port: 7893,
+            sub_url: String::new(),
+            sub_updated_at: 0,
+            npu_offload: true,
+            direct_offload: true,
+            direct_cidrs_v4: vec!["203.0.113.0/24".to_string()],
+            direct_cidrs_v6: vec!["2001:db8::/48".to_string()],
+            fakeip4: None,
+            fakeip6: None,
+        };
+        let set = TproxyDirectSet::from_sources(
+            &meta,
+            "define cn = { 1.0.1.0/24 }\n",
+            "define cn6 = { 2400:da00::/32 }\n",
+        )
+        .expect("direct set");
+        assert!(set.v4.iter().any(|&(s, e)| {
+            s == u32::from(Ipv4Addr::new(1, 0, 1, 0))
+                && e == u32::from(Ipv4Addr::new(1, 0, 1, 255))
+        }));
+        assert!(set.v4.iter().any(|&(s, e)| {
+            s == u32::from(Ipv4Addr::new(203, 0, 113, 0))
+                && e == u32::from(Ipv4Addr::new(203, 0, 113, 255))
+        }));
+        assert!(set.v6.iter().any(|&(s, _)| s == u128::from("2400:da00::".parse::<Ipv6Addr>().unwrap())));
+
+        let nft = render_tproxy_nft_with_direct(7893, 1, None, None, true, Some(&set));
+        assert!(nft.contains("set direct_v4 {"));
+        assert!(nft.contains("set direct_v6 {"));
+        assert!(nft.contains("1.0.1.0-1.0.1.255"));
+        assert!(nft.contains("203.0.113.0-203.0.113.255"));
+        assert!(nft.contains("ip daddr @direct_v4 meta l4proto { tcp, udp } meta mark set meta mark & 0xffff00ff | 0x00000200 counter accept comment \"ferro:tproxy-direct-v4\""));
+        assert!(!nft.contains("meta mark set (meta mark"));
+        let fake4 = nft.find("ip daddr 198.18.0.0/15 meta l4proto { tcp, udp } tproxy ip to :7893").expect("v4 fakeip guard");
+        let direct4_rule = nft.find("ip daddr @direct_v4 meta l4proto").expect("v4 direct rule");
+        assert!(fake4 < direct4_rule, "Fake-IP v4 must be protected before DIRECT v4");
+        let direct4 = nft.find("ip daddr @direct_v4 meta l4proto").expect("v4 direct rule");
+        let tproxy4 = nft.find("meta nfproto ipv4 meta l4proto { tcp, udp } tproxy ip to :7893").expect("v4 tproxy rule");
+        assert!(direct4 < tproxy4, "DIRECT v4 must precede TPROXY");
+        let direct6 = nft.find("ip6 daddr @direct_v6 meta l4proto").expect("v6 direct rule");
+        let tproxy6 = nft.find("meta nfproto ipv6 meta l4proto { tcp, udp } tproxy ip6 to :7893").expect("v6 tproxy rule");
+        assert!(direct6 < tproxy6, "DIRECT v6 must precede TPROXY");
+        let reserved6 = nft.find("ip6 daddr @reserved_v6 return").expect("reserved v6");
+        assert!(reserved6 < direct6, "reserved_v6 bypass must precede DIRECT v6");
+        assert!(nft.find("tproxy ip to :7893").unwrap() < tproxy6);
+
+        // Empty sets are still created when opt-in is enabled, allowing a live
+        // `nft add element inet ferro_tproxy direct_v4 { ... }` operator test.
+        let empty_nft = render_tproxy_nft_with_direct(7893, 1, None, None, true, Some(&TproxyDirectSet::default()));
+        assert!(empty_nft.contains("set direct_v4 {"));
+        assert!(empty_nft.contains("ip daddr @direct_v4 meta l4proto"));
+        assert!(!empty_nft.contains("elements = {\n            \n"));
+
+        // Overlapping / adjacent ranges are merged in Rust before reaching nft.
+        assert_eq!(merge_host_ranges_u32(vec![(10, 10), (11, 12), (20, 20), (21, 21)]), vec![(10, 12), (20, 21)]);
+        assert_eq!(merge_host_ranges_u128(vec![(100, 100), (101, 105), (200, 200)]), vec![(100, 105), (200, 200)]);
+
+        // nft set injection cannot use /0 (would bypass the proxy for the whole family).
+        let ok = JsonParser::parse(r#"{"direct_cidrs_v4":["203.0.113.0/24","198.51.100.7/32"]}"#).unwrap();
+        assert_eq!(parse_direct_cidr_array(&ok, "direct_cidrs_v4", false).unwrap(), vec![
+            "203.0.113.0/24".to_string(), "198.51.100.7/32".to_string()
+        ]);
+        let bad_zero = JsonParser::parse(r#"{"direct_cidrs_v4":["0.0.0.0/0"]}"#).unwrap();
+        assert!(parse_direct_cidr_array(&bad_zero, "direct_cidrs_v4", false).is_err());
+        let bad_v6 = JsonParser::parse(r#"{"direct_cidrs_v6":["::/0"]}"#).unwrap();
+        assert!(parse_direct_cidr_array(&bad_v6, "direct_cidrs_v6", true).is_err());
+        let bad_type = JsonParser::parse(r#"{"direct_cidrs_v4":"203.0.113.0/24"}"#).unwrap();
+        assert!(parse_direct_cidr_array(&bad_type, "direct_cidrs_v4", false).is_err());
+    }
+
+    #[test]
+    fn tproxy_direct_meta_roundtrips_optional_fields() {
+        let dir = super::super::shared::make_sysroot("tproxy_direct_meta");
+        fs::create_dir_all(dir.join("etc/ferro")).unwrap();
+        fs::write(
+            dir.join("etc/ferro/proxy-mihomo.json"),
+            r#"{"enabled":false,"mode":"tproxy","direct_offload":true,"direct_cidrs_v4":["203.0.113.0/24"],"direct_cidrs_v6":["2001:db8::/48"]}"#,
+        )
+        .unwrap();
+        let meta = load_proxy_meta(Some(&dir), "mihomo");
+        assert!(meta.direct_offload);
+        assert_eq!(meta.direct_cidrs_v4, vec!["203.0.113.0/24".to_string()]);
+        assert_eq!(meta.direct_cidrs_v6, vec!["2001:db8::/48".to_string()]);
+        let json = render_proxy_meta_json(&meta);
+        assert!(json.contains(r#""direct_offload":true"#));
+        assert!(json.contains(r#""direct_cidrs_v4":["203.0.113.0/24"]"#));
+        assert!(json.contains(r#""direct_cidrs_v6":["2001:db8::/48"]"#));
+        save_proxy_meta(Some(&dir), "mihomo", &meta).unwrap();
+        let again = load_proxy_meta(Some(&dir), "mihomo");
+        assert_eq!(again.direct_offload, meta.direct_offload);
+        assert_eq!(again.direct_cidrs_v4, meta.direct_cidrs_v4);
+        assert_eq!(again.direct_cidrs_v6, meta.direct_cidrs_v6);
         let _ = fs::remove_dir_all(&dir);
     }
 }

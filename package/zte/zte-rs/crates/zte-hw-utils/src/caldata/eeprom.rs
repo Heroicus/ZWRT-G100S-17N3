@@ -115,6 +115,7 @@ pub fn parse_tagh0201_mac(buf: &[u8]) -> Option<[u8; 6]> {
 
 /// Parse factory Wi-Fi MACs from ZTE `paramtag` (`TAGH0201`):
 /// tag `257` (`0x0101`) = Band 0 (2.4G @ 0x04), tag `258` (`0x0102`) = Band 1 (5G @ 0x0a).
+/// Some batches supply Band 1 in 0x0104 instead. Never let it supersede 0x0102.
 pub fn parse_tagh0201_wifi_macs(buf: &[u8]) -> (Option<[u8; 6]>, Option<[u8; 6]>) {
     const MAGIC: &[u8; 8] = b"TAGH0201";
     if buf.len() < 26 {
@@ -133,6 +134,7 @@ pub fn parse_tagh0201_wifi_macs(buf: &[u8]) -> (Option<[u8; 6]>, Option<[u8; 6]>
 
     let mut mac0: Option<[u8; 6]> = None;
     let mut mac1: Option<[u8; 6]> = None;
+    let mut alternate = None;
 
     while cur + 6 <= buf.len() {
         if !tagh_valid_hdr(buf, cur) {
@@ -150,19 +152,19 @@ pub fn parse_tagh0201_wifi_macs(buf: &[u8]) -> (Option<[u8; 6]>, Option<[u8; 6]>
         let vlen = u16::from_le_bytes([buf[cur + 2], buf[cur + 3]]) as usize;
         let val = &buf[cur + 6..cur + 6 + vlen];
 
-        if tag == 257 && vlen >= 6 && is_valid_unicast_mac(val) {
-            let mut m = [0u8; 6];
-            m.copy_from_slice(&val[..6]);
-            mac0 = Some(m);
-        } else if tag == 258 && vlen >= 6 && is_valid_unicast_mac(val) {
-            let mut m = [0u8; 6];
-            m.copy_from_slice(&val[..6]);
-            mac1 = Some(m);
+        if is_valid_unicast_mac(val) {
+            let mac = val[..6].try_into().ok();
+            match tag {
+                0x0101 => mac0 = mac,
+                0x0102 => mac1 = mac,
+                0x0104 if !eeprom_mac_is_placeholder(val) => alternate = mac,
+                _ => {}
+            }
         }
         cur += 6 + vlen;
     }
 
-    (mac0, mac1)
+    (mac0, mac1.or(alternate))
 }
 
 /// Apply factory Wi-Fi MAC overrides parsed from ZTE `paramtag` (`0x0101`/`0x0102`)

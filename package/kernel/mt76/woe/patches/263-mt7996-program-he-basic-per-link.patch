@@ -1,0 +1,35 @@
+From 6a3697d79d0ded30719454744aeede1c9018f9e5 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Wed, 25 Nov 2026 18:36:13 +0100
+Subject: [PATCH] wifi: mt76: mt7996: send HE_BASIC for each HE link of an MLD
+
+mt7996_mcu_add_bss_info() adds the UNI_BSS_INFO_HE_BASIC TLV only if
+vif->bss_conf.he_support is set, while the TLV itself reads the link
+conf. For an MLD, mac80211 sets he_support in the conf of each link and
+leaves vif->bss_conf alone. No link of an AP MLD or of a station MLD
+thus gets the tag. The firmware then never programs the TXOP duration
+RTS threshold of these BSSs, which only this tag writes.
+
+Test he_support of the link conf, the conf the TLV takes its values
+from. An interface that is no MLD has vif->bss_conf as its link conf and
+keeps its behaviour.
+
+Fixes: 34a41bfbcb71 ("wifi: mt76: mt7996: prepare mt7996_mcu_add_dev/bss_info for MLO support")
+Fixes: a9eae65d97f3 ("wifi: mt76: mt7996: Export MLO AP capabilities to mac80211")
+Link: https://patch.msgid.link/20261125173616.3776951-15-nbd@nbd.name
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+
+Backport: https://github.com/openwrt/mt76/commit/6a3697d79d0ded30719454744aeede1c9018f9e5
+Rebased for the G100 mt76 patch stack.
+
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -1655,7 +1655,7 @@
+ 		mt7996_mcu_bss_txcmd_tlv(skb, true);
+ 		mt7996_mcu_bss_ifs_timing_tlv(skb, phy);
+ 
+-		if (vif->bss_conf.he_support)
++		if (link_conf->he_support)
+ 			mt7996_mcu_bss_he_tlv(skb, vif, link_conf, phy);
+ 
+ 		/* this tag is necessary no matter if the vif is MLD */

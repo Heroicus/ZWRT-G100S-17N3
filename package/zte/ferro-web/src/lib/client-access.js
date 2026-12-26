@@ -31,12 +31,24 @@ export const hasSignal = (c) => c.online !== false && isWifi(c) && Number(c.sign
 export function clientBand(c) {
   if (!isWifi(c)) return '';
   if (isMlo(c)) return 'MLO';
-  const rawBand = lower(c.band);
+  // On a shared zte-mld interface only the station, not AP configuration, identifies the band.
+  for (const raw of [c.band, c.primary_band]) {
+    const value = lower(raw);
+    if (/^2(?:\.?4)?\s*g(?:hz)?$/.test(value) || value === '2.4') return '2.4G';
+    if (/^[56]\s*(?:g(?:hz)?)?$/.test(value)) return value[0] + 'G';
+  }
+  for (const raw of [c.freq_mhz, c.frequency_mhz, c.freq, c.frequency]) {
+    if (typeof raw !== 'number' && typeof raw !== 'string') continue;
+    const mhz = Number(raw);
+    if (mhz >= 2400 && mhz <= 2500) return '2.4G';
+    if (mhz >= 5000 && mhz <= 5900) return '5G';
+    if (mhz >= 5925 && mhz <= 7125) return '6G';
+  }
   const conn = lower(c.connection);
   const iface = lower(c.interface || c.iface);
-  if (rawBand.includes('6') || conn.includes('6g') || /^mesh-6g$/.test(iface) || /^phy\d+\.2\b/.test(iface)) return '6G';
-  if (rawBand.includes('5') || conn.includes('5g') || /^mesh-5g$/.test(iface) || /^phy\d+\.1\b/.test(iface) || /^rax\d+/.test(iface)) return '5G';
-  if (rawBand.includes('2') || conn.includes('2g') || /^mesh-2(?:\.?4)?g?$/.test(iface) || /^phy\d+\.0\b/.test(iface)) return '2.4G';
+  if (conn.includes('6g') || /^mesh-6g$/.test(iface)) return '6G';
+  if (conn.includes('5g') || /^mesh-5g$/.test(iface)) return '5G';
+  if (conn.includes('2g') || /^mesh-2(?:\.?4)?g?$/.test(iface)) return '2.4G';
   const ch = +(c.channel || 0);
   if (ch >= 36) return '5G';
   if (ch >= 1 && ch <= 14) return '2.4G';
@@ -46,12 +58,21 @@ export function clientBand(c) {
 export const isBand5g = (c) => isWifi(c) && !isMlo(c) && clientBand(c) === '5G';
 export const isBand2g = (c) => isWifi(c) && !isMlo(c) && clientBand(c) === '2.4G';
 
+// Mesh fallback labels and MLO alone are not protocol generations.
+export function clientStandard(c) {
+  if (!isWifi(c) || typeof c.wifi_standard !== 'string') return '';
+  const raw = c.wifi_standard.replace(/\bMLO\b/ig, '').trim();
+  return /^(?:(?:mesh\s+)?(?:wi-?fi|2(?:\.4)?g|5g|6g)|unknown|n\/a|null|待确认|未知|[-—]+)$/i.test(raw) ? '' : raw;
+}
+
 export function accessLabel(c) {
   if (isWired(c)) return c.via_mesh || lower(c.connection) === 'mesh_eth' || lower(c.interface) === 'mesh-eth' ? 'Mesh 有线' : '有线网口';
   if (!isWifi(c)) return '接入未知';
-  if (isMlo(c) && !/mlo/i.test(c.wifi_standard || '')) return `${c.wifi_standard || 'Wi-Fi 7'} MLO`;
-  if (c.wifi_standard) return c.wifi_standard;
-  if (c.band) return `${c.via_mesh ? 'Mesh' : 'Wi-Fi'} ${c.band}`;
+  const protocol = clientStandard(c);
+  if (isMlo(c)) return protocol ? protocol + ' MLO' : 'MLO';
+  if (protocol) return protocol;
+  const band = clientBand(c);
+  if (band) return (c.via_mesh ? 'Mesh ' : 'Wi-Fi ') + band;
   return c.via_mesh ? 'Mesh Wi-Fi' : 'Wi-Fi';
 }
 
@@ -136,28 +157,22 @@ export function resolveBandMeta(c, ov = null) {
   if (c.is_mesh_node) {
     return isFttrSub
       ? { pillText: 'FTTR · 2.5G', pillClass: 'band-pill is-wired', variant: 'fttr', detailText: 'FTTR 从光猫' }
-      : { pillText: 'Mesh 节点', pillClass: 'band-pill is-5g', variant: 'mesh', detailText: 'Mesh 子节点' };
+      : { pillText: 'Mesh 节点', pillClass: 'band-pill', variant: 'mesh', detailText: 'Mesh 子节点' };
   }
 
   const { b24, b5, b6 } = resolveRadioBands(ov);
   if (isMlo(c)) {
-    const pair = String(c.mld_bands || c.links_summary || '').trim() || '5G+2.4G';
+    // An AP's radio configuration is not evidence of a client's links.
+    const pair = String(c.mld_bands || c.links_summary || '').trim();
     const phy = fmtPhyPair(c);
     const linkParts = [];
-    if (c.primary_link || c.primary_band) {
-      linkParts.push(`${c.primary_link || c.primary_band} 主链`);
-    } else if (b5?.channel || b24?.channel) {
-      const chs = [
-        b5?.channel ? `5G CH${b5.channel}${b5.width_mhz ? `·${b5.width_mhz}M` : ''}` : '',
-        b24?.channel ? `2.4G CH${b24.channel}` : '',
-      ].filter(Boolean).join(' + ');
-      if (chs) linkParts.push(chs);
-    }
+    if (c.primary_band) linkParts.push(String(c.primary_band) + ' 主链');
+    if (!pair && !c.primary_band) linkParts.push('未上报逐链路频段');
     if (phy) linkParts.push(phy);
     return {
-      pillText: `MLO · ${pair}`,
+      pillText: pair ? 'MLO · ' + pair : 'MLO',
       pillClass: 'band-pill is-mlo',
-      variant: 'mlo',
+      variant: 'mlo', band: 'MLO', protocol: clientStandard(c),
       detailText: linkParts.join(' · '),
     };
   }
@@ -169,7 +184,7 @@ export function resolveBandMeta(c, ov = null) {
     const ch = +(c.channel || rb?.channel || 0);
     const phy = fmtPhyPair(c);
     let pillText = accessLabel(c);
-    let pillClass = 'band-pill is-5g';
+    let pillClass = 'band-pill';
     if (band === '5G') {
       pillClass = 'band-pill is-5g';
       pillText = bw > 0 ? `5G · ${bw}MHz` : ch > 0 ? `5G · CH${ch}` : c.via_mesh ? 'Mesh · 5G' : '5G';
@@ -177,7 +192,7 @@ export function resolveBandMeta(c, ov = null) {
       pillClass = 'band-pill is-24g';
       pillText = bw > 0 ? `2.4G · ${bw}MHz` : ch > 0 ? `2.4G · CH${ch}` : c.via_mesh ? 'Mesh · 2.4G' : '2.4G';
     } else if (band === '6G') {
-      pillClass = 'band-pill is-mlo';
+      pillClass = 'band-pill is-6g';
       pillText = bw > 0 ? `6G · ${bw}MHz` : '6G';
     }
     const detailParts = [
@@ -188,7 +203,8 @@ export function resolveBandMeta(c, ov = null) {
     return {
       pillText,
       pillClass,
-      variant: band === '2.4G' ? '24g' : '5g',
+      variant: band === '2.4G' ? '24g' : band ? lower(band) : 'wifi',
+      band, protocol: clientStandard(c),
       detailText: detailParts.join(' · '),
     };
   }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.3 Unified Wi-Fi 7 MLO Settings — Single Merged Shared Form + Side-by-Side Physical RF Panels
+// FerroOS 6.1.0 Unified Wi-Fi 7 MLO Settings — Single Merged Shared Form + Side-by-Side Physical RF Panels
 
 import {
   h,
@@ -13,6 +13,7 @@ import {
   renderCard,
   renderDataTable,
 } from '../../lib/ui-kit.js';
+import { instrument } from '../../lib/workbench.js';
 
 const COUNTRY_OPTIONS = [
   ['CN', 'CN · 中国大陆'],
@@ -666,8 +667,8 @@ function buildFlatSpectrumCard(ctx, { radio5g, radio2g, openByDefault, isReplay,
 
   function fallbackRows() {
     const out = [];
-    if (radio5g) out.push({ band: '5g', channel: radio5g.active_channel || radio5g.channel || '36', htmode: radio5g.htmode || 'EHT160', active_width_mhz: radio5g.active_width_mhz, noise_dbm: null, busy_pct: null });
-    if (radio2g) out.push({ band: '2g', channel: radio2g.active_channel || radio2g.channel || '6', htmode: radio2g.htmode || 'EHT40', active_width_mhz: radio2g.active_width_mhz, noise_dbm: null, busy_pct: null });
+    if (radio5g) out.push({ band: '5g', channel: radio5g.active_channel || radio5g.channel || null, htmode: radio5g.htmode, active_width_mhz: radio5g.active_width_mhz, noise_dbm: null, busy_pct: null });
+    if (radio2g) out.push({ band: '2g', channel: radio2g.active_channel || radio2g.channel || null, htmode: radio2g.htmode, active_width_mhz: radio2g.active_width_mhz, noise_dbm: null, busy_pct: null });
     return out;
   }
 
@@ -702,11 +703,11 @@ function buildFlatSpectrumCard(ctx, { radio5g, radio2g, openByDefault, isReplay,
             h('div', null, h('span', { class: 't-micro t-muted' }, '环境底噪'), h('div', { class: 'mono t-body' }, r.noise_dbm != null ? `${r.noise_dbm} dBm` : '点击右上角采样')),
             h('div', null, h('span', { class: 't-micro t-muted' }, '空口繁忙度'), h('div', { class: 'mono t-body' }, busy != null ? `${busy}%` : '待采样'))),
           busy != null
-            ? h('div', { class: 'rf-busy-track' }, h('i', { class: 'rf-busy-fill', style: { width: `${Math.min(100, Math.max(4, busy))}%`, background: barCol } }))
+            ? h('div', { class: 'rf-busy-track' }, h('i', { class: 'rf-busy-fill', style: { width: `${Math.min(100, Math.max(0, busy))}%`, background: barCol } }))
             : null,
           onApply
             ? h('div', { class: 'spread' },
-                h('span', { class: 'hint' }, `低干扰推荐固定信道：CH ${recCh}`),
+                h('span', { class: 'hint' }, `固定信道参考：CH ${recCh}`),
                 h('button', { type: 'button', class: 'btn btn-sm', disabled: isReplay, onClick: () => onApply(is5g ? '5g' : '2g', recCh) }, `采用信道 ${recCh}`))
             : null
         )
@@ -740,7 +741,7 @@ function buildFlatSpectrumCard(ctx, { radio5g, radio2g, openByDefault, isReplay,
 
   return renderCard(
     h('div', { class: 'spread', style: { width: '100%', flexWrap: 'wrap', gap: '10px' } },
-      row(8, h('h3', null, '无线空口底噪与推荐信道'), renderBadge('muted', '固定低干扰选优')),
+      row(8, h('h3', null, '无线空口底噪与推荐信道'), renderBadge('muted', '参考值 · 非全频扫描')),
       scanBtn),
     body
   );
@@ -748,7 +749,7 @@ function buildFlatSpectrumCard(ctx, { radio5g, radio2g, openByDefault, isReplay,
 
 export async function renderRadiosTab(ctx, opts = {}) {
   const wrap = h('div', { class: 'stack' });
-  const host = h('div', { class: 'stack' });
+  const host = h('div', { class: 'stack air-desk' });
   const vs = ctx?.viewState ? (ctx.viewState.radios ||= {}) : null;
 
   const MLO_POLL_DEFAULT_MS = 40_000;
@@ -994,6 +995,13 @@ export async function renderRadiosTab(ctx, opts = {}) {
 
       let extraSsids = [];
       let primaryMlo = null;
+      const channel = r => Number(r?.active_channel) > 0 ? 'CH ' + r.active_channel : '—';
+      const ssidsKnown = !ssidFailed && Array.isArray(ssidRes.value?.ssids);
+      const appendReadings = () => host.appendChild(instrument('radios', '无线状态', [
+        { label: '主网络 · 5 GHz', value: channel(radio5g) },
+        { label: '主网络 · 2.4 GHz', value: channel(radio2g) },
+        { label: '独立网络', value: ssidsKnown ? extraSsids.length + ' 个' : '—' },
+      ]));
 
       if (mloState.managed) {
         // ====================================================================
@@ -1005,6 +1013,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
           if (s.disabled && isDefaultRadio(s) && primaryMlo && !primaryMlo.disabled) return false;
           return true;
         });
+        appendReadings();
 
         const initCountry = radio5g?.country || radio2g?.country || 'CN';
         const initHt2 = MLO_HTMODE_2G.some(([v]) => v === radio2g?.htmode) ? radio2g.htmode : 'EHT40';
@@ -1283,6 +1292,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
           if (s.disabled && isDefaultRadio(s) && ((band === '2g' && primary2g && !primary2g.disabled) || (band === '5g' && primary5g && !primary5g.disabled))) return false;
           return true;
         });
+        appendReadings();
 
         const canOpenEnableModal = mloState.canEnable || mloState.requiredConfirmations.length > 0;
         const enDisabled = isReplay || mloState.pending || !canOpenEnableModal;
@@ -1499,7 +1509,7 @@ export async function renderRadiosTab(ctx, opts = {}) {
           h(
             'div',
             { class: 'spread', style: { width: '100%', flexWrap: 'wrap', gap: '10px' } },
-            row(8, h('h3', null, `访客与智能家居独立网络 (${extraSsids.length})`), mloState.managed ? renderBadge('muted', '独立 SSID · 不影响 MLO 主网') : null),
+            row(8, h('h3', null, `访客与智能家居独立网络 (${ssidsKnown ? extraSsids.length : '—'})`), mloState.managed ? renderBadge('muted', '独立 SSID · 不影响 MLO 主网') : null),
             h('button', { type: 'button', class: 'btn btn-primary', disabled: isReplay || ssidFailed, onClick: () => openExtraModal(ctx, { mode: 'create', radioMap, isReplay, onDone: loadAndRender }) }, '+ 新建访客 / 独立 Wi-Fi')
           ),
           renderDataTable(

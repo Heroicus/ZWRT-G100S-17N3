@@ -27,6 +27,7 @@ pub(crate) struct ClientAccess {
     pub band: String,
     pub wifi_standard: String,
     pub mld_sta: bool,
+    pub mld_bands: String,
     pub port_label: String,
 }
 
@@ -52,7 +53,6 @@ impl ClientAccess {
         if is_local_wifi_dev(&name) {
             Self {
                 kind: AccessKind::Wifi,
-                band: infer_band_from_interface(&name).into(),
                 ..Self::default()
             }
         } else if matches!(
@@ -74,18 +74,20 @@ impl ClientAccess {
     }
 
     pub fn station(info: &WifiClientInfo) -> Self {
-        Self {
+        let mut access = Self {
             kind: AccessKind::Wifi,
-            band: if info.mld_sta {
-                "MLO"
-            } else {
-                infer_band_from_interface(&info.ifname)
-            }
-            .into(),
             wifi_standard: info.wifi_standard.clone(),
             mld_sta: info.mld_sta,
             ..Self::default()
+        };
+        if info.mld_sta {
+            access.band = "MLO".into();
+            access.mld_bands = info.bands.join("+");
+        } else if let [band] = info.bands.as_slice() {
+            // Conflicting observations while roaming do not identify a single band.
+            access.band = (*band).into();
         }
+        access
     }
 
     pub fn mesh(info: &MeshRemoteClient) -> (&'static str, Self) {
@@ -130,6 +132,7 @@ impl ClientAccess {
                 wifi_standard: standard,
                 mld_sta: pm.contains("mlo"),
                 port_label: info.port_label.clone(),
+                ..Self::default()
             },
         )
     }
@@ -165,6 +168,7 @@ impl ClientAccess {
             history.remember(key, self);
         } else if let Some((_, last)) = history.entries.get(&key) {
             self.clone_from(last);
+            self.mld_bands.clear(); // Last access type is history, current links are not.
         }
     }
 
@@ -204,6 +208,9 @@ impl ClientAccess {
         w.kv_str("band", &self.band);
         w.kv_str("wifi_standard", &self.wifi_standard);
         w.kv_bool("mld_sta", self.mld_sta);
+        if self.mld_sta {
+            w.kv_str("mld_bands", &self.mld_bands);
+        }
         w.kv_str("port_label", &self.port_label);
     }
 }
@@ -223,6 +230,15 @@ impl AccessHistory {
         self.sequence += 1;
         if let Some((seen, last)) = self.entries.get_mut(&key) {
             *seen = self.sequence;
+            // A timeout or FDB-only Wi-Fi hint has no new band evidence. Keep
+            // history without labelling the live row with a stale association.
+            if access.kind == AccessKind::Wifi
+                && access.band.is_empty()
+                && last.kind == AccessKind::Wifi
+                && !last.band.is_empty()
+            {
+                return;
+            }
             if last != access {
                 last.clone_from(access);
             }
@@ -270,60 +286,35 @@ pub(crate) fn count_access(entries: impl Iterator<Item = (bool, AccessKind)>) ->
     counts
 }
 
-fn infer_band_from_interface(iface: &str) -> &'static str {
-    let lo = iface.trim().to_ascii_lowercase();
-    if lo.is_empty() {
-        return "";
-    }
-    if let Some(rest) = lo.strip_prefix("mesh-") {
-        return match rest {
-            "6g" => "6G",
-            "5g" => "5G",
-            "2g" | "2.4g" | "24g" => "2.4G",
-            _ => "",
-        };
-    }
-    if let Some(rest) = lo.strip_prefix("phy") {
-        let digits_end = rest
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(rest.len());
-        let phy_idx = &rest[..digits_end];
-        let after_num = &rest[digits_end..];
-        if let Some(after_dot) = after_num.strip_prefix('.') {
-            let band_tok = after_dot.split('-').next().unwrap_or("");
-            return match band_tok {
-                "0" => "2.4G",
-                "1" => "5G",
-                "2" => "6G",
-                _ => "",
-            };
-        }
-        return match phy_idx {
-            "0" => "2.4G",
-            "1" => "5G",
-            "2" => "6G",
-            _ => "",
-        };
-    }
-    if lo.starts_with("radio2") || lo.starts_with("wlan2") {
-        return "6G";
-    }
-    if lo.starts_with("radio1")
-        || lo.starts_with("wlan1")
-        || lo.starts_with("rax")
-        || lo.starts_with("ra1")
-    {
-        return "5G";
-    }
-    if lo.starts_with("radio0") || lo.starts_with("wlan0") || lo.starts_with("ra0") {
-        return "2.4G";
-    }
-    ""
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_online_wifi_does_not_erase_last_band_or_revive_a_client() {
+        let root = Some(Path::new("/fixtures/wifi-timeout"));
+        let mac = "02:01:02:03:04:05";
+        let mut iface = "phy0.1-ap0".to_owned();
+        let mut confirmed = ClientAccess::station(&WifiClientInfo {
+            associated: true,
+            bands: vec!["5G"],
+            wifi_standard: "Wi-Fi 6".into(),
+            ..Default::default()
+        });
+        confirmed.resolve(root, mac, true, &mut iface);
+        let mut unknown = ClientAccess::from_interface("zte-mld0");
+        unknown.resolve(root, mac, true, &mut iface);
+        assert!(unknown.band.is_empty());
+        unknown.resolve(root, mac, false, &mut iface);
+        assert_eq!(unknown, confirmed);
+        assert_eq!(unknown.connection(false, false), "offline");
+        assert!(iface.is_empty());
+
+        let mut wired = ClientAccess::from_interface("lan2");
+        wired.resolve(root, mac, true, &mut iface);
+        unknown.resolve(root, mac, false, &mut iface);
+        assert_eq!(unknown, wired);
+    }
 
     #[test]
     fn history_evicts_the_least_recent_online_observation() {

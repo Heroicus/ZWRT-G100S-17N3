@@ -61,12 +61,24 @@ class PublicCopy(unittest.TestCase):
 
         urls = links(readme)
         self.assertIn(f"{base}/SHA256SUMS.txt", urls)
-        for board, stem in ota["signing"]()["ASSET_STEMS"].items():
+        self.assertIn(f"FerroOS {version}", readme.splitlines()[0])
+        signing = ota["signing"]()
+        self.assertEqual(signing["DEFAULT_RELEASE_VERSION"], version)
+        for board, stem in signing["ASSET_STEMS"].items():
             with self.subTest(board=board):
                 row = next((line for line in readme.splitlines() if line.startswith("|") and board in line), "")
                 images = {url for url in links(row) if url.endswith((".bin", ".itb"))}
-                self.assertEqual(images, {f"{base}/{stem}-sysupgrade.bin", f"{base}/{stem}-transit.itb"})
-                self.assertIn(f"{base}/{stem}.manifest", urls)
+                expected = {f"{base}/{stem}.bin"}
+                # A legacy 256M OTA bridge is not a third hardware profile.
+                if board == "zte,g100p-17n3-256m":
+                    self.assertIn("仅", row)
+                    self.assertNotIn(f"{base}/{stem}-transit.itb", urls)
+                else:
+                    expected.add(f"{base}/{stem}-transit.itb")
+                    self.assertIn(f"{base}/{stem}.manifest", urls)
+                self.assertEqual(images, expected)
+        self.assertEqual({url for url in urls if url.endswith(".bin")},
+                         {f"{base}/{s}.bin" for s in signing["ASSET_STEMS"].values()})
         for guide in (REPO / "docs").rglob("*.md"):
             self.assertIn(guide.relative_to(REPO).as_posix(), urls)
 
@@ -81,7 +93,9 @@ class PublicCopy(unittest.TestCase):
                     self.assertNotIn("quickstart", path.read_text().lower(), str(path))
         for board in ("g100s-17n3", "g100p-17n3-256m", "g100p-17n6"):
             cfg = (REPO / f"configs/{board}-istoreos-25.12.defconfig").read_text()
-            self.assertIn("CONFIG_PACKAGE_luci-app-store=y", cfg)
+            self.assertIn("CONFIG_PACKAGE_ferro-web=y", cfg)
+            self.assertIn("CONFIG_PACKAGE_zte-core=y", cfg)
+            self.assertNotRegex(cfg, r"(?m)^CONFIG_PACKAGE_luci-app-store=[ym]$")
             self.assertNotRegex(cfg, r"(?m)^CONFIG_PACKAGE_(?:luci-app-)?quickstart=[ym]$")
 
     def test_no_argon_conflicting_header_elements(self):

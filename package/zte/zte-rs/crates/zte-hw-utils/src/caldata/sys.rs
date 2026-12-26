@@ -2,12 +2,11 @@
 //! Linux MTD, sysfs, ephemeral mknod, and atomic file write I/O adapter for `zte-wlan-caldata`.
 
 use std::ffi::CString;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
 use std::os::raw::{c_char, c_int, c_void};
 
-use zte_sys::libc_ffi::{
-    self, mode_t, OwnedFd, EINTR, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
-};
+use zte_sys::libc_ffi::{self, mode_t, EINTR, O_CLOEXEC, O_CREAT, O_TRUNC, O_WRONLY};
 
 use super::eeprom::{parse_sysfs_mac, parse_tagh0201_mac};
 
@@ -28,37 +27,23 @@ fn makedev(maj: u32, min: u32) -> u64 {
         | ((min as u64) & 0x0000_00ff)
 }
 
-fn slurp_fd_readonly(fd: c_int) -> Option<Vec<u8>> {
+// Read into the final allocation, without a 64 KiB stack buffer and a second copy.
+// MTD character devices need a read bound, not a regular-file metadata length.
+fn slurp_file_readonly(file: File) -> Option<Vec<u8>> {
     let mut buf = Vec::with_capacity(256 * 1024);
-    let mut chunk = [0u8; 65536];
-    loop {
-        if buf.len() >= MAX_WLAN_PART_BYTES {
-            break;
-        }
-        let want = chunk.len().min(MAX_WLAN_PART_BYTES - buf.len());
-        let r = unsafe { libc_ffi::read(fd, chunk.as_mut_ptr() as *mut c_void, want) };
-        if r < 0 {
-            if io::Error::last_os_error().raw_os_error() == Some(EINTR) {
-                continue;
-            }
-            return None;
-        }
-        if r == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..r as usize]);
-    }
+    file.take(MAX_WLAN_PART_BYTES as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
     Some(buf)
 }
 
 pub fn slurp_readonly(path: &str) -> Option<Vec<u8>> {
-    let fd = OwnedFd::open(path, O_RDONLY | O_CLOEXEC, 0).ok()?;
-    slurp_fd_readonly(fd.raw())
+    slurp_file_readonly(File::open(path).ok()?)
 }
 
-fn open_mtd_with_mknod_fallback(mtd_name: &str) -> Option<OwnedFd> {
+fn open_mtd_with_mknod_fallback(mtd_name: &str) -> Option<File> {
     let dev_path = format!("/dev/{mtd_name}");
-    if let Ok(fd) = OwnedFd::open(&dev_path, O_RDONLY | O_CLOEXEC, 0) {
+    if let Ok(fd) = File::open(&dev_path) {
         return Some(fd);
     }
 
@@ -80,7 +65,7 @@ fn open_mtd_with_mknod_fallback(mtd_name: &str) -> Option<OwnedFd> {
             return None;
         }
     }
-    let fd = OwnedFd::open(&tmp_node, O_RDONLY | O_CLOEXEC, 0).ok();
+    let fd = File::open(&tmp_node).ok();
     unsafe {
         unlink(c_tmp.as_ptr());
     }
@@ -109,7 +94,7 @@ pub fn slurp_mtd_by_name(want_name: &str) -> Option<(Vec<u8>, String)> {
         }
         let desc = format!("/dev/{name_str}");
         let fd = open_mtd_with_mknod_fallback(name_str)?;
-        let buf = slurp_fd_readonly(fd.raw())?;
+        let buf = slurp_file_readonly(fd)?;
         return Some((buf, desc));
     }
     None

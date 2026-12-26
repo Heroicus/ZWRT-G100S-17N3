@@ -8,7 +8,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use zte_sys::libc_ffi::{ioctl_ptr, OwnedFd, O_CLOEXEC, O_RDONLY, O_RDWR};
 use zte_sys::uapi_npu::{
-    zte_npu_wan_binding_req, ZTE_NPU_CTL_IOC_WAN_BINDING, ZTE_NPU_WAN_BIND_F_FLUSH,
+    ZteNpuFlowOpReq, zte_npu_wan_binding_req, ZTE_NPU_CTL_IOC_FLOW_OP,
+    ZTE_NPU_CTL_IOC_WAN_BINDING, ZTE_NPU_WAN_BIND_F_FLUSH,
     zte_npu_client_req, zte_npu_clients_resp, zte_npu_qos_op_req, zte_npu_qos_status,
     zte_npu_tun_op_req, zte_npu_wan_ports_req, ZTE_NPU_CTL_DEV_PATH,
     ZTE_NPU_CTL_IOC_GET_CLIENTS, ZTE_NPU_CTL_IOC_GET_QOS_STATUS, ZTE_NPU_CTL_IOC_QOS_OP,
@@ -80,6 +81,11 @@ pub trait NpuCtl {
     fn get_clients(&self, resp: &mut zte_npu_clients_resp) -> Result<(), i32>;
     fn set_client(&self, req: &mut zte_npu_client_req) -> Result<(), i32>;
     fn sync_wan_ports(&self, req: &mut zte_npu_wan_ports_req, writable: bool) -> Result<(), i32>;
+    /// 0x0f generic flow-op (CTL flow bundles). `writable` is true for ADD/DEL/
+    /// REFRESH/FLUSH; GET may use a read-only fd.
+    fn flow_op(&self, _req: &mut ZteNpuFlowOpReq, _writable: bool) -> Result<(), i32> {
+        Err(zte_sys::libc_ffi::ENOTTY)
+    }
 }
 
 /// Concrete Linux `/dev/zx279133-ctl` ioctl adapter.
@@ -154,6 +160,10 @@ impl NpuCtl for LinuxNpuCtl {
 
     fn sync_wan_ports(&self, req: &mut zte_npu_wan_ports_req, writable: bool) -> Result<(), i32> {
         self.call(ZTE_NPU_CTL_IOC_SYNC_WAN_PORTS, req, writable)
+    }
+
+    fn flow_op(&self, req: &mut ZteNpuFlowOpReq, writable: bool) -> Result<(), i32> {
+        self.call(ZTE_NPU_CTL_IOC_FLOW_OP, req, writable)
     }
 }
 

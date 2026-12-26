@@ -1,0 +1,51 @@
+From: Felix Fietkau <nbd@nbd.name>
+Date: Fri, 23 Oct 2026 23:00:00 +0200
+Subject: [PATCH] AP MLD: Report no disconnection for a refused link
+
+ieee80211_ml_process_link() gives the new link station the flags of the
+origin station, WLAN_STA_AUTHORIZED included. Where the link is refused
+after that point (the element check of the link, no AID, or the driver
+refuses the link station), the failure path frees the link station with
+ap_free_sta(). Its ap_sta_set_authorized(0) then reports
+AP-STA-DISCONNECTED and the ubus "disassoc" notification with the MLD
+address, although the non-AP MLD stays associated over its other links.
+A Link Reconfiguration Request that adds a link always reaches this
+with an authorized origin station; an association does so only where
+the earlier association is still authorized.
+
+Upstream hostap has the same code (main 741d70dd8e32).
+
+Clear the authorized flag of the link station without the event before
+it is freed, as ap_free_link_sta() does for the other link stations of
+a station that stays associated.
+
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+
+OpenWrt backport for hostap ca266cc2; based on:
+  828-AP-MLD-Report-no-disconnection-for-a-refused-link.patch
+  OpenWrt blob d5234529979875aaf95736dfdb3d8feab834cf85
+Also dispose of the private temporary state of a refused partner link on this hostap.
+
+--- a/src/ap/ieee802_11.c
++++ b/src/ap/ieee802_11.c
+@@ -5183,8 +5183,18 @@
+ 	if (status != WLAN_STATUS_SUCCESS) {
+ 		wpa_release_link_auth_ref(origin_sta->wpa_sm,
+ 					  hapd->mld_link_id, true);
+-		if (sta)
++		if (sta) {
++			/* Only this link is refused, so no disconnection is
++			 * reported for the non-AP MLD. */
++			ap_sta_set_authorized_flag(hapd, sta, 0);
++			/* This older __check_assoc_ies() can leave a private
++			 * WPA state machine behind on an early return. */
++			if (sta->wpa_sm && sta->wpa_sm != origin_sta->wpa_sm) {
++				wpa_auth_sta_deinit(sta->wpa_sm);
++				sta->wpa_sm = NULL;
++			}
+ 			ap_free_sta(hapd, sta);
++		}
+ 		return -1;
+ 	}
+ 

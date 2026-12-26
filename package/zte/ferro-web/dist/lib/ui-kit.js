@@ -1,4 +1,4 @@
-import{renderForgeCheckSvg,renderNavIconSvg}from'./icons.js?v=a0b59659';import{h,clearEl}from'./dom.js?v=a0b59659';export{h,clearEl};export function renderField(label,control,hint){return h('div',{class:'field'},h('label',null,label),control,hint?h('small',{class:'hint'},hint):null);}
+import{renderForgeCheckSvg,renderNavIconSvg}from'./icons.js?v=bd05f9a1';import{h,clearEl}from'./dom.js?v=bd05f9a1';export{h,clearEl};export function renderField(label,control,hint){return h('div',{class:'field'},h('label',null,label),control,hint?h('small',{class:'hint'},hint):null);}
 export function renderSelect(options,current,attrs,extraLabel){const value=String(current??'');const sel=h('select',{class:'select',...attrs});for(const[key,label]of options){sel.appendChild(h('option',{value:String(key),selected:String(key)===value},label));}
 if(value&&extraLabel&&!options.some(([key])=>String(key)===value)){sel.appendChild(h('option',{value,selected:true},extraLabel(value)));}
 if(current!=null)sel.value=value;return sel}
@@ -24,7 +24,7 @@ const top=receipt.top_status||receipt.top_level_status||'Ok';const meta=STATUS_M
 export function renderBadge(tone,text,dot=false){const t=tone||'muted';return h('span',{class:`badge badge-${t}`},dot?h('span',{class:`status-dot is-${t}`}):null,text);}
 export function renderSubHead(title,right){return h('div',{class:'spread sub-head-row'},h('strong',{class:'sub-head'},title),right||null);}
 export function renderSectionHeader(title,subtitle,rightSlot){return h('div',{class:'section-header'},h('div',null,h('h2',{class:'section-title'},title),subtitle?h('p',{class:'section-sub'},subtitle):null),rightSlot?h('div',{class:'section-actions'},rightSlot):null);}
-export function renderCard(title,body,footer,extraClass=''){return h('section',{class:`card ${extraClass}`.trim()},title?h('header',{class:'card-head'},typeof title==='string'?h('h3',null,title):title):null,h('div',{class:'card-body'},body),footer?h('footer',{class:'card-foot'},footer):null);}
+export function renderCard(title,body,footer,extraClass=''){return h('section',{class:`card ${extraClass}`.trim()},title?h('header',{class:'card-head card-header'},typeof title==='string'?h('h3',null,title):title):null,h('div',{class:'card-body'},body),footer?h('footer',{class:'card-foot card-footer'},footer):null);}
 export function renderStatTile(label,value,sub,tone='neutral'){return h('div',{class:`stat-tile stat-${tone}`},h('div',{class:'stat-label'},label),h('div',{class:'stat-value mono'},value),sub?h('div',{class:'stat-sub'},sub):null);}
 export function renderAlert(tone,title,body){return h('div',{class:`alert alert-${tone}`},h('strong',{class:'alert-title'},title),body?h('div',{class:'alert-body'},body):null);}
 export function renderDataTable(columns,rows,emptyText='暂无记录',opts={}){if(!rows||rows.length===0){return h('div',{class:'empty-box'},emptyText);}

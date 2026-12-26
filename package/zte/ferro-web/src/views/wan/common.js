@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.3 Shared WAN Helpers, Validators, SFP Catalog & Wide Dial-Log Drawer
+// FerroOS 6.1.0 Shared WAN Helpers, Validators, SFP Catalog & Wide Dial-Log Drawer
 
 import {
   h, clearEl, copyText, renderAlert, renderBadge, renderButton, renderPasswordToggle,

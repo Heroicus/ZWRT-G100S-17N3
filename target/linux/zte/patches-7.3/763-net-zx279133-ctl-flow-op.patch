@@ -1,0 +1,851 @@
+From: FerroOS NPU Fastpath RFC <ferroos@zwrt.local>
+Subject: [PATCH] net: zte: add opt-in 0x0f generic flow control to zx279133 ctl
+
+Add the opt-in FLOW_OP ioctl on /dev/zx279133-ctl.  It accepts a
+bidirectional 5-tuple bundle with explicit translation, builds a
+synthetic flow_rule, and reuses zx279133_flow_replace().  Entries are
+tagged with a CTL cookie namespace, carry an fd-owned lease, and are
+expired by a delayed work.  No struct net_device layout change.
+
+--- a/include/uapi/linux/zte_npu_ctl.h
++++ b/include/uapi/linux/zte_npu_ctl.h	2026-12-27 00:41:40
+@@ -655,5 +655,81 @@
+ 
+ #define ZTE_NPU_CTL_IOC_TUN_CFG_V2 \
+ 	_IOWR(ZTE_NPU_CTL_IOC_MAGIC, 0x0e, struct zte_npu_tun_v2_req)
++
++/*
++ * Generic user-space 5-tuple fast-path control (0x0f).  The kernel keeps
++ * ownership of NAT/conntrack/neighbour semantics: user space supplies a
++ * validated bidirectional flow bundle plus an explicit translation tuple,
++ * and the driver only programs the existing NPPT flow table.
++ */
++#define ZTE_NPU_FLOW_API_VERSION		1U
++#define ZTE_NPU_FLOW_OP_ADD			1U
++#define ZTE_NPU_FLOW_OP_DEL			2U
++#define ZTE_NPU_FLOW_OP_GET			3U
++#define ZTE_NPU_FLOW_OP_FLUSH			4U
++#define ZTE_NPU_FLOW_OP_REFRESH		5U
++
++#define ZTE_NPU_FLOW_LEASE_DEFAULT_MS		300000U
++#define ZTE_NPU_FLOW_LEASE_MAX_MS		3600000U
++
++/* Optional per-direction action hints; NAT changes are also inferred from xsrc/xdst. */
++#define ZTE_NPU_FLOW_F_SNAT4			(1U << 0)
++#define ZTE_NPU_FLOW_F_DNAT4			(1U << 1)
++#define ZTE_NPU_FLOW_F_SNAT6			(1U << 2)
++#define ZTE_NPU_FLOW_F_DNAT6			(1U << 3)
++#define ZTE_NPU_FLOW_F_PORT_XLATE		(1U << 4)
++#define ZTE_NPU_FLOW_F_QUEUE			(1U << 5)
++#define ZTE_NPU_FLOW_F_SUPPORTED_MASK		(ZTE_NPU_FLOW_F_SNAT4 | \
++						 ZTE_NPU_FLOW_F_DNAT4 | \
++						 ZTE_NPU_FLOW_F_SNAT6 | \
++						 ZTE_NPU_FLOW_F_DNAT6 | \
++						 ZTE_NPU_FLOW_F_PORT_XLATE | \
++						 ZTE_NPU_FLOW_F_QUEUE)
++
++#define ZTE_NPU_FLOW_S_ACTIVE			(1U << 0)
++#define ZTE_NPU_FLOW_S_PARTIAL			(1U << 1)
++#define ZTE_NPU_FLOW_S_STALE			(1U << 2)
++#define ZTE_NPU_FLOW_S_COUNTER_ERR		(1U << 3)
++
++struct zte_npu_flow_dir {
++	__u32 ingress_ifindex;
++	__u32 egress_ifindex;
++	__u8  family;		/* AF_INET (2) or AF_INET6 (10) */
++	__u8  proto;		/* IPPROTO_TCP (6) or IPPROTO_UDP (17) */
++	__u16 sport;		/* host byte order */
++	__u16 dport;
++	__u16 xsport;		/* translated source port; == sport when unchanged */
++	__u16 xdport;
++	__u8  src[16];		/* network byte order; IPv4 uses first 4 bytes */
++	__u8  dst[16];
++	__u8  xsrc[16];		/* translated source address */
++	__u8  xdst[16];
++	__u8  eth_src[6];	/* rewritten Ethernet source (must be valid) */
++	__u8  eth_dst[6];
++	__u8  queue;		/* 0..7 when ZTE_NPU_FLOW_F_QUEUE is set */
++	__u8  pad0;
++	__u16 reserved0;
++	__u32 flags;
++	__u32 reserved[2];
++};
+ 
++struct zte_npu_flow_op_req {
++	__u32 version;
++	__u32 op;
++	__u32 flags;		/* reserved, must be 0 */
++	__u32 lease_ms;		/* ADD/REFRESH; 0 selects the 300000 ms default */
++	__u64 handle;		/* returned by ADD; input for DEL/GET/REFRESH */
++	__u32 status;		/* output state/status bits */
++	__u32 count;		/* FLUSH: number of bundles removed */
++	__u32 owner_pid;	/* output, kernel-filled */
++	__u32 owner_uid;	/* output, kernel-filled */
++	__u64 packets;		/* output: both directions summed */
++	__u64 bytes;
++	struct zte_npu_flow_dir fwd;	/* LAN -> WAN */
++	struct zte_npu_flow_dir rev;	/* WAN -> LAN */
++};
++
++#define ZTE_NPU_CTL_IOC_FLOW_OP \
++	_IOWR(ZTE_NPU_CTL_IOC_MAGIC, 0x0f, struct zte_npu_flow_op_req)
++
+ #endif /* _UAPI_LINUX_ZTE_NPU_CTL_H */
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c	2026-12-27 00:43:16
+@@ -442,6 +442,11 @@
+ 	bool instance_linked;
+ 	struct delayed_work addr_work;
+ 	spinlock_t addr_lock;
++	/* Opt-in 0x0f CTL flow bundles: owner/lease state lives beside the
++	 * cookie-indexed hardware entries, never inside struct net_device.
++	 */
++	struct list_head ctl_leases;
++	struct delayed_work ctl_lease_work;
+ 	__be32 dead_v4[8];
+ 	u8 dead_v4_count;
+ 	bool dead_v4_overflow;
+@@ -557,6 +562,7 @@
+ static void zx279133_clients_sync(struct zx279133_flow_offload *o);
+ static int zx279133_clients_clear(struct zx279133_flow_offload *o, bool hardware);
+ static bool zx279133_clients_active(struct zx279133_flow_offload *o);
++static void zx279133_ctl_lease_work(struct work_struct *work);
+ 
+ static const struct rhashtable_params zx279133_flow_key_ht_params = {
+ 	.head_offset = offsetof(struct zx279133_flow_entry, key_node),
+@@ -4574,6 +4580,8 @@
+ 	mutex_init(&offload->lock);
+ 	spin_lock_init(&offload->addr_lock);
+ 	INIT_DELAYED_WORK(&offload->addr_work, zx279133_offload_addr_work);
++	INIT_LIST_HEAD(&offload->ctl_leases);
++	INIT_DELAYED_WORK(&offload->ctl_lease_work, zx279133_ctl_lease_work);
+ 	INIT_LIST_HEAD(&offload->instance_node);
+ 	offload->cookie_ht_bits = (offload->ddr_ways > 1U) ? 16U : 12U;
+ 	offload->cookie_ht = kvcalloc(1U << offload->cookie_ht_bits,
+@@ -4790,9 +4798,691 @@
+ 		*flushed = count;
+ 	if (count)
+ 		schedule_work(&zx279133_ft_resync_work);
++	return ret;
++}
++
++/*
++ * Opt-in generic 5-tuple control (0x0f).
++ *
++ * A lease records two cookie-owned NPPT entries (fwd/rev).  All hardware
++ * programming still goes through zx279133_flow_replace(); this block only
++ * supplies a synthetic flow_rule built from a validated UAPI bundle.
++ */
++#define ZX279133_CTL_COOKIE_TAG		(1UL << (BITS_PER_LONG - 1))
++#define ZX279133_CTL_COOKIE_MASK	(ZX279133_CTL_COOKIE_TAG - 1UL)
++#define ZX279133_CTL_MAX_ACTIONS	32U
++
++static atomic64_t zx279133_ctl_cookie_seq = ATOMIC64_INIT(0);
++static struct flow_block zx279133_ctl_fblock;
++
++struct zx279133_ctl_lease {
++	struct list_head node;
++	struct file *owner;
++	u64 handle;
++	unsigned long fwd_cookie;
++	unsigned long rev_cookie;
++	unsigned long expires;
++	u32 owner_pid;
++	u32 owner_uid;
++};
++
++struct zx279133_ctl_built {
++	struct flow_cls_offload f;
++	struct nf_flow_match match;
++	struct netlink_ext_ack extack;
++	struct net_device *ingress;
++	struct net_device *egress;
++};
++
++static inline bool zx279133_ctl_addr_diff(const struct zte_npu_flow_dir *d,
++					  const u8 *a, const u8 *b)
++{
++	return memcmp(a, b, d->family == AF_INET6 ? sizeof(struct in6_addr) :
++						      sizeof(__be32)) != 0;
++}
++
++static inline bool zx279133_ctl_addr_zero(const struct zte_npu_flow_dir *d,
++					  const u8 *a)
++{
++	const u8 *zero = d->family == AF_INET6 ? "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" :
++						"\0\0\0\0";
++	return memcmp(a, zero, d->family == AF_INET6 ? sizeof(struct in6_addr) :
++							 sizeof(__be32)) == 0;
++}
++
++static struct flow_action_entry *
++zx279133_ctl_next_action(struct flow_rule *rule)
++{
++	if (rule->action.num_entries >= ZX279133_CTL_MAX_ACTIONS)
++		return NULL;
++	return &rule->action.entries[rule->action.num_entries++];
++}
++
++static int zx279133_ctl_add_mangle(struct flow_rule *rule,
++				   enum flow_action_mangle_base htype,
++				   u32 offset, u32 val, u32 mask)
++{
++	struct flow_action_entry *entry = zx279133_ctl_next_action(rule);
++
++	if (!entry)
++		return -E2BIG;
++	entry->id = FLOW_ACTION_MANGLE;
++	entry->mangle.htype = htype;
++	entry->mangle.offset = offset;
++	entry->mangle.mask = mask;
++	entry->mangle.val = val;
++	return 0;
++}
++
++static int zx279133_ctl_eth_mangle(struct flow_rule *rule, const u8 *ha,
++				   bool source)
++{
++	u32 val, mask;
++	u16 val16;
++	u32 off = source ? offsetof(struct ethhdr, h_source) :
++			   offsetof(struct ethhdr, h_dest);
++	int ret;
++
++	/* Mirror nf_flow_offload_eth_{src,dst}: two overlapping 4-byte pedit
++	 * entries cover the whole six-byte address and leave no partial byte.
++	 */
++	memcpy(&val, ha, sizeof(val));
++	mask = ~0xffffffffU;
++	ret = zx279133_ctl_add_mangle(rule, FLOW_ACT_MANGLE_HDR_TYPE_ETH,
++				      off, val, mask);
++	if (ret)
++		return ret;
++	memcpy(&val16, ha + 4, sizeof(val16));
++	val = val16;
++	mask = ~0x0000ffffU;
++	return zx279133_ctl_add_mangle(rule, FLOW_ACT_MANGLE_HDR_TYPE_ETH,
++				       off + 4, val, mask);
++}
++
++static int zx279133_ctl_ip_mangle(struct flow_rule *rule,
++				  const struct zte_npu_flow_dir *d,
++				  const u8 *addr, bool source)
++{
++	u32 val, mask = 0;
++	int i, ret;
++
++	if (d->family == AF_INET) {
++		memcpy(&val, addr, sizeof(val));
++		return zx279133_ctl_add_mangle(rule,
++					       FLOW_ACT_MANGLE_HDR_TYPE_IP4,
++					       source ? offsetof(struct iphdr, saddr) :
++							offsetof(struct iphdr, daddr),
++					       val, mask);
++	}
++	for (i = 0; i < 4; i++) {
++		memcpy(&val, addr + i * sizeof(val), sizeof(val));
++		ret = zx279133_ctl_add_mangle(rule,
++					      FLOW_ACT_MANGLE_HDR_TYPE_IP6,
++					      (source ? offsetof(struct ipv6hdr, saddr) :
++							offsetof(struct ipv6hdr, daddr)) +
++					      i * sizeof(val),
++					      val, mask);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++static int zx279133_ctl_port_mangle(struct flow_rule *rule,
++				    const struct zte_npu_flow_dir *d,
++				    u16 port, bool source)
++{
++	u32 val, mask;
++	enum flow_action_mangle_base htype;
++
++	htype = d->proto == IPPROTO_TCP ? FLOW_ACT_MANGLE_HDR_TYPE_TCP :
++					 FLOW_ACT_MANGLE_HDR_TYPE_UDP;
++	mask = source ? ~htonl(0xffff0000U) : ~htonl(0x0000ffffU);
++	val = source ? htonl((u32)port << 16) : htonl((u32)port);
++	return zx279133_ctl_add_mangle(rule, htype, 0, val, mask);
++}
++
++static void zx279133_ctl_mark_offset(struct nf_flow_match *match,
++				     enum flow_dissector_key_id key,
++				     unsigned int off)
++{
++	match->dissector.offset[key] = off;
++	match->dissector.used_keys |= BIT_ULL(key);
++}
++
++static void zx279133_ctl_built_free(struct zx279133_ctl_built *b)
++{
++	if (b->ingress)
++		dev_put(b->ingress);
++	if (b->egress)
++		dev_put(b->egress);
++	kfree(b->f.rule);
++	memset(b, 0, sizeof(*b));
++}
++
++static int zx279133_ctl_build_rule(const struct zte_npu_flow_dir *d,
++				   unsigned long cookie,
++				   struct zx279133_ctl_built *b)
++{
++	struct nf_flow_key *key = &b->match.key;
++	struct nf_flow_key *mask = &b->match.mask;
++	struct flow_rule *rule = NULL;
++	struct flow_action_entry *act;
++	struct net_device *in = NULL, *egress = NULL;
++	int ret = -EINVAL;
++
++	memset(b, 0, sizeof(*b));
++	if (d->family != AF_INET && d->family != AF_INET6)
++		return -EAFNOSUPPORT;
++	if (d->proto != IPPROTO_TCP && d->proto != IPPROTO_UDP)
++		return -EPROTONOSUPPORT;
++	if (!d->ingress_ifindex || !d->egress_ifindex)
++		return -EINVAL;
++	if (d->flags & ~ZTE_NPU_FLOW_F_SUPPORTED_MASK)
++		return -EOPNOTSUPP;
++	if ((d->flags & ZTE_NPU_FLOW_F_QUEUE) && d->queue > 7)
++		return -EINVAL;
++	if (!d->sport || !d->dport || !d->xsport || !d->xdport)
++		return -EINVAL;
++	if (zx279133_ctl_addr_zero(d, d->src) ||
++	    zx279133_ctl_addr_zero(d, d->dst) ||
++	    zx279133_ctl_addr_zero(d, d->xsrc) ||
++	    zx279133_ctl_addr_zero(d, d->xdst))
++		return -EINVAL;
++
++	in = dev_get_by_index(&init_net, d->ingress_ifindex);
++	if (!in)
++		return -ENODEV;
++	egress = dev_get_by_index(&init_net, d->egress_ifindex);
++	if (!egress) {
++		dev_put(in);
++		return -ENODEV;
++	}
++	b->ingress = in;
++	b->egress = egress;
++
++	rule = flow_rule_alloc(ZX279133_CTL_MAX_ACTIONS);
++	if (!rule) {
++		ret = -ENOMEM;
++		goto err;
++	}
++	rule->action.num_entries = 0;
++
++	zx279133_ctl_mark_offset(&b->match, FLOW_DISSECTOR_KEY_META,
++				 offsetof(struct nf_flow_key, meta));
++	zx279133_ctl_mark_offset(&b->match, FLOW_DISSECTOR_KEY_CONTROL,
++				 offsetof(struct nf_flow_key, control));
++	zx279133_ctl_mark_offset(&b->match, FLOW_DISSECTOR_KEY_BASIC,
++				 offsetof(struct nf_flow_key, basic));
++	zx279133_ctl_mark_offset(&b->match, FLOW_DISSECTOR_KEY_PORTS,
++				 offsetof(struct nf_flow_key, tp));
++	if (d->family == AF_INET6) {
++		zx279133_ctl_mark_offset(&b->match, FLOW_DISSECTOR_KEY_IPV6_ADDRS,
++					 offsetof(struct nf_flow_key, ipv6));
++	} else {
++		zx279133_ctl_mark_offset(&b->match, FLOW_DISSECTOR_KEY_IPV4_ADDRS,
++					 offsetof(struct nf_flow_key, ipv4));
++	}
++	if (d->proto == IPPROTO_TCP)
++		zx279133_ctl_mark_offset(&b->match, FLOW_DISSECTOR_KEY_TCP,
++					 offsetof(struct nf_flow_key, tcp));
++
++	key->meta.ingress_ifindex = d->ingress_ifindex;
++	mask->meta.ingress_ifindex = 0xffffffffU;
++	key->control.addr_type = d->family == AF_INET6 ?
++		FLOW_DISSECTOR_KEY_IPV6_ADDRS : FLOW_DISSECTOR_KEY_IPV4_ADDRS;
++	mask->control.addr_type = 0xffff;
++	mask->control.flags = 0;
++	key->basic.n_proto = htons(d->family == AF_INET6 ? ETH_P_IPV6 : ETH_P_IP);
++	mask->basic.n_proto = htons(0xffff);
++	key->basic.ip_proto = d->proto;
++	mask->basic.ip_proto = 0xff;
++	if (d->family == AF_INET6) {
++		memcpy(&key->ipv6.src, d->src, sizeof(key->ipv6.src));
++		memcpy(&key->ipv6.dst, d->dst, sizeof(key->ipv6.dst));
++		memset(&mask->ipv6.src, 0xff, sizeof(mask->ipv6.src));
++		memset(&mask->ipv6.dst, 0xff, sizeof(mask->ipv6.dst));
++	} else {
++		memcpy(&key->ipv4.src, d->src, sizeof(key->ipv4.src));
++		memcpy(&key->ipv4.dst, d->dst, sizeof(key->ipv4.dst));
++		mask->ipv4.src = 0xffffffffU;
++		mask->ipv4.dst = 0xffffffffU;
++	}
++	key->tp.src = htons(d->sport);
++	key->tp.dst = htons(d->dport);
++	mask->tp.src = htons(0xffff);
++	mask->tp.dst = htons(0xffff);
++	if (d->proto == IPPROTO_TCP) {
++		key->tcp.flags = 0;
++		mask->tcp.flags = cpu_to_be16(be32_to_cpu(TCP_FLAG_RST |
++							    TCP_FLAG_FIN) >> 16);
++	}
++
++	act = zx279133_ctl_next_action(rule);
++	if (!act) {
++		ret = -E2BIG;
++		goto err;
++	}
++	act->id = FLOW_ACTION_REDIRECT;
++	act->dev = egress;
++
++	ret = zx279133_ctl_eth_mangle(rule, d->eth_dst, false);
++	if (ret)
++		goto err;
++	ret = zx279133_ctl_eth_mangle(rule, d->eth_src, true);
++	if (ret)
++		goto err;
++
++	if (zx279133_ctl_addr_diff(d, d->src, d->xsrc)) {
++		ret = zx279133_ctl_ip_mangle(rule, d, d->xsrc, true);
++		if (ret)
++			goto err;
++	}
++	if (zx279133_ctl_addr_diff(d, d->dst, d->xdst)) {
++		ret = zx279133_ctl_ip_mangle(rule, d, d->xdst, false);
++		if (ret)
++			goto err;
++	}
++	if (d->xsport != d->sport) {
++		ret = zx279133_ctl_port_mangle(rule, d, d->xsport, true);
++		if (ret)
++			goto err;
++	}
++	if (d->xdport != d->dport) {
++		ret = zx279133_ctl_port_mangle(rule, d, d->xdport, false);
++		if (ret)
++			goto err;
++	}
++	if (d->flags & ZTE_NPU_FLOW_F_QUEUE) {
++		act = zx279133_ctl_next_action(rule);
++		if (!act) {
++			ret = -E2BIG;
++			goto err;
++		}
++		act->id = FLOW_ACTION_PRIORITY;
++		act->priority = d->queue;
++	}
++
++	/* Keep the local key/mask storage alive inside b->match. */
++	rule->match.dissector = &b->match.dissector;
++	rule->match.key = &b->match.key;
++	rule->match.mask = &b->match.mask;
++	b->f.rule = rule;
++	b->f.cookie = cookie;
++	b->f.command = FLOW_CLS_REPLACE;
++	b->f.common.extack = &b->extack;
++	return 0;
++
++err:
++	zx279133_ctl_built_free(b);
+ 	return ret;
+ }
+ 
++static int zx279133_ctl_built_replace(struct zx279133_flow_offload *o,
++				      struct zx279133_ctl_built *b,
++				      unsigned long cookie)
++{
++	struct zx279133_flow_block block = {
++		.offload = o,
++		.ndev = b->ingress,
++		.fblock = &zx279133_ctl_fblock,
++		.flowtable = false,
++		.sw_member = false,
++	};
++
++	b->f.cookie = cookie;
++	return zx279133_flow_replace(o, &block, &b->f);
++}
++
++static int zx279133_ctl_remove_cookie_locked(struct zx279133_flow_offload *o,
++					     unsigned long cookie)
++{
++	struct zx279133_flow_entry *entry;
++
++	if (!cookie)
++		return 0;
++	entry = zx279133_flows_load(o, cookie);
++	if (!entry)
++		return 0;
++	return zx279133_flow_entry_remove(o, entry, cookie, NULL, false);
++}
++
++static int zx279133_ctl_lease_remove_locked(struct zx279133_flow_offload *o,
++					    struct zx279133_ctl_lease *lease)
++{
++	int ret = 0, err;
++
++	err = zx279133_ctl_remove_cookie_locked(o, lease->fwd_cookie);
++	if (err)
++		ret = err;
++	err = zx279133_ctl_remove_cookie_locked(o, lease->rev_cookie);
++	if (err && !ret)
++		ret = err;
++	if (ret)
++		return ret;
++	list_del(&lease->node);
++	kfree(lease);
++	return 0;
++}
++
++static struct zx279133_ctl_lease *
++zx279133_ctl_find_lease_locked(struct zx279133_flow_offload *o, u64 handle)
++{
++	struct zx279133_ctl_lease *lease;
++
++	list_for_each_entry(lease, &o->ctl_leases, node)
++		if (lease->handle == handle)
++			return lease;
++	return NULL;
++}
++
++static void zx279133_ctl_leases_clear(struct zx279133_flow_offload *o)
++{
++	struct zx279133_ctl_lease *lease, *tmp;
++	LIST_HEAD(dead);
++
++	mutex_lock(&o->lock);
++	list_for_each_entry_safe(lease, tmp, &o->ctl_leases, node) {
++		list_move_tail(&lease->node, &dead);
++	}
++	mutex_unlock(&o->lock);
++	list_for_each_entry_safe(lease, tmp, &dead, node) {
++		list_del(&lease->node);
++		kfree(lease);
++	}
++}
++
++static void zx279133_ctl_release_file_leases(struct zx279133_flow_offload *o,
++					     struct file *file)
++{
++	struct zx279133_ctl_lease *lease, *tmp;
++	bool began;
++
++	if (!o)
++		return;
++	began = !zte_nppt_begin(o->np);
++	if (!began) {
++		mutex_lock(&o->lock);
++		list_for_each_entry(lease, &o->ctl_leases, node)
++			if (lease->owner == file)
++				lease->owner = NULL;
++		mutex_unlock(&o->lock);
++		return;
++	}
++	mutex_lock(&o->lock);
++	list_for_each_entry_safe(lease, tmp, &o->ctl_leases, node) {
++		if (lease->owner != file)
++			continue;
++		if (zx279133_ctl_lease_remove_locked(o, lease))
++			lease->owner = NULL;
++	}
++	mutex_unlock(&o->lock);
++	zte_nppt_end(o->np);
++}
++
++static void zx279133_ctl_lease_work(struct work_struct *work)
++{
++	struct zx279133_flow_offload *o = container_of(work,
++		struct zx279133_flow_offload, ctl_lease_work.work);
++	struct zx279133_ctl_lease *lease, *tmp;
++	unsigned long now;
++	bool again = false;
++
++	if (READ_ONCE(o->detached))
++		return;
++	if (zte_nppt_begin(o->np)) {
++		mod_delayed_work(system_wq, &o->ctl_lease_work,
++				 msecs_to_jiffies(1000));
++		return;
++	}
++	mutex_lock(&o->lock);
++	if (!READ_ONCE(o->detached)) {
++		now = jiffies;
++		list_for_each_entry_safe(lease, tmp, &o->ctl_leases, node) {
++			if (time_before(now, lease->expires)) {
++				again = true;
++				continue;
++			}
++			if (zx279133_ctl_lease_remove_locked(o, lease))
++				again = true;
++		}
++		if (!list_empty(&o->ctl_leases))
++			again = true;
++	}
++	mutex_unlock(&o->lock);
++	zte_nppt_end(o->np);
++	if (again && !READ_ONCE(o->detached))
++		mod_delayed_work(system_wq, &o->ctl_lease_work,
++				 msecs_to_jiffies(1000));
++}
++
++static void zx279133_ctl_lease_stats_locked(struct zx279133_flow_offload *o,
++					    struct zx279133_ctl_lease *lease,
++					    struct zte_npu_flow_op_req *req)
++{
++	unsigned long cookies[2] = { lease->fwd_cookie, lease->rev_cookie };
++	bool found[2] = { false, false };
++	bool good[2] = { false, false };
++	bool counter_err = false;
++	int i;
++	u64 packets = 0, bytes = 0;
++
++	for (i = 0; i < 2; i++) {
++		struct zx279133_flow_entry *entry;
++		struct flow_stats st = {};
++
++		entry = zx279133_flows_load(o, cookies[i]);
++		if (!entry)
++			continue;
++		found[i] = true;
++		if (entry->retired || entry->refused || entry->stale)
++			continue;
++		if (entry->has_stat || entry->stat_group) {
++			if (zx279133_flow_counter_collect(o, entry, &st, false)) {
++				counter_err = true;
++				continue;
++			}
++		}
++		packets += entry->packets;
++		bytes += entry->bytes;
++		good[i] = true;
++	}
++	req->packets = packets;
++	req->bytes = bytes;
++	req->status = 0;
++	if (good[0] && good[1])
++		req->status |= ZTE_NPU_FLOW_S_ACTIVE;
++	else if (found[0] || found[1])
++		req->status |= ZTE_NPU_FLOW_S_PARTIAL;
++	else
++		req->status |= ZTE_NPU_FLOW_S_STALE;
++	if ((found[0] && !good[0]) || (found[1] && !good[1]))
++		req->status |= ZTE_NPU_FLOW_S_STALE;
++	if (counter_err)
++		req->status |= ZTE_NPU_FLOW_S_COUNTER_ERR;
++	req->owner_pid = lease->owner_pid;
++	req->owner_uid = lease->owner_uid;
++	req->lease_ms = lease->expires > jiffies ?
++		jiffies_to_msecs(lease->expires - jiffies) : 0;
++}
++
++static int zx279133_ctl_flow_add(struct zx279133_flow_offload *o,
++				 struct zte_npu_flow_op_req *req,
++				 struct file *file)
++{
++	struct zx279133_ctl_lease *lease;
++	struct zx279133_ctl_built fwd, rev;
++	unsigned long fwd_cookie, rev_cookie;
++	u64 handle;
++	u32 lease_ms;
++	int ret;
++
++	if (req->flags)
++		return -EINVAL;
++	if (req->fwd.family != req->rev.family ||
++	    req->fwd.proto != req->rev.proto)
++		return -EINVAL;
++	if (req->rev.ingress_ifindex != req->fwd.egress_ifindex ||
++	    req->rev.egress_ifindex != req->fwd.ingress_ifindex)
++		return -EINVAL;
++	if (!zx279133_ctl_addr_diff(&req->fwd, req->rev.src, req->fwd.xdst) ||
++	    !zx279133_ctl_addr_diff(&req->fwd, req->rev.dst, req->fwd.xsrc) ||
++	    !zx279133_ctl_addr_diff(&req->fwd, req->rev.xsrc, req->fwd.dst) ||
++	    !zx279133_ctl_addr_diff(&req->fwd, req->rev.xdst, req->fwd.src) ||
++	    req->rev.sport != req->fwd.xdport ||
++	    req->rev.dport != req->fwd.xsport ||
++	    req->rev.xsport != req->fwd.dport ||
++	    req->rev.xdport != req->fwd.sport)
++		return -EINVAL;
++	lease_ms = req->lease_ms ?: ZTE_NPU_FLOW_LEASE_DEFAULT_MS;
++	if (lease_ms > ZTE_NPU_FLOW_LEASE_MAX_MS)
++		return -EINVAL;
++
++	memset(&fwd, 0, sizeof(fwd));
++	memset(&rev, 0, sizeof(rev));
++	handle = (u64)atomic64_inc_return(&zx279133_ctl_cookie_seq);
++	if (!handle)
++		handle = (u64)atomic64_inc_return(&zx279133_ctl_cookie_seq);
++	fwd_cookie = (unsigned long)(((handle << 1) & ZX279133_CTL_COOKIE_MASK) |
++				    ZX279133_CTL_COOKIE_TAG);
++	rev_cookie = fwd_cookie | 1UL;
++	ret = zx279133_ctl_build_rule(&req->fwd, fwd_cookie, &fwd);
++	if (ret)
++		goto out;
++	ret = zx279133_ctl_build_rule(&req->rev, rev_cookie, &rev);
++	if (ret)
++		goto out_built;
++	lease = kzalloc(sizeof(*lease), GFP_KERNEL);
++	if (!lease) {
++		ret = -ENOMEM;
++		goto out_built;
++	}
++
++	ret = zte_nppt_begin(o->np);
++	if (ret) {
++		kfree(lease);
++		goto out_built;
++	}
++	mutex_lock(&o->lock);
++	if (READ_ONCE(o->detached)) {
++		ret = -ENODEV;
++	} else {
++		ret = zx279133_ctl_built_replace(o, &fwd, fwd_cookie);
++		if (!ret) {
++			ret = zx279133_ctl_built_replace(o, &rev, rev_cookie);
++			if (ret)
++				ret = zx279133_ctl_remove_cookie_locked(o,
++								  fwd_cookie) ?: ret;
++		}
++	}
++	if (!ret) {
++		lease->owner = file;
++		lease->handle = handle;
++		lease->fwd_cookie = fwd_cookie;
++		lease->rev_cookie = rev_cookie;
++		lease->expires = jiffies + msecs_to_jiffies(lease_ms);
++		lease->owner_pid = current->pid;
++		lease->owner_uid = current_uid().val;
++		list_add_tail(&lease->node, &o->ctl_leases);
++		req->handle = handle;
++		req->owner_pid = lease->owner_pid;
++		req->owner_uid = lease->owner_uid;
++		req->status = ZTE_NPU_FLOW_S_ACTIVE;
++		req->lease_ms = lease_ms;
++		mod_delayed_work(system_wq, &o->ctl_lease_work,
++				 msecs_to_jiffies(1000));
++	} else {
++		kfree(lease);
++	}
++	mutex_unlock(&o->lock);
++	zte_nppt_end(o->np);
++out_built:
++	zx279133_ctl_built_free(&fwd);
++	zx279133_ctl_built_free(&rev);
++out:
++	return ret;
++}
++
++static int zx279133_ctl_flow_op(struct zx279133_flow_offload *o,
++				struct file *file, void __user *uarg)
++{
++	struct zte_npu_flow_op_req *req;
++	struct zx279133_ctl_lease *lease, *tmp;
++	int ret = 0;
++	u32 count = 0;
++
++	req = memdup_user(uarg, sizeof(*req));
++	if (IS_ERR(req))
++		return PTR_ERR(req);
++	if (req->version != ZTE_NPU_FLOW_API_VERSION) {
++		ret = -EINVAL;
++		goto out;
++	}
++	if (req->op == ZTE_NPU_FLOW_OP_ADD) {
++		ret = zx279133_ctl_flow_add(o, req, file);
++		if (!ret && copy_to_user(uarg, req, sizeof(*req)))
++			ret = -EFAULT;
++		goto out;
++	}
++	if (req->op != ZTE_NPU_FLOW_OP_DEL && req->op != ZTE_NPU_FLOW_OP_GET &&
++	    req->op != ZTE_NPU_FLOW_OP_FLUSH && req->op != ZTE_NPU_FLOW_OP_REFRESH) {
++		ret = -EINVAL;
++		goto out;
++	}
++	ret = zte_nppt_begin(o->np);
++	if (ret)
++		goto out;
++	mutex_lock(&o->lock);
++	if (READ_ONCE(o->detached)) {
++		ret = -ENODEV;
++		goto unlock;
++	}
++	if (req->op == ZTE_NPU_FLOW_OP_FLUSH) {
++		list_for_each_entry_safe(lease, tmp, &o->ctl_leases, node) {
++			if (!zx279133_ctl_lease_remove_locked(o, lease))
++				count++;
++			else
++				ret = -EIO;
++		}
++		req->count = count;
++	} else {
++		lease = zx279133_ctl_find_lease_locked(o, req->handle);
++		if (!lease) {
++			ret = -ENOENT;
++			goto unlock;
++		}
++		if (req->op == ZTE_NPU_FLOW_OP_DEL) {
++			ret = zx279133_ctl_lease_remove_locked(o, lease);
++		} else if (req->op == ZTE_NPU_FLOW_OP_REFRESH) {
++			u32 lease_ms = req->lease_ms ?: ZTE_NPU_FLOW_LEASE_DEFAULT_MS;
++
++			if (lease_ms > ZTE_NPU_FLOW_LEASE_MAX_MS) {
++				ret = -EINVAL;
++			} else {
++				lease->expires = jiffies + msecs_to_jiffies(lease_ms);
++				req->lease_ms = lease_ms;
++				req->owner_pid = lease->owner_pid;
++				req->owner_uid = lease->owner_uid;
++				req->status = 0;
++				mod_delayed_work(system_wq, &o->ctl_lease_work,
++						 msecs_to_jiffies(1000));
++			}
++		} else {
++			zx279133_ctl_lease_stats_locked(o, lease, req);
++		}
++	}
++unlock:
++	mutex_unlock(&o->lock);
++	zte_nppt_end(o->np);
++	if ((!ret || (req->op == ZTE_NPU_FLOW_OP_FLUSH && ret == -EIO)) &&
++	    copy_to_user(uarg, req, sizeof(*req)))
++		ret = -EFAULT;
++out:
++	kfree(req);
++	return ret;
++}
++
++
+ static int zx279133_offload_detach(void *priv)
+ {
+ 	struct zx279133_flow_offload *offload = priv;
+@@ -4811,9 +5501,11 @@
+ 	mutex_unlock(&zx279133_offload_instances_lock);
+ 	synchronize_rcu();
+ 	cancel_delayed_work_sync(&offload->addr_work);
++	cancel_delayed_work_sync(&offload->ctl_lease_work);
+ 	/* The supplier holds datapath_lock. No new hardware callbacks can start. */
+ 	zte_nppt_get_info(offload->np, &info);
+ 	zx279133_flow_entries_clear(offload, info.ready, false);
++	zx279133_ctl_leases_clear(offload);
+ 	debugfs_remove(offload->debugfs);
+ 	zx279133_diag_remove(offload);
+ 	if (!zx279133_flows_empty(offload) || zx279133_clients_active(offload)) {
+@@ -4991,6 +5683,12 @@
+ 
+ static int zx279133_ctl_release(struct inode *inode, struct file *file)
+ {
++	struct zx279133_flow_offload *o = zx279133_ctl_acquire_offload();
++
++	if (o) {
++		zx279133_ctl_release_file_leases(o, file);
++		kref_put(&o->ref, zx279133_offload_release);
++	}
+ 	kfree(file->private_data);
+ 	file->private_data = NULL;
+ 	return 0;
+@@ -5765,6 +6463,9 @@
+ 		kfree(vreq);
+ 		break;
+ 	}
++	case ZTE_NPU_CTL_IOC_FLOW_OP:
++		ret = zx279133_ctl_flow_op(o, file, uarg);
++		break;
+ 	case ZTE_NPU_CTL_IOC_MESH_ROAM: {
+ 		struct zte_npu_mesh_roam_req mreq;
+ 		struct zx279133_flow_entry *entry;

@@ -1,0 +1,37 @@
+Subject: [PATCH] mt7996: default 802.3 MLO unicast to native firmware path with runtime zte_mlo_fl toggle
+
+Default 802.3 MLO unicast data frames to upstream native MT7993 firmware
+handling (no forced host TXWI + MT_TXD5_FL), while exposing a writable
+0644 zte_mlo_fl module parameter for live A/B testing.
+
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <linux/etherdevice.h>
++#include <linux/moduleparam.h>
+ #include <linux/timekeeping.h>
+ #include "coredump.h"
+ #include "mt7996.h"
+@@ -1355,6 +1356,10 @@
+  * Validate both published members under RCU after get_tx_wcid(). Never
+  * apply FL to a sleeping member, or a stale choice after a remap.
+  */
++static bool zte_mlo_fl = false;
++module_param(zte_mlo_fl, bool, 0644);
++MODULE_PARM_DESC(zte_mlo_fl, "Force host TXWI + MT_TXD5_FL on 802.3 MLO unicast (default off: native firmware MLO)");
++
+ static bool
+ mt7996_mlo_pin_link(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+ 		    struct ieee80211_sta *sta, struct mt76_wcid *wcid, u8 id)
+@@ -1364,7 +1369,8 @@
+ 	struct mt7996_sta_link *target, *other;
+ 	u8 alt;
+ 
+-	if (!is_mt7990(&dev->mt76) || !mt76_zte_woe_active(&dev->mt76) ||
++	if (!READ_ONCE(zte_mlo_fl) ||
++	    !is_mt7990(&dev->mt76) || !mt76_zte_woe_active(&dev->mt76) ||
+ 	    !vif || vif->type != NL80211_IFTYPE_AP || !ieee80211_vif_is_mld(vif) ||
+ 	    msta->vif != (void *)vif->drv_priv ||
+ 	    def >= IEEE80211_MLD_MAX_NUM_LINKS || sec >= IEEE80211_MLD_MAX_NUM_LINKS ||

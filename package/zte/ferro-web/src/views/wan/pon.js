@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.3 Optical PON Telemetry, Registration & Flat Configuration Console (Zero Folded Details)
+// FerroOS 6.1.0 Optical PON Telemetry, Registration & Flat Configuration Console (Zero Folded Details)
 
+import { createCircuitPanel } from '../../lib/workbench.js';
 import {
   h, createAutoRefresh, fmtTimestamp, ponInfo, renderAlert, renderBadge, renderButton, renderCard,
   renderDataTable, renderField, renderSelect, renderSwitchRow,
@@ -48,7 +49,7 @@ const tri = (v, ok, fail, okT = 'ok', failT = 'danger', inv = false) => {
 
 const rxPctOf = (v) => (v == null || Number.isNaN(Number(v)) ? null : ((Math.max(-32, Math.min(-5, Number(v))) + 32) / 27) * 100);
 const rxQualOf = (v) => {
-  if (v == null || Number.isNaN(Number(v))) return { tone: 'muted', dot: '', text: '未检测到光信号' };
+  if (v == null || Number.isNaN(Number(v))) return { tone: 'muted', dot: '', text: '收光功率未采集' };
   const n = Number(v);
   if (n < -28) return { tone: 'danger', dot: 'is-danger', text: '光衰过大（接近临界）' };
   if (n < -24) return { tone: 'warn', dot: 'is-warn', text: '光衰偏大' };
@@ -66,11 +67,14 @@ function resolvePonState(pon) {
     mode: pon?.mode, state: pon?.o_state || pon?.state, state_num: pon?.o_state_num ?? pon?.state_num,
     service_ready: pon?.datapath?.service_ready, registered: pon?.registered, auth_status: pon?.auth_status,
   });
-  const st = String(pon?.o_state || '').trim();
-  const online = /^(?:O5\b|(?:EPON_)?LINK_UP|REGISTERED|AUTHENTICATED)/i.test(st)
-    || pon?.o_state_num === 5 || pon?.registered === true || (info.online && (!st || !/^O[0-4]\b/i.test(st)));
+  const st = String(pon?.o_state || pon?.state || '').trim();
+  const code = st.match(/^O(\d+)\b/i)?.[1] ?? pon?.o_state_num ?? pon?.state_num;
+  if (!st && !Number(code) && pon?.registered == null) return { present, enabled, online: false, tone: 'muted', label: '注册待确认' };
+  const o5 = !info.isEpon && String(code) === '5';
+  const online = !info.isEpon && /^\d+$/.test(String(code)) ? o5
+    : /^(?:(?:EPON_)?LINK_UP|REGISTERED)\b/i.test(st) || pon?.registered === true;
   return online
-    ? { present: true, enabled: true, online: true, tone: 'ok', label: info.isEpon ? 'EPON 已注册' : 'O5 已注册' }
+    ? { present: true, enabled: true, online: true, tone: 'ok', label: info.isEpon ? 'EPON 已注册' : o5 ? 'O5 已注册' : 'PON 已注册' }
     : { present: true, enabled: true, online: false, tone: 'warn', label: st || '等待注册' };
 }
 
@@ -133,7 +137,7 @@ function renderFlatTelemetryTiles(pon, st, auth) {
   const voltTone = voltN == null ? '' : (voltN < 3.05 || voltN > 3.55) ? 't-warn' : '';
   const pct = (v, lo, hi) => (v == null ? null : Math.max(4, Math.min(100, ((v - lo) / (hi - lo)) * 100)));
 
-  const oltVendor = omci.olt_vendor_id || pon.vendor_id || '--';
+  const oltVendor = omci.olt_vendor_id || '--';
   const regVal = st.online ? `${st.label.split(' ')[0]} · OLT ${oltVendor}` : st.label;
   const regSub = losLost ? '光信号丢失告警 (LOS)' : `LOID ${auth.label}`;
 
@@ -157,7 +161,7 @@ function renderFlatTelemetryTiles(pon, st, auth) {
     mkTile('激光偏置电流', biasN != null ? 'info' : '',
       biasN != null ? `${biasN.toFixed(1)} mA` : '--', '激光驱动电流平稳', '', biasN != null ? pct(biasN, 0, 60) : null, 'is-info'),
     mkTile('局端注册与认证', losLost ? 'danger' : st.online ? 'ok' : 'warn',
-      regVal, regSub, losLost ? 't-danger' : st.online ? 't-ok' : 't-warn', st.online ? 100 : 35, losLost ? 'is-danger' : st.online ? 'is-ok' : 'is-warn'));
+      regVal, regSub, losLost ? 't-danger' : st.online ? 't-ok' : 't-warn', null, ''));
 }
 
 function renderIdentityAndAlarmStrip(pon) {
@@ -287,6 +291,14 @@ export async function renderPonTab(ctx) {
   const heroHost = h('div', { class: 'stack' });
   const formHost = h('div', { class: 'stack' });
   const wrap = h('div', { class: 'stack' }, heroHost, formHost);
+  const route = ctx.store.getState?.()?.route;
+  const circuits = route?.domain === 'wan' && route.subRoute === 'pon' ? createCircuitPanel(ctx, 'pon') : null;
+  let frame;
+  if (circuits) { clearEl(wrap); wrap.appendChild(circuits.el); wrap.appendChild(heroHost); wrap.appendChild(formHost); }
+  wrap._cleanup = () => {
+    if (frame != null) cancelAnimationFrame(frame);
+    circuits?.stop();
+  };
   const dis = ctx.api.isReplayMode();
   let curPon = null, curFttr = null, curEn = true;
 
@@ -306,6 +318,7 @@ export async function renderPonTab(ctx) {
   });
 
   function renderHero(pon, fttr) {
+    circuits?.update({ pon });
     clearEl(heroHost);
     const ddm = pon.optical_ddm || {};
     const st = resolvePonState(pon), auth = resolveAuth(pon);
@@ -344,7 +357,7 @@ export async function renderPonTab(ctx) {
       : null;
 
     const headRight = h('div', { class: 'row', style: { gap: '10px', flexWrap: 'wrap' } },
-      h('span', { class: 'mono t-caption t-muted' }, `SC/APC · ${MODE_LBL[normMode(pon.mode)] || modeInfo.label}`),
+      h('span', { class: 'mono t-caption t-muted' }, `${pon.mode && pon.mode !== 'auto' ? MODE_LBL[normMode(pon.mode)] || modeInfo.label : '制式待确认'}`),
       renderButton('光路深度诊断 →', 'btn-sm', openDiag));
 
     heroHost.appendChild(renderCard(
@@ -588,5 +601,8 @@ export async function renderPonTab(ctx) {
   }
 
   await loadAll();
+  if (circuits && typeof requestAnimationFrame === 'function') frame = requestAnimationFrame(() => {
+    if (wrap.isConnected) circuits.start();
+  });
   return wrap;
 }

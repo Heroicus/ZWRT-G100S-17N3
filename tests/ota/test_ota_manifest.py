@@ -87,7 +87,7 @@ class TestGenOtaManifest(unittest.TestCase):
         include_sums: bool = True,
         g100s_alias: bool = True,
         payload_suffix: bytes = b"v2.0.0",
-        release_ver: str = "6.0.3",
+        release_ver: str = "6.1.0",
     ) -> tuple[Path, dict[str, dict]]:
         release_dir = self.tmp / subdir
         release_dir.mkdir(parents=True, exist_ok=True)
@@ -213,7 +213,7 @@ class TestGenOtaManifest(unittest.TestCase):
     def test_n6_rejects_same_layout_g100s_identity(self):
         release = self.tmp / "mixed"
         release.mkdir()
-        path = release / "FerroOS-G100-17N6-6.0.3.bin"
+        path = release / "FerroOS-G100-17N6-6.1.0.bin"
         for changes in ({"new_supported_devices": ["zte,g100p-17n6", "zte,g100s-17n3"]},
                         {"new_supported_devices": ["zte,g100s-17n3"]},
                         {"compat_version": "1.0"},
@@ -490,7 +490,7 @@ class TestGenOtaManifest(unittest.TestCase):
         sums_path = release_dir / "SHA256SUMS.txt"
         bad_lines = []
         for line in sums_path.read_text(encoding="utf-8").splitlines():
-            if "FerroOS-G100-17N3-6.0.3.bin" in line:
+            if "FerroOS-G100-17N3-6.1.0.bin" in line:
                 bad_lines.append("0" * 64 + line[64:])
             else:
                 bad_lines.append(line)
@@ -508,7 +508,7 @@ class TestGenOtaManifest(unittest.TestCase):
 
         # Also fail if SHA256SUMS.txt exists but omits one of the sysupgrade images.
         sums_path.write_text(
-            "\n".join(line for line in bad_lines if "FerroOS-G100-17N3-6.0.3.bin" not in line) + "\n",
+            "\n".join(line for line in bad_lines if "FerroOS-G100-17N3-6.1.0.bin" not in line) + "\n",
             encoding="utf-8",
         )
         res_missing = run_gen(
@@ -582,13 +582,19 @@ class TestGenOtaManifest(unittest.TestCase):
                 lambda m, f=missing_field: m["channels"]["stable"]["boards"]["zte,g100s-17n3"].pop(f),
             )
 
-    @unittest.skipUnless(REAL_RELEASE_DIR and REAL_RELEASE_DIR.is_dir(), "Set ZWRT_OTA_TEST_RELEASE to test a staged v2.3.0 release")
+    @unittest.skipUnless(REAL_RELEASE_DIR and REAL_RELEASE_DIR.is_dir(), "Set ZWRT_OTA_TEST_RELEASE to test a staged signed release")
     def test_real_staged_release_dry_run(self):
+        # Exercise the previous signed release before building, then the new one.
+        ota = runpy.run_path(str(GEN_SCRIPT.with_name("ota_signing.py")))
+        public = (REPO_ROOT / "package/zte/zte-core/files/usr/share/zte-ota/keys/release-current.pub").read_bytes()
+        image, = REAL_RELEASE_DIR.glob("FerroOS-G100-17N6-*.bin")
+        desc = ota["verify_image"](image, public)
+        version = desc["version"]
         out_path = self.tmp / "real-latest.json"
         res = run_gen(
             "--release-dir", str(REAL_RELEASE_DIR),
-            "--tag", "v2.3.0",
-            "--notes", "ZWRT 2.3.0 iStoreOS Edition",
+            "--tag", f"v{version}",
+            "--notes", f"FerroOS {version}",
             "--output", str(out_path),
         )
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -597,18 +603,22 @@ class TestGenOtaManifest(unittest.TestCase):
         self.assertEqual(manifest["schema"], "zwrt-ota-manifest/v1")
         boards = manifest["channels"]["stable"]["boards"]
         expected = {
-            "zte,g100s-17n3": ("FerroOS-G100-17N3-6.0.3.bin", "2.0"),
-            "zte,g100p-17n3-256m": ("FerroOS-G100-17N3-6.0.3-256M-ota-bridge.bin", "1.0"),
-            "zte,g100p-17n6": ("FerroOS-G100-17N6-6.0.3.bin", "2.0"),
+            "zte,g100s-17n3": (f"FerroOS-G100-17N3-{version}.bin", "2.0"),
+            "zte,g100p-17n3-256m": (f"FerroOS-G100-17N3-{version}-256M-ota-bridge.bin", "1.0"),
+            "zte,g100p-17n6": (f"FerroOS-G100-17N6-{version}.bin", "2.0"),
         }
         self.assertEqual(boards.keys(), expected.keys())
         for board, (name, compat) in expected.items():
             with self.subTest(board=board):
+                signed = ota["verify_image"](REAL_RELEASE_DIR / name, public)
+                for field in ("version", "release_sequence", "build_id"):
+                    self.assertEqual(signed[field], desc[field])
+                self.assertEqual((signed["board"], signed["compat_version"]), (board, compat))
                 row = boards[board]
                 self.assertEqual(row["filename"], name)
                 self.assertEqual(row["compat_version"], compat)
                 self.assertEqual(row["size"], (REAL_RELEASE_DIR / name).stat().st_size)
-                self.assertEqual(row["url"], f"https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v2.3.0/{name}")
+                self.assertEqual(row["url"], f"https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v{version}/{name}")
 
         verify_res = run_gen("--verify", str(out_path))
         self.assertEqual(verify_res.returncode, 0, verify_res.stderr)

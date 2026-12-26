@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.3 Initial Network & Wi-Fi 7 Guided Setup Assistant
+// FerroOS 6.1.0 Initial Network & Wi-Fi 7 Guided Setup Assistant
 
 import {
   h,
@@ -261,6 +261,8 @@ export async function renderSetupWizardView(ctx) {
     f: { ...DEF },
   };
   let rTm = null;
+  let issuesOnly = false;
+  wrap._sseBusy = () => st.dirty || st.busy || st.load || st.resPending;
 
   const isCurrentlyPending = () => Boolean(st.resPending || st.pendingOpId || resolveSetupMlo(st.audit?.current || {}).pending);
   const syncPendingOp = (current = {}) => {
@@ -891,11 +893,18 @@ export async function renderSetupWizardView(ctx) {
   }
 
   function step3() {
-    const ls = Array.isArray(st.audit?.checks) ? st.audit.checks : [];
+    const checks = Array.isArray(st.audit?.checks) ? st.audit.checks : [];
+    const priority = (r) => ({ critical: 0, warn: 1, optimal: 3 }[r.status] ?? 2);
+    const issues = checks.filter((r) => r.status !== 'optimal');
+    if (!issues.length) issuesOnly = false;
+    const ls = [...(issuesOnly ? issues : checks)].sort((a, b) => priority(a) - priority(b));
     const pend = isCurrentlyPending();
     const dis = ro() || st.busy || st.load || Boolean(st.err) || !st.audit || pend;
     return dv(
       'stack forge-stagger',
+      checks.length ? dv('spread sys-review',
+        dv('row', h('strong', null, '应用前核对'), B(issues.length ? 'warn' : 'ok', `${issues.length} / ${checks.length} 项待核对`)),
+        issues.length ? bt('btn btn-sm', issuesOnly ? '查看全部' : '只看待核对项', () => { issuesOnly = !issuesOnly; paint(); }, { disabled: st.busy }) : null) : null,
       ls.length
         ? dv(
             'forge-audit forge-stagger forge-d1',
@@ -981,7 +990,7 @@ export async function renderSetupWizardView(ctx) {
           },
           { disabled: st.step <= 1 || st.busy }
         ),
-        sub(`步骤 ${st.step} / 3`),
+        sub(`步骤 ${st.step} / 3 · ${STEPS[st.step - 1][1]}`),
         st.step < 3
           ? bt(
               'btn btn-primary',

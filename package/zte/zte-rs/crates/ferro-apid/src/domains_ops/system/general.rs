@@ -13,7 +13,7 @@ use zte_sys::libc_ffi::{monotonic_ms, realtime_sec};
 use super::super::shared::{
     apply_uci_sync, extract_json_bool_flex, extract_json_string_list, extract_json_u64_flex,
     is_live_openwrt_for_tx, is_live_openwrt_sysroot, is_safe_uci_value, read_sys_str,
-    resolve_tx_target, spawn_detached_shell_cmd,
+    resolve_tx_target, run_reload_cmds_live, spawn_detached_shell_cmd,
 };
 use crate::crypto::{bytes_to_hex, sha256};
 use crate::domains_net::{
@@ -329,6 +329,10 @@ pub(super) fn redact_log_line(line: &str) -> String {
     out
 }
 
+fn supports_panel_led(board: &BoardCapabilities) -> bool {
+    matches!(board.board_id.as_str(), "g100s-17n3" | "g100p-17n3-256m")
+}
+
 pub fn handle_system_general_get(
     sysroot: Option<&Path>,
     board: &BoardCapabilities,
@@ -404,6 +408,12 @@ pub fn handle_system_general_get(
     w.kv_str("timezone", sys_sec.and_then(|s| s.opt("timezone")).unwrap_or("CST-8"));
     w.kv_str("zonename", sys_sec.and_then(|s| s.opt("zonename")).unwrap_or("Asia/Shanghai"));
     w.kv_str("current_time_utc", &current_time_utc);
+    if supports_panel_led(board) {
+        // Match S96led's system.@system[-1].leds_off selector.
+        let off = sys_uci.iter().rev().find(|s| s.stype == "system")
+            .and_then(|s| s.opt("leds_off")) == Some("1");
+        w.kv_bool("led_enabled", !off);
+    }
     w.kv_bool("ntp_enabled", ntp_enabled);
     w.kv_bool("ntp_server_enabled", ntp_server_enabled);
     w.key_arr("ntp_servers");
@@ -417,8 +427,16 @@ pub fn handle_system_general_get(
     w.kv_str("log_proto", log_proto);
     w.kv_u64("uptime_sec", uptime_sec);
     w.kv_str("loadavg", &loadavg);
-    w.kv_u64("mem_total_kib", *mem.get("MemTotal").unwrap_or(&0));
+    let visible = mem.get("MemTotal").copied().unwrap_or(0);
+    let layout = crate::live_hw::MemoryLayout::detect(sysroot, visible);
+    w.kv_u64("mem_total_kib", visible);
     w.kv_u64("mem_available_kib", *mem.get("MemAvailable").unwrap_or(&0));
+    if let Some(kib) = layout.physical_kb {
+        w.kv_u64("mem_physical_kib", kib);
+    }
+    if let Some(kib) = layout.hw_reserved_kb {
+        w.kv_u64("mem_hw_reserved_kib", kib);
+    }
     w.kv_u64("cpu_opp_max_mhz", 1200);
     match cur_khz {
         Some(k) => w.kv_u64("cpu_cur_mhz", k / 1000),
@@ -630,6 +648,59 @@ fn handle_system_set_cpufreq(
     HttpResponse::json(200, w.into_string())
 }
 
+fn set_panel_led(
+    body: &str,
+    tx_state_dir: &Path,
+    board: &BoardCapabilities,
+    request_id: &str,
+) -> HttpResponse {
+    let enabled = match crate::infra::json::extract_json_value_raw(body, "enabled") {
+        Some("true") => true,
+        Some("false") => false,
+        _ => return HttpResponse::error_json(400, "VALIDATION_ERROR", "请指定面板指示灯开关状态", request_id),
+    };
+    let target = resolve_tx_target(tx_state_dir);
+    let sysroot = target.sysroot_opt();
+    const INIT: &str = "/etc/init.d/ferro-led";
+    if !supports_panel_led(board) || !target.is_uci_backed()
+        || (target.is_live() && !Path::new(INIT).is_file())
+    {
+        return HttpResponse::error_json(503, "LED_UNAVAILABLE", "当前设备未提供面板灯光控制", request_id);
+    }
+    let path = resolve_in_sysroot(sysroot, "/etc/config/system");
+    let mut doc = UciDoc::parse(&fs::read_to_string(path).unwrap_or_default());
+    let Some(sec) = doc.sections.iter_mut().rev().find(|s| s.stype == "system") else {
+        return HttpResponse::error_json(500, "CONFIG_ERROR", "读取系统配置失败", request_id);
+    };
+    sec.set_option("leds_off", if enabled { "0" } else { "1" });
+    let reloads: &[(&str, &[&str])] = &[(INIT, &["start"])];
+    if let Err(e) = apply_uci_sync(
+        sysroot, "system_general", "system", doc.render(), 0o600, Vec::new(), reloads, |_| Ok(()),
+    ) {
+        // The transaction restored the original UCI bytes. Reapply those
+        // settings too if a sysfs write failed part-way through the panel.
+        if target.is_live() && e.code == "TX_RELOAD_ERROR" {
+            let _ = run_reload_cmds_live(reloads);
+        }
+        return e.to_http_response(request_id);
+    }
+    let receipt = build_write_receipt(
+        board,
+        if target.is_live() { HwProgrammed::True } else { HwProgrammed::NotApplicable },
+        "panel LED policy updated",
+    );
+    let mut w = JsonWriter::with_capacity(512);
+    w.begin_obj();
+    write_board_header(&mut w, board);
+    w.kv_bool("saved", true);
+    w.kv_bool("applied_live", target.is_live());
+    w.kv_bool("led_enabled", enabled);
+    w.key("receipt");
+    receipt.write_json(&mut w);
+    w.end_obj();
+    HttpResponse::json(200, w.into_string())
+}
+
 pub fn handle_system_general_post(
     req: &HttpRequest,
     tx_state_dir: &Path,
@@ -639,6 +710,13 @@ pub fn handle_system_general_post(
     let body = std::str::from_utf8(&req.body).unwrap_or("");
     if extract_json_string(body, "action").as_deref() == Some("set_cpufreq") {
         return handle_system_set_cpufreq(body, tx_state_dir, board, request_id);
+    }
+    // Both forms update the same UCI file. Serialize read/modify/apply so
+    // saving an open settings form cannot undo a concurrent LED toggle.
+    static SYSTEM_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SYSTEM_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    if extract_json_string(body, "action").as_deref() == Some("set_led") {
+        return set_panel_led(body, tx_state_dir, board, request_id);
     }
     let hostname = extract_json_string(body, "hostname");
     let timezone = extract_json_string(body, "timezone");

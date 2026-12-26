@@ -341,6 +341,34 @@ test('M1 overview and M3 clients views render cleanly in live and replay modes',
   }
 });
 
+test('overview and resources distinguish available, Linux-visible, reserved and installed RAM', async () => {
+  const dom = installMiniDom();
+  try {
+    const render = async (tab, overview) => renderOverviewView({
+      store: createStore({ overview }), api: { get: async () => overview },
+    }, tab);
+    for (const tab of ['overview', 'resources']) {
+      const memory = { total_kb: 398332, available_kb: 249856, physical_kb: 524288, hw_reserved_kb: 92736 };
+      const view = await render(tab, { memory });
+      const text = dom.collectText(view);
+      assert.match(text, /244 \/ 389 MB/);
+      assert.match(text, /硬件引擎独占 91 MB · 物理总计 512 MB/);
+      assert.ok(dom.findAll(view, n => n.attrs?.title?.includes('内核等固定占用约 32 MB')).length);
+      assert.doesNotMatch(text, /物理内存|硬件引擎独占 123 MB/);
+      const live = await render(tab, {
+        memory, home: { memory: { total_kb: 204800, avail_kb: 0, physical_kb: 262144, hw_reserved_kb: 32768 } },
+      });
+      assert.match(dom.collectText(live), /0 \/ 200 MB/);
+      assert.match(dom.collectText(live), /硬件引擎独占 32 MB · 物理总计 256 MB/);
+      const legacy = await render(tab, { memory: { total_kb: 405504, available_kb: 270336 } });
+      assert.match(dom.collectText(legacy), /264 \/ 396 MB/);
+      assert.doesNotMatch(dom.collectText(legacy), /硬件引擎独占|物理总计|NaN/);
+    }
+  } finally {
+    dom.restore();
+  }
+});
+
 test('clients: offline bridge-only lease is neutral and never matches the wired tab', async () => {
   const dom = installMiniDom();
   try {
@@ -401,7 +429,9 @@ test('clients and overview count known links only, with offline history separate
     assert.match(dom.collectText(view), /Tablet/);
     assert.doesNotMatch(dom.collectText(view), /DeskPC|BridgeOnly/);
     const overview = dom.collectText(await renderOverviewView(ctx, 'overview'));
-    assert.match(overview, /3 台 · 无线 0 \/ 有线 2/);
+    assert.match(overview, /在线 3 台/);
+    assert.match(overview, /无线待检 0\s+台/);
+    assert.match(overview, /有线 LAN 2\s+台/);
     assert.doesNotMatch(overview, /Tablet|DeskPC/);
   } finally {
     dom.restore();
@@ -1804,6 +1834,55 @@ test('api client primeCache (consume-once), withSilentReuse, and POST cache inva
   const lanAfterClear = await api.withSilentReuse(() => api.get('/api/services/lan'));
   assert.equal(getCalls, 5, 'clearCache must evict primed and recent caches');
   assert.equal(lanAfterClear.source, 'network');
+});
+
+test('system panel switch applies immediately, preserves edits, ignores pending SSE and rolls back on failure', async () => {
+  const dom = installMiniDom();
+  try {
+    const posts = [];
+    const feedback = [];
+    let fail = false;
+    let onGeneral;
+    const store = createStore();
+    store.toast = (message, tone) => feedback.push([message, tone]);
+    const host = await renderSystemView({
+      store,
+      sse: { onTopic: (_, fn) => { onGeneral = fn; return () => {}; } },
+      api: {
+        get: async () => ({ hostname: 'G100', timezone: 'CST-8', zonename: 'Asia/Shanghai', led_enabled: true }),
+        post: async (url, body) => {
+          posts.push([url, body]);
+          if (fail) throw new Error('设备繁忙');
+          return { saved: true, applied_live: true, led_enabled: body.enabled };
+        },
+      },
+    }, 'general');
+    host.firstChild.isConnected = true;
+    const toggle = dom.findAll(host, (n) => n.attrs?.['aria-label'] === '面板指示灯')[0];
+    const hostname = dom.findAll(host, (n) => n.value === 'G100')[0];
+    hostname.value = 'unsaved';
+    assert.equal(toggle.checked, true);
+    toggle.checked = false;
+    const pending = toggle.dispatch('change');
+    assert.equal(toggle.disabled, true);
+    onGeneral({ led_enabled: true });
+    assert.equal(toggle.checked, false);
+    await pending;
+    assert.deepEqual(posts, [['/api/system/general', { action: 'set_led', enabled: false }]]);
+    assert.match(dom.collectText(host), /已熄灯/);
+    assert.equal(toggle.disabled, false);
+    fail = true;
+    toggle.checked = true;
+    await toggle.dispatch('change');
+    assert.equal(toggle.checked, false);
+    assert.match(feedback.at(-1)[0], /设备繁忙/);
+    onGeneral({ led_enabled: true });
+    assert.equal(toggle.checked, true);
+    assert.equal(hostname.value, 'unsaved');
+    host._cleanup?.();
+  } finally {
+    dom.restore();
+  }
 });
 
 test('system/ota patches sys_general.delta in-place preserving update banner and app-shell omits manual live pill', async () => {
@@ -3380,7 +3459,7 @@ test('FerroOS 6.0 overview: flowtable_hw_pct 24/24 -> 100% + 活跃连接 104, h
     const auditBtn = dom.findAll(shieldFoot, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('全链路体检'))[0];
     await auditBtn.click();
     assert.equal(store.getState().modal.open, true);
-    assert.equal(store.getState().modal.title, 'FerroOS 6.0 全链路健康体检');
+    assert.equal(store.getState().modal.title, 'FerroOS 6.1.0 全链路健康体检');
     const modalTxt = dom.collectText(store.getState().modal.content);
     assert.ok(modalTxt.includes('NPU 转发硬解') && modalTxt.includes('WOE Wi-Fi 7') && modalTxt.includes('BTTL SEC'), `expected health radar items: ${modalTxt}`);
     store.closeModal();
@@ -4386,7 +4465,7 @@ test('FerroOS 6.0.1 Pillar 4C: app-icons-map, createAppMultiPicker, per-device m
 test('FerroOS 6.0.2 Apple 27 Liquid Glass Mandates: 1x8 ports strip, open App Store .apk dropzone + save_repos, System NTP/Syslog & zero banned jargon', async () => {
   const dom = installMiniDom();
   try {
-    // 1. Overview 5-row golden layout: topology -> apps tiles -> traffic+silicon -> 1x8 ports (no .port-diag-strip) -> 6-col clients
+    // The topology links to the dedicated clients view; don't duplicate its table.
     const ovStore = createStore({
       clients: [
         { mac: 'AA:BB:CC:DD:EE:01', ip: '192.168.10.21', hostname: 'iPhone', device_model: 'iPhone 18 Pro Max', vendor: 'Apple', online: true, access_type: 'wifi', mld_sta: true, signal_dbm: -46, rx_bit_s: 142000000, tx_bit_s: 12000000 },
@@ -4417,14 +4496,16 @@ test('FerroOS 6.0.2 Apple 27 Liquid Glass Mandates: 1x8 ports strip, open App St
     assert.equal(dom.findAll(ovView, (n) => String(n.className || '').includes('ov-apps-tile-grid')).length, 1, 'expected horizontal apps tile grid');
     assert.equal(dom.findAll(ovView, (n) => String(n.className || '').includes('ov-app-meter')).length, 0, 'apps tiles must not render progress bars');
     const bento = dom.findAll(ovView, (n) => String(n.className || '').includes('ov-bento'))[0];
-    assert.equal(bento.children.length, 6, 'expected 6 cards across 5 rows');
+    assert.equal(bento.children.length, 5, 'expected 5 overview cards');
     assert.deepEqual(
       bento.children.map((c) => dom.collectText(dom.findAll(c, (n) => n.tagName === 'H3')[0])),
-      ['全链路光路与网络拓扑', '活跃应用', '网络总览', '系统与硬件加速', '物理端口', '在线终端'],
-      'overview cards must strictly follow 5-row top-to-bottom order'
+      ['全链路光路与网络拓扑', '活跃应用', '网络总览', '系统与硬件加速', '物理端口'],
+      'overview cards must follow the current top-to-bottom order'
     );
-    const cliTable = dom.findAll(ovView, (n) => String(n.className || '').includes('ov-clients-table'))[0];
-    assert.equal(dom.findAll(cliTable, (n) => n.tagName === 'TH').length, 6, 'full-width clients table must have 6 columns');
+    assert.equal(dom.findAll(ovView, (n) => String(n.className || '').includes('ov-clients-table')).length, 0);
+    const summary = dom.findAll(ovView, (n) => String(n.className || '').includes('ov-client-summary'));
+    assert.equal(summary.length, 1);
+    assert.match(dom.collectText(summary[0]), /在线 2 台/);
     const firstPortBtn = dom.findAll(ovView, (n) => n.tagName === 'BUTTON' && String(n.className || '').includes('port-tile'))[0];
     await firstPortBtn.click();
     assert.equal(ovStore.getState().modal.open, true, 'clicking a physical port must open port detail modal directly');

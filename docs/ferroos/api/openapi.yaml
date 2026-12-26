@@ -2187,15 +2187,49 @@ paths:
     get:
       summary: "Hostname, timezone, NTP, ZRAM, safe LEDs, CPUFreq (500-1200 MHz)"
       responses:
-        "200": {description: "OK"}
+        "200":
+          description: "System settings. led_enabled is omitted on boards without panel control."
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  led_enabled: {type: boolean, default: true, description: "Panel policy, not instantaneous light output"}
         default: {$ref: "#/components/responses/ErrorResponse"}
     post:
       summary: "Update system general settings (capped at 1200 MHz OPP)"
       parameters:
         - $ref: "#/components/parameters/CsrfToken"
         - $ref: "#/components/parameters/ViewMode"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  description: "Change only the panel LED policy immediately; preserve individual LED settings."
+                  required: [action, enabled]
+                  properties:
+                    action: {type: string, enum: [set_led]}
+                    enabled: {type: boolean}
+                - type: object
+                  description: "General settings or CPU frequency policy"
+                  properties:
+                    action: {type: string, enum: [set_cpufreq]}
       responses:
-        "200": {description: "System general settings updated with flat Receipt5D"}
+        "200":
+          description: "Settings saved with Receipt5D. set_led also returns led_enabled."
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  saved: {type: boolean}
+                  applied_live: {type: boolean}
+                  led_enabled: {type: boolean}
+        "400": {$ref: "#/components/responses/ErrorResponse"}
+        "503": {$ref: "#/components/responses/ErrorResponse"}
         default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/system/backup:
     get:

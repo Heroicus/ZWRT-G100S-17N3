@@ -18,7 +18,7 @@ use zte_sys::uapi_shm::{
 use crate::snapshot::resolve_in_sysroot;
 
 use super::cache::{
-    cached_string, extract_json_value_raw, is_valid_json_obj, parse_after_token_u64,
+    cached_probe, extract_json_value_raw, is_valid_json_obj, parse_after_token_u64,
     read_i32_file, read_line_trimmed, read_u64_file, CACHE_PON_HOME, TTL_PON_HOME_MS,
 };
 use super::client_access::{
@@ -147,6 +147,7 @@ fn build_pon_home_json_in_process() -> Option<String> {
     w.key_obj("memory");
     w.kv_u64("total_kb", mtot as u64);
     w.kv_u64("avail_kb", mavail as u64);
+    super::MemoryLayout::detect(None, mtot as u64).write_json(&mut w);
     w.kv_u64("used_kb", mused as u64);
     w.kv_u64("free_kb", mfree as u64);
     w.kv_u64("buffers_kb", mbuf as u64);
@@ -725,7 +726,7 @@ pub fn fetch_pon_home_json(sysroot: Option<&Path>) -> Option<String> {
     if sysroot.is_some() {
         return None;
     }
-    cached_string(&CACHE_PON_HOME, TTL_PON_HOME_MS, || {
+    cached_probe(&CACHE_PON_HOME, TTL_PON_HOME_MS, || {
         let s = build_pon_home_json_in_process()?;
         is_valid_json_obj(&s).then_some(s)
     })
@@ -895,7 +896,7 @@ fn collect_active_conntrack_src_ips(sysroot: Option<&Path>) -> BTreeSet<String> 
 
 fn collect_home_clients_with_inputs(
     sysroot: Option<&Path>,
-    wifi_map: BTreeMap<String, WifiClientInfo>,
+    wifi_map: &BTreeMap<String, WifiClientInfo>,
     mesh_clients: BTreeMap<String, crate::zmesh::MeshRemoteClient>,
     neighbors: Vec<LiveNeighbor>,
 ) -> HomeClientsSnapshot {
@@ -997,17 +998,17 @@ fn collect_home_clients_with_inputs(
     // 4. Join live local Wi-Fi stations (associated=true => online local STA; associated=false => FDB hint only)
     let mut local_wifi_macs: BTreeSet<String> = BTreeSet::new();
     for (mac, winfo) in wifi_map {
-        let norm_mac = parse_mac_str(&mac)
+        let norm_mac = parse_mac_str(mac)
             .map(|mb| format_mac_str(&mb))
-            .unwrap_or(mac);
+            .unwrap_or_else(|| mac.clone());
         if !winfo.is_wireless {
             continue;
         }
         if !winfo.associated {
             if let Some(e) = by_mac.get_mut(&norm_mac) {
                 if e.online && e.access.kind == AccessKind::Unknown {
-                    e.access = ClientAccess::station(&winfo);
-                    e.interface = winfo.ifname;
+                    e.access = ClientAccess::station(winfo);
+                    e.interface.clone_from(&winfo.ifname);
                 }
             }
             continue;
@@ -1017,8 +1018,8 @@ fn collect_home_clients_with_inputs(
             ..Default::default()
         });
         local_wifi_macs.insert(norm_mac);
-        e.access = ClientAccess::station(&winfo);
-        e.interface = winfo.ifname;
+        e.access = ClientAccess::station(winfo);
+        e.interface.clone_from(&winfo.ifname);
         e.online = true;
     }
 
@@ -1185,7 +1186,7 @@ fn collect_home_clients_live() -> HomeClientsSnapshot {
     let wifi_map = fetch_wifi_clients_map(None);
     let mesh_clients = crate::zmesh::fetch_mesh_remote_clients(None);
     let neighbors = fetch_ip_neighbors(None);
-    collect_home_clients_with_inputs(None, wifi_map, mesh_clients, neighbors)
+    collect_home_clients_with_inputs(None, &wifi_map, mesh_clients, neighbors)
 }
 
 const FERRO6_TX_DOMAINS: u32 = 8;
@@ -1782,6 +1783,7 @@ mod tests {
                 is_wireless: true,
                 associated: true,
                 ifname: "phy0.0-ap0".to_string(),
+                bands: vec!["2.4G"],
                 signal_dbm: Some(-44),
                 ..Default::default()
             },
@@ -1850,7 +1852,7 @@ mod tests {
             },
         ];
 
-        let snap = collect_home_clients_with_inputs(Some(&dir), wifi_map, mesh_clients, neighbors);
+        let snap = collect_home_clients_with_inputs(Some(&dir), &wifi_map, mesh_clients, neighbors);
         // Online = 6: LivingTV (bridge ARP), ESP_NoArp (local wifi), c6:51:5c (mesh-2g),
         //             0e:e2:ac (mesh-wifi), 6c:b1:58 (mesh-eth), 08:62:66 (IPv6 bridge)
         // Offline = 2: homeassistant (DHCP lease), e0:b6:68 (STALE IPv6)
@@ -1912,6 +1914,7 @@ mod tests {
             associated: true,
             ifname: "zte-mld0".into(),
             mld_sta: true,
+            bands: vec!["2.4G", "5G"],
             wifi_standard: "Wi-Fi 7 MLO".into(),
             signal_dbm: Some(-43),
             rx_rate_mbps: Some(1201.0),
@@ -1919,12 +1922,13 @@ mod tests {
         };
         let snap = collect_home_clients_with_inputs(
             Some(&dir),
-            BTreeMap::from([("02:AA:BB:CC:DD:EE".into(), wifi)]),
+            &BTreeMap::from([("02:AA:BB:CC:DD:EE".into(), wifi)]),
             BTreeMap::new(),
             vec![],
         );
         assert_eq!((snap.online, snap.wireless, snap.wired), (1, 1, 0));
         assert_eq!(snap.list[0].access.connection(true, false), "wifi_mlo");
+        assert_eq!(snap.list[0].access.mld_bands, "2.4G+5G");
 
         let hw = Mutex::new(HwRateSlotManager::new());
         let board = BoardCapabilities::g100s_17n3();
@@ -1939,6 +1943,7 @@ mod tests {
             r#""kind":"wireless""#,
             r#""band":"MLO""#,
             r#""mld_sta":true"#,
+            r#""mld_bands":"""#,
             r#""wifi_standard":"Wi-Fi 7 MLO""#,
             r#""signal_dbm":null"#,
             r#""rx_rate_mbps":null"#,
@@ -1950,7 +1955,7 @@ mod tests {
         }
         assert!(list(&other).contains(r#""access_type":"unknown""#));
         let snap =
-            collect_home_clients_with_inputs(Some(&dir), BTreeMap::new(), BTreeMap::new(), vec![]);
+            collect_home_clients_with_inputs(Some(&dir), &BTreeMap::new(), BTreeMap::new(), vec![]);
         assert_eq!((snap.online, snap.offline, snap.total_records), (0, 1, 1));
         assert_eq!((snap.wireless_total, snap.wired_total), (1, 0));
         assert!(snap.list.is_empty());
@@ -2050,7 +2055,7 @@ mod tests {
             },
         ];
 
-        let snap = collect_home_clients_with_inputs(Some(&dir), wifi_map, BTreeMap::new(), neighbors);
+        let snap = collect_home_clients_with_inputs(Some(&dir), &wifi_map, BTreeMap::new(), neighbors);
         assert_eq!(snap.online, 2, "only Mac (Wi-Fi) and WiredNAS (lan2 FDB) should be online");
         assert_eq!(snap.wireless, 1);
         assert_eq!(snap.wired, 1);

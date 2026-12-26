@@ -207,9 +207,9 @@ export function renderCard(title, body, footer, extraClass = '') {
   return h(
     'section',
     { class: `card ${extraClass}`.trim() },
-    title ? h('header', { class: 'card-head' }, typeof title === 'string' ? h('h3', null, title) : title) : null,
+    title ? h('header', { class: 'card-head card-header' }, typeof title === 'string' ? h('h3', null, title) : title) : null,
     h('div', { class: 'card-body' }, body),
-    footer ? h('footer', { class: 'card-foot' }, footer) : null
+    footer ? h('footer', { class: 'card-foot card-footer' }, footer) : null
   );
 }
 

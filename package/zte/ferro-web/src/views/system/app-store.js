@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.3 Open Ecosystem App Store, APK Repository Browser, Local .apk Installer & Zero-SSH Plugin Hub
+// FerroOS 6.1.0 Open Ecosystem App Store, APK Repository Browser, Local .apk Installer & Zero-SSH Plugin Hub
 
+import { readout } from '../../lib/readout.js';
 import {
   h,
   clearEl as clr,
   copyText,
   fmtBytes,
+  fmtTimestamp,
   renderAlert as alrt,
   renderBadge as bdg,
   renderButton as btn,
@@ -135,7 +137,6 @@ const ROUTES = {
 };
 const MODALS = new Set('tailscale zerotier frpc aria2 sing-box xray-core mihomo lucky'.split(' '));
 const PROXIES = new Set(['sing-box', 'xray-core', 'mihomo']);
-const DEF_TP = { 'sing-box': 7895, 'xray-core': 12345, mihomo: 7893 };
 
 const EXTRA = {
   'xray-core': ['Xray 透明分流核心', '支持 XTLS 高并发多协议透明代理与精细路由分流内核', 'proxy_sec'],
@@ -297,6 +298,60 @@ async function uploadApkFile(ctx, file) {
   return api.post(url, file, T180);
 }
 
+function restoreDetails(ctx, locked) {
+  const states = {
+    idle: '空闲', pending: '待恢复', waiting_wan: '等待联网', waiting_ntp: '等待校时',
+    running: '恢复中', completed: '已完成', completed_with_warnings: '完成，有提示', failed: '恢复失败',
+  };
+  const statuses = {
+    pending: '待恢复', installed: '已安装', satisfied_in_rom: '固件已内置', failed_transient: '暂时失败',
+    failed_terminal: '停止重试', preserved: '已保留', verified: '已验证', skipped: '已跳过', skipped_geo: '已跳过',
+    missing: '缺失', corrupted: '校验失败', needs_manual_upload: '需手动上传',
+  };
+  const reasons = {
+    not_found: '软件包不存在', abi_mismatch: '内核 ABI 不匹配', local_kmods_disabled: '本地内核模块已禁用',
+    no_space: '空间不足', removed_by_user: '用户已移除', low_tmp_budget: '临时空间不足',
+  };
+  const label = (map, key) => typeof key === 'string' && Object.hasOwn(map, key) ? map[key] : '';
+  const count = n => Number.isSafeInteger(n) && n >= 0;
+  const name = id => typeof id === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,95}$/.test(id) ? id : '未采集';
+  return readout(ctx, '升级恢复明细', async () => {
+    if (locked) return h('p', { class: 'hint' }, '回放中不读取当前设备配置');
+    const data = await ctx.api.get('/api/system/packages/restore', { timeoutMs: 15000 });
+    if (data?.ok === false) throw new Error();
+    if (data?.present !== true) return h('p', { class: 'hint' },
+      data?.present === false ? '暂无升级恢复记录' : '未采集恢复明细');
+    const counts = data.counts;
+    const meta = [['total', '软件包'], ['installed', '已安装'], ['satisfied_in_rom', '固件内置'],
+      ['pending', '待恢复'], ['failed_transient', '暂时失败'], ['failed_terminal', '停止重试']]
+      .filter(([key]) => count(counts?.[key])).map(([key, title]) => `${title} ${counts[key]}`);
+    meta.unshift(label(states, data.state) || '状态未采集');
+    if (count(data.updated_at) && data.updated_at) meta.push(fmtTimestamp(data.updated_at));
+    if (typeof data.npu_offload_rearmed === 'boolean') meta.push(data.npu_offload_rearmed ? 'NPU 卸载已重新配置' : 'NPU 卸载未重新配置');
+    const rows = [];
+    // Free text, URLs, hashes and absolute paths in restore records are not display fields.
+    for (const [key, kind] of [['items', '软件包'], ['raw_binaries', '独立程序'], ['geo_assets', '地理数据']]) {
+      if (!Array.isArray(data[key])) continue;
+      for (const item of data[key]) {
+        if (!item || typeof item !== 'object') continue;
+        const geo = typeof item.path === 'string' && item.path.match(/\/(geoip|geosite|country)\.(metadb|mmdb|dat|db)$/i);
+        const id = key === 'geo_assets' ? (geo ? geo[0].slice(1) : '地理数据') : name(key === 'items' ? item.name : item.id);
+        const reason = label(reasons, item.terminal_reason || item.skip_reason);
+        const status = [label(statuses, item.status), reason].filter(Boolean).join(' · ') || '未采集';
+        const value = key === 'items' ? (count(item.attempts) ? `${item.attempts} 次` : null)
+          : (count(item.size) && item.size > 0 ? fmtBytes(item.size) : null);
+        rows.push({ kind, id, status, value: value || '未采集' });
+      }
+    }
+    return h('div', { class: 'stack' },
+      h('div', { class: 't-caption t-muted' }, meta.join(' · ')),
+      tbl([
+        { label: '类型', key: 'kind' }, { label: '名称', render: r => h('span', { class: 'mono store-brk' }, r.id) },
+        { label: '恢复状态', key: 'status' }, { label: '尝试次数 / 大小', key: 'value', mono: true, align: 'right' },
+      ], rows, '暂无明细记录'));
+  });
+}
+
 export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}) {
   const { api, store } = ctx;
   const stk = helpers.stk || ((g, ...k) => h('div', { class: 'stack', style: { gap: `${g}px` } }, ...k));
@@ -429,7 +484,9 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
   let scope = stateRef.pkgScope || 'all';
   let cat = stateRef.pkgCat || 'all';
   let sKw = stateRef.storeKeyword || '';
+  let pluginScope = stateRef.pluginScope || 'all';
 
+  if (cfgErr && pluginScope === 'running') pluginScope = 'all';
   const mainHost = h('div', null);
   const cmdHost = h('div', null);
   const catHost = h('div', { class: 'store-cats' });
@@ -583,23 +640,14 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
   // Native Zero-SSH Plugin Modals (100% Preserving Tailscale/FRPC/Mihomo Tests)
   // -------------------------------------------------------------------------
 
-  async function installMihomoApp(b) {
+  async function installMihomoApp(button) {
     if (locked) return;
-    const orig = b.textContent;
-    b.disabled = true;
-    b.textContent = '安装中…';
     busyOps += 1;
     try {
-      const r = await api.post('/api/system/app-config', { app: 'mihomo', action: 'install_mihomo' }, T180);
-      if (r?.ok === false) throw new Error(r?.message || r?.error || '安装失败');
-      store.toast(r?.message || `Mihomo${r?.version ? ` ${r.version}` : ''} 已安装`, 'ok');
-      await reload();
-    } catch (e) {
-      const m = errS(e);
-      showCmd('Mihomo 安装异常', m, 'danger');
-      store.toast(`安装失败：${m}`, 'danger');
-      b.disabled = locked;
-      b.textContent = orig;
+      const { installMihomo } = await import('../security/gateway.js');
+      await installMihomo(ctx, button, reload);
+    } catch {
+      store.toast('加载恢复组件失败', 'danger');
     } finally {
       busyOps = Math.max(0, busyOps - 1);
     }
@@ -607,6 +655,10 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
 
   function openModal(it) {
     const id = it.appId;
+    if (PROXIES.has(id)) {
+      store.navigate('security/proxy?core=' + encodeURIComponent(id));
+      return;
+    }
     const body = stk(12, h('div', { class: 'empty-box' }, `正在读取 ${it.zh_name} 配置…`));
     const foot = h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } }, btn('关闭', '', () => store.closeModal()));
     let logsOn = false;
@@ -1029,99 +1081,6 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
           act(pl, 'Aria2 配置已保存', svB);
         });
         setFoot(logBtn, unBtn, stopB(), svB);
-      } else if (PROXIES.has(id)) {
-        const inst = d.installed !== false;
-        const enSw = chk(cfg.enabled ?? run, locked);
-        const mS = sel(
-          [
-            ['tproxy', '透明代理模式 (TPROXY)'],
-            ['tun', '虚拟网卡模式 (TUN)'],
-            ['mixed', '本地混合监听 (Mixed)'],
-          ],
-          String(cfg.mode || d.mode || 'tproxy').toLowerCase(),
-          { disabled: locked }
-        );
-        const rawW = +(d.webui_port ?? cfg.webui_port ?? 0);
-        const wIn = nIn(rawW, 0, 65535);
-        const defTp = DEF_TP[id] || 7895;
-        const tpIn = nIn(+(d.tproxy_port ?? cfg.tproxy_port ?? defTp), 1, 65535);
-        const mark = String(d.self_mark || '0xff');
-        const area = h('textarea', { class: 'textarea mono', rows: '10', disabled: locked, placeholder: id === 'mihomo' ? 'YAML 规则配置…' : 'JSON 规则配置…' });
-        const origCfg = String(d.config_content ?? d.config_text ?? cfg.config_content ?? '');
-        area.value = origCfg;
-        const webUrl = inst && rawW > 0 ? safeWeb(rawW, d.webui_path || (id === 'mihomo' ? '/ui/' : '/ui')) : '';
-        const tpNote = alrt('info', `透明代理防回环保护 · 标记 ${mark}`, `透明分流将接管局域网流量至本地端口 :${tpIn.value}，核心直连出站需保持路由标记 ${mark}。`);
-        const syncTp = () => {
-          tpNote.style.display = mS.value === 'tproxy' ? 'block' : 'none';
-        };
-        mS.addEventListener('change', syncTp);
-        syncTp();
-
-        const recBtn = !inst
-          ? (() => {
-              const rb = dBtn('一键恢复内核', 'btn-sm btn-primary', async () => {
-                if (id === 'mihomo') {
-                  await installMihomoApp(rb);
-                  await load();
-                } else {
-                  await pkgOp(rb, 'install', it.install_pkgs.join(','), `已恢复 ${it.zh_name}`);
-                  await load();
-                }
-              });
-              return rb;
-            })()
-          : null;
-
-        body.appendChild(
-          stk(
-            10,
-            !inst ? alrt('warn', '内核程序未安装，历史配置已安全保留', '配置文件与订阅信息已完整保留，点击「一键恢复内核」即可无损恢复，不会覆盖已有配置。') : null,
-            hd(
-              row(
-                8,
-                dot(!inst ? 'warn' : run ? 'ok' : ''),
-                bdg(!inst ? 'warn' : run ? 'ok' : 'muted', !inst ? '待恢复内核' : run ? '运行中' : '已停止'),
-                d.config_path ? h('span', { class: 'hint mono' }, `${d.config_path}${+(d.config_bytes || 0) > 0 ? ` (${fmtBytes(d.config_bytes)})` : ''}`) : null
-              ),
-              row(
-                6,
-                recBtn,
-                !inst && id === 'mihomo' ? dBtn('离线恢复', 'btn-sm', () => openMihomoUpload(ctx, reload)) : null,
-                btn('前往全局代理', 'btn-sm', () => {
-                  store.closeModal();
-                  store.navigate('security/proxy');
-                }),
-                run && webUrl ? extA(webUrl, '打开控制面板', 'btn btn-sm') : null
-              )
-            ),
-            inst ? svcRow(true) : null,
-            swRow('开机自动启动此核心', '与「全局代理」页面配置保持同步', enSw),
-            fg(fld('流量接管模式', mS), fld('透明转发端口', tpIn, `默认 ${defTp} · 标记 ${mark}`), fld('Web 面板端口', wIn, '填 0 关闭内置面板')),
-            tpNote,
-            fld(`配置文件 (${id === 'mihomo' ? 'YAML' : 'JSON'})`, area),
-            lB
-          )
-        );
-        const svP = (restart, b) => {
-          const tp = +(tpIn.value || defTp);
-          const wp = +(wIn.value || 0);
-          if (!Number.isInteger(tp) || tp < 1 || tp > 65535) {
-            clr(eB);
-            eB.appendChild(alrt('warn', '转发端口无效', '须在 1–65535 之间'));
-            return;
-          }
-          if (!Number.isInteger(wp) || wp < 0 || wp > 65535) {
-            clr(eB);
-            eB.appendChild(alrt('warn', '面板端口无效', '须在 0–65535 之间'));
-            return;
-          }
-          const pl = { action: 'save', enabled: enSw.checked, mode: mS.value, tproxy_port: tp, webui_port: wp, restart };
-          if (area.value !== origCfg) pl.config_content = area.value;
-          act(pl, `${it.zh_name} 已保存${restart ? '并重启' : ''}`, b);
-        };
-        const sOnly = dBtn('仅保存配置', 'btn-sm', () => svP(false, sOnly));
-        const sRun = inst ? dBtn('保存并重启', 'btn-primary', () => svP(true, sRun)) : null;
-        setFoot(logBtn, unBtn, sOnly, sRun);
       } else if (isGen) {
         const port = +(d.webui_port || it.webuiPort || 0);
         const wUrl = port > 0 ? safeWeb(port, d.webui_path || it.webuiPath || '/') : '';
@@ -1271,6 +1230,9 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
         const ib = dBtn('安装', 'btn-sm btn-primary', () => pkgOp(ib, 'install', it.install_pkgs.join(','), `已安装 ${it.zh_name}`));
         fR = ib;
       }
+    } else if (PROXIES.has(it.appId)) {
+      fL = it.apkRemovable ? dBtn('卸载', 'btn-sm btn-ghost store-rm-btn', () => confirmRemove(it)) : bdg('muted', cLbl);
+      fR = btn('全局代理 →', 'btn-sm btn-primary', () => openModal(it));
     } else if (it.hasModal) {
       const wUrl = it.running && it.webuiPort > 0 ? safeWeb(it.webuiPort, it.webuiPath) : '';
       fL = wUrl ? extA(wUrl, `面板 :${it.webuiPort}`, 'btn btn-sm') : h('span', { class: 'hint' }, cLbl);
@@ -1476,6 +1438,12 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
       );
       return;
     }
+    if (viewTab === 'featured') {
+      catHost.appendChild(h('div', { class: 'sys-tools sys-plugin-scope' },
+        buildPillBar([['all', `全部插件 (${items.length})`], ['installed', `已装 (${instItemsN})`],
+          ['available', `未安装 (${items.length - instItemsN})`], ...(!cfgErr ? [['running', `运行中 (${runN})`]] : [])],
+        pluginScope, (id) => { pluginScope = id; stateRef.pluginScope = id; paintMain(); })));
+    }
     const cnt = (k) => (k === 'all' ? items.length : items.filter((c) => c.category === k).length);
     const catKeys = ['proxy_sec', 'mesh_remote', 'ddns_nat', 'dns_ad', 'storage_dl', 'net_tools'];
     if (cnt('drivers_fs') > 0) catKeys.push('drivers_fs');
@@ -1504,7 +1472,8 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
 
     if (viewTab === 'featured') {
       const list = items.filter(
-        (it) => (cat === 'all' || it.category === cat) && (!ql || `${it.name} ${it.zh_name} ${it.zh_desc} ${it.summary}`.toLowerCase().includes(ql))
+        (it) => (pluginScope === 'all' || (pluginScope === 'installed' ? it.installed : pluginScope === 'available' ? !it.installed : it.running))
+          && (cat === 'all' || it.category === cat) && (!ql || `${it.name} ${it.zh_name} ${it.zh_desc} ${it.summary}`.toLowerCase().includes(ql))
       );
       if (list.length) {
         mainHost.appendChild(h('div', { class: 'store-grid store-grid-3x3' }, ...list.map(cardItem)));
@@ -1802,37 +1771,31 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
     });
   }
 
+  const repoHost = url => {
+    try {
+      const parsed = new URL(url);
+      if (['https:', 'http:'].includes(parsed.protocol)) return parsed.host;
+    } catch {}
+    return '地址已隐藏';
+  };
   const repoDisplayList = repos.length
     ? repos.slice(0, 4).map((url, idx) =>
         h(
           'div',
           { class: 'metric-cell' },
           hd(h('span', { class: 't-caption t-muted' }, idx === 0 ? '主软件源仓库' : `扩展软件源 #${idx + 1}`), dot('ok')),
-          h('span', { class: 't-micro mono t-muted store-brk' }, url)
+          h('span', { class: 't-micro mono t-muted store-brk' }, repoHost(url))
         )
       )
-    : [
-        h(
-          'div',
-          { class: 'metric-cell' },
-          hd(h('span', { class: 't-caption t-muted' }, '官方主软件源 (OpenWrt 25.12 aarch64)'), dot('ok')),
-          h('span', { class: 't-micro mono t-muted store-brk' }, 'aarch64_cortex-a53 标准 APK 签名仓库已就绪')
-        ),
-        h(
-          'div',
-          { class: 'metric-cell' },
-          hd(h('span', { class: 't-caption t-muted' }, '第三方扩展源与离线包支持'), dot('info')),
-          h('span', { class: 't-micro t-muted store-brk' }, '支持通过「自定义软件源」添加社区源或直接拖拽 .apk 离线包安装')
-        ),
-      ];
+    : [h('span', { class: 'hint' }, '暂无软件源记录')];
 
   const restoreBanner =
     pkgRestore && pkgRestore.has_warnings && !pkgRestore.dismissed
       ? alrt(
           'warn',
-          '固件升级后部分自装插件待恢复',
+          '升级恢复有异常',
           hd(
-            h('span', null, pkgRestore.reason || '检测到跨版本升级后存在尚未自动还原的扩展包，点击右侧按钮可在后台重新拉取恢复。'),
+            h('span', null, '请在恢复明细中核对未恢复的项目。'),
             row(
               6,
               dBtn('立即重试恢复', 'btn-sm btn-primary', (e) => pkgOp(e.currentTarget, 'retry_restore', '', '已触发后台插件自动恢复')),
@@ -1848,6 +1811,13 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
   renderCatBar();
   paintMain();
 
+  const localCard = renderCard(
+      hd(
+        row(8, h('h3', null, '本地手动安装与自定义软件源'), bdg('muted', data.compatible || '架构待确认')),
+        h('span', { class: 'hint mono' }, `检测到 ${repos.length} 组软件源`)
+      ),
+      stk(12, apkFileIn, apkStatusHost, dropzone, h('div', { class: 'grid-2' }, ...repoDisplayList))
+    );
   const root = stk(
     16,
     renderCard(
@@ -1863,6 +1833,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
         12,
         locked ? alrt('info', '只读回放模式', '当前处于回放查看模式，已锁定安装、配置与卸载操作。') : null,
         restoreBanner,
+        restoreDetails(ctx, locked),
         cfgErr ? alrt('warn', '部分插件运行状态读取异常', stk(8, h('span', null, cfgErr), btn('重新检测', 'btn-sm', reload))) : null,
         hd(topTabs.el, h('div', { class: 'store-search-row', style: { flex: '1 1 240px', maxWidth: '420px' } }, qIn, sBtn)),
         cmdHost,
@@ -1870,13 +1841,7 @@ export async function renderAppStoreTab(ctx, reload, stateRef = {}, helpers = {}
         mainHost
       )
     ),
-    renderCard(
-      hd(
-        row(8, h('h3', null, '本地手动安装与自定义软件源'), bdg('muted', data.compatible || 'aarch64_cortex-a53')),
-        h('span', { class: 'hint mono' }, `已配置 ${repos.length || 1} 组软件源`)
-      ),
-      stk(12, apkFileIn, apkStatusHost, dropzone, h('div', { class: 'grid-2' }, ...repoDisplayList))
-    )
+    localCard
   );
 
   root._sseBusy = () => busyOps > 0 || repoLoading || Boolean(cmdHost.firstChild || cmdHost.children?.length) || Boolean(apkStatusHost.firstChild || apkStatusHost.children?.length);

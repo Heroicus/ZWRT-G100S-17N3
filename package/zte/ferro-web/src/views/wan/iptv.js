@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.3 IPTV Dedicated Network & Multicast Console — Full Flat Dual-Panel Layout
+// FerroOS 6.1.0 IPTV Dedicated Network & Multicast Console — Full Flat Dual-Panel Layout
 
 import {
   h, isUserBusyIn, renderAlert, renderBadge, renderButton, renderCard, renderField, renderSelect, renderSwitchRow,
@@ -64,10 +64,10 @@ function genLaaMac() {
 }
 
 export async function renderIptvTab(ctx) {
-  const wrap = h('div', { class: 'stack' });
+  const wrap = h('div', { class: 'stack iptv-desk' });
   const dis = ctx.api.isReplayMode();
   let localDirty = false;
-  let busyOps = 0;
+  let busyOps = 0, revision = 0, renderId = 0;
   wrap._sseBusy = () => localDirty || busyOps > 0;
 
   let unsubSse = null;
@@ -90,7 +90,10 @@ export async function renderIptvTab(ctx) {
   };
 
   async function paint() {
+    const requested = ++renderId, snapshot = revision;
     const [iptvRes, modeRes] = await Promise.allSettled([ctx.api.get('/api/wan/iptv'), ctx.api.get('/api/wan/mode')]);
+    // A late refresh must not replace edits made while the requests ran.
+    if (requested !== renderId || snapshot !== revision) return;
     if (iptvRes.status === 'rejected') {
       localDirty = false;
       clearEl(wrap);
@@ -102,6 +105,14 @@ export async function renderIptvTab(ctx) {
     localDirty = false;
     clearEl(wrap);
 
+    const draftBadge = h('span', { class: 'hint', role: 'status' }, dis ? '只读回放已锁定' : '修改后需保存');
+    const changed = () => {
+      if (dis) return;
+      localDirty = true;
+      revision++;
+      draftBadge.textContent = '有未保存更改';
+      draftBadge.className = 'badge badge-warn';
+    };
     const rawP = String(iptv.preset || iptv.mode || 'ipoe_bridge');
     const initMode = MODES.some(([k]) => k === rawP) ? rawP : 'ipoe_route';
     const initBridgeIpoe = Boolean(iptv.bridge_router_ipoe);
@@ -207,7 +218,7 @@ export async function renderIptvTab(ctx) {
       renderField('专网认证方式', authSel),
       boxNone, boxAscii, boxHex, boxAuth, boxPppoe, boxStatic,
       renderField('克隆机顶盒 MAC / 专网独立 MAC', h('div', { class: 'input-action-row' }, laaIn,
-        renderButton('随机生成', 'btn-sm', () => { laaIn.value = genLaaMac(); localDirty = true; }, { disabled: dis })), '部分地区专网绑定机顶盒背面 MAC，留空则自动派生独立地址防主线冲突'));
+        renderButton('随机生成', 'btn-sm', () => { laaIn.value = genLaaMac(); changed(); }, { disabled: dis })), '部分地区专网绑定机顶盒背面 MAC，留空则自动派生独立地址防主线冲突'));
 
     const hostnameIn = mkIn(iptv.hostname || '', '留空不发送主机名', dis);
     const clientidIn = mkIn(iptv.clientid || '', '如 01aabbccddeeff', dis);
@@ -254,7 +265,7 @@ export async function renderIptvTab(ctx) {
     function drawPipeline() {
       clearEl(pipeHost);
       const on = Boolean(enChk.checked);
-      const v = String(vidIn.value || iptv.vlan_id || 45).trim();
+      const v = String(vidIn.value || '').trim();
       const mv = String(mvidIn.value || '').trim();
       const m = modeSel.value;
       const needDial = m !== 'ipoe_bridge' || bridgeIpoeChk.checked;
@@ -269,11 +280,11 @@ export async function renderIptvTab(ctx) {
         [vlanPrioIn.value.trim() && `业务优先级 ${vlanPrioIn.value.trim()}`, mcastPrioIn.value.trim() && `组播优先级 ${mcastPrioIn.value.trim()}`].filter(Boolean).join(' · ') || '802.1Q 专网隔离接入', 'info'));
       pipeHost.appendChild(arrow());
       pipeHost.appendChild(node('2. 专网接入方式', MODE_SHORT[m] || m, needDial ? (AUTH_SHORT[authSel.value] || authSel.value) : '二层透明直通',
-        routerDialActive && iptv.ipoe_ip ? `专网地址 ${iptv.ipoe_ip}` : (needDial ? '由主网关完成专网认证' : '由电视机顶盒直接拨号'), routerDialActive && iptv.ipoe_up ? 'ok' : 'info'));
+        needDial ? '由主网关完成专网认证' : '由电视机顶盒直接拨号', 'info'));
       pipeHost.appendChild(arrow());
-      pipeHost.appendChild(node('3. 机顶盒与内网分发', bound.length ? `已绑定 ${bound.length} 个网口` : '全屋无线 / 单线共享',
+      pipeHost.appendChild(node('3. 机顶盒与内网分发', bound.length ? `选中 ${bound.length} 个网口` : '全屋无线 / 单线共享',
         bound.length ? bound.map((x) => x.toUpperCase()).join(' · ') : (proxies.length ? proxies.join(' / ') : '未绑定专口'),
-        proxies.length ? `已开启：${proxies.join(' · ')}` : '仅直连机顶盒转发', bound.length || proxies.length ? 'ok' : 'warn'));
+        proxies.length ? `选择：${proxies.join(' · ')}` : '仅直连机顶盒转发', bound.length || proxies.length ? 'ok' : 'warn'));
     }
 
     function drawPorts() {
@@ -293,7 +304,7 @@ export async function renderIptvTab(ctx) {
             if (selPorts.has(p)) selPorts.delete(p);
             else if (selPorts.size + 1 >= usable) { ctx.store.toast('安全保护：至少须保留 1 个局域网管理网口', 'warn'); return; }
             else selPorts.add(p);
-            localDirty = true;
+            changed();
             drawPorts();
             drawPipeline();
           },
@@ -325,7 +336,7 @@ export async function renderIptvTab(ctx) {
             const c = avail.find((p) => p !== brPort && p !== 'lan1') || avail.find((p) => p !== brPort);
             if (c && avail.filter((p) => p !== brPort).length > 1) selPorts.add(c);
           }
-          localDirty = true;
+          changed();
           presetHint.textContent = `已载入「${sp.label}」预设（${sp.desc}），核对后请点击保存`;
           drawPorts(); syncPills(); syncDialUi(); drawPipeline();
         },
@@ -345,15 +356,17 @@ export async function renderIptvTab(ctx) {
     const saveBtn = h('button', { type: 'submit', class: 'btn btn-primary', disabled: dis }, '保存并应用专网配置');
     const renewBtn = routerDialActive ? renderButton('重新建立专网连接', '', async () => {
       clearEl(errHost);
+      const started = revision;
       renewBtn.disabled = true;
       renewBtn.textContent = '重连中…';
       busyOps += 1;
       try {
         const res = await ctx.api.post('/api/wan/iptv', { action: 'renew' }, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
         if (res?.ok === false) throw new Error(res.message || res.error || '重新拨号失败');
-        localDirty = false;
         ctx.store.toast(res?.message || '已触发 IPTV 专网重新连接', 'ok');
-        await paint();
+        if (!localDirty && started === revision) await paint();
+        renewBtn.disabled = dis;
+        renewBtn.textContent = '重新建立专网连接';
       } catch (err) {
         errHost.appendChild(renderErrorBox('重新连接失败', err));
         renewBtn.disabled = dis;
@@ -364,15 +377,21 @@ export async function renderIptvTab(ctx) {
     }, { disabled: dis }) : null;
 
     const topHeroCard = renderCard(
-      mkHead('IPTV 电视专网与组播流媒体', renderBadge(iptv.enabled ? 'ok' : 'muted', iptv.enabled ? `已启用 · VLAN ${iptv.vlan_id || 45}` : '未启用', Boolean(iptv.enabled)),
-        h('div', { class: 'row', style: { gap: '8px' } }, renewBtn, saveBtn)),
+      mkHead('IPTV 电视专网与组播流媒体', renderBadge(iptv.enabled ? 'ok' : 'muted', iptv.enabled ? `已启用 · VLAN ${iptv.vlan_id || '--'}` : '未启用', Boolean(iptv.enabled)),
+        h('div', { class: 'row', style: { gap: '8px' } }, mkDialBadge(), renewBtn)),
       h('div', { class: 'stack' },
-        errHost,
-        pipeHost,
+        h('div', { class: 'row iptv-applied' },
+          h('strong', { class: 't-sub' }, '已保存设置'),
+          routerDialActive && Number(iptv.opt121_routes || 0) > 0
+            ? renderBadge('info', `已同步专网路由 ${Number(iptv.opt121_routes)} 条`) : null,
+          renderBadge(iptv.msd_enabled ? 'info' : 'muted', iptv.msd_enabled ? '组播转单播已启用' : '组播转单播未启用'),
+          renderBadge(iptv.omcproxy_enabled ? 'info' : 'muted', iptv.omcproxy_enabled ? '组播代理已启用' : '组播代理未启用')),
+        renderSwitchRow('启用 IPTV 电视专网通道', '开启后建立独立光路电视通道，关闭后所有机顶盒网口自动恢复为普通局域网口', enChk),
         h('div', { class: 'scenario-bar' },
           h('div', { class: 'stack wan-tight-stack' }, h('strong', { class: 'sub-head' }, '运营商快捷预设'), presetHint),
           h('div', { class: 'scenario-pills' }, ...pills.map((x) => x.btn))),
-        renderSwitchRow('启用 IPTV 电视专网通道', '开启后建立独立光路电视通道，关闭后所有机顶盒网口自动恢复为普通局域网口', enChk))
+        h('div', { class: 'spread' }, h('strong', { class: 't-sub' }, '配置预览'), draftBadge),
+        pipeHost)
     );
 
     const leftTopoCard = renderCard(
@@ -388,7 +407,7 @@ export async function renderIptvTab(ctx) {
     );
 
     const rightMcastCard = renderCard(
-      mkHead('内网组播服务与 DHCP / 优先级', renderBadge('ok', '全平铺配置')),
+      mkHead('内网组播服务与 DHCP / 优先级', renderBadge('muted', '内网分发')),
       h('div', { class: 'stack' },
         renderSwitchRow('IGMP 组播侦听优化', '仅向正在播放直播的终端端口转发组播流，防止无线空口拥塞', igmpChk),
         renderSwitchRow('组播转 HTTP 单播服务', '将运营商组播直播流转换为 HTTP 单播流，供手机、平板与电脑流畅观看', msdChk),
@@ -403,22 +422,13 @@ export async function renderIptvTab(ctx) {
           renderSwitchRow('按专网 MAC 自动生成 Option 61', '动态派生机顶盒客户端标识', clientidCloneChk),
           renderSwitchRow('严格按请求参数列表获取', '不附加系统默认 DHCP 请求项', strictReqoptsChk),
           renderSwitchRow('同步专网静态路由 (Option 121)', '自动将运营商下发的点播专网路由注入主路由表', syncOpt121Chk)),
-        renderField('附加 DHCP 发送选项 (sendopts)', sendoptsIn, '多个选项用逗号或换行分隔，如 0x37:0103060f')),
-      h('div', { class: 'spread' },
-        h('div', { class: 'row', style: { gap: '8px', flexWrap: 'wrap' } },
-          mkDialBadge(),
-          routerDialActive && Number(iptv.opt121_routes || 0) > 0
-            ? renderBadge('info', `已同步专网路由 ${Number(iptv.opt121_routes)} 条`)
-            : null,
-          renderBadge(iptv.msd_enabled ? 'ok' : 'muted', iptv.msd_enabled ? '组播转单播运行中' : '组播转单播未启用'),
-          renderBadge(iptv.omcproxy_enabled ? 'ok' : 'muted', iptv.omcproxy_enabled ? '组播代理运行中' : '组播代理未启用')),
-        h('span', { class: 'hint' }, dis ? '只读回放已锁定' : '全部参数支持一键保存生效'))
+        renderField('附加 DHCP 发送选项 (sendopts)', sendoptsIn, '多个选项用逗号或换行分隔，如 0x37:0103060f'))
     );
 
     const form = h('form', {
       class: 'stack',
-      onInput: () => { localDirty = true; },
-      onChange: () => { localDirty = true; },
+      onInput: () => { changed(); },
+      onChange: () => { changed(); },
       onSubmit: async (ev) => {
         ev.preventDefault(); clearEl(errHost);
         const enabled = Boolean(enChk.checked), mode = modeSel.value;
@@ -509,24 +519,31 @@ export async function renderIptvTab(ctx) {
         if (pppoePass.clearChk.checked) payload.clear_pppoe_password = true;
         else if (pppoePass.input.value) payload.pppoe_password = pppoePass.input.value;
 
+        const submitted = revision;
         saveBtn.disabled = true; saveBtn.textContent = '应用中…';
         busyOps += 1;
         try {
           const res = await ctx.api.post('/api/wan/iptv', payload, { timeoutMs: WAN_WRITE_TIMEOUT_MS });
           if (res?.ok === false) throw new Error(res.message || res.error || '应用失败');
+          if (submitted !== revision) {
+            ctx.store.toast('已提交上一版配置，新更改尚未保存', 'warn');
+            return;
+          }
           localDirty = false;
           ctx.store.toast(res?.message || (enabled ? 'IPTV 专网配置已保存并生效' : 'IPTV 专网已关闭'), 'ok');
           await paint();
         } catch (err) {
           errHost.appendChild(renderErrorBox('保存 IPTV 失败', err));
-          saveBtn.disabled = dis; saveBtn.textContent = '保存并应用专网配置';
         } finally {
+          saveBtn.disabled = dis; saveBtn.textContent = '保存并应用专网配置';
           busyOps = Math.max(0, busyOps - 1);
         }
       },
     },
     topHeroCard,
-    h('div', { class: 'dual-panel-grid' }, leftTopoCard, rightMcastCard));
+    h('div', { class: 'dual-panel-grid' }, leftTopoCard, rightMcastCard),
+    errHost,
+    h('div', { class: 'iptv-save-row' }, saveBtn));
 
     wrap.appendChild(form);
   }

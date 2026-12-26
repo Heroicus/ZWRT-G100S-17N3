@@ -23,6 +23,10 @@ Usage:
   npu-qos schedule IFACE STRICT_QUEUE|none W0 W1 W2 W3 W4 W5 W6 W7
   npu-qos clear-scheduler IFACE
   npu-qos tun [CMD...]
+  npu-qos flow add FWD_SPEC REV_SPEC [LEASE_MS]
+  npu-qos flow del|get HANDLE
+  npu-qos flow refresh HANDLE [LEASE_MS]
+  npu-qos flow flush
 ";
 
 /// Parses strict boolean flag value (`1|true|on|Y|y` vs `0|false|off|N|n`).
@@ -365,6 +369,10 @@ pub fn run_npu_qos(
 
     if cmd == "tun" {
         return cmd_tun(args, ctl, stdout, stderr);
+    }
+
+    if cmd == "flow" {
+        return crate::npu_flow::run_npu_flow(&args[2..], ctl, stdout, stderr);
     }
 
     let mut req = zte_npu_qos_op_req {

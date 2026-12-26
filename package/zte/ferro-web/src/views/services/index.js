@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.0.3 Intranet Services — Symmetrical Navigation, Zero Collapsibles, Strict Table Alignment
+// FerroOS 6.1.0 Intranet Services — Symmetrical Navigation, Zero Collapsibles, Strict Table Alignment
 
 import {
   fmtBytes, fmtDuration, fmtTimestamp, h, copyText, clearEl,
@@ -136,7 +136,29 @@ const busy = (c, fn, dis) => async (ev) => {
   try { await fn(b); } catch (e) { msg(c, eTxt(e), 'danger'); if (b) b.disabled = isRep(c) || Boolean(dis?.()); }
 };
 
-const subHeaderBar = (title, subtitle, tabBar) => h('div', { class: 'card', style: { padding: '10px 14px' } },
+// Local inspection only: filter the existing rows without reconstructing
+// controls or touching the service configuration.
+function findRecords(view, label, state, key) {
+  const rows = [...(view.querySelectorAll?.('tbody > tr, article.svc-card') || [])];
+  if (!rows.length) return view;
+  const query = inp(state[key] || '', label, { type: 'search', 'aria-label': label }, 'input filter-input');
+  const count = mn('');
+  const filter = () => {
+    const q = lo(query.value);
+    state[key] = query.value;
+    let hits = 0;
+    for (const row of rows) {
+      row.hidden = Boolean(q && !lo(row.textContent).includes(q));
+      if (!row.hidden) hits++;
+    }
+    count.textContent = hits ? `${hits} / ${rows.length}` : '没有匹配记录';
+  };
+  on(query, 'input', filter);
+  filter();
+  return st(el('div', 'svc-query', query, count), view);
+}
+
+const subHeaderBar = (title, subtitle, tabBar) => h('div', { class: 'svc-page-nav' },
   h('div', { class: 'spread', style: { gap: '10px', flexWrap: 'wrap' } },
     h('div', null,
       h('strong', { class: 't-sub' }, title),
@@ -193,11 +215,98 @@ async function upBin(c, u, f, ms = 60000) {
 // ============================================================================
 // 1. DHCP 地址分配、静态绑定与局域网邻居
 // ============================================================================
+// Use the DHCP record, never the client IP alone, to identify an edit.
+// A device may be the second MAC of a shared reservation.
+function staticBindings(c, data, onDone) {
+  const records = arr(data.static_leases), leases = arr(data.leases);
+  const normalize = mac => up(mac).replace(/-/g, ':');
+  const byMac = new Map();
+  for (const record of records) {
+    for (const mac of new Set(getMacs(record).map(normalize))) {
+      if (!byMac.has(mac)) byMac.set(mac, []);
+      byMac.get(mac).push(record);
+    }
+  }
+  const matches = mac => byMac.get(normalize(mac)) || [];
+  const host = device => tr(device?.dhcp_hostname || device?.raw_hostname || device?.hostname)
+    .replace(/[^a-zA-Z0-9-]+/g, '-').slice(0, 63).replace(/^-+|-+$/g, '');
+
+  function removeButton(record, label = '删除') {
+    const macs = getMacs(record);
+    const body = { action: 'delete_static', id: record.id || '', mac: macs[0] || '', ip: record.ip, name: record.name };
+    const target = [record.name, record.ip].filter(Boolean).join(' · ');
+    const scope = macs.length > 1 ? '此操作会解除同一记录下全部网卡的绑定：' + macs.join('、') : '';
+    return delB(c, target, API.dhcp, body, onDone, {
+      lb: label, t: '确认解除静态绑定', m: `确定解除「${target}」的静态绑定吗？${scope}`,
+      okL: '确认解绑', ok: '静态绑定已解除',
+    });
+  }
+
+  function open(record = null, device = null, draft = null) {
+    if (!gW(c)) return;
+    const macs = getMacs(record);
+    const oldMac = normalize(device?.mac || macs[0]);
+    const baseline = JSON.stringify([oldMac, record?.id, record?.ip, record?.name, record?.hostid]);
+    const pending = draft?.lease;
+    const saved = pending?.baseline === baseline ? pending : null;
+    const fallback = isV4(device?.ip) ? device.ip : '';
+    const nameIn = inp(saved?.name ?? record?.name ?? host(device), 'home-nas');
+    const macIn = inp(oldMac, 'AA:BB:CC:DD:EE:FF', { disabled: Boolean(device) });
+    const ipIn = inp(saved?.ip ?? record?.ip ?? fallback, `${pfx(data.lan_ip)}.50`);
+    const suffixIn = inp(saved?.hostid ?? record?.hostid ?? '', '选填十六进制后缀');
+    if (draft) {
+      const remember = () => {
+        draft.lease = { baseline, name: nameIn.value, ip: ipIn.value, hostid: suffixIn.value };
+      };
+      for (const field of [nameIn, ipIn, suffixIn]) on(field, 'input', remember);
+    }
+    const save = mSave(c, record ? '保存修改' : '添加绑定', () => {
+      if (save.disabled || !gW(c)) return;
+      const mac = device ? oldMac : normalize(macIn.value);
+      const ip = tr(ipIn.value), hostid = tr(suffixIn.value), name = tr(nameIn.value) || `host-${ip.split('.').pop() || '1'}`;
+      if (!isMac(mac) || !isV4(ip) || !isHost(name) || (hostid && !/^[0-9a-fA-F]{1,16}$/.test(hostid))) {
+        return msg(c, '主机名、MAC 或 IP 地址格式无效', 'warn');
+      }
+      if (matches(mac).some(r => r !== record || mac !== oldMac)) return msg(c, '该 MAC 已存在静态绑定', 'warn');
+      if (records.some(r => r !== record && tr(r.ip) === ip)) return msg(c, '该 IP 已被其他静态绑定占用', 'warn');
+      const body = { action: record ? 'edit_static' : 'add_static', name, mac, old_mac: oldMac || mac, ip, hostid };
+      if (record?.id) body.id = record.id;
+      if (record?.hostid && !hostid) body.clear_hostid = true;
+      return { u: API.dhcp, b: body, ok: `固定 IP 绑定 ${ip} 已保存` };
+    }, onDone);
+    const suggestions = !record && !device ? pills(leases.slice(0, 8).map(l => [`${l.hostname || l.ip} (${l.ip})`, l]),
+      l => { nameIn.value = host(l); macIn.value = normalize(l.mac); ipIn.value = l.ip || ''; }) : null;
+    modal(c, record ? `编辑静态绑定 — ${record.name || record.ip}` : '新增静态 IP 绑定', st(
+      suggestions,
+      pending && !saved ? al('warn', '绑定记录已变更', '已读取当前配置，请重新核对后再保存。') : null,
+      macs.length > 1 ? al('info', '多网卡绑定记录', `名称和 IP 对以下网卡共同生效：${macs.join('、')}`) : null,
+      gr(fi('设备主机名', nameIn), fi('终端 MAC 地址', macIn), fi('固定 IPv4 地址', ipIn), fi('IPv6 接口后缀', suffixIn))
+    ), mf(c, record && device ? removeButton(record, '解绑') : null, save));
+  }
+
+  function forDevice(device, draft) {
+    const mac = normalize(device.mac);
+    if (!isMac(mac)) return msg(c, '缺少有效终端 MAC', 'warn');
+    const hits = matches(mac);
+    if (hits.length > 1) return msg(c, '该终端关联多条绑定，请在 DHCP 静态绑定列表中核对。', 'warn');
+    if (!hits.length && device.static_bound) return msg(c, '绑定状态已变化，请刷新终端列表后重试。', 'warn');
+    open(hits[0], device, draft);
+  }
+  return { open, forDevice, removeButton, find: mac => matches(mac)[0] };
+}
+
+export async function openClientBinding(c, device, { draft, onDone, active }) {
+  if (!gW(c) || !active()) return;
+  const data = await c.api.get(API.dhcp, { noCache: true });
+  if (!active() || !gW(c)) return;
+  if (!Array.isArray(data?.static_leases)) return msg(c, '未读取到静态绑定列表，请稍后重试。', 'warn');
+  staticBindings(c, data, onDone).forDevice(device, draft);
+}
+
 async function renderDhcp(c, rel, vs) {
   const d = await c.api.get(API.dhcp), pools = arr(d.pools), leases = arr(d.leases), statics = arr(d.static_leases), neighs = arr(d.neighbors);
   const lanIp = isV4(d.lan_ip) ? d.lan_ip : '192.168.10.1', pf = pfx(lanIp);
-  const byMac = new Map(), byIp = new Map();
-  for (const s of statics) { for (const m of getMacs(s)) byMac.set(lo(m), s); if (s.ip) byIp.set(tr(s.ip), s); }
+  const bindings = staticBindings(c, d, rel);
   const pFl = (r) => (Array.isArray(r) ? r : tr(r).split(/[\s,]+/)).map(tr).filter(Boolean);
   const isWan = (p) => /^wan/i.test(tr(p?.interface || p?.name));
   const pV6 = (p) => ({ w: isWan(p) && Boolean(p.ignore), v6: p.dhcpv6 || 'disabled', ra: p.ra || 'disabled', ndp: p.ndp || 'disabled' });
@@ -233,36 +342,7 @@ async function renderDhcp(c, rel, vs) {
     ), mf(c, sv));
   }
 
-  function openStatic(ex = null) {
-    if (!gW(c)) return;
-    const ed = Boolean(ex), macs = getMacs(ex);
-    const nI = inp(ex?.name || '', 'home-nas'), mI = inp(macs[0] || ex?.mac || '', 'AA:BB:CC:DD:EE:FF'), ipI = inp(ex?.ip || '', `${pf}.50`), hI = inp(ex?.hostid || '', '选填十六进制后缀');
-    const sv = mSave(c, ed ? '保存修改' : '添加绑定', () => {
-      const mac = up(mI.value).replace(/-/g, ':'), ip = tr(ipI.value), hostid = tr(hI.value), name = tr(nI.value) || `host-${ip.split('.').pop() || '1'}`;
-      if (!isMac(mac) || !isV4(ip) || !isHost(name) || (hostid && !/^[0-9a-fA-F]{1,16}$/.test(hostid))) { msg(c, '主机名、MAC 或 IP 地址格式无效', 'warn'); return null; }
-      const oldL = lo(macs[0] || ex?.mac), mh = byMac.get(lo(mac)), ih = byIp.get(ip);
-      if (mh && (!ed || lo(mac) !== oldL)) { msg(c, `MAC ${mac} 已绑定至 ${mh.ip}`, 'warn'); return null; }
-      if (ih && (!ed || (ex?.ip !== ip && ih.id !== ex?.id))) { msg(c, `IP ${ip} 已被其他静态绑定占用`, 'warn'); return null; }
-      const b = { action: ed ? 'edit_static' : 'add_static', name, mac, old_mac: ed ? (macs[0] || ex?.mac || mac) : mac, ip, hostid };
-      if (ed && ex?.id) b.id = ex.id;
-      if (ed && ex?.hostid && !hostid) b.clear_hostid = true;
-      return { u: API.dhcp, b, ok: `固定 IP 绑定 ${ip} 已保存` };
-    }, rel);
-    modal(c, ed ? `编辑静态绑定 — ${ex.name || ex.ip}` : '新增静态 IP 绑定', st(
-      !ed ? pills(leases.slice(0, 8).map((l) => [`${l.hostname || l.ip} (${l.ip})`, l]), (l) => { nI.value = tr(l.hostname).replace(/[^a-zA-Z0-9-]/g, '') || `host-${tr(l.ip).split('.').pop() || '1'}`; mI.value = up(l.mac); ipI.value = l.ip || ''; }) : null,
-      macs.length > 1 ? al('info', '多网卡绑定记录', `原记录包含 ${macs.join(', ')}，保存后将更新为主 MAC。`) : null,
-      gr(fi('设备主机名', nI), fi('终端 MAC 地址', mI), fi('固定 IPv4 地址', ipI), fi('IPv6 接口后缀', hI))
-    ), mf(c, sv));
-  }
-
-  const qPin = (l) => busy(c, async () => {
-    const ip = tr(l.ip), mac = up(l.mac), hit = byIp.get(ip);
-    if (hit && !getMacs(hit).includes(mac)) return msg(c, `IP ${ip} 已被占用`, 'warn');
-    const cn = tr(l.hostname).replace(/[^a-zA-Z0-9-]/g, '');
-    await post(c, API.dhcp, { action: 'add_static', name: isHost(cn) ? cn : `host-${ip.split('.').pop() || 'dev'}`, mac, ip }, { ok: `已固定分配 ${ip}`, rel });
-  });
-
-  const lanP = pools.find((p) => lo(p.interface || p.name) === 'lan') || pools[0];
+  const lanP = pools.find((p) => lo(p.interface || p.name) === 'lan');
   if (!['leases', 'static', 'neighbors'].includes(vs.dTab)) vs.dTab = 'leases';
   let famF = vs.nFam || 'all';
   const qI = inp(vs.dQ || '', '搜索设备名称、IP 或 MAC…', { type: 'search' }, 'input filter-input'), tH = h('div'), nH = h('div'), tbH = h('div');
@@ -285,7 +365,7 @@ async function renderDhcp(c, rel, vs) {
         ['ip', '分配 IPv4', 1],
         ['mac', 'MAC 地址', 1, (r) => up(r.mac) || '--'],
         ['expiry', '剩余租期', 1, (r) => fmtRem(r.expiry)],
-        ['_ops', '操作', 2, (r) => { const b = byMac.get(lo(r.mac)); return re(b ? (b.ip && b.ip !== r.ip ? bg('warn', `下次续租 → ${b.ip}`) : bg('ok', '已固定 IP')) : actBtn(c, '设为固定 IP', qPin(r))); }],
+        ['_ops', '操作', 2, (r) => { const b = bindings.find(r.mac); return re(b ? (b.ip && b.ip !== r.ip ? bg('warn', `下次续租 → ${b.ip}`) : bg('ok', '已固定 IP')) : actBtn(c, '设为固定 IP', () => bindings.forDevice(r))); }],
       ], q ? leases.filter((l) => lo(`${l.hostname || ''} ${l.ip || ''} ${l.mac || ''}`).includes(q)) : leases, '当前暂无活跃 DHCP 租约'));
     } else if (tab === 'static') {
       tbH.appendChild(tbl([
@@ -293,7 +373,7 @@ async function renderDhcp(c, rel, vs) {
         ['mac', '绑定 MAC 地址', 1, (r) => getMacs(r).join(', ') || '--'],
         ['ip', '固定 IPv4', 1],
         ['hostid', 'IPv6 后缀', 1, (r) => r.hostid || '--'],
-        ['_ops', '操作', 2, (r) => re(actBtn(c, '编辑', () => openStatic(r)), delB(c, r.name || r.ip, API.dhcp, { action: 'delete_static', id: r.id || '', mac: r.mac, ip: r.ip, name: r.name }, rel))],
+        ['_ops', '操作', 2, (r) => re(actBtn(c, '编辑', () => bindings.open(r)), bindings.removeButton(r))],
       ], q ? statics.filter((s) => lo(`${s.name || ''} ${s.ip || ''} ${getMacs(s).join(' ')} ${s.hostid || ''}`).includes(q)) : statics, '暂无静态 IP 绑定，点击右上角「+ 新增静态绑定」固定常用设备地址'));
     } else {
       tbH.appendChild(tbl([
@@ -309,12 +389,11 @@ async function renderDhcp(c, rel, vs) {
 
   const lanTile = h('div', { class: 'stat-tile stat-info' },
     h('div', { class: 'stat-label' }, '局域网分配范围'),
-    h('div', { class: 'svc-kpi-val-compact mono' }, lanP ? poolRng(lanIp, lanP.start, lanP.limit) : `${pf}.100 – ${pf}.249`),
+    h('div', { class: 'svc-kpi-val-compact mono' }, lanP?.ignore ? '未启用分配' : isV4(d.lan_ip) && lanP?.start != null && lanP?.limit != null ? poolRng(lanIp, lanP.start, lanP.limit) : '--'),
     h('div', { class: 'stat-sub' }, `当前活跃租约 ${leases.length} 台`));
 
-  return st(
-    el('div', 'svc-kpi-grid', lanTile, tile('静态 IP 绑定', String(statics.length), '固定分配预留设备', 'ok'), tile('局域网发现邻居', String(neighs.length), 'IPv4 ARP 与 IPv6 NDP', 'neutral')),
-    card('DHCP 地址池配置', bg('muted', `${pools.length} 个接口`), null, tbl([
+  const allocation = card('地址租约、固定绑定与邻居表', null, actBtn(c, '+ 新增静态绑定', () => bindings.open(), { cls: PRI }), el('div', 'spread', tH, qI), nH, tbH);
+  const poolCard = card('DHCP 地址池配置', bg('muted', `${pools.length} 个接口`), null, tbl([
       ['interface', '网络接口', (r) => mn(r.interface || r.name, 1)],
       ['start', 'IPv4 地址段', 1, (r) => r.ignore ? '未启用分配' : `从 .${r.start ?? 100} 起 · 容量 ${r.limit ?? 150} 台`],
       ['leasetime', '默认租期', 1, (r) => r.ignore ? '--' : (r.leasetime || '12h')],
@@ -325,21 +404,26 @@ async function renderDhcp(c, rel, vs) {
       }],
       ['ignore', '状态', (r) => onBg(!r.ignore)],
       ['_ops', '操作', 2, (r) => re(actBtn(c, '配置', () => openPool(r)))],
-    ], pools)),
-    card('地址租约、固定绑定与邻居表', null, actBtn(c, '+ 新增静态绑定', () => openStatic(null), { cls: PRI }), el('div', 'spread', tH, qI), nH, tbH)
-  );
+    ], pools));
+  return st(
+    el('div', 'svc-kpi-grid', lanTile, tile('静态 IP 绑定', String(statics.length), '固定分配预留设备', 'ok'), tile('局域网发现邻居', String(neighs.length), 'IPv4 ARP 与 IPv6 NDP', 'neutral')),
+    allocation, poolCard);
 }
 
 // ============================================================================
 // 2. DNS 上游解析策略与本地 Hosts 域名映射
 // ============================================================================
-async function renderDns(c, rel) {
+async function renderDns(c, rel, vs) {
   const d = await c.api.get(API.dns);
   let hosts = [...arr(d.hosts || d.custom_hosts || d.domains)], srvs = [...arr(d.servers)], dnsDirty = false;
   const csI = num(d.cachesize ?? 1500, 0, 50000), nrC = chk(asB(d.noresolv)), rbC = chk(d.rebind_protection !== false);
   const newI = inp('', '输入上游 DNS（如 223.5.5.5 或 1.1.1.1#53），回车添加'), sH = rw();
 
+  const upstream = el('span', 'mono t-caption');
   function paintS() {
+    upstream.textContent = nrC.checked
+      ? (!srvs.some(s => !s.startsWith('/')) ? '缺少全局上游' : `仅自定义 · ${srvs.length} 项`)
+      : srvs.length ? `运营商 + 自定义 ${srvs.length} 项` : '运营商自动';
     clearEl(sH);
     if (!srvs.length) { sH.appendChild(mt(nrC.checked ? '已停用运营商默认 DNS，请在下方至少添加一个上游服务器。' : '当前自动使用宽带拨号下发的运营商 DNS 服务器。')); return; }
     for (const s of srvs) {
@@ -379,13 +463,13 @@ async function renderDns(c, rel) {
     },
   },
   d.managed_by ? al('info', `当前 DNS 由 ${d.managed_by} 协同接管`, '如需手动覆盖全局上游服务器，请勾选下方确认覆盖开关。') : null,
+  el('div', 'grid-2',
+    sw('停用运营商默认 DNS', '仅向您指定的自定义上游服务器发起解析', nrC),
+    sw('防 DNS 重绑定保护', '拦截外部域名恶意解析至局域网私有 IP 地址', rbC)
+  ),
   sH,
   el('div', 'svc-inline-bar', newI, actBtn(c, '+ 添加服务器', () => addS(newI.value))),
   pills(DNS_PRE.map(([l, ip]) => [`+ ${l} (${ip})`, ip]), addS, { disabled: isRep(c), 'data-mutates-hw': 'true' }),
-  el('div', 'grid-2',
-    sw('停用运营商默认 DNS', '仅向您上方指定的自定义上游服务器发起解析', nrC),
-    sw('防 DNS 重绑定保护', '拦截外部域名恶意解析至局域网私有 IP 地址', rbC)
-  ),
   gr(fi('本地 DNS 缓存容量（条）', csI, '建议 1500 ~ 10000，显著加速常用域名二次解析')),
   ovrC ? sw(`确认覆盖 ${d.managed_by} 上游策略`, '强制应用当前自定义 DNS 上游列表', ovrC) : null,
   re(svB));
@@ -406,19 +490,21 @@ async function renderDns(c, rel) {
   }
   function paintH() {
     hB.textContent = `${hosts.length} 条`; clearEl(hH);
-    hH.appendChild(tbl([
+    hH.appendChild(findRecords(tbl([
       ['domain', '域名', 1, (r) => mn(r.domain || r.name || '--', 1)],
       ['ip', '解析目标 IP', 1],
       ['_t', '记录类型', (r) => { const v = tr(r.ip).includes(':'); return bg(v ? 'info' : 'muted', v ? 'AAAA (IPv6)' : 'A (IPv4)'); }],
       ['_ops', '操作', 2, (r) => re(actBtn(c, '编辑', () => openH(r)), delB(c, r.domain || r.name, API.dns, { action: 'delete_host', id: r.id || '', domain: r.domain || r.name, ip: r.ip }, relH))],
-    ], hosts, '暂无自定义本地域名解析记录（如 nas.lan → 192.168.10.10）'));
+    ], hosts, '暂无自定义本地域名解析记录（如 nas.lan → 192.168.10.10）'), '搜索域名、地址或 A / AAAA', vs, 'hostQ'));
   }
   paintH();
 
   const node = st(
-    card('上游 DNS 服务器与安全策略', bg(srvs.length ? 'info' : 'muted', srvs.length ? `自定义 ${srvs.length} 项` : '运营商自动'), null, form),
+    card('上游 DNS 服务器与安全策略', upstream, null, form),
     card('本地域名解析 (Hosts)', hB, actBtn(c, '+ 添加域名解析', () => openH(null), { cls: PRI }), hH)
   );
+  on(form, 'input', () => { dnsDirty = true; });
+  on(form, 'change', () => { dnsDirty = true; });
   node._sseBusy = () => dnsDirty;
   return node;
 }
@@ -477,13 +563,13 @@ async function renderLan(c, rel, vs) {
     }
     const rows = vs.pGrp === 'phys' ? physPorts : vs.pGrp === 'virt' ? virtPorts : netPorts;
     clearEl(pTb);
-    pTb.appendChild(tbl([
+    pTb.appendChild(findRecords(tbl([
       ['name', '接口名称', (r) => rw(mn(r.name || '--', 1), isVirtPort(r) ? bg('muted', '虚拟') : null)],
       ['operstate', '链路状态', (r) => portStateBdg(r)],
       ['speed', '协商速率', 1, (r) => fmtPortSpeed(r)],
       ['mtu', 'MTU', 1, (r) => r.mtu || '--'],
       ['address', 'MAC 地址', 1, (r) => up(r.address) || '--'],
-    ], rows, vs.pGrp === 'virt' ? '暂无虚拟或隧道接口' : '暂无网口设备'));
+    ], rows, vs.pGrp === 'virt' ? '暂无虚拟或隧道接口' : '暂无网口设备'), '搜索接口、MAC 或链路状态', vs, 'portQ'));
   }
   if (nOk) paintPorts();
   const physUp = physPorts.filter((p) => lo(p.operstate) === 'up').length;
@@ -546,8 +632,9 @@ async function renderLan(c, rel, vs) {
       { id: 'kernel6', label: `活跃 IPv6 路由表 (${k6.length})` },
     ], vs.rFam, (id) => { vs.rFam = id; paintRt(); }));
     clearEl(rTb);
+    const routeList = (...args) => findRecords(tbl(...args), '搜索目标网段、下一跳或接口', vs, 'routeQ');
     if (vs.rFam === 'kernel4') {
-      rTb.appendChild(tbl([
+      rTb.appendChild(routeList([
         ['target', 'IPv4 目标网段', 1, (r) => { const t = r.target || r.destination || '0.0.0.0'; return t === '0.0.0.0' ? '默认出站路由 (0.0.0.0)' : t; }],
         ['gateway', '下一跳网关', 1, (r) => r.gateway && r.gateway !== '0.0.0.0' ? r.gateway : '本地直连'],
         ['netmask', '子网掩码', 1, (r) => r.netmask || r.mask || '--'],
@@ -555,7 +642,7 @@ async function renderLan(c, rel, vs) {
         ['metric', '跃点', 2, (r) => mn(String(r.metric ?? 0))],
       ], k4, '暂无活跃 IPv4 路由记录'));
     } else if (vs.rFam === 'kernel6') {
-      rTb.appendChild(tbl([
+      rTb.appendChild(routeList([
         ['target', 'IPv6 目标网段', 1, (r) => { const t = r.target || r.destination || '::/0'; return t === '::/0' ? '默认出站路由 (::/0)' : t; }],
         ['gateway', '下一跳网关', 1, (r) => r.gateway || '本地直连'],
         ['interface', '出站接口', 1],
@@ -563,7 +650,7 @@ async function renderLan(c, rel, vs) {
       ], k6, '暂无活跃 IPv6 路由记录'));
     } else {
       const v6 = vs.rFam === 'ipv6';
-      rTb.appendChild(tbl([
+      rTb.appendChild(routeList([
         ['target', '目标网段', 1, (r) => r.target || r.destination || '--'],
         ...(v6 ? [] : [['netmask', '子网掩码', 1, (r) => r.netmask || r.mask || '--']]),
         ['gateway', '下一跳网关', 1, (r) => r.gateway || '--'],
@@ -582,8 +669,8 @@ async function renderLan(c, rel, vs) {
 
   return st(
     lanCard,
-    rOk ? card('静态路由与活跃路由表', bg('muted', `静态 ${s4.length + s6.length} · 活跃 ${k4.length + k6.length}`), actBtn(c, '+ 添加静态路由', () => openRt(), { cls: PRI }), rT, rTb) : errC('路由表管理', rtV, rel),
-    nOk ? card('物理端口与虚拟网络设备', bg(physUp ? 'ok' : 'muted', `物理 ${physUp}/${physPorts.length} 在线`), pF, pTb) : errC('网口与网络设备', npV, rel)
+    nOk ? card('物理端口与虚拟网络设备', bg(physUp ? 'ok' : 'muted', `物理 ${physUp}/${physPorts.length} 在线`), pF, pTb) : errC('网口与网络设备', npV, rel),
+    rOk ? card('静态路由与活跃路由表', bg('muted', `静态 ${s4.length + s6.length} · 活跃 ${k4.length + k6.length}`), actBtn(c, '+ 添加静态路由', () => openRt(), { cls: PRI }), rT, rTb) : errC('路由表管理', rtV, rel)
   );
 }
 
@@ -592,7 +679,9 @@ async function renderLan(c, rel, vs) {
 // ============================================================================
 async function renderAccess(c, vs) {
   if (!['portal', 'pppoe'].includes(vs.aTab)) vs.aTab = 'portal';
-  const tH = h('div'), bH = st(); let gen = 0;
+  const tH = h('div'), bH = st(), drafts = new Map(); let gen = 0;
+  const edited = new WeakSet();
+  const dirty = panel => panel?.firstChild && edited.has(panel.firstChild);
   async function paint() {
     const cur = ++gen; clearEl(tH);
     c.sse?.setTopics?.([vs.aTab === 'pppoe' ? 'pppoe' : 'portal']);
@@ -604,14 +693,22 @@ async function renderAccess(c, vs) {
         { id: 'pppoe', label: 'PPPoE 拨号服务器' },
       ], vs.aTab, (id) => { if (vs.aTab !== id) { vs.aTab = id; paint(); } })
     ));
+    const ppp = vs.aTab === 'pppoe', key = vs.aTab;
     try {
-      const n = vs.aTab === 'pppoe' ? await renderPppoeServerTab(c, paint) : await renderPortalTab(c, paint);
-      if (cur === gen) { clearEl(bH); bH.appendChild(n); }
+      const n = drafts.get(key) || (ppp ? await renderPppoeServerTab(c, paint) : await renderPortalTab(c, paint));
+      if (cur !== gen) return;
+      if (!drafts.has(key)) {
+        const remember = () => { if (n.firstChild) edited.add(n.firstChild); };
+        on(n, 'input', remember); on(n, 'change', remember);
+        drafts.set(key, n);
+      }
+      for (const [k, panel] of drafts) if (k !== key && !dirty(panel)) drafts.delete(k);
+      clearEl(bH); bH.appendChild(n);
     } catch (e) { if (cur === gen) { clearEl(bH); bH.appendChild(errC(vs.aTab === 'pppoe' ? 'PPPoE 拨号服务器' : '访客认证 Portal', e, paint)); } }
   }
   await paint();
   const node = st(tH, bH);
-  node._sseBusy = () => Boolean(bH.firstChild?._sseBusy?.());
+  node._sseBusy = () => Boolean(bH.firstChild?._sseBusy?.()) || [...drafts.values()].some(dirty);
   return node;
 }
 
@@ -750,7 +847,7 @@ async function renderDdns(c, rel, vs) {
     return st(
       dOk ? card('DDNS 动态域名解析', bg('muted', `${list.length} 项`), actBtn(c, '+ 新增 DDNS', () => openDdns(null), { cls: PRI }),
         dd.installed === false ? al('warn', '未安装动态域名组件', '请先前往软件商店安装 ddns-scripts。') : null,
-        tbl([
+        findRecords(tbl([
           ['name', '配置名', (r) => mn(r.name || '--', 1)],
           ['service_name', '服务商', (r) => {
             const sn = tr(r.service_name);
@@ -761,17 +858,17 @@ async function renderDdns(c, rel, vs) {
           ['has_password', '凭据状态', (r) => bg(r.has_password ? 'info' : 'muted', r.has_password ? '已配置' : '未配置')],
           ['enabled', '状态', (r) => onBg(r.enabled)],
           ['_ops', '操作', 2, (r) => re(actBtn(c, '立即更新', busy(c, () => post(c, API.ddns, { action: 'force_update', name: r.name }, { ok: `已触发 ${r.name} 更新`, rel }))), actBtn(c, '编辑', () => openDdns(r)), delB(c, r.name, API.ddns, { action: 'delete', name: r.name }, rel))],
-        ], list, '暂无动态域名配置，支持阿里云、腾讯云 DNSPod、Cloudflare 等主流服务商')
+        ], list, '暂无动态域名配置，支持阿里云、腾讯云 DNSPod、Cloudflare 等主流服务商'), '搜索域名、配置名或服务商', vs, 'ddnsQ')
       ) : errC('DDNS 动态域名', dd, rel),
       uOk ? card('UPnP 自动端口映射', onBg(uOn, `已开启 · ${ls.length} 条活跃`, '已停用'), actBtn(c, uOn ? '停用 UPnP' : '启用 UPnP', togU, { cls: uOn ? SM : PRI, dis: upnp.installed === false }),
         upnp.installed === false ? al('warn', '未安装 UPnP 服务组件', '请先前往软件商店安装 miniupnpd。') : null,
-        tbl([
+        findRecords(tbl([
           ['proto', '协议', 1],
           ['ext_port', '外网端口', 1],
           ['int_ip', '内网目标主机', 1, (r) => `${r.int_ip || '--'}:${r.int_port || '--'}`],
           ['description', '申请应用说明', (r) => r.description || '--'],
           ...(ls.some((l) => l.expiry) ? [['expiry', '剩余有效期', 2, (r) => mn(fmtRem(r.expiry))]] : []),
-        ], ls, uOn ? '当前暂无终端通过 UPnP 申请自动端口映射' : 'UPnP 自动映射已关闭，开启后可供游戏主机与下载软件自动协商端口')
+        ], ls, uOn ? '当前暂无终端通过 UPnP 申请自动端口映射' : 'UPnP 自动映射已关闭，开启后可供游戏主机与下载软件自动协商端口'), '搜索端口、目标主机或应用', vs, 'upnpQ')
       ) : errC('UPnP 自动端口映射', upnp, rel)
     );
   }
@@ -851,7 +948,7 @@ async function renderDdns(c, rel, vs) {
           bt('前往软件商店安装 ↗', jumpStore, PRI)
         ) : null,
         sw('启用 IPv4/IPv6 跨协议栈端口转发', '支持公网 IPv6 入站流量无缝桥接至局域网 IPv4 / IPv6 设备', gSw),
-        scBody
+        findRecords(scBody, '搜索规则名、协议或端点', vs, 'socatQ')
       )
     );
   }
@@ -1012,6 +1109,7 @@ async function renderStorage(c, rel, vs) {
     modal(c, ed ? `编辑远程挂载 — //${ex.server}/${ex.share}` : '挂载远程 SMB / NAS 共享目录', st(gr(fi('远程服务器地址', sI), fi('共享目录名', shI), fi('本地挂载路径', mpI), fi('协议版本', vS), fi('读写权限', mS), fi('账号', uI), fi('密码', pwdR(pI))), clrC ? sw('清空已保存密码', '清除已存储的认证密码', clrC) : null), mf(c, sv));
   }
 
+  let localDraft = vs.smbDraft ?? null;
   function buildLocal() {
     if (!sOk) return errC('本地磁盘与 SMB 共享', d, rel);
     const enC = chk(kEn, { disabled: rep, 'data-mutates-hw': 'true' }), dis = { disabled: rep };
@@ -1021,7 +1119,7 @@ async function renderStorage(c, rel, vs) {
       class: 'stack',
       onSubmit: async (ev) => {
         ev.preventDefault(); if (!gW(c)) return; svB.disabled = true;
-        try { await post(c, API.st, { action: 'set_global', enabled: enC.checked, workgroup: tr(wgI.value) || 'WORKGROUP', name: tr(snI.value) || 'FerroOS', description: tr(dsI.value), interface: tr(ifI.value) || 'lan' }, { ok: enC.checked ? 'SMB 共享服务已启动' : 'SMB 共享服务已停用', to: LTO, rel }); }
+        try { await post(c, API.st, { action: 'set_global', enabled: enC.checked, workgroup: tr(wgI.value) || 'WORKGROUP', name: tr(snI.value) || 'FerroOS', description: tr(dsI.value), interface: tr(ifI.value) || 'lan' }, { ok: enC.checked ? 'SMB 共享服务已启动' : 'SMB 共享服务已停用', to: LTO, rel: () => { delete vs.smbDraft; return rel(); } }); }
         catch (e) { msg(c, eTxt(e), 'danger'); } finally { svB.disabled = isRep(c); }
       },
     },
@@ -1029,6 +1127,11 @@ async function renderStorage(c, rel, vs) {
     gr(fi('工作组名称', wgI), fi('网络邻居主机名', snI), fi('服务备注描述', dsI), fi('监听网络接口', ifI)),
     re(kRun ? actBtn(c, '重启服务', busy(c, () => post(c, API.st, { action: 'restart' }, { ok: 'SMB 服务已重启', to: LTO, rel }))) : null, svB));
 
+    const remember = () => {
+      vs.smbDraft = localDraft = [enC.checked, wgI.value, snI.value, dsI.value, ifI.value];
+    };
+    if (localDraft) [enC.checked, wgI.value, snI.value, dsI.value, ifI.value] = localDraft;
+    on(gForm, 'input', remember); on(gForm, 'change', remember);
     const totalDiskBytes = Math.max(1, ...disks.map((x) => Number(x.size_bytes || 0)));
     const diskBody = disks.length ? el('div', 'svc-matrix', ...disks.map((r) => {
       const bs = [], w = isWhole(r), b = smartDev(r.device);
@@ -1107,7 +1210,7 @@ async function renderStorage(c, rel, vs) {
     })) : h('div', { class: 'empty-box' }, '暂无远程 NAS / SMB 挂载记录');
     return card('远程 NAS / CIFS 目录挂载', bg('muted', `${cifs.length} 项`), actBtn(c, '+ 添加远程共享', () => openCifs(null), { cls: PRI }),
       !cifsOk ? al('warn', '缺少 CIFS 文件系统内核模块', '请先在软件商店安装 kmod-fs-cifs。') : null,
-      cifsBody
+      findRecords(cifsBody, '搜索远程主机、目录或挂载状态', vs, 'cifsQ')
     );
   }
 
@@ -1127,7 +1230,7 @@ async function renderStorage(c, rel, vs) {
     return card('局域网临时文件中转 (/tmp/upload)', bg('muted', `${files.length} 个文件`), rw(fI, upB),
       h('div', { class: 'soft-panel drop-zone stack', style: { cursor: rep ? 'not-allowed' : 'pointer' }, onClick: () => { if (!rep) fI.click(); }, onDragover: (e) => e.preventDefault(), onDrop: (e) => { e.preventDefault(); if (!rep && e.dataTransfer?.files?.[0]) doUp(e.dataTransfer.files[0]); } }, h('strong', null, '拖拽文件至此，或点击选择本地文件上传'), mt('单文件最大 16 MiB，上传至内存 /tmp/upload，支持一键安装 .apk 插件包')),
       out,
-      tbl([
+      findRecords(tbl([
         ['name', '文件名', 1, (r) => rw(mn(r.name || '--', 1), (r.is_apk || /\.apk$/i.test(r.name || '')) ? bg('info', 'APK 软件包') : null)],
         ['size_bytes', '文件大小', 1, (r) => fmtBytes(r.size_bytes)],
         ['mtime_sec', '上传时间', 1, (r) => fmtTimestamp(r.mtime_sec, false)],
@@ -1138,7 +1241,7 @@ async function renderStorage(c, rel, vs) {
             apk ? actBtn(c, '安装 APK', () => cPost(c, '安装本地软件包', `确定安装「${r.name}」吗？`, API.ft, { action: 'install_apk', name: r.name }, `${r.name} 已安装`, null, { okL: '确认安装', to: LTO, done: (res) => { out.textContent = String(res?.output || res?.stdout || res?.message || `已安装 ${r.name}`); out.style.display = 'block'; } })) : null,
             delB(c, r.name, API.ft, { action: 'delete', name: r.name }, rel));
         }],
-      ], files, '当前中转目录暂无文件')
+      ], files, '当前中转目录暂无文件'), '搜索文件名或 APK', vs, 'fileQ')
     );
   }
 
@@ -1159,7 +1262,7 @@ async function renderStorage(c, rel, vs) {
   }
   paint();
   const node = st(tH, pH);
-  node._sseBusy = () => vs.sTab === 'transfer' && (upBusy || Boolean(tOut && tOut.style.display !== 'none'));
+  node._sseBusy = () => Boolean(localDraft) || vs.sTab === 'transfer' && (upBusy || Boolean(tOut && tOut.style.display !== 'none'));
   return node;
 }
 
@@ -1256,9 +1359,9 @@ async function renderTools(c, rel) {
   const openB = bt(tRun ? '打开命令行终端 ↗' : '启动并打开终端 ↗', openT, PRI, { disabled: !tCfg || (isRep(c) && !tRun), ...(tRun ? {} : { 'data-mutates-hw': 'true' }) });
   const diagCard = card('网络连通性诊断与远程唤醒', bg('info', 'Ping / DNS / 路由 / WOL'), null,
     h('form', { class: 'stack', onSubmit: (e) => { e.preventDefault(); run(tS.value, tgI.value); } },
-      qH,
       gr(fi('诊断工具', tS), el('div', 'field', tgL, tgI)),
-      re(runB),
+      el('div', 'spread', mt('选择快捷目标会立即执行'), runB),
+      qH,
       outW));
   const ttydCard = cd(head('浏览器命令行终端 (ttyd)', !tCfg ? bg('warn', '未安装') : onBg(tRun, '运行中', '按需待机'), null, !tCfg ? 'warn' : tRun ? 'ok' : ''), st(
     !tCfg ? al('warn', '未检测到 ttyd 组件', '可前往软件商店安装 ttyd 或使用 SSH 客户端连接。') : null,
@@ -1269,8 +1372,7 @@ async function renderTools(c, rel) {
   ));
 
   const node = st(
-    el('div', 'dual-panel-grid', diagCard, ttydCard),
-    recH
+    el('div', 'svc-tools-layout', st(diagCard, recH), ttydCard)
   );
   node._sseBusy = () => runBsy || tBsy || outW.style.display !== 'none';
   return node;
@@ -1292,13 +1394,13 @@ export async function renderView(c, sub) {
   const vs = c?.viewState ? (c.viewState.svc ||= defVs) : defVs;
   if (sub === 'socat') vs.ddTab = 'socat';
   else if (sub === 'upnp') vs.ddTab = 'ddns';
-  const host = st(), root = st(host);
+  const host = st(), root = el('div', 'stack svc-desk', host);
   root._sseBusy = () => Boolean(host.firstChild?._sseBusy?.());
   let pG = 0;
   async function paint() {
     const g = ++pG;
     try {
-      const n = act === 'dhcp' ? await renderDhcp(c, paint, vs) : act === 'dns' ? await renderDns(c, paint) : act === 'lan' ? await renderLan(c, paint, vs)
+      const n = act === 'dhcp' ? await renderDhcp(c, paint, vs) : act === 'dns' ? await renderDns(c, paint, vs) : act === 'lan' ? await renderLan(c, paint, vs)
         : act === 'access' ? await renderAccess(c, vs) : act === 'ddns' ? await renderDdns(c, paint, vs) : act === 'storage' ? await renderStorage(c, paint, vs) : await renderTools(c, paint);
       if (g === pG) { clearEl(host); host.appendChild(n); }
     } catch (e) { if (g === pG) { clearEl(host); host.appendChild(errC('页面加载', e, paint)); } }

@@ -101,6 +101,8 @@ export function createSseClient({
   let streamId = 0;
   let paused = Boolean(store?.getState?.()?.livePaused);
   let lastSentKey = null;
+  let topicUpdate = null;
+  let waking = false;
   let manualClosed = true;
   let reconnectTimer = null;
   let reconnectDelayMs = 2000;
@@ -114,10 +116,16 @@ export function createSseClient({
     return null;
   }
 
+  function hidden() {
+    return typeof document !== 'undefined' && (document.hidden || document.visibilityState === 'hidden');
+  }
+
+  function idle() {
+    return paused || hidden() || store?.getState?.()?.viewMode === 'replay';
+  }
+
   function effectiveTopics() {
-    if (paused) return [];
-    if (store?.getState?.()?.viewMode === 'replay') return [];
-    return desiredTopics;
+    return idle() ? [] : desiredTopics;
   }
 
   function clearReconnect() {
@@ -148,21 +156,35 @@ export function createSseClient({
     const key = topicsKey(eff);
     if (!force && !refresh && key === lastSentKey) return true;
     lastSentKey = key;
-    try {
-      await api.post(
-        '/api/stream/topics',
-        { stream_id: streamId, topics: eff, refresh: Boolean(refresh) },
-        { allowInReplay: true, omitViewMode: true, skipAuthRedirect: true, keepCache: true, timeoutMs: 6000 }
-      );
-      return true;
-    } catch (_) {
-      lastSentKey = null;
+    const id = streamId;
+    const source = es;
+    // Serialize per stream: a late route POST must not re-enable paused telemetry.
+    async function send() {
+      if (es !== source && id === streamId) return false;
+      if (eff.length && (id !== streamId || key !== lastSentKey)) return false;
+      try {
+        const result = await api.post(
+          '/api/stream/topics',
+          { stream_id: id, topics: eff, refresh: Boolean(refresh && eff.length) },
+          { allowInReplay: true, omitViewMode: true, skipAuthRedirect: true, keepCache: true, timeoutMs: 6000 }
+        );
+        if (result?.updated !== 0 && result?.ok !== false) return true;
+      } catch (_) {}
+      if (id === streamId && source === es) {
+        closeRaw();
+        scheduleReconnect();
+      }
       return false;
     }
+    const task = topicUpdate ? topicUpdate.then(send) : send();
+    topicUpdate = task;
+    const ok = await task;
+    if (topicUpdate === task) topicUpdate = null;
+    return ok;
   }
 
   function scheduleReconnect() {
-    if (manualClosed) return;
+    if (manualClosed || hidden()) return;
     clearReconnect();
     const delay = reconnectDelayMs;
     reconnectDelayMs = Math.min(15000, Math.round(reconnectDelayMs * 1.5));
@@ -173,6 +195,8 @@ export function createSseClient({
   }
 
   function dispatchNamedEvent(eventName, ev) {
+    // Keep transaction/session events live, never apply buffered page data while idle.
+    if (idle() && (eventName.endsWith('.delta') || eventName === 'client.woe')) return;
     const payload = parseJsonSafe(ev?.data);
     const seq = Number(ev?.lastEventId || payload?.seq || 0);
     if (seq > 0) {
@@ -185,9 +209,12 @@ export function createSseClient({
         streamId = id;
         const serverKey = topicsKey(normalizeTopics(payload.topics));
         lastSentKey = serverKey;
-        const wantedKey = topicsKey(effectiveTopics());
-        if (wantedKey !== serverKey) {
-          syncTopicsToServer({ force: true, refresh: false });
+        const wanted = effectiveTopics();
+        // Only overview and clients get a server bootstrap frame on a fresh stream.
+        const refresh = waking && wanted.some((t) => t !== 'overview' && t !== 'clients');
+        waking = false;
+        if (refresh || topicsKey(wanted) !== serverKey) {
+          syncTopicsToServer({ force: true, refresh });
         }
       }
       if (typeof onEvent === 'function') onEvent(eventName, payload, seq);
@@ -202,6 +229,10 @@ export function createSseClient({
     }
 
     if (eventName === 'stream.resync') {
+      if (idle()) {
+        Promise.resolve(store?.refreshTxStatus?.()).catch(() => {});
+        return;
+      }
       store?.toast?.('事件流队列重置，正在重新同步最新快照…', 'info', 2600);
       if (typeof onResync === 'function') onResync(payload);
       return;
@@ -287,16 +318,19 @@ export function createSseClient({
   function closeRaw() {
     streamId = 0;
     lastSentKey = null;
-    if (es) {
-      try { es.close(); } catch (_) {}
-      es = null;
-    }
+    topicUpdate = null;
+    const source = es;
+    es = null;
+    try { source?.close(); } catch (_) {}
   }
 
   function onVisibilityChange() {
     if (typeof document === 'undefined' || manualClosed) return;
-    if (document.visibilityState === 'hidden') {
+    if (hidden()) {
+      waking = true;
       clearReconnect();
+      // Drop the server mask now, without waiting for the next socket heartbeat.
+      syncTopicsToServer();
       closeRaw();
       store?.setState({ sseStatus: 'closed' });
     } else {
@@ -314,22 +348,33 @@ export function createSseClient({
       desiredTopics = normalizeTopics(nextTopics);
     }
     manualClosed = false;
+    if (!visBound && typeof document !== 'undefined' && document.addEventListener) {
+      visBound = true;
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+    if (hidden()) {
+      onVisibilityChange();
+      return true;
+    }
     clearReconnect();
     closeRaw();
 
     store?.setState({ sseStatus: 'connecting' });
     const eff = effectiveTopics();
-    const url = `/api/stream?topics=${encodeURIComponent(eff.join(','))}`;
-    es = new ES(url, { withCredentials: true });
+    // The server parses raw CSV, without decoding %2C separators.
+    const url = `/api/stream?topics=${eff.map(encodeURIComponent).join(',')}`;
+    const source = new ES(url, { withCredentials: true });
+    es = source;
 
-    es.onopen = () => {
+    source.onopen = () => {
+      if (es !== source) return;
       reconnectDelayMs = 2000;
       store?.setState({ sseStatus: 'connected' });
     };
 
-    es.onerror = () => {
-      if (manualClosed) return;
-      if (es && es.readyState === 2) {
+    source.onerror = () => {
+      if (es !== source) return;
+      if (source.readyState === 2 || topicsKey(eff) !== topicsKey(effectiveTopics())) {
         closeRaw();
         scheduleReconnect();
       } else {
@@ -338,13 +383,11 @@ export function createSseClient({
     };
 
     for (const name of CANONICAL_EVENTS) {
-      es.addEventListener(name, (ev) => dispatchNamedEvent(name, ev));
+      source.addEventListener(name, (ev) => {
+        if (es === source) dispatchNamedEvent(name, ev);
+      });
     }
 
-    if (!visBound && typeof document !== 'undefined' && document.addEventListener) {
-      visBound = true;
-      document.addEventListener('visibilitychange', onVisibilityChange);
-    }
     if (!storeUnsub && typeof store?.subscribe === 'function') {
       storeUnsub = store.subscribe((st, changed) => {
         if (Array.isArray(changed) && changed.includes('viewMode') && !manualClosed) {
@@ -388,6 +431,7 @@ export function createSseClient({
 
   function disconnect() {
     manualClosed = true;
+    waking = false;
     clearReconnect();
     closeRaw();
     if (visBound && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {

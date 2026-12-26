@@ -1862,7 +1862,7 @@ static bool zte_mld5_all = MT7996_MLD_TRIAL_DEFAULT;
 module_param(zte_mld5_all, bool, 0400);
 MODULE_PARM_DESC(zte_mld5_all, "Select all eligible peers instead of a single named peer");
 static bool zte_mld5_mlo = MT7996_MLD_TRIAL_DEFAULT;
-module_param(zte_mld5_mlo, bool, 0400);
+module_param(zte_mld5_mlo, bool, 0644);
 MODULE_PARM_DESC(zte_mld5_mlo, "Also consider dual-link peers with a verified setup WCID");
 static bool zte_mld2 = MT7996_MLD_TRIAL_DEFAULT;
 module_param(zte_mld2, bool, 0400);
