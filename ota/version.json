@@ -1,9 +1,9 @@
 {
-  "build_id": "66b453339a6f7bb4de0bdef636c6f37838be28fc",
-  "manifest_sha256": "1606d2ce9e8eef0262914e492d84daf7b34d6bd41c5fffdf547c14e72333252b",
+  "build_id": "512fc8561170077dc896dd730d8dd82d17293f89",
+  "manifest_sha256": "d6ddce5818e26dadaa400c65040ebae582ff62d3819d71d6c62b3ae47b00bd59",
   "manifest_url": "https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json",
-  "release_sequence": 610,
-  "release_url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v6.1.0",
-  "seq": 610,
-  "version": "6.1.0"
+  "release_sequence": 611,
+  "release_url": "https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v6.1.1",
+  "seq": 611,
+  "version": "6.1.1"
 }
