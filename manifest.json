@@ -1,38 +1,38 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-27T09:15:15Z",
+  "generated_at": "2026-12-28T01:31:09Z",
   "channels": {
     "stable": {
-      "version": "6.1.2",
-      "published_at": "2026-12-27T09:15:15Z",
-      "notes": "FerroOS v6.1.2 (seq 612)：1）修复 ARM64 GICv3 CPU0/CPU1 真实中断隔离并固定 mt76-tx* 至 CPU1；2）新增 DFS 雷达恢复后自动 802.11v BTM 引导 2.4G MLO 终端回归 5G/MLO；3）全新 Ferro Cockpit 6.1.2（含全核动态 CPU 详情、Ferro Doctor、Ferro Vault 跨板加密迁移与 19 板多架构首发）。",
+      "version": "6.1.3",
+      "published_at": "2026-12-28T01:31:09Z",
+      "notes": "FerroOS v6.1.3 (seq 613)：1）woe_ddr 扩容至 48 MiB（Band0 7168 / Band1 16384 Token）并启用 MT7993 原生 HW RRO 3.1 与 L1 SER 恢复；2）修复 Wi-Fi 7 MLO 关联死锁与高负载游戏抖动，实测满速零丢包；3）新增开机 Wi-Fi 联网门禁（待全部服务就绪且 WAN 连通后放行，含离线/旁路由安全兜底）；4）网络总览直显各核实时占用与主频；5）FTTR 扩容至 32 台从猫并修复 Issue #56 跨厂漫游与上游 ZWRT 光口兼容性问题。",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n3-256m": {
-          "filename": "FerroOS-G100-17N3-6.1.2-256M-ota-bridge.bin",
-          "size": 32840001,
-          "sha256": "7b66ffefb7ee145e37f9c72b2cf56165743302e3942f6aff1545846916b66c8a",
+          "filename": "FerroOS-G100-17N3-6.1.3-256M-ota-bridge.bin",
+          "size": 32870721,
+          "sha256": "3eb525f871e3d92b120b2971f2377e968c7a49cd687e282f2d81ba4edf4a3614",
           "compat_version": "1.0",
-          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.1.2/FerroOS-G100-17N3-6.1.2-256M-ota-bridge.bin"
+          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.1.3/FerroOS-G100-17N3-6.1.3-256M-ota-bridge.bin"
         },
         "zte,g100p-17n6": {
-          "filename": "FerroOS-G100-17N6-6.1.2.bin",
-          "size": 32830065,
-          "sha256": "e55b97cc498cdf3e7b96d040a708c8755fd99551d9431e61e8097e59735d0f49",
+          "filename": "FerroOS-G100-17N6-6.1.3.bin",
+          "size": 32871025,
+          "sha256": "bda492f089b11b024501177626f6c6ed6caa7362e65fca6636c15e81c29ccedb",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.1.2/FerroOS-G100-17N6-6.1.2.bin"
+          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.1.3/FerroOS-G100-17N6-6.1.3.bin"
         },
         "zte,g100s-17n3": {
-          "filename": "FerroOS-G100-17N3-6.1.2.bin",
-          "size": 32840347,
-          "sha256": "8579bbea0135e43f297b4ccfa339c31e407060561786638549f2a9f54ef78e3f",
+          "filename": "FerroOS-G100-17N3-6.1.3.bin",
+          "size": 32871067,
+          "sha256": "a06e9f21bca9ad2633aad02c1684abb185351e03013c105a175e6df42396b46a",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.1.2/FerroOS-G100-17N3-6.1.2.bin"
+          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.1.3/FerroOS-G100-17N3-6.1.3.bin"
         }
       },
-      "build_id": "9740264f1af6c69b7c47d1c2aa616b5a2f5fbf29",
-      "release_sequence": 612,
-      "expires_at": 1813914915
+      "build_id": "fd343ed4aecd647d54e90b312db01b68cfd283d6",
+      "release_sequence": 613,
+      "expires_at": 1829957469
     },
     "beta": null
   }
