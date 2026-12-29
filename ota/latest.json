@@ -1,31 +1,31 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-29T00:37:56Z",
+  "generated_at": "2026-12-29T05:14:31Z",
   "channels": {
     "stable": {
       "version": "6.2.1",
-      "published_at": "2026-12-29T00:37:56Z",
-      "notes": "FerroOS 6.2.1：升级 2026-12 上游 Wi-Fi 7 无线栈（backports-7.2 + mt76 2026-12-17 + MT7990 20260720 固件 + hostapd 2026-12-03）、恢复 3.3.1 全 TID 优先 5GHz MLO 选链 + 5GHz RX PM 提前暂停与 40ms 唤醒防抖、Linux 7.3.10 HZ=250 PREEMPT、SQM-NPU 单端并发门限优化、G100P-17N3 SFP Combo MUX 与 Wi-Fi 供电护栏、LAN1~4 硬件 EEE 支持、USTC 25.12.6 软件源迁移及 55 项前后端修复。",
+      "published_at": "2026-12-29T05:14:31Z",
+      "notes": "原厂严格对齐 + SQM 精调",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n6": {
           "filename": "FerroOS-G100-17N6-6.2.1.bin",
           "size": 33628785,
-          "sha256": "51c79df26dc88c3bd72d50dc7946f729a04becaa27011f96f606de3086c6c1d3",
+          "sha256": "b760518f2b53872b16913ee595e1dfa5f5ed5ee939d87c27f84b12208075608c",
           "compat_version": "2.0",
           "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.2.1/FerroOS-G100-17N6-6.2.1.bin"
         },
         "zte,g100s-17n3": {
           "filename": "FerroOS-G100-17N3-6.2.1.bin",
           "size": 33628827,
-          "sha256": "2795cc2c1bb7095b62328b8cae2bbb643d26167e8819cb6d07f2d7e98daa33ce",
+          "sha256": "980171b3f5a10efbf72578054b062cf77dd441f9bea12afb368a66cf8a52a76d",
           "compat_version": "2.0",
           "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.2.1/FerroOS-G100-17N3-6.2.1.bin"
         }
       },
-      "build_id": "fd189a672b9c30f0bddaeab25016eba1c9c56639",
+      "build_id": "f4028441b0d84f5cc0506118584c8941c8be6248",
       "release_sequence": 621,
-      "expires_at": 1830040676
+      "expires_at": 1830057271
     },
     "beta": null
   }
