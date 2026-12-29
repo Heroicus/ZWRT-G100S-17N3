@@ -1,31 +1,31 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-29T05:14:31Z",
+  "generated_at": "2026-12-29T06:27:20Z",
   "channels": {
     "stable": {
-      "version": "6.2.1",
-      "published_at": "2026-12-29T05:14:31Z",
-      "notes": "原厂严格对齐 + SQM 精调",
+      "version": "6.2.2",
+      "published_at": "2026-12-29T06:27:20Z",
+      "notes": "原厂严格对齐 + SQM 精调 + Huawei E7 兼容认证",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n6": {
-          "filename": "FerroOS-G100-17N6-6.2.1.bin",
+          "filename": "FerroOS-G100-17N6-6.2.2.bin",
           "size": 33628785,
-          "sha256": "b760518f2b53872b16913ee595e1dfa5f5ed5ee939d87c27f84b12208075608c",
+          "sha256": "d2279adf918c274e7ea7e27be32289efbee5020c5470aad616c08deb7565b1ef",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.2.1/FerroOS-G100-17N6-6.2.1.bin"
+          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.2.2/FerroOS-G100-17N6-6.2.2.bin"
         },
         "zte,g100s-17n3": {
-          "filename": "FerroOS-G100-17N3-6.2.1.bin",
+          "filename": "FerroOS-G100-17N3-6.2.2.bin",
           "size": 33628827,
-          "sha256": "980171b3f5a10efbf72578054b062cf77dd441f9bea12afb368a66cf8a52a76d",
+          "sha256": "3f7d16b8e9e376009971af1e68df08f0391615cd658139e48e63effbfbb60034",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.2.1/FerroOS-G100-17N3-6.2.1.bin"
+          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.2.2/FerroOS-G100-17N3-6.2.2.bin"
         }
       },
-      "build_id": "f4028441b0d84f5cc0506118584c8941c8be6248",
-      "release_sequence": 621,
-      "expires_at": 1830057271
+      "build_id": "9bdae4df96c89d964fc15691d9f2ba1994989945",
+      "release_sequence": 622,
+      "expires_at": 1830061640
     },
     "beta": null
   }
