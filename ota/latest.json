@@ -1,31 +1,31 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-29T06:27:20Z",
+  "generated_at": "2026-12-29T06:46:31Z",
   "channels": {
     "stable": {
       "version": "6.2.2",
-      "published_at": "2026-12-29T06:27:20Z",
+      "published_at": "2026-12-29T06:46:31Z",
       "notes": "原厂严格对齐 + SQM 精调 + Huawei E7 兼容认证",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n6": {
           "filename": "FerroOS-G100-17N6-6.2.2.bin",
           "size": 33628785,
-          "sha256": "d2279adf918c274e7ea7e27be32289efbee5020c5470aad616c08deb7565b1ef",
+          "sha256": "a55cf40234a2f732d0982cf6dd42f101a6a640a54fc2414ed90358c35d5ec953",
           "compat_version": "2.0",
           "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.2.2/FerroOS-G100-17N6-6.2.2.bin"
         },
         "zte,g100s-17n3": {
           "filename": "FerroOS-G100-17N3-6.2.2.bin",
           "size": 33628827,
-          "sha256": "3f7d16b8e9e376009971af1e68df08f0391615cd658139e48e63effbfbb60034",
+          "sha256": "48b116ced0e73b2f7aeaabd32fedf689befc44a384700a98eb163b2db0f2fbed",
           "compat_version": "2.0",
           "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.2.2/FerroOS-G100-17N3-6.2.2.bin"
         }
       },
-      "build_id": "9bdae4df96c89d964fc15691d9f2ba1994989945",
+      "build_id": "e84e33423228f3732b98b452c087da5149510ca9",
       "release_sequence": 622,
-      "expires_at": 1830061640
+      "expires_at": 1830062791
     },
     "beta": null
   }
