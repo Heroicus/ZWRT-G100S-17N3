@@ -1,38 +1,31 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-28T10:22:03Z",
+  "generated_at": "2026-12-29T00:37:56Z",
   "channels": {
     "stable": {
-      "version": "6.1.5",
-      "published_at": "2026-12-28T10:22:03Z",
-      "notes": "# FerroOS v6.1.5 · 中兴 G100 正式签名版（seq 615）\n\n[安装与迁移指南](https://github.com/Heroicus/FerroOS/blob/v6.1.5/docs/INSTALL_GUIDE_ZH.md) · [256M 专页](https://github.com/Heroicus/FerroOS/blob/v6.1.5/docs/G100P_256M_PORT_ZH.md) · [SHA-256 校验清单](https://github.com/Heroicus/FerroOS/releases/download/v6.1.5/SHA256SUMS.txt) · [在线 OTA 清单](https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json)\n\n> **已有 FerroOS？** 直接在「系统设置 → 常规与固件」或执行 `zte-ota check --force` 在线保留配置升级（稳定通道 `6.1.5` / `seq=615`）。旧版（`v6.1.3` / `v6.1.4`）带历史 `gcmp256`/`sae_ext_key` 参数的 MLO 配置会在首次开机自动一键自愈，原 Wi-Fi 名称、密码与恢复快照均完整保留。\n\n## 中兴 G100 · 官方签名固件\n\n| 机型与板型标识 | 日常升级（`.bin`） | 首次原厂迁移（内存启动 `.itb`） | 本版验证 |\n| --- | --- | --- | --- |\n| **G100S-17N3**（512M）及已统一布局 **G100P-17N3**（256M）<br>`zte,g100s-17n3` · 兼容 `2.0` | [FerroOS-G100-17N3-6.1.5.bin](https://github.com/Heroicus/FerroOS/releases/download/v6.1.5/FerroOS-G100-17N3-6.1.5.bin) | [FerroOS-G100-17N3-6.1.5-transit.itb](https://github.com/Heroicus/FerroOS/releases/download/v6.1.5/FerroOS-G100-17N3-6.1.5-transit.itb) | 真机冷启动保配置 + 双向 WOE RX + OTA 自愈全项实测通过 |\n| **G100P-17N6**（512M）<br>`zte,g100p-17n6` · 兼容 `2.0` | [FerroOS-G100-17N6-6.1.5.bin](https://github.com/Heroicus/FerroOS/releases/download/v6.1.5/FerroOS-G100-17N6-6.1.5.bin) | [FerroOS-G100-17N6-6.1.5-transit.itb](https://github.com/Heroicus/FerroOS/releases/download/v6.1.5/FerroOS-G100-17N6-6.1.5-transit.itb) | 离线签名、272 个 APK 与迁移脚本全项校验通过 |\n| **旧布局 G100P-17N3**（256M）<br>`zte,g100p-17n3-256m` · 兼容 `1.0` | [256M OTA 桥接包](https://github.com/Heroicus/FerroOS/releases/download/v6.1.5/FerroOS-G100-17N3-6.1.5-256M-ota-bridge.bin)（优先 OTA 自动匹配） | 不用于原厂迁移 | 离线签名与 256M 布局校验通过 |\n\n> ⚠️ **17N3 与 17N6 不可互刷**；`transit.itb` 仅用于首次迁移内存启动，切勿上传至 Web 升级页面。\n\n## v6.1.5 核心更新\n\n### 1. 打通 Wi-Fi 7 双向 WOE RX → NPU 全硬件卸载（`D-16c`）并清零 6 个高危内核隐患\n- **双向零拷贝硬件直通（`kernel r35` / `mac80211 r18` / `mt76 r41`）**：\n  - 将 MT7993 HW RRO 3.1 `RXDMAD_C` 硬件重排环对接至 ZX279133 WOE0 RXQM 与 PPU `D-16c` 槽位，实现 `Wi-Fi 7 ↔ WOE TX/RX ↔ NPU ZCAM ↔ PON` 双向全硬件转发（48 MiB `woe_ddr` 新增内存占用 `0 B`，发送完毕由硬件 `IRQ 42` 异步零拷贝按 PA 归还页池）。\n- **深度异构审计修复 6 个内核/驱动缺陷**：\n  - **L1 SER 与模块卸载排空**：`woe_enable` 门控 `RX_RING_EN BIT(0)`、SER / `unbind` 清零 `WOE_CTRL` / `SER_EN` / `SER_CTRL`、永久卸载同步清理 `ta_aliases`，消除 L1 SER 触发 TCF 永久围栏死锁风险；\n  - **双链 MLO 断连/重协商零误复位**：原子清理 `ta_alias` 并等待 `mld5_draining` 排空，彻底杜绝双链 MLO 断连/重协商触发假 `-EIO` 与 MT7993 整芯重启；\n  - **MLO 5G 子口 TUN 零拷贝修复**：在 `zx279133_idm_rx_try_tun()` / `note_punt()` / `note_tun_xmit()` 解析 `mld5_parent`，确保 5G MLO 终端走 Mihomo / Clash / Sing-box TUN 上行直通零拷贝快路径；\n  - **多段 Trap 尾丢包与 9 路可观测性**：修复 `more==1` 多段 trap 帧尾丢包残留 `trap_head` 与跨队列拼接，新增 9 路 `trap_drop_reasons` 分类及 64 位防回绕 `enter/sop/eop` 计数器；\n  - **Mesh / FTTR 漫游误清表保护**：`zx279133_wifi_roam_flush_mac()` 正确解析 `mld5_parent` 并安全回收被淘汰项；\n  - **MLD 终端统计精度**：修复 MLD 每链路信号强度与 `rx_packets`/`tx_retries`/`tx_failed` 双倍计数、`nl80211` `RX_BYTES64` 判定与 `jiffies==0` 边界。\n\n### 2. 根治 iPhone 16 Pro Max / iOS 18 开启 MLO 握手超时 + 对齐原厂全协议加密\n- **根治 `wifi-scripts`（`r13`）三项关键兼容缺陷**：\n  - 修正 OpenWrt 上游 `nl80211` 扩展特性位序整体偏移 1 位 Bug（`ENABLE_FTM_RESPONDER=32`、`BEACON_PROTECTION=41`、`RADAR_BACKGROUND=60`），在不支持硬件 Beacon Protection 的 MT7993 上彻底停止下发 `beacon_prot=1`；\n  - 默认关闭 `GCMP-256`、`SAE-EXT-KEY` 与 RSNO2（保留显式 UCI 开关），彻底消除 iPhone 16 Pro Max 开启 MLO 后陷入 8 秒 EAPOL 4-way 握手超时循环的问题。\n- **对齐原厂 MLO 多协议加密与全栈同步**：\n  - `zte-sqm-helpers`、`ferro-apid`、`ferro-web`、`zmesh`、`zmesh-agent` 全面支持 MLO 四种合法协议：**`sae-mixed`（默认，兼顾旧终端与全终端 MLO）**、**`sae`**、**`sae-compat`（仅 RSNO1）** 与无密码加密 **`owe`**（同步修复 ZMesh/FTTR 从猫 OWE AKM 映射与口令清理，以及 2.4G 有密码 + 5G OWE 混合启 MLO 逻辑）。\n- **旧版 OTA 自动自愈（`ferro-migrate`）**：\n  - 新增一次性迁移 `step_wifi_mlo_sec_v615`（哨兵 `g100s_wifi_mlo_sec_v615='1'`），升级保留配置开机前自动清除旧版残留的 `gcmp256='1'` / `sae_ext_key='1'` / `beacon_prot='1'`，并同步维护 `.zte-wifi7-original` 备份 SHA-256 清单完整性。\n\n## 真机实测摘要（G100S-17N3 `v6.1.5` 冷启动保配置）\n\n- **300 Mbps 无线下载（双向 WOE + NPU）**：整机 CPU 仅 **8.6%**（较 `v6.1.4` 14.7% 大幅下降），并发网关延迟 **4.3 ms（0.0% 丢包）**；\n- **357 Mbps 16 并发无线下载**：**99.6% 双向硬件卸载**（`eth0` 软转发仅 0.42 MB）；\n- **直连公网上行压测**：CPU0 仅 **3.6%**，`IRQ 43 idm-local = 9.4/s`，`WOE RX rls_ok` 逐帧对应，100% 硬件上行直通；\n- **300 MB 本地 TCP RX 校验 + `rmmod`/`insmod` 热插拔**：逐字节 100% 一致，`rls_miss=0`、`bad_magic=0`、`trap_dup=0`、在途缓冲 0 泄漏；\n- **冷启动 `hostapd.conf` 与 OTA 自愈**：实测 `gcmp256`/`sae_ext_key` 自动清洗，`hostapd-phy0.{0,1}.conf` 零 `GCMP-256` / 零 `SAE-EXT-KEY` / 零 `rsn_override_*_2` / 零 `beacon_prot=1`，`dmesg` 与 `hostapd` 零告警报错。\n\n## 构建指纹\n\n- `Build-ID`: `97518b4f84b31fe06ea88fa88569a8ac5ed9d1b1`\n- `Release-Sequence`: `615` · `Linux`: `7.3.10-r35` · `OpenWrt`: `25.12.6` · `mac80211`: `r18` · `kmod-mt7996e`: `r41` · `wifi-scripts`: `r13` · `zmesh`: `r25` · `zmesh-agent`: `r14`",
+      "version": "6.2.1",
+      "published_at": "2026-12-29T00:37:56Z",
+      "notes": "FerroOS 6.2.1：升级 2026-12 上游 Wi-Fi 7 无线栈（backports-7.2 + mt76 2026-12-17 + MT7990 20260720 固件 + hostapd 2026-12-03）、恢复 3.3.1 全 TID 优先 5GHz MLO 选链 + 5GHz RX PM 提前暂停与 40ms 唤醒防抖、Linux 7.3.10 HZ=250 PREEMPT、SQM-NPU 单端并发门限优化、G100P-17N3 SFP Combo MUX 与 Wi-Fi 供电护栏、LAN1~4 硬件 EEE 支持、USTC 25.12.6 软件源迁移及 55 项前后端修复。",
       "min_version": "1.0.0",
       "boards": {
-        "zte,g100p-17n3-256m": {
-          "filename": "FerroOS-G100-17N3-6.1.5-256M-ota-bridge.bin",
-          "size": 32891201,
-          "sha256": "0d5f2e4b10133b3c0e6e4a3a43686becb87d3964a3fdd02024c454d3812fc198",
-          "compat_version": "1.0",
-          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.1.5/FerroOS-G100-17N3-6.1.5-256M-ota-bridge.bin"
-        },
         "zte,g100p-17n6": {
-          "filename": "FerroOS-G100-17N6-6.1.5.bin",
-          "size": 32891505,
-          "sha256": "f8cd3148f154d84452dc52a012663c503c24570676456ffc205a1ff11c26aebe",
+          "filename": "FerroOS-G100-17N6-6.2.1.bin",
+          "size": 33628785,
+          "sha256": "51c79df26dc88c3bd72d50dc7946f729a04becaa27011f96f606de3086c6c1d3",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.1.5/FerroOS-G100-17N6-6.1.5.bin"
+          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.2.1/FerroOS-G100-17N6-6.2.1.bin"
         },
         "zte,g100s-17n3": {
-          "filename": "FerroOS-G100-17N3-6.1.5.bin",
-          "size": 32891547,
-          "sha256": "1ef865b66a862c2d9bf6ce2d45ed90b95e118899642757bba7f9188f18b1a05e",
+          "filename": "FerroOS-G100-17N3-6.2.1.bin",
+          "size": 33628827,
+          "sha256": "2795cc2c1bb7095b62328b8cae2bbb643d26167e8819cb6d07f2d7e98daa33ce",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.1.5/FerroOS-G100-17N3-6.1.5.bin"
+          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.2.1/FerroOS-G100-17N3-6.2.1.bin"
         }
       },
-      "build_id": "97518b4f84b31fe06ea88fa88569a8ac5ed9d1b1",
-      "release_sequence": 615,
-      "expires_at": 1829989323
+      "build_id": "fd189a672b9c30f0bddaeab25016eba1c9c56639",
+      "release_sequence": 621,
+      "expires_at": 1830040676
     },
     "beta": null
   }
