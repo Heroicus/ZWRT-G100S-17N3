@@ -1,32 +1,1166 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>FerroOS 6.1.2 · 固件下载与在线升级</title>
-<meta name="description" content="中兴 G100 光猫路由系统 · 17N3、17N6 固件下载、签名校验与升级说明">
-<style>
-:root{color-scheme:light;--ink:#102b43;--sea:#00675e;--muted:#455e70;--line:#d4e2e8;--blue:#07539d}
-*{box-sizing:border-box}body{margin:0;color:var(--ink);font:16px/1.65 system-ui,sans-serif;background:radial-gradient(ellipse at 84% 6%,#d5f6ee,transparent 46%),linear-gradient(155deg,#e1edff,#f5f8fb 58%);min-height:100vh}
-main{width:min(100% - 40px,960px);margin:auto;padding:36px 0 48px}nav,footer,.row{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}nav b{letter-spacing:.06em;font-size:1.15rem}nav span{color:var(--sea);font-weight:650;border:1px solid #afd8cc;padding:4px 13px;border-radius:30px;background:#f3fffa}
-h1{font-size:clamp(2.8rem,8vw,5.6rem);letter-spacing:-.065em;line-height:1.05;margin:15px 0}h1 em{color:var(--blue);font-style:normal}h2{font-size:1.25rem;margin:0 0 6px}p{margin:8px 0 18px;color:var(--muted)}.hero{padding:52px 0 24px}.hero p{font-size:1.1rem;max-width:43em}
-a{color:var(--blue);text-underline-offset:4px;text-decoration-thickness:1px}a:hover{text-decoration-thickness:2px}a:focus-visible{outline:3px solid #14748a;outline-offset:5px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:16px}
-article,aside{padding:24px;border:1px solid #fff;border-radius:24px;background:#ffffffd9;box-shadow:0 12px 35px #143d6d0a}article{display:flex;flex-direction:column}article p{flex:1}.btn{display:inline-block;background:#064f96;color:white;font-weight:650;border-radius:13px;padding:10px 18px;text-decoration:none}.btn:hover{background:#003b78}aside{margin:16px 0 26px;border:1px solid var(--line);box-shadow:none}aside p:last-child{margin-bottom:0}footer{border-top:1px solid var(--line);padding-top:20px;font-size:.91rem}small,code{overflow-wrap:anywhere;color:var(--muted)}small{display:block;margin-top:16px}
-</style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>FerroOS · 开源全栈 C+Rust 光猫与路由系统</title>
+  <meta name="description" content="FerroOS 官方固件下载、在线升级清单校验与使用指南：全栈 C+Rust、零 LuCI、Wi-Fi 7 MLO 智能防呆、硬件高速转发、3 步开箱新手引导与双签安全 OTA。">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Cpath d='M4 12L13 3H39L32 11H16L11 16V30L4 37Z' fill='%231476ec'/%3E%3Cpath d='M15 16H32L25 24H15Z' fill='%2324adf0'/%3E%3Cpath d='M15 28H23L15 36Z' fill='%2310b7a3'/%3E%3Cpath d='M4 12L13 3H39L35 7H15L8 14V33L4 37Z' fill='%2361c9ff'/%3E%3Cpath d='M11 16L16 11H32L30 13H17L11 19Z' fill='%230251b9'/%3E%3C/svg%3E">
+  <script>
+    (function () {
+      try {
+        var q = new URLSearchParams(window.location.search).get('theme');
+        var saved = localStorage.getItem('ferroos-portal-theme');
+        var theme = (q === 'dark' || q === 'light') ? q : (saved === 'dark' || saved === 'light') ? saved : 'light';
+        document.documentElement.setAttribute('data-theme', theme);
+      } catch (_) {}
+    })();
+  </script>
+  <style>
+    :root,
+    html[data-theme="light"] {
+      color-scheme: light;
+      --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+      --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --canvas-bg:
+        radial-gradient(960px 460px at 8% -4%, rgba(37, 99, 235, 0.13) 0%, rgba(37, 99, 235, 0) 68%),
+        radial-gradient(880px 440px at 94% -4%, rgba(14, 165, 233, 0.12) 0%, rgba(14, 165, 233, 0) 66%),
+        linear-gradient(180deg, #F3F8FF 0%, #F8FBFF 45%, #F0F6FE 100%);
+      --ink-1: #0F172A;
+      --ink-2: #334155;
+      --ink-3: #475569;
+      --bg-card: rgba(255, 255, 255, 0.92);
+      --bg-card-solid: #FFFFFF;
+      --bg-nav: rgba(248, 251, 255, 0.88);
+      --bg-subtle: #F3F7FE;
+      --bg-hover: #EBF3FE;
+      --border: #D9E6F7;
+      --border-strong: #BDD3F2;
+      --accent: #1D63ED;
+      --accent-hi: #154EC2;
+      --accent-soft: rgba(29, 99, 237, 0.10);
+      --accent-line: rgba(29, 99, 237, 0.24);
+      --teal: #0F766E;
+      --teal-soft: rgba(15, 118, 110, 0.10);
+      --teal-line: rgba(15, 118, 110, 0.26);
+      --amber: #9A5800;
+      --amber-soft: #FFF8EB;
+      --amber-line: #F3D19C;
+      --shadow-sm: 0 2px 10px rgba(15, 45, 92, 0.05);
+      --shadow-md: 0 12px 32px rgba(15, 45, 92, 0.07);
+    }
+
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --canvas-bg:
+        radial-gradient(960px 460px at 8% -4%, rgba(37, 99, 235, 0.22) 0%, rgba(37, 99, 235, 0) 68%),
+        radial-gradient(880px 440px at 94% -4%, rgba(14, 165, 233, 0.18) 0%, rgba(14, 165, 233, 0) 66%),
+        linear-gradient(180deg, #0A1220 0%, #0D1628 50%, #09101C 100%);
+      --ink-1: #F1F5F9;
+      --ink-2: #CBD5E1;
+      --ink-3: #94A3B8;
+      --bg-card: rgba(18, 29, 49, 0.86);
+      --bg-card-solid: #121D31;
+      --bg-nav: rgba(11, 19, 34, 0.88);
+      --bg-subtle: #16233A;
+      --bg-hover: #1D2E4C;
+      --border: rgba(148, 163, 184, 0.18);
+      --border-strong: rgba(148, 163, 184, 0.30);
+      --accent: #3B82F6;
+      --accent-hi: #60A5FA;
+      --accent-soft: rgba(59, 130, 246, 0.18);
+      --accent-line: rgba(96, 165, 250, 0.36);
+      --teal: #2DD4BF;
+      --teal-soft: rgba(45, 212, 191, 0.14);
+      --teal-line: rgba(45, 212, 191, 0.30);
+      --amber: #FBBF24;
+      --amber-soft: rgba(245, 158, 11, 0.12);
+      --amber-line: rgba(251, 191, 36, 0.30);
+      --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.28);
+      --shadow-md: 0 14px 36px rgba(0, 0, 0, 0.38);
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font: 15px/1.68 var(--font-sans);
+      color: var(--ink-1);
+      background: var(--canvas-bg);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; text-underline-offset: 3px; }
+    code, .mono { font-family: var(--font-mono); }
+
+    /* Top Sticky Navigation */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      backdrop-filter: blur(18px) saturate(160%);
+      -webkit-backdrop-filter: blur(18px) saturate(160%);
+      background: var(--bg-nav);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+      width: min(100% - 32px, 1100px);
+      margin: 0 auto;
+      min-height: 64px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 8px 0;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      color: var(--ink-1);
+      font-weight: 700;
+      font-size: 18px;
+      letter-spacing: -0.02em;
+    }
+    .brand:hover { text-decoration: none; }
+    .ver-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--teal);
+      background: var(--teal-soft);
+      border: 1px solid var(--teal-line);
+      border-radius: 999px;
+      padding: 3px 11px;
+      white-space: nowrap;
+    }
+    .ver-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .nav-link {
+      color: var(--ink-2);
+      font-size: 14px;
+      font-weight: 550;
+      padding: 7px 11px;
+      border-radius: 10px;
+      transition: background 0.15s, color 0.15s;
+    }
+    .nav-link:hover {
+      text-decoration: none;
+      background: var(--bg-hover);
+      color: var(--ink-1);
+    }
+    .icon-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 36px;
+      padding: 0 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--bg-card-solid);
+      color: var(--ink-2);
+      font: 550 13px/1 var(--font-sans);
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s, color 0.15s;
+    }
+    .icon-btn:hover {
+      border-color: var(--border-strong);
+      background: var(--bg-hover);
+      color: var(--ink-1);
+    }
+
+    /* Layout */
+    main {
+      width: min(100% - 32px, 1100px);
+      margin: 0 auto;
+      padding: 36px 0 68px;
+    }
+    section { margin-top: 48px; }
+    section:first-child { margin-top: 0; }
+
+    /* Hero */
+    .hero {
+      padding: 38px 36px;
+      border-radius: 28px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow-md);
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.95fr);
+      gap: 28px;
+      align-items: center;
+    }
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--accent);
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-line);
+      border-radius: 999px;
+      padding: 5px 13px;
+      margin-bottom: 16px;
+    }
+    .hero h1 {
+      margin: 0 0 14px;
+      font-size: clamp(2.1rem, 4.4vw, 3.35rem);
+      line-height: 1.12;
+      letter-spacing: -0.035em;
+    }
+    .hero h1 em {
+      font-style: normal;
+      background: linear-gradient(120deg, var(--accent), #0EA5E9);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+    .hero-desc {
+      margin: 0 0 22px;
+      font-size: 16px;
+      color: var(--ink-2);
+      max-width: 56ch;
+    }
+    .cta-row {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 11px 20px;
+      border-radius: 13px;
+      font: 600 14.5px/1.2 var(--font-sans);
+      border: 1px solid var(--border-strong);
+      background: var(--bg-card-solid);
+      color: var(--ink-1);
+      cursor: pointer;
+      transition: transform 0.12s, background 0.15s, border-color 0.15s, box-shadow 0.15s;
+    }
+    .btn:hover {
+      text-decoration: none;
+      background: var(--bg-hover);
+      border-color: var(--accent-line);
+      transform: translateY(-1px);
+    }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #FFFFFF;
+      box-shadow: 0 6px 18px rgba(29, 99, 237, 0.24);
+    }
+    .btn-primary:hover {
+      background: var(--accent-hi);
+      border-color: var(--accent-hi);
+      color: #FFFFFF;
+    }
+    .btn-sm {
+      padding: 8px 14px;
+      font-size: 13.5px;
+      border-radius: 10px;
+    }
+
+    /* Live Release Panel in Hero */
+    .live-card {
+      padding: 22px 24px;
+      border-radius: 20px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+    }
+    .live-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .live-title {
+      font-size: 14px;
+      font-weight: 650;
+      color: var(--ink-2);
+    }
+    .live-ver {
+      font-size: 26px;
+      font-weight: 750;
+      letter-spacing: -0.03em;
+      color: var(--ink-1);
+      margin: 2px 0 6px;
+    }
+    .live-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 14px;
+      font-size: 13px;
+      color: var(--ink-3);
+      margin-bottom: 14px;
+    }
+    .live-notes {
+      font-size: 14px;
+      color: var(--ink-2);
+      background: var(--bg-card-solid);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 13px 15px;
+      margin: 0 0 14px;
+      line-height: 1.6;
+      word-break: break-word;
+    }
+    .live-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-size: 13.5px;
+    }
+
+    /* Section Heading */
+    .sec-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .sec-head h2 {
+      margin: 0;
+      font-size: 24px;
+      letter-spacing: -0.025em;
+    }
+    .sec-sub {
+      margin: 4px 0 0;
+      font-size: 14.5px;
+      color: var(--ink-3);
+    }
+
+    /* Grids & Cards */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 18px;
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+    }
+    .card {
+      padding: 24px;
+      border-radius: 22px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .board-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .board-title {
+      margin: 0;
+      font-size: 19px;
+      font-weight: 700;
+    }
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      color: var(--ink-2);
+    }
+    .chip-blue {
+      background: var(--accent-soft);
+      border-color: var(--accent-line);
+      color: var(--accent);
+    }
+    .board-desc {
+      margin: 0;
+      font-size: 14.5px;
+      color: var(--ink-2);
+      flex: 1;
+    }
+    .sha-box {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 12px;
+      border-radius: 12px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      font-size: 12.5px;
+      color: var(--ink-3);
+    }
+    .sha-val {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+    .copy-btn {
+      flex-shrink: 0;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-card-solid);
+      color: var(--ink-2);
+      border-radius: 8px;
+      padding: 4px 10px;
+      font: 550 12.5px/1.2 var(--font-sans);
+      cursor: pointer;
+    }
+    .copy-btn:hover { background: var(--bg-hover); color: var(--ink-1); }
+    .board-actions {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 4px;
+    }
+
+    /* Safety Alert */
+    .callout {
+      margin-top: 18px;
+      padding: 18px 22px;
+      border-radius: 18px;
+      background: var(--amber-soft);
+      border: 1px solid var(--amber-line);
+      color: var(--amber);
+      font-size: 14.5px;
+    }
+    .callout strong { display: block; margin-bottom: 4px; font-size: 15px; }
+    .callout p { margin: 4px 0 0; color: var(--ink-2); }
+
+    /* Feature Cards */
+    .feat-card {
+      padding: 22px;
+      border-radius: 20px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow-sm);
+    }
+    .feat-ic {
+      width: 40px;
+      height: 40px;
+      border-radius: 12px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--accent-soft);
+      color: var(--accent);
+      margin-bottom: 12px;
+    }
+    .feat-card h3 {
+      margin: 0 0 6px;
+      font-size: 16.5px;
+    }
+    .feat-card p {
+      margin: 0;
+      font-size: 14px;
+      color: var(--ink-2);
+    }
+
+    /* Quickstart Steps */
+    .step-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      border-radius: 999px;
+      background: var(--accent);
+      color: #FFFFFF;
+      font-weight: 700;
+      font-size: 13.5px;
+      margin-bottom: 10px;
+    }
+    .guide-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 16px;
+    }
+
+    /* Recent Releases List */
+    .rel-list {
+      display: grid;
+      gap: 10px;
+    }
+    .rel-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px 16px;
+      padding: 15px 18px;
+      border-radius: 16px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+    }
+    .rel-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+    .rel-tag {
+      font-weight: 700;
+      font-size: 14px;
+      color: var(--accent);
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-line);
+      border-radius: 999px;
+      padding: 2px 11px;
+    }
+    .rel-name {
+      font-size: 14.5px;
+      font-weight: 600;
+      color: var(--ink-1);
+    }
+    .rel-date {
+      font-size: 13px;
+      color: var(--ink-3);
+    }
+
+    /* Footer */
+    footer {
+      margin-top: 52px;
+      padding-top: 24px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      font-size: 13.5px;
+      color: var(--ink-3);
+    }
+    .foot-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px 20px;
+    }
+    .toast {
+      position: fixed;
+      bottom: 24px;
+      left: 50%;
+      transform: translateX(-50%) translateY(16px);
+      background: var(--ink-1);
+      color: var(--bg-card-solid);
+      padding: 10px 18px;
+      border-radius: 999px;
+      font-size: 13.5px;
+      font-weight: 600;
+      box-shadow: var(--shadow-md);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s, transform 0.2s;
+      z-index: 90;
+    }
+    .toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+
+    @media (max-width: 900px) {
+      .hero { grid-template-columns: 1fr; padding: 26px 22px; }
+      .grid-2, .grid-3 { grid-template-columns: 1fr; }
+      .nav-links { display: none; }
+    }
+  </style>
 </head>
-<body><main>
-<nav aria-label="版本"><b>FerroOS &nbsp; / &nbsp; 铁核</b><span>稳定版 · 612</span></nav>
-<section class="hero"><strong>Wi-Fi 7 MLO &nbsp;·&nbsp; ZX279133 NPU &nbsp;·&nbsp; 双签 OTA</strong>
-<h1>FerroOS <em>6.1.2</em></h1>
-<p>全新环形工作台，新增 NPU 隧道加速、直连硬件旁路与 DNS 极速缓存开关，改进漫游和 IPTV。</p>
-<p>已在使用 FerroOS？请先备份配置，在「系统设置 → 常规与固件」检查更新，系统会按板型选择镜像。手动升级时，请核对下面的系统标识。</p>
-<a href="https://github.com/Heroicus/FerroOS/releases/tag/v6.1.2">阅读发布说明与完整清单 →</a></section>
-<div class="grid">
-<article><h2>G100S / G100P · 17N3</h2><code>zte,g100s-17n3</code><p>适用于 G100S-17N3 及已迁移到统一布局的 G100P-17N3。旧版 256M 设备请先看下方说明。</p><div class="row"><a class="btn" href="https://github.com/Heroicus/FerroOS/releases/download/v6.1.2/FerroOS-G100-17N3-6.1.2.bin">下载 17N3 固件</a><a href="https://github.com/Heroicus/FerroOS/releases/download/v6.1.2/FerroOS-G100-17N3-6.1.2.manifest">软件清单</a></div></article>
-<article><h2>G100P · 17N6</h2><code>zte,g100p-17n6</code><p>仅用于 17N6 对应布局。即使闪存容量相同，也请勿与 17N3 互刷。</p><div class="row"><a class="btn" href="https://github.com/Heroicus/FerroOS/releases/download/v6.1.2/FerroOS-G100-17N6-6.1.2.bin">下载 17N6 固件</a><a href="https://github.com/Heroicus/FerroOS/releases/download/v6.1.2/FerroOS-G100-17N6-6.1.2.manifest">软件清单</a></div></article>
-</div>
-<aside><h2>首次安装与 256M 过渡</h2>
-<p>原厂系统先读<a href="https://github.com/Heroicus/FerroOS/blob/v6.1.2/docs/INSTALL_GUIDE_ZH.md">安装指南</a>。过渡 .itb 只用于内存启动，不能当作升级固件。</p>
-<p>旧布局 <code>zte,g100p-17n3-256m</code> 请由 OTA 匹配桥接包。禾扬 HYF2GQ4UTACAE 保持只读，请勿刷写。<a href="https://github.com/Heroicus/FerroOS/blob/v6.1.2/docs/G100P_256M_PORT_ZH.md">核对闪存与迁移条件 →</a></p></aside>
-<footer><a href="https://github.com/Heroicus/FerroOS/releases/download/v6.1.2/SHA256SUMS.txt">SHA-256 校验</a><a href="https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json">OTA 清单</a><a href="https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json.sig">清单签名</a><a href="https://heroicus.github.io/ZWRT-G100S-17N3/ota/version.json">版本信息</a><a href="https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v6.1.2/packages.adb">签名软件源</a><a href="https://github.com/Heroicus/FerroOS/blob/v6.1.2/docs/FAQ_TROUBLESHOOTING_ZH.md">常见问题</a></footer>
-<small>Linux 7.3.10 · OpenWrt 25.12 · 构建 9740264f1af6c69b7c47d1c2aa616b5a2f5fbf29</small>
-</main></body></html>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+        <a class="brand" href="#top" aria-label="FerroOS 首页">
+          <svg width="30" height="30" viewBox="0 0 40 40" aria-hidden="true">
+            <path d="M4 12L13 3H39L32 11H16L11 16V30L4 37Z" fill="#1476ec"/>
+            <path d="M15 16H32L25 24H15Z" fill="#24adf0"/>
+            <path d="M15 28H23L15 36Z" fill="#10b7a3"/>
+            <path d="M4 12L13 3H39L35 7H15L8 14V33L4 37Z" fill="#61c9ff"/>
+            <path d="M11 16L16 11H32L30 13H17L11 19Z" fill="#0251b9"/>
+          </svg>
+          <span>FerroOS</span>
+        </a>
+        <span class="ver-pill" id="nav-ver-pill">
+          <i class="ver-dot" aria-hidden="true"></i>
+          <span id="nav-ver-text">同步最新稳定版…</span>
+        </span>
+      </div>
+      <nav class="nav-links" aria-label="主导航">
+        <a class="nav-link" href="#downloads">固件下载</a>
+        <a class="nav-link" href="#features">核心特性</a>
+        <a class="nav-link" href="#quickstart">上手与刷机</a>
+        <a class="nav-link" href="#releases">近期版本</a>
+        <a class="nav-link" id="nav-demo-link" href="https://heroicus.github.io/FerroOS/demo/">在线体验</a>
+      </nav>
+      <div style="display:flex;align-items:center;gap:8px">
+        <button type="button" class="icon-btn" id="theme-toggle" aria-label="切换浅色或深色主题">切换深色</button>
+        <a class="icon-btn" href="https://github.com/Heroicus/FerroOS" target="_blank" rel="noopener">GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero -->
+    <section class="hero" aria-label="产品概览">
+      <div>
+        <div class="eyebrow">OpenWrt 25.12 底座 · 全栈 C + Rust · 零 LuCI · 双签安全 OTA</div>
+        <h1>为中兴 G100 打造的<br><em>FerroOS</em> 路由系统</h1>
+        <p class="hero-desc">
+          把光纤接入、Wi-Fi 7 MLO、硬件转发加速、智能 QoS 与极简冰川蓝工作台融于一体。
+          无需手动修改页面，本站自动同步官方最新稳定版固件与校验清单。
+        </p>
+        <div class="cta-row">
+          <a class="btn btn-primary" href="#downloads">下载最新稳定版</a>
+          <a class="btn" id="hero-demo-link" href="https://heroicus.github.io/FerroOS/demo/">在线交互体验</a>
+          <a class="btn" id="hero-release-link" href="https://github.com/Heroicus/FerroOS/releases/latest" target="_blank" rel="noopener">GitHub Releases →</a>
+        </div>
+      </div>
+
+      <div class="live-card" aria-live="polite">
+        <div class="live-head">
+          <span class="live-title">当前官方最新稳定版</span>
+          <span class="chip chip-blue mono" id="live-seq">OTA 自动同步</span>
+        </div>
+        <div class="live-ver" id="live-ver">正在读取最新清单…</div>
+        <div class="live-meta">
+          <span id="live-date">发布日期：检测中</span>
+          <span class="mono" id="live-build">构建：--</span>
+        </div>
+        <p class="live-notes" id="live-notes">
+          正在从官方签名 OTA 清单实时获取最新版本说明与固件校验和，若网络较慢可直接前往 GitHub Releases 查看。
+        </p>
+        <div class="live-foot">
+          <a id="live-tag-link" href="https://github.com/Heroicus/FerroOS/releases/latest" target="_blank" rel="noopener">查看完整更新日志与全部文件 →</a>
+          <a id="live-sums-link" href="https://github.com/Heroicus/FerroOS/releases/latest" target="_blank" rel="noopener">SHA256SUMS.txt</a>
+        </div>
+      </div>
+    </section>
+
+    <!-- Dynamic Dual-Board Downloads -->
+    <section id="downloads">
+      <div class="sec-head">
+        <div>
+          <h2>最新稳定版固件下载</h2>
+          <p class="sec-sub">下载链接、文件大小与 SHA-256 均实时同步自官方签名 OTA 清单，永不过期。</p>
+        </div>
+        <a class="btn btn-sm" href="https://github.com/Heroicus/FerroOS/releases" target="_blank" rel="noopener">全部历史版本 →</a>
+      </div>
+
+      <div class="grid-2" id="board-grid">
+        <article class="card" data-board="zte,g100s-17n3">
+          <div class="board-head">
+            <div>
+              <h3 class="board-title">G100S / G100P · 17N3</h3>
+              <span class="chip mono" style="margin-top:6px">zte,g100s-17n3</span>
+            </div>
+            <span class="chip chip-blue" id="size-17n3">自动检测版本</span>
+          </div>
+          <p class="board-desc">
+            适用于 G100S-17N3（512 MiB）以及已统一分区布局的 G100P-17N3（256 MiB）。支持 Web 后台保留配置在线升级。
+          </p>
+          <div class="sha-box">
+            <span class="sha-val mono" id="sha-17n3">SHA-256：加载中…</span>
+            <button type="button" class="copy-btn" data-copy-target="sha-17n3" disabled>复制</button>
+          </div>
+          <div class="board-actions">
+            <a class="btn btn-primary btn-sm" id="dl-17n3" href="https://github.com/Heroicus/FerroOS/releases/latest" target="_blank" rel="noopener">下载 17N3 固件 (.bin)</a>
+            <a class="btn btn-sm" id="itb-17n3" href="https://github.com/Heroicus/FerroOS/releases/latest" target="_blank" rel="noopener">过渡启动 (.itb)</a>
+            <a class="btn btn-sm" id="mf-17n3" href="https://github.com/Heroicus/FerroOS/releases/latest" target="_blank" rel="noopener">软件清单</a>
+          </div>
+        </article>
+
+        <article class="card" data-board="zte,g100p-17n6">
+          <div class="board-head">
+            <div>
+              <h3 class="board-title">G100P · 17N6</h3>
+              <span class="chip mono" style="margin-top:6px">zte,g100p-17n6</span>
+            </div>
+            <span class="chip chip-blue" id="size-17n6">自动检测版本</span>
+          </div>
+          <p class="board-desc">
+            专用于 G100P-17N6（512 MiB）对应闪存与分区布局。支持 Web 后台保留配置在线升级与双签完整性校验。
+          </p>
+          <div class="sha-box">
+            <span class="sha-val mono" id="sha-17n6">SHA-256：加载中…</span>
+            <button type="button" class="copy-btn" data-copy-target="sha-17n6" disabled>复制</button>
+          </div>
+          <div class="board-actions">
+            <a class="btn btn-primary btn-sm" id="dl-17n6" href="https://github.com/Heroicus/FerroOS/releases/latest" target="_blank" rel="noopener">下载 17N6 固件 (.bin)</a>
+            <a class="btn btn-sm" id="itb-17n6" href="https://github.com/Heroicus/FerroOS/releases/latest" target="_blank" rel="noopener">过渡启动 (.itb)</a>
+            <a class="btn btn-sm" id="mf-17n6" href="https://github.com/Heroicus/FerroOS/releases/latest" target="_blank" rel="noopener">软件清单</a>
+          </div>
+        </article>
+      </div>
+
+      <div class="callout" role="note">
+        <strong>刷机与升级前必读安全提示</strong>
+        <p>
+          1. <strong>17N3 与 17N6 严禁互刷</strong>，即使闪存容量相同，分区与硬件布局也完全不同，请先核对设备铭牌或后台系统标识。<br>
+          2. <strong>过渡 <code>.itb</code> 仅用于首次迁移的内存临时启动</strong>，切勿当作常规升级固件在后台直接刷入。<br>
+          3. 旧布局 256M 设备请优先通过后台在线 OTA 自动匹配过渡；<strong>禾扬 HYF2GQ4UTACAE 闪存芯片保持只读，请勿刷写</strong>。
+        </p>
+      </div>
+    </section>
+
+    <!-- Evergreen Core Capabilities -->
+    <section id="features">
+      <div class="sec-head">
+        <div>
+          <h2>为什么选择 FerroOS</h2>
+          <p class="sec-sub">以稳定、满速、防踩坑为核心设计准则，同时服务小白开箱即用与极客精细调优。</p>
+        </div>
+      </div>
+
+      <div class="grid-3">
+        <div class="feat-card">
+          <div class="feat-ic" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+          </div>
+          <h3>全栈 C + Rust · 零 LuCI</h3>
+          <p>剔除臃肿脚本胶水与传统 LuCI，核心服务收敛为低内存单二进制，实时 SSE 推送，操作即点即响应。</p>
+        </div>
+
+        <div class="feat-card">
+          <div class="feat-ic" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
+          </div>
+          <h3>Wi-Fi 7 MLO 与智能防呆</h3>
+          <p>2.4G + 5G 双频聚合，按真实法规与硬件上限自动约束国家码、信道、频宽与功率，告别误设把 Wi-Fi 搞没。</p>
+        </div>
+
+        <div class="feat-card">
+          <div class="feat-ic" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
+          </div>
+          <h3>硬件高速转发与智能 QoS</h3>
+          <p>有线与无线全链路硬件加速、双核中断隔离及游戏低延迟流控，大带宽吞吐与实时联机低抖动兼得。</p>
+        </div>
+
+        <div class="feat-card">
+          <div class="feat-ic" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>
+          </div>
+          <h3>重置必弹 · 3 步开箱引导</h3>
+          <p>首次启动或长按重置后自动弹出新手引导，一键切换「当作路由器使用」或宽带拨号，一步配好 Wi-Fi 与管理密码。</p>
+        </div>
+
+        <div class="feat-card">
+          <div class="feat-ic" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          </div>
+          <h3>事务化修改与失联自动回滚</h3>
+          <p>修改关键网络、网口或无线参数时开启倒计时确认，若误操作导致失联将自动回退至上一份可用配置。</p>
+        </div>
+
+        <div class="feat-card">
+          <div class="feat-ic" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          </div>
+          <h3>双签安全 OTA 与稳定软件源</h3>
+          <p>官方数字签名验证固件完整性，Web 后台一键保留配置升级，并按内核 ABI 自动复用软件源。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Evergreen Quickstart & Docs -->
+    <section id="quickstart">
+      <div class="sec-head">
+        <div>
+          <h2>极速上手与安装文档</h2>
+          <p class="sec-sub">无论你是在线升级、当路由器即插即用，还是首次从出厂系统迁移，按对应路径即可完成。</p>
+        </div>
+      </div>
+
+      <div class="grid-3">
+        <div class="card">
+          <span class="step-num">1</span>
+          <h3 style="margin:0;font-size:17px">已有 FerroOS · 一键升级</h3>
+          <p class="board-desc">
+            登录管理后台，打开「系统设置 → 常规与更新」，点击检查更新即可自动匹配您的板型、校验签名并保留配置平滑升级。
+          </p>
+        </div>
+
+        <div class="card">
+          <span class="step-num">2</span>
+          <h3 style="margin:0;font-size:17px">新机 / 重置后 · 30 秒配通</h3>
+          <p class="board-desc">
+            手机或电脑连接默认无线 <code>FerroOS</code>，打开浏览器访问 <code>192.168.10.1</code>，自动进入 3 步新手引导：上级光猫已拨号直接选「当作路由器使用」插 LAN1 即可上网。
+          </p>
+        </div>
+
+        <div class="card">
+          <span class="step-num">3</span>
+          <h3 style="margin:0;font-size:17px">首次迁移 · 阅读指南</h3>
+          <p class="board-desc">
+            首次从出厂系统迁移请务必先核对闪存型号，按照下方图文指南通过过渡启动镜像完成安全安装，切勿跳过备份。
+          </p>
+        </div>
+      </div>
+
+      <div class="guide-links">
+        <a class="btn btn-sm" href="https://github.com/Heroicus/FerroOS/blob/main/docs/INSTALL_GUIDE_ZH.md" target="_blank" rel="noopener">512M 安装与迁移指南</a>
+        <a class="btn btn-sm" href="https://github.com/Heroicus/FerroOS/blob/main/docs/G100P_256M_PORT_ZH.md" target="_blank" rel="noopener">256M 机型迁移专页</a>
+        <a class="btn btn-sm" href="https://github.com/Heroicus/FerroOS/blob/main/docs/WIFI7_MLO_MESH_GUIDE_ZH.md" target="_blank" rel="noopener">Wi-Fi 7 MLO 与组网说明</a>
+        <a class="btn btn-sm" href="https://github.com/Heroicus/FerroOS/blob/main/docs/FAQ_TROUBLESHOOTING_ZH.md" target="_blank" rel="noopener">常见问题与排查</a>
+        <a class="btn btn-sm" href="https://github.com/Heroicus/FerroOS/blob/main/docs/SUPPORTED_DEVICES.md" target="_blank" rel="noopener">支持机型一览</a>
+      </div>
+    </section>
+
+    <!-- Dynamic Recent Releases -->
+    <section id="releases">
+      <div class="sec-head">
+        <div>
+          <h2>近期版本动态</h2>
+          <p class="sec-sub">自动同步 GitHub Releases，发布新版本后无需手动编辑页面。</p>
+        </div>
+        <a class="btn btn-sm" href="https://github.com/Heroicus/FerroOS/issues" target="_blank" rel="noopener">反馈问题 (Issues)</a>
+      </div>
+      <div class="rel-list" id="rel-list">
+        <div class="rel-row">
+          <div class="rel-left">
+            <span class="rel-tag">Releases</span>
+            <span class="rel-name">正在同步最近发布的版本列表…</span>
+          </div>
+          <a href="https://github.com/Heroicus/FerroOS/releases" target="_blank" rel="noopener">前往 GitHub 查看 →</a>
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      <div class="foot-links">
+        <a href="https://github.com/Heroicus/FerroOS" target="_blank" rel="noopener">GitHub 主仓库</a>
+        <a href="https://github.com/Heroicus/FerroOS/releases/latest" target="_blank" rel="noopener">最新正式版</a>
+        <a id="foot-ota-json" href="https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json" target="_blank" rel="noopener">OTA 升级清单 (latest.json)</a>
+        <a id="foot-ota-sig" href="https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json.sig" target="_blank" rel="noopener">OTA 清单签名 (.sig)</a>
+        <a id="foot-ver-json" href="https://heroicus.github.io/ZWRT-G100S-17N3/ota/version.json" target="_blank" rel="noopener">版本元数据 (version.json)</a>
+        <a id="foot-sums" href="https://github.com/Heroicus/FerroOS/releases/latest" target="_blank" rel="noopener">SHA-256 校验文件</a>
+      </div>
+      <div>
+        FerroOS · OpenWrt 25.12 · Linux 7.3.10 · GPL-2.0-only · 本页由官方签名 OTA 清单实时同步，发布新版本后自动更新。
+      </div>
+    </footer>
+  </main>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      var REPO = 'Heroicus/FerroOS';
+      var PAGES_BASE = 'https://heroicus.github.io/ZWRT-G100S-17N3';
+      var isOtaOrigin = /\/ZWRT-G100S-17N3(\/|$)/i.test(window.location.pathname);
+      var isFerroOrigin = /\/FerroOS(\/|$)/i.test(window.location.pathname);
+      var otaManifestUrl = isOtaOrigin ? './ota/latest.json' : (PAGES_BASE + '/ota/latest.json');
+
+      // Prefer same-origin ./demo/ when hosted on Heroicus/FerroOS Pages
+      if (isFerroOrigin) {
+        var navDemo = document.getElementById('nav-demo-link');
+        var heroDemo = document.getElementById('hero-demo-link');
+        if (navDemo) navDemo.setAttribute('href', './demo/');
+        if (heroDemo) heroDemo.setAttribute('href', './demo/');
+      }
+      if (isOtaOrigin) {
+        var fJson = document.getElementById('foot-ota-json');
+        var fSig = document.getElementById('foot-ota-sig');
+        var fVer = document.getElementById('foot-ver-json');
+        if (fJson) fJson.setAttribute('href', './ota/latest.json');
+        if (fSig) fSig.setAttribute('href', './ota/latest.json.sig');
+        if (fVer) fVer.setAttribute('href', './ota/version.json');
+      }
+
+      // Theme toggle
+      var themeBtn = document.getElementById('theme-toggle');
+      function syncThemeLabel() {
+        if (!themeBtn) return;
+        var dark = document.documentElement.getAttribute('data-theme') === 'dark';
+        themeBtn.textContent = dark ? '切换浅色' : '切换深色';
+      }
+      syncThemeLabel();
+      if (themeBtn) {
+        themeBtn.addEventListener('click', function () {
+          var next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+          document.documentElement.setAttribute('data-theme', next);
+          try { localStorage.setItem('ferroos-portal-theme', next); } catch (_) {}
+          syncThemeLabel();
+        });
+      }
+
+      // Toast helper
+      var toastTimer = null;
+      function showToast(msg) {
+        var el = document.getElementById('toast');
+        if (!el) return;
+        el.textContent = msg;
+        el.classList.add('show');
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () { el.classList.remove('show'); }, 2200);
+      }
+
+      // Clipboard copy for SHA-256
+      var fullHashes = Object.create(null);
+      document.querySelectorAll('[data-copy-target]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var targetId = btn.getAttribute('data-copy-target');
+          var val = fullHashes[targetId];
+          if (!val) return;
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(val).then(
+              function () { showToast('已复制完整 SHA-256 校验值'); },
+              function () { showToast('复制失败，请手动选中复制'); }
+            );
+          } else {
+            showToast('SHA-256：' + val.slice(0, 16) + '…');
+          }
+        });
+      });
+
+      function fmtMiB(bytes) {
+        var n = Number(bytes);
+        if (!Number.isFinite(n) || n <= 0) return '正式签名版';
+        return (n / 1048576).toFixed(2) + ' MiB';
+      }
+
+      function fmtDate(iso) {
+        if (!iso) return '--';
+        var d = new Date(iso);
+        if (Number.isNaN(d.getTime())) return String(iso).slice(0, 10);
+        var y = d.getFullYear();
+        var m = String(d.getMonth() + 1).padStart(2, '0');
+        var day = String(d.getDate()).padStart(2, '0');
+        return y + '-' + m + '-' + day;
+      }
+
+      function setText(id, text) {
+        var el = document.getElementById(id);
+        if (el) el.textContent = text;
+      }
+
+      function setHref(id, url) {
+        var el = document.getElementById(id);
+        if (el && url) el.setAttribute('href', url);
+      }
+
+      function deriveSiblingUrl(binUrl, suffix) {
+        if (!binUrl || !/\.bin$/i.test(binUrl)) return '';
+        return binUrl.replace(/\.bin$/i, suffix);
+      }
+
+      function applyBoard(shortId, boardInfo, releaseAssets) {
+        if (!boardInfo) return;
+        var shaId = 'sha-' + shortId;
+        var dlUrl = boardInfo.url || '';
+        setText('size-' + shortId, fmtMiB(boardInfo.size));
+        if (dlUrl) {
+          setHref('dl-' + shortId, dlUrl);
+          var dlEl = document.getElementById('dl-' + shortId);
+          if (dlEl && boardInfo.filename) {
+            dlEl.textContent = '下载 ' + shortId.toUpperCase() + ' 固件 (' + boardInfo.filename + ')';
+          }
+        }
+        var itbUrl = deriveSiblingUrl(dlUrl, '-transit.itb');
+        var mfUrl = deriveSiblingUrl(dlUrl, '.manifest');
+        if (Array.isArray(releaseAssets)) {
+          var keyUpper = shortId.toUpperCase();
+          var foundItb = releaseAssets.find(function (a) { return a && a.name && a.name.indexOf(keyUpper) >= 0 && /-transit\.itb$/i.test(a.name); });
+          var foundMf = releaseAssets.find(function (a) { return a && a.name && a.name.indexOf(keyUpper) >= 0 && /\.manifest$/i.test(a.name); });
+          if (foundItb && foundItb.browser_download_url) itbUrl = foundItb.browser_download_url;
+          if (foundMf && foundMf.browser_download_url) mfUrl = foundMf.browser_download_url;
+        }
+        if (itbUrl) setHref('itb-' + shortId, itbUrl);
+        if (mfUrl) setHref('mf-' + shortId, mfUrl);
+
+        if (boardInfo.sha256) {
+          fullHashes[shaId] = boardInfo.sha256;
+          setText(shaId, 'SHA-256: ' + boardInfo.sha256);
+          var copyBtn = document.querySelector('[data-copy-target="' + shaId + '"]');
+          if (copyBtn) copyBtn.disabled = false;
+        }
+      }
+
+      function applyOtaStable(stable, releaseAssets) {
+        if (!stable || !stable.version) return;
+        var ver = String(stable.version).replace(/^v/i, '');
+        var tag = 'v' + ver;
+        var tagUrl = 'https://github.com/' + REPO + '/releases/tag/' + encodeURIComponent(tag);
+        var sumsUrl = 'https://github.com/' + REPO + '/releases/download/' + encodeURIComponent(tag) + '/SHA256SUMS.txt';
+
+        document.title = 'FerroOS v' + ver + ' · 开源全栈 C+Rust 光猫与路由系统';
+        setText('nav-ver-text', '稳定版 v' + ver);
+        setText('live-ver', 'FerroOS v' + ver);
+        setText('live-seq', stable.release_sequence ? ('OTA #' + stable.release_sequence) : '稳定通道');
+        setText('live-date', '发布日期：' + fmtDate(stable.published_at));
+        setText('live-build', '构建：' + (stable.build_id ? String(stable.build_id).slice(0, 9) : '--'));
+        if (stable.notes) setText('live-notes', stable.notes);
+
+        setHref('hero-release-link', tagUrl);
+        setHref('live-tag-link', tagUrl);
+        setHref('live-sums-link', sumsUrl);
+        setHref('foot-sums', sumsUrl);
+
+        var boards = stable.boards || {};
+        applyBoard('17n3', boards['zte,g100s-17n3'], releaseAssets);
+        applyBoard('17n6', boards['zte,g100p-17n6'], releaseAssets);
+      }
+
+      function renderReleaseList(releases, fallbackStable) {
+        var host = document.getElementById('rel-list');
+        if (!host) return;
+        var items = Array.isArray(releases)
+          ? releases.filter(function (r) { return r && !r.draft; }).slice(0, 5)
+          : [];
+        host.textContent = '';
+
+        if (!items.length) {
+          var row = document.createElement('div');
+          row.className = 'rel-row';
+          var left = document.createElement('div');
+          left.className = 'rel-left';
+          var tag = document.createElement('span');
+          tag.className = 'rel-tag mono';
+          tag.textContent = fallbackStable && fallbackStable.version ? ('v' + fallbackStable.version) : 'Latest';
+          var name = document.createElement('span');
+          name.className = 'rel-name';
+          name.textContent = fallbackStable && fallbackStable.notes
+            ? fallbackStable.notes
+            : '前往 GitHub Releases 查看全部历史正式版与更新日志';
+          left.appendChild(tag);
+          left.appendChild(name);
+          var link = document.createElement('a');
+          link.href = 'https://github.com/' + REPO + '/releases';
+          link.target = '_blank';
+          link.rel = 'noopener';
+          link.textContent = '查看全部版本 →';
+          row.appendChild(left);
+          row.appendChild(link);
+          host.appendChild(row);
+          return;
+        }
+
+        items.forEach(function (rel, idx) {
+          var row = document.createElement('div');
+          row.className = 'rel-row';
+          var left = document.createElement('div');
+          left.className = 'rel-left';
+
+          var tag = document.createElement('span');
+          tag.className = 'rel-tag mono';
+          tag.textContent = rel.tag_name || 'release';
+          left.appendChild(tag);
+
+          if (idx === 0) {
+            var badge = document.createElement('span');
+            badge.className = 'chip';
+            badge.textContent = '最新';
+            left.appendChild(badge);
+          }
+
+          var name = document.createElement('span');
+          name.className = 'rel-name';
+          name.textContent = rel.name || rel.tag_name || 'FerroOS Release';
+          left.appendChild(name);
+
+          var right = document.createElement('div');
+          right.style.cssText = 'display:flex;align-items:center;gap:14px;flex-wrap:wrap';
+          var dt = document.createElement('span');
+          dt.className = 'rel-date mono';
+          dt.textContent = fmtDate(rel.published_at || rel.created_at);
+          var a = document.createElement('a');
+          a.href = rel.html_url || ('https://github.com/' + REPO + '/releases/tag/' + encodeURIComponent(rel.tag_name || ''));
+          a.target = '_blank';
+          a.rel = 'noopener';
+          a.textContent = '查看说明 →';
+          right.appendChild(dt);
+          right.appendChild(a);
+
+          row.appendChild(left);
+          row.appendChild(right);
+          host.appendChild(row);
+        });
+      }
+
+      function fetchJson(url) {
+        return fetch(url, { cache: 'no-cache' }).then(function (r) {
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          return r.json();
+        });
+      }
+
+      var bucket = Math.floor(Date.now() / 60000);
+      var otaPromise = fetchJson(otaManifestUrl + '?t=' + bucket).catch(function () { return null; });
+      var ghPromise = fetchJson('https://api.github.com/repos/' + REPO + '/releases?per_page=6').catch(function () { return null; });
+
+      Promise.all([otaPromise, ghPromise]).then(function (results) {
+        var ota = results[0];
+        var releases = results[1];
+        var latestRel = Array.isArray(releases) ? releases.find(function (r) { return r && !r.draft && !r.prerelease; }) || releases[0] : null;
+        var assets = latestRel && Array.isArray(latestRel.assets) ? latestRel.assets : null;
+
+        if (ota && ota.channels && ota.channels.stable) {
+          applyOtaStable(ota.channels.stable, assets);
+          renderReleaseList(releases, ota.channels.stable);
+          return;
+        }
+
+        // Fallback cleanly to GitHub Releases if OTA manifest is unreachable
+        if (latestRel && latestRel.tag_name) {
+          var ver = String(latestRel.tag_name).replace(/^v/i, '');
+          var findBin = function (kw) {
+            return Array.isArray(assets) ? assets.find(function (a) { return a && a.name && a.name.indexOf(kw) >= 0 && /\.bin$/i.test(a.name); }) : null;
+          };
+          var b3 = findBin('17N3');
+          var b6 = findBin('17N6');
+          applyOtaStable({
+            version: ver,
+            published_at: latestRel.published_at,
+            notes: latestRel.name || ('FerroOS ' + latestRel.tag_name),
+            boards: {
+              'zte,g100s-17n3': b3 ? { filename: b3.name, size: b3.size, url: b3.browser_download_url } : null,
+              'zte,g100p-17n6': b6 ? { filename: b6.name, size: b6.size, url: b6.browser_download_url } : null,
+            },
+          }, assets);
+          renderReleaseList(releases, { version: ver, notes: latestRel.name });
+          return;
+        }
+
+        setText('nav-ver-text', '查看 GitHub 最新版');
+        setText('live-ver', 'FerroOS 稳定版');
+        setText('live-date', '请点击前往 GitHub Releases 获取最新版');
+        setText('live-notes', '当前网络环境暂时无法直连元数据接口，请直接点击上方按钮前往 GitHub Releases 下载最新稳定版固件与校验文件。');
+        renderReleaseList(null, null);
+      });
+    })();
+  </script>
+</body>
+</html>
