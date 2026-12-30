@@ -1,31 +1,31 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-29T06:46:31Z",
+  "generated_at": "2026-12-30T03:40:11Z",
   "channels": {
     "stable": {
-      "version": "6.2.2",
-      "published_at": "2026-12-29T06:46:31Z",
-      "notes": "原厂严格对齐 + SQM 精调 + Huawei E7 兼容认证",
+      "version": "6.2.3",
+      "published_at": "2026-12-30T03:40:11Z",
+      "notes": "Wi-Fi 7 MLO 稳态与 5G 优先引导 + 旗舰 5 行首页与全站 UI 重构 + 动态网口对齐 + 原生 /ubus 兼容",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n6": {
-          "filename": "FerroOS-G100-17N6-6.2.2.bin",
-          "size": 33628785,
-          "sha256": "a55cf40234a2f732d0982cf6dd42f101a6a640a54fc2414ed90358c35d5ec953",
+          "filename": "FerroOS-G100-17N6-6.2.3.bin",
+          "size": 33761905,
+          "sha256": "2f15e74f4bd3598698acf369b03d88adee6196fee04c23e4497df0661ff99146",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.2.2/FerroOS-G100-17N6-6.2.2.bin"
+          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.2.3/FerroOS-G100-17N6-6.2.3.bin"
         },
         "zte,g100s-17n3": {
-          "filename": "FerroOS-G100-17N3-6.2.2.bin",
-          "size": 33628827,
-          "sha256": "48b116ced0e73b2f7aeaabd32fedf689befc44a384700a98eb163b2db0f2fbed",
+          "filename": "FerroOS-G100-17N3-6.2.3.bin",
+          "size": 33761947,
+          "sha256": "17bd43040481bcc7c817b3a22ac0246a0295f25b178d733c9e63d1ff752453c3",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.2.2/FerroOS-G100-17N3-6.2.2.bin"
+          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.2.3/FerroOS-G100-17N3-6.2.3.bin"
         }
       },
-      "build_id": "e84e33423228f3732b98b452c087da5149510ca9",
-      "release_sequence": 622,
-      "expires_at": 1830062791
+      "build_id": "ce7f32a0f2938fbb6fc538b9857c3c1541da55f7",
+      "release_sequence": 623,
+      "expires_at": 1830138011
     },
     "beta": null
   }
