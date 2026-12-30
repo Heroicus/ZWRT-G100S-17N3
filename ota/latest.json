@@ -1,31 +1,31 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-30T17:33:35Z",
+  "generated_at": "2026-12-30T23:09:29Z",
   "channels": {
     "stable": {
-      "version": "6.3.0",
-      "published_at": "2026-12-30T17:33:35Z",
-      "notes": "## FerroOS v6.3.0 · 正式签名版\n\n> 已有 FerroOS 的用户可直接在管理后台「系统设置 → 常规与更新」一键保留配置在线升级。\n> 官网实时下载与校验门户：https://heroicus.github.io/FerroOS/\n\n### 核心更新\n\n1. **底层「Silicon-Zero」零损耗数据面与硬件加速重构**\n   - **BTTL SEC 原地零拷贝 DMA**：AES-GCM / IPsec 零拷贝命中率达 **99.995%**（`0` 内存分配回退、`0` 软件回退）并优化硬件中断合并；\n   - **MT7996 Direct-NAPI 与 SPI-NAND 零中断**：显著降低 CPU1 软中断调度开销，开机后 SPI-NAND 中断归零；\n   - **WOE RX 原始快速路径 & NPU 流统计去重对齐**：进一步压低数据面 CPU 占用，实测 365 Mbps 双栈满载时有线整机 CPU 仅 **2.2%**、纯 Wi-Fi 7 整机 CPU 仅 **3.9%**、WOE 硬件卸载率 **99.98%**；\n   - **内核低延迟与调频调优**：新增 `zte-lowlat` 内核 cBPF 过滤、`skb_defer_max=0`、非对称 `schedutil` 调频（2ms 快速升频 / 500ms 稳态保频）及 `usteer` 零探针 IPC。\n2. **Wi-Fi 7 MLO 双核中断硬隔离与超低延迟节电调度**\n   - `mt7996-woe-ps` 采用非绑定高优调度并与 `zx-woe-tx`（CPU0）/ `mt7996e` + `zx-woe-rx`（CPU1）双核解耦，将 MLO 终端节电唤醒排队峰值压低 5.6×~9.7×、排空积压峰值下降 116×；\n   - iPhone / 小米 17 Pro Max 等 Wi-Fi 7 MLO 终端实测 **99.2%~99.7% 硬件转发、零异常、零断连**。\n3. **SQM 硬件限速精准校准与双栈无损稳态**\n   - 校准硬件 `PLCR 4095` 100ms 字节级突发桶与 **`+8.0%` IPv4/IPv6 + PPPoE/VLAN 线速开销补偿**，高负载双栈测速曲线平直零削峰、96% ECN 标记精准生效；\n   - 高优队列触发严格限定于已识别实时应用，修复误降级与 `autorate` 2× Nyquist 混叠，动态限速开启后 1 秒内压低运营商 OLT 缓冲膨胀延迟。\n4. **手机端 Web 管理界面全量遮挡与排版修复**\n   - 修复 iOS 刘海屏/灵动岛安全区顶栏错位、`net-alert-stack` 层级遮盖、窄屏顶栏多状态胶囊溢出裁切、Toast 挡住子导航栏、跨路由弹窗残留以及 5 个核心页嵌套滚槽截断；\n   - 修复运行总览拓扑光束穿图标、硬件引擎 4 格卡片右溢出、在线设备与活跃应用名称截断、Mesh 状态点拉伸、Wi-Fi 7 与 IPTV 下拉菜单文案裁切及客户端操作栏对齐。\n5. **常青内核 ABI 软件源与全量源码同步**\n   - 同步发布适配 Linux 7.3.10 `r41` 的独立签名 kmods 软件源，并将 `FerroOS v6.3.0` 完整源码同步至公开仓库 `Heroicus/FerroOS` `main` 分支。\n\n### 固件选择与安全提示\n\n- **G100S / G100P · 17N3**（`zte,g100s-17n3`）：下载 `FerroOS-G100-17N3-6.3.0.bin`\n- **G100P · 17N6**（`zte,g100p-17n6`）：下载 `FerroOS-G100-17N6-6.3.0.bin`\n- **17N3 与 17N6 不可互刷**；`*-transit.itb` 仅用于首次迁移的内存临时启动，切勿作为日常升级包刷入；禾扬 `HYF2GQ4UTACAE` 闪存芯片保持只读勿刷写。",
+      "version": "6.3.1",
+      "published_at": "2026-12-30T23:09:29Z",
+      "notes": "FerroOS v6.3.1：修复 G100P-17N6 下联 FTTR 光模块接收使能与 zte-fttrd 2x 接收机配置（#7），修复 ucode 内存泄漏与 zmesh/上联 PON 兼容性；Wi-Fi 7 MLO / WOE / SQM / Silicon-Zero 保持 6.3.0 零改动。",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n6": {
-          "filename": "FerroOS-G100-17N6-6.3.0.bin",
-          "size": 33802865,
-          "sha256": "b613dae1f450a0dfffdc1b7166091f1fc452ee94a22113fa8a7f1ee37fee191c",
+          "filename": "FerroOS-G100-17N6-6.3.1.bin",
+          "size": 33813105,
+          "sha256": "6e97d2574c92254e7a9d990a30f04cbccd4b7ef7af5d9da6948021ff3aa0f104",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.3.0/FerroOS-G100-17N6-6.3.0.bin"
+          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.3.1/FerroOS-G100-17N6-6.3.1.bin"
         },
         "zte,g100s-17n3": {
-          "filename": "FerroOS-G100-17N3-6.3.0.bin",
-          "size": 33802907,
-          "sha256": "62653758c7d4f9ee7fdca82d3349fbb91bf9fecb27714ba0331d609b556e5071",
+          "filename": "FerroOS-G100-17N3-6.3.1.bin",
+          "size": 33813147,
+          "sha256": "690a0351846576f6ebfe21be0ce6e92e109c912198926aa5f7ff0264a82b3359",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.3.0/FerroOS-G100-17N3-6.3.0.bin"
+          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.3.1/FerroOS-G100-17N3-6.3.1.bin"
         }
       },
-      "build_id": "e308b3e35bac9d16d8c9085ea16b2448881c6444",
-      "release_sequence": 630,
-      "expires_at": 1830188015
+      "build_id": "23b4aa1e2c7ca1c868bc1457025630a45d0cc858",
+      "release_sequence": 631,
+      "expires_at": 1830208169
     },
     "beta": null
   }
