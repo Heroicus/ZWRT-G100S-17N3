@@ -1,31 +1,31 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-31T05:19:26Z",
+  "generated_at": "2026-12-31T10:15:52Z",
   "channels": {
     "stable": {
-      "version": "6.4.0",
-      "published_at": "2026-12-31T05:19:26Z",
-      "notes": "FerroOS v6.4.0 Apex Silicon (Linux 7.3.10-r43, UI/Mobile Rewrite & Frontend DDD)",
+      "version": "6.5.0",
+      "published_at": "2026-12-31T10:15:52Z",
+      "notes": "FerroOS v6.5.0 FerroGate: 全新原生安全网关套件(反向代理/同端口协议分流/ACME自动SSL/STUN NAT1穿透/IPS与敲门/零常驻按需启动)、全站10大域DDD架构UI重构与移动端深度适配(含Mesh+FTTR统一全屋组网与3-Tab从猫抽屉)、PPPoE双odhcp6c冲突彻底修复、64KiB mTHP水位线恢复(+15.8 MiB可用内存)。",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n6": {
-          "filename": "FerroOS-G100-17N6-6.4.0.bin",
-          "size": 34427505,
-          "sha256": "1e5780a3689104feb277155bcfef45a85b9c729c1ebf399aab395b5e929be99e",
+          "filename": "FerroOS-G100-17N6-6.5.0.bin",
+          "size": 34785905,
+          "sha256": "aa7494a515e96be2f399c790c13ed13c6f4547ff4ffef3f6c565ab17cc20c8f5",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.4.0/FerroOS-G100-17N6-6.4.0.bin"
+          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.5.0/FerroOS-G100-17N6-6.5.0.bin"
         },
         "zte,g100s-17n3": {
-          "filename": "FerroOS-G100-17N3-6.4.0.bin",
-          "size": 34427547,
-          "sha256": "85d23d458be8586a02a98f36e29329c0c701dce98fa4f49f9545e698fe97d7ac",
+          "filename": "FerroOS-G100-17N3-6.5.0.bin",
+          "size": 34785947,
+          "sha256": "787cd6a817fcecf7f030c53366aa07be4e97fb6227a00a99fda92a0d3f916f74",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.4.0/FerroOS-G100-17N3-6.4.0.bin"
+          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.5.0/FerroOS-G100-17N3-6.5.0.bin"
         }
       },
-      "build_id": "a7c3a001b59716fa9f1a348ceedd53df7ccf6c16",
-      "release_sequence": 640,
-      "expires_at": 1830230366
+      "build_id": "f3d40066aa44f0b4f12a283ef9b5a84846e79b11",
+      "release_sequence": 650,
+      "expires_at": 1830248152
     },
     "beta": null
   }
