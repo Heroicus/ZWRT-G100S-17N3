@@ -1,9 +1,9 @@
 {
-  "build_id": "f3d40066aa44f0b4f12a283ef9b5a84846e79b11",
-  "manifest_sha256": "7e8ada445059b7936080a9cbc2d3aab81116f4076e8b0d5e0d49f989c748a4fe",
+  "build_id": "591fefa35d4c9e40ecb4e755a352d97a2648719d",
+  "manifest_sha256": "6434cbad429c81fd956c5fc44966bcfe8573f8fef347a720452eab6acf8704d5",
   "manifest_url": "https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json",
-  "release_sequence": 650,
-  "release_url": "https://github.com/Heroicus/FerroOS/releases/tag/v6.5.0",
-  "seq": 650,
-  "version": "6.5.0"
+  "release_sequence": 660,
+  "release_url": "https://github.com/Heroicus/FerroOS/releases/tag/v6.6.0",
+  "seq": 660,
+  "version": "6.6.0"
 }
