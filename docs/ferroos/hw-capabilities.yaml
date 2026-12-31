@@ -247,11 +247,11 @@ boards:
     usb_wan_d22_offload: "unsupported"
     fttr_capability: "experimental"
     fttr_vlan_aware_tx_microcode: false
-    flash_write_policy: "winbond_w25n02gv_read_write_heyang_hyf2gq4utacae_read_only_patch_191"
+    flash_write_policy: "winbond_w25n02gv_read_write_heyang_hyf2gq4utacae_opt_in_patch_191"
     heyang_nand_jedec: "01,25,01,25"
-    heyang_write_blocked: true
-    hardware_validation_status: "winbond_verified_heyang_read_only"
-    ga_board_qualification: "required_winbond_only"
+    heyang_write_blocked: false
+    hardware_validation_status: "winbond_verified_heyang_verified_on_256m_g100p"
+    ga_board_qualification: "required"
 
   g100p-17n6:
     board_id: "g100p-17n6"

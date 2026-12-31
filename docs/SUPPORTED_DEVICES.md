@@ -14,7 +14,7 @@
 | --- | --- | --- | --- | --- | --- |
 | **G100S-17N3** | `g100s-17n3` / `zte,g100s-17n3` | **🟢 正式版** | `single_ubi_no_rescue` (`2.0`) / Legacy Rescue (`3.0`) | `*-squashfs-sysupgrade.bin` | 禁止刷入 `.itb` / `transit`；内核 FIT 严格 `< 15 MiB`；自动识别 256M/512M/1G/2G NAND |
 | **G100P-17N6** | `g100p-17n6` / `zte,g100p-17n6` | **🟢 正式版** | `single_ubi_no_rescue` (`2.0`) | `*-squashfs-sysupgrade.bin` | 对称 10G PON（10G-EPON Sym / XGS-PON），UBI 起始偏移 `0x02c00000` |
-| **G100P-17N3 (256M)** | `g100p-17n3-256m` / `zte,g100p-17n3-256m` | **🟢 正式版** | `single_ubi_no_rescue` (`1.0`) | `*-squashfs-sysupgrade.bin` | 检测到合扬 `HYF2GQ4U` SPI-NAND 时自动触发 `nand_read_only_guard` 防止掉块变砖 |
+| **G100P-17N3 (256M)** | `g100p-17n3-256m` / `zte,g100p-17n3-256m` | **🟢 正式版** | `single_ubi_no_rescue` (`1.0`) | `*-squashfs-sysupgrade.bin` | 禾扬 `HYF2GQ4UTACAE` 默认只读；完成原厂整片备份并校验后需显式设置 `G100P_HYF_WRITE=1` 迁移写入 |
 | **ZXHN G7715V5** | `g7715v5` / `zte,g7715v5` | **🧪 尝鲜版** | `single_ubi_no_rescue` (`1.0`) | `*-squashfs-sysupgrade.bin` | 高通 QCN9224 Wi-Fi 7 (`ath12k` + MLO，无 ZTE `zte_mru`)；256M NAND (`217 MiB` UBI) |
 | **ZXHN F7015TV3** | `f7015tv3` / `zte,f7015tv3` | **🧪 尝鲜版** | `single_ubi_no_rescue` (`1.0`) | `*-squashfs-sysupgrade.bin` | 纯有线 2.5G 光猫（`has_wifi=false`、`has_fttr=false`、`has_usb=false`）；前端自动隐藏无线与 FTTR 菜单 |
 

@@ -25,7 +25,7 @@ board_ga_qualification:
   g100p-17n3-256m:
     ga_eligible: true
     requires_hardware_signoff: true
-    flash_constraint: "Winbond W25N02GV only; Heyang HYF2GQ4UTACAE remains read-only isolated"
+    flash_constraint: "Winbond W25N02GV and Heyang HYF2GQ4UTACAE supported; HYF writes require opt-in G100P_HYF_WRITE=1 migration after stock backup verification"
   g100p-17n6:
     ga_eligible: false
     status: "experimental_until_real_hardware_signoff"
