@@ -1,31 +1,31 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-30T23:09:29Z",
+  "generated_at": "2026-12-31T05:19:26Z",
   "channels": {
     "stable": {
-      "version": "6.3.1",
-      "published_at": "2026-12-30T23:09:29Z",
-      "notes": "FerroOS v6.3.1：修复 G100P-17N6 下联 FTTR 光模块接收使能与 zte-fttrd 2x 接收机配置（#7），修复 ucode 内存泄漏与 zmesh/上联 PON 兼容性；Wi-Fi 7 MLO / WOE / SQM / Silicon-Zero 保持 6.3.0 零改动。",
+      "version": "6.4.0",
+      "published_at": "2026-12-31T05:19:26Z",
+      "notes": "FerroOS v6.4.0 Apex Silicon (Linux 7.3.10-r43, UI/Mobile Rewrite & Frontend DDD)",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n6": {
-          "filename": "FerroOS-G100-17N6-6.3.1.bin",
-          "size": 33813105,
-          "sha256": "6e97d2574c92254e7a9d990a30f04cbccd4b7ef7af5d9da6948021ff3aa0f104",
+          "filename": "FerroOS-G100-17N6-6.4.0.bin",
+          "size": 34427505,
+          "sha256": "1e5780a3689104feb277155bcfef45a85b9c729c1ebf399aab395b5e929be99e",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.3.1/FerroOS-G100-17N6-6.3.1.bin"
+          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.4.0/FerroOS-G100-17N6-6.4.0.bin"
         },
         "zte,g100s-17n3": {
-          "filename": "FerroOS-G100-17N3-6.3.1.bin",
-          "size": 33813147,
-          "sha256": "690a0351846576f6ebfe21be0ce6e92e109c912198926aa5f7ff0264a82b3359",
+          "filename": "FerroOS-G100-17N3-6.4.0.bin",
+          "size": 34427547,
+          "sha256": "85d23d458be8586a02a98f36e29329c0c701dce98fa4f49f9545e698fe97d7ac",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.3.1/FerroOS-G100-17N3-6.3.1.bin"
+          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.4.0/FerroOS-G100-17N3-6.4.0.bin"
         }
       },
-      "build_id": "23b4aa1e2c7ca1c868bc1457025630a45d0cc858",
-      "release_sequence": 631,
-      "expires_at": 1830208169
+      "build_id": "a7c3a001b59716fa9f1a348ceedd53df7ccf6c16",
+      "release_sequence": 640,
+      "expires_at": 1830230366
     },
     "beta": null
   }
