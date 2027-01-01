@@ -1,0 +1,32 @@
+{
+  "schema": "zwrt-ota-manifest/v1",
+  "generated_at": "2027-01-01T10:17:34Z",
+  "channels": {
+    "stable": {
+      "version": "7.0.1",
+      "published_at": "2027-01-01T10:17:34Z",
+      "notes": "FerroOS v7.0.1: MT7993 SR OBSS-PD PER fix, OEM uapsd=0, PS drain/timing hardening, and MLD zombie STA + cross-link SAE reconnect fix",
+      "min_version": "1.0.0",
+      "boards": {
+        "zte,g100p-17n6": {
+          "filename": "FerroOS-G100-17N6-7.0.1.bin",
+          "size": 35082865,
+          "sha256": "b144ea4d436634689652cc0e25509fd0fa7b1fa34b1e2502e2fd31f067246915",
+          "compat_version": "2.0",
+          "url": "https://github.com/Heroicus/FerroOS/releases/download/v7.0.1/FerroOS-G100-17N6-7.0.1.bin"
+        },
+        "zte,g100s-17n3": {
+          "filename": "FerroOS-G100-17N3-7.0.1.bin",
+          "size": 35082907,
+          "sha256": "d6041520089f0cc15e8a6377872c17e2d7a942b6956b43f383e7bc8b21134de3",
+          "compat_version": "2.0",
+          "url": "https://github.com/Heroicus/FerroOS/releases/download/v7.0.1/FerroOS-G100-17N3-7.0.1.bin"
+        }
+      },
+      "build_id": "2b81016ce966c0b2ed3d9ce639cd1cdd1f327cc9",
+      "release_sequence": 701,
+      "expires_at": 1830334654
+    },
+    "beta": null
+  }
+}
