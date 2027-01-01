@@ -1,31 +1,31 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2026-12-31T20:25:52Z",
+  "generated_at": "2027-01-01T05:56:46Z",
   "channels": {
     "stable": {
-      "version": "6.6.0",
-      "published_at": "2026-12-31T20:25:52Z",
-      "notes": "FerroOS v6.6.0 · 全栈 Rust 内核重构 & 原厂 Wi-Fi 7 稳定版",
+      "version": "7.0.0",
+      "published_at": "2027-01-01T05:56:46Z",
+      "notes": "FerroOS v7.0.0 — 全栈 Rust 深度重构与 16 路双模型全面审计修复发版",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n6": {
-          "filename": "FerroOS-G100-17N6-6.6.0.bin",
-          "size": 34949745,
-          "sha256": "f3a0fe406231c1ad0f3ca7beead14db442ac3c2620da0482a65b4e5b44884070",
+          "filename": "FerroOS-G100-17N6-7.0.0.bin",
+          "size": 35082865,
+          "sha256": "ac7749cafd6ae6dd4edd3587f6e60de7ac8dfdbb6a82318ce3e336d5a104166c",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.6.0/FerroOS-G100-17N6-6.6.0.bin"
+          "url": "https://github.com/Heroicus/FerroOS/releases/download/v7.0.0/FerroOS-G100-17N6-7.0.0.bin"
         },
         "zte,g100s-17n3": {
-          "filename": "FerroOS-G100-17N3-6.6.0.bin",
-          "size": 34949787,
-          "sha256": "c046f0d0a8d5df1afef7e09277f6d32deb7da1405ac6abe5c29d1f4b55372059",
+          "filename": "FerroOS-G100-17N3-7.0.0.bin",
+          "size": 35082907,
+          "sha256": "f3a40e12b2d2b11cee098ddf2107d08c17ce8ed320a507e976aa0338a9c19aeb",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/FerroOS/releases/download/v6.6.0/FerroOS-G100-17N3-6.6.0.bin"
+          "url": "https://github.com/Heroicus/FerroOS/releases/download/v7.0.0/FerroOS-G100-17N3-7.0.0.bin"
         }
       },
-      "build_id": "591fefa35d4c9e40ecb4e755a352d97a2648719d",
-      "release_sequence": 660,
-      "expires_at": 1830284752
+      "build_id": "3035afd584841766b0c99e1577848e925841354d",
+      "release_sequence": 700,
+      "expires_at": 1830319006
     },
     "beta": null
   }
