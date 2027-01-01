@@ -1,31 +1,31 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2027-01-01T05:56:46Z",
+  "generated_at": "2027-01-01T17:00:41Z",
   "channels": {
     "stable": {
-      "version": "7.0.0",
-      "published_at": "2027-01-01T05:56:46Z",
-      "notes": "FerroOS v7.0.0 — 全栈 Rust 深度重构与 16 路双模型全面审计修复发版",
+      "version": "7.0.2",
+      "published_at": "2027-01-01T17:00:41Z",
+      "notes": "FerroOS v7.0.2 正式版：CN/HK/US/TW/AU/SG 的 5GHz 80MHz 首选固定信道 149，对齐苹果 AWDL 社会信道，避免约每 524ms 跨频跳切造成 80ms+ 延迟尖峰；160MHz 保持 36/44。原厂对齐默认 he_twt_responder=1（he_btwt_disabled=1、uAPSD=0、DTIM=1），并包含上下行硬件 SQM 整形修复。",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n6": {
-          "filename": "FerroOS-G100-17N6-7.0.0.bin",
-          "size": 35082865,
-          "sha256": "ac7749cafd6ae6dd4edd3587f6e60de7ac8dfdbb6a82318ce3e336d5a104166c",
+          "filename": "FerroOS-G100-17N6-7.0.2.bin",
+          "size": 35093105,
+          "sha256": "72c6236ef843daa8262e5aa31bda4448c5d0df6f5586645ec5c3dc60829af66d",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/FerroOS/releases/download/v7.0.0/FerroOS-G100-17N6-7.0.0.bin"
+          "url": "https://github.com/Heroicus/FerroOS/releases/download/v7.0.2/FerroOS-G100-17N6-7.0.2.bin"
         },
         "zte,g100s-17n3": {
-          "filename": "FerroOS-G100-17N3-7.0.0.bin",
-          "size": 35082907,
-          "sha256": "f3a40e12b2d2b11cee098ddf2107d08c17ce8ed320a507e976aa0338a9c19aeb",
+          "filename": "FerroOS-G100-17N3-7.0.2.bin",
+          "size": 35093147,
+          "sha256": "bbf6f16980747438185435808fd95f048b9a710e1d5505528784f6c20fb1c36f",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/FerroOS/releases/download/v7.0.0/FerroOS-G100-17N3-7.0.0.bin"
+          "url": "https://github.com/Heroicus/FerroOS/releases/download/v7.0.2/FerroOS-G100-17N3-7.0.2.bin"
         }
       },
-      "build_id": "3035afd584841766b0c99e1577848e925841354d",
-      "release_sequence": 700,
-      "expires_at": 1830319006
+      "build_id": "42bce22b3a1a48f97d236acd097408772552c303",
+      "release_sequence": 702,
+      "expires_at": 1830358841
     },
     "beta": null
   }
