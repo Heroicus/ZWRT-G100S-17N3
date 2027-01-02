@@ -1,31 +1,31 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2027-01-02T15:50:47Z",
+  "generated_at": "2027-01-02T18:21:54Z",
   "channels": {
     "stable": {
-      "version": "7.1.0",
-      "published_at": "2027-01-02T15:50:47Z",
-      "notes": "FerroOS v7.1.0 正式版：根治 mt7996e HW RRO 3.1 TID=5 上行卡死与 mt7996-woe-ps 内核 PS 零延迟自旋（真机 kworker CPU 耗降 98.9%、恢复 500 MHz 空闲降频，kmod-mt7996e r66）；5G UNII-3 24 dBm 温控均衡调优与漫游热重载免 DFS CAC；补齐 ZMesh WSC 2.0 M1/M2 与 5G 分频、Extended OMCI (0x0b)、Realtek Taurus 原生 PON/WAN/DHCP、cn_dns 多 IP/IPv6、PPPoE/Multi-WAN IPv6 PD、Tailscale/TProxy 隔离与托管代理 DNS Fail-Open、FTTR 1490nm 激光租约安全门控（patch 997）；修复匿名静态 IP 绑定 (@host[2+]) / 匿名路由假索引撞车、终端抽屉定时规则编辑/删除与拉黑同行横幅；浅色冰蓝空气玻璃主题、100+ 矢量 SVG 应用图标全覆盖与全站字段级无闪烁刷新。致谢 @dy0422 @teeom @meetfut @jianihyd @tongzhengpingbiz @xm-s @1362426480 @lanyaojin @hasibilige。",
+      "version": "7.1.1",
+      "published_at": "2027-01-02T18:21:54Z",
+      "notes": "FerroOS v7.1.1 正式版：Wi-Fi 7 MLO 5G 优先 WOE1 硬件直通（控制面建链与数据面 WOE 绑定解耦、5G 掉链/CSA/T2LM 无缝回退 2.4G、hostapd 877 温和引导 5G 定向 Probe、修正 mt7996 tx_failed 虚计重传成功帧，kmod-mt7996e r67 / hostapd r27）；OTA 内存与 /tmp 双维度门禁解耦（消除本地刷写双重扣减误拦，支持实时水位重算）；lucky 保留配置升级完整闭环（解耦大文件预算，512 MiB 可同时保留 mihomo 与 lucky，覆盖 6 种路径与零 glob keep.d、自动修复 init 脚本并消除本地恢复假报错）。",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n6": {
-          "filename": "FerroOS-G100-17N6-7.1.0.bin",
-          "size": 35328625,
-          "sha256": "6421638aba2c9a2a8ba20e265d0dfeb1d68586f6f0b4d3bb6815daae1346f832",
+          "filename": "FerroOS-G100-17N6-7.1.1.bin",
+          "size": 35338865,
+          "sha256": "48981c30aad326249bb847a6c7a9fc855f2ab03b44d82f3c9cc2d1686305248c",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/FerroOS/releases/download/v7.1.0/FerroOS-G100-17N6-7.1.0.bin"
+          "url": "https://github.com/Heroicus/FerroOS/releases/download/v7.1.1/FerroOS-G100-17N6-7.1.1.bin"
         },
         "zte,g100s-17n3": {
-          "filename": "FerroOS-G100-17N3-7.1.0.bin",
-          "size": 35328667,
-          "sha256": "1e6a927cba0f302ef7fce1fce60e3456699a9597682af0653381b9ede53d3fa7",
+          "filename": "FerroOS-G100-17N3-7.1.1.bin",
+          "size": 35338907,
+          "sha256": "5ce938d9f5264220abb29bfd231bd336c9a31a6761c978b4491bea7937d2d4d6",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/FerroOS/releases/download/v7.1.0/FerroOS-G100-17N3-7.1.0.bin"
+          "url": "https://github.com/Heroicus/FerroOS/releases/download/v7.1.1/FerroOS-G100-17N3-7.1.1.bin"
         }
       },
-      "build_id": "0bd73ae96cb293e7d874737db310f131165e35f6",
-      "release_sequence": 710,
-      "expires_at": 1830441047
+      "build_id": "e4f8d46dbdfce818ce205b307336c052ee1de566",
+      "release_sequence": 711,
+      "expires_at": 1830450114
     },
     "beta": null
   }
