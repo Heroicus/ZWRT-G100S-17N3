@@ -1,31 +1,31 @@
 {
   "schema": "zwrt-ota-manifest/v1",
-  "generated_at": "2027-01-01T17:00:41Z",
+  "generated_at": "2027-01-02T06:14:01Z",
   "channels": {
     "stable": {
-      "version": "7.0.2",
-      "published_at": "2027-01-01T17:00:41Z",
-      "notes": "FerroOS v7.0.2 正式版：CN/HK/US/TW/AU/SG 的 5GHz 80MHz 首选固定信道 149，对齐苹果 AWDL 社会信道，避免约每 524ms 跨频跳切造成 80ms+ 延迟尖峰；160MHz 保持 36/44。原厂对齐默认 he_twt_responder=1（he_btwt_disabled=1、uAPSD=0、DTIM=1），并包含上下行硬件 SQM 整形修复。",
+      "version": "7.0.3",
+      "published_at": "2027-01-02T06:14:01Z",
+      "notes": "FerroOS v7.0.3 正式版：全栈跨平台 Rust HAL 真解耦（generic_linux() 通用探测、engines_list[]/thermal_sensors[] 能力契约、ferro-migrate 正向白名单防误伤、恢复通用 aarch64 ARMv8-CE）；全站 9 域 Virgin 空气玻璃桌面黄金 4 层与原生 iOS App 级手机端重塑（修复向导 Step 2 Wi-Fi 锁死、翻转流控首屏置顶场景与带宽、焕新软件商店柔彩矢量图标、OTA 放行全 9 类分区拓扑、首屏净减 ~10.6 KiB gzip 死代码）；吸收并硬化 PR #17 多 WAN 表格与吞吐聚合修复；对齐上游修复 EasyMesh-R1 原厂 FTTR 从猫 Wi-Fi 同步。同步开源完整源码与跨平台板级适配契约文档 docs/architecture/board-porting-contract.md。",
       "min_version": "1.0.0",
       "boards": {
         "zte,g100p-17n6": {
-          "filename": "FerroOS-G100-17N6-7.0.2.bin",
-          "size": 35093105,
-          "sha256": "72c6236ef843daa8262e5aa31bda4448c5d0df6f5586645ec5c3dc60829af66d",
+          "filename": "FerroOS-G100-17N6-7.0.3.bin",
+          "size": 35154545,
+          "sha256": "723c97e227a433708d9f7eccb42a30a23b5b17cb95565e9ec620af747d085599",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/FerroOS/releases/download/v7.0.2/FerroOS-G100-17N6-7.0.2.bin"
+          "url": "https://github.com/Heroicus/FerroOS/releases/download/v7.0.3/FerroOS-G100-17N6-7.0.3.bin"
         },
         "zte,g100s-17n3": {
-          "filename": "FerroOS-G100-17N3-7.0.2.bin",
-          "size": 35093147,
-          "sha256": "bbf6f16980747438185435808fd95f048b9a710e1d5505528784f6c20fb1c36f",
+          "filename": "FerroOS-G100-17N3-7.0.3.bin",
+          "size": 35154587,
+          "sha256": "13a18c1ca867ba2967d27242201dd5b14c5f1cb7963bf4d10cbfc7bbf9324687",
           "compat_version": "2.0",
-          "url": "https://github.com/Heroicus/FerroOS/releases/download/v7.0.2/FerroOS-G100-17N3-7.0.2.bin"
+          "url": "https://github.com/Heroicus/FerroOS/releases/download/v7.0.3/FerroOS-G100-17N3-7.0.3.bin"
         }
       },
-      "build_id": "42bce22b3a1a48f97d236acd097408772552c303",
-      "release_sequence": 702,
-      "expires_at": 1830358841
+      "build_id": "4fcd597a5c37dd2f45bd14a1c36b98e1825961b5",
+      "release_sequence": 703,
+      "expires_at": 1830406441
     },
     "beta": null
   }
